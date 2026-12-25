@@ -19,6 +19,7 @@ pub enum EngineCmd {
     UpdatePowerLevels { room_id: str, power_levels: plasma.model.PowerLevels }
     LoadOlder { room_id: str }
     StartVerification { user_id: str, device_id: str }
+    StartSelfVerification
     ConfirmSas
     CancelSas
     FetchMedia { mxc_uri: str }
@@ -54,19 +55,21 @@ pub enum EngineEvent {
     Snapshot(plasma.model.UiSnapshot)
     LoginFailed { message: str }
     Error { message: str }
+    Notice { message: str }
     MediaReady { mxc_uri: str, data: Vec<u8> }
     VibeSynergy { enabled: bool }
     LoggedOut
     Stopped
 }
 
-priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> EngineEvent needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<EngineEvent> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let notice: Option<str> = .None
     match cmd {
         .Login { homeserver, username, password } => { let _ = e.login_password(homeserver, username, password, "Plasma")? }
-        .RestoreSession => { if !e.restore_session()? { return .LoggedOut } }
+        .RestoreSession => { if !e.restore_session()? { return [.LoggedOut] } }
         .Logout => {
             e.logout()?
-            return .LoggedOut
+            return [.LoggedOut]
         }
         .SyncNow => e.sync_once(timeout)?
         .SendMessage { room_id, body, reply_to } => { let _ = e.send_message(room_id, body, reply_to)? }
@@ -85,11 +88,18 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> EngineEve
         .KickMember { room_id, user_id } => e.kick_user(room_id, user_id, "")?
         .BanMember { room_id, user_id } => e.ban_user(room_id, user_id, "")?
         .UpdatePowerLevels { room_id, power_levels } => e.update_power_levels(room_id, power_levels)?
-        .LoadOlder { room_id } => e.load_older_messages(room_id, 50)?
+        .LoadOlder { room_id } => {
+            let count = e.load_older_messages_counted(room_id, 50)?
+            notice = .Some(if count > 0 { "Loaded $count older messages" } else { "Reached start of room history" })
+        }
         .StartVerification { user_id, device_id } => e.start_sas_verification(user_id, device_id)?
+        .StartSelfVerification => {
+            e.start_self_verification()?
+            notice = .Some("Verification request sent to your other devices")
+        }
         .ConfirmSas => e.confirm_sas()?
         .CancelSas => e.cancel_sas()?
-        .FetchMedia { mxc_uri } => return .MediaReady { mxc_uri: mxc_uri.clone(), data: e.fetch_media(mxc_uri)? }
+        .FetchMedia { mxc_uri } => return [.MediaReady { mxc_uri: mxc_uri.clone(), data: e.fetch_media(mxc_uri)? }]
         .SendTyping { room_id, typing } => e.send_typing(room_id, typing)?
         .SendReadReceipt { room_id, event_id } => e.send_read_receipt(room_id, event_id)?
         .SetPresence { presence, status_msg } => e.set_presence(presence, status_msg)?
@@ -98,10 +108,19 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> EngineEve
         .UnpinEvent { room_id, event_id } => e.unpin_event(room_id, event_id)?
         .SearchMessages { query, room_id } => { let _ = e.search_messages(query, room_id)? }
         .SendAttachment { req } => { let _ = e.send_attachment(req)? }
-        .FetchDecryptedMedia { media } => return .MediaReady { mxc_uri: media.url.clone(), data: e.fetch_decrypted_media(media)? }
-        .BootstrapCrossSigning { password } => { let _ = e.bootstrap_cross_signing(password)? }
-        .BackupSessions => { let _ = e.backup_inbound_sessions()? }
-        .RestoreRecoveryKey { recovery_key } => { let _ = e.restore_from_recovery_key(recovery_key)? }
+        .FetchDecryptedMedia { media } => return [.MediaReady { mxc_uri: media.url.clone(), data: e.fetch_decrypted_media(media)? }]
+        .BootstrapCrossSigning { password } => {
+            let _ = e.bootstrap_cross_signing(password)?
+            notice = .Some("Cross-signing and recovery key initialized")
+        }
+        .BackupSessions => {
+            let count = e.backup_inbound_sessions()?
+            notice = .Some("Backed up $count encrypted room key sessions")
+        }
+        .RestoreRecoveryKey { recovery_key } => {
+            let count = e.restore_from_recovery_key(recovery_key)?
+            notice = .Some("Restored $count encrypted room key sessions")
+        }
         .SaveCustomRoles { room_id, roles } => e.save_custom_roles(room_id, roles)?
         .ApplyRoleTemplate { space_id, template } => { let _ = e.apply_role_template_to_space(space_id, template)? }
         .SetPushLevel { room_id, level } => e.set_room_push_level(room_id, level)?
@@ -116,11 +135,15 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> EngineEve
         .ExecuteSlash { room_id, input } => { let _ = e.execute_slash_command(room_id, input)? }
         .SetVibeSynergy { enabled } => {
             e.set_vibe_synergy(enabled)?
-            return .VibeSynergy { enabled }
+            return [.VibeSynergy { enabled }]
         }
-        .Shutdown => return .Stopped
+        .Shutdown => return [.Stopped]
     }
-    .Snapshot(e.snapshot()?)
+    let out: Vec<EngineEvent> = [.Snapshot(e.snapshot()?)]
+    if notice is .Some(msg) {
+        out.push(.Notice { message: msg })
+    }
+    out
 }
 
 pub fn run_worker_with_key(
@@ -156,14 +179,20 @@ pub fn run_worker_with_key(
             .Ok(command) => command
         }
         if cmd is .Shutdown { return }
-        let event = dispatch(mut e, cmd, timeout) catch {
+        let events = dispatch(mut e, cmd, timeout) catch {
             err => {
-                if cmd is .Login { EngineEvent.LoginFailed { message: std.text.show(err) } }
+                let ev = if cmd is .Login { EngineEvent.LoginFailed { message: std.text.show(err) } }
                 else { EngineEvent.Error { message: std.text.show(err) } }
+                let out_err: Vec<EngineEvent> = [ev]
+                out_err
             }
         }
-        delay = if event is .Error { .. } { std.num.min(delay * 2, 8000000000) } else { 250000000 }
-        if evt_tx.send(event).is_err() { return }
+        let had_err = false
+        for event in move events {
+            if event is .Error { .. } { had_err = true }
+            if evt_tx.send(event).is_err() { return }
+        }
+        delay = if had_err { std.num.min(delay * 2, 8000000000) } else { 250000000 }
     }
 }
 

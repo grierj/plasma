@@ -118,7 +118,83 @@ priv fn receive_key(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mu
         save_inbound(mgr, mut store, room, orig_sender, group)?
         return true
     }
+    if inner_type == "m.secret.send" {
+        if user != mgr.user_id { return false }
+        if !known_verified_own_device(mut store, user, sender, ed)? { return false }
+        let .Some(content) = root.get("content") else { return false }
+        let req_id = value(content, "request_id")
+        let secret_str = value(content, "secret")
+        if req_id.is_empty() || secret_str.is_empty() { return false }
+        let expected_opt = store.get_meta("secret_req:$req_id") catch { err => fail Error.Store { err } }
+        let .Some(secret_name) = expected_opt else { return false }
+        store.delete_meta("secret_req:$req_id") catch { err => fail Error.Store { err } }
+        let .Some(seed) = decode_secret_32(str_to_vec(secret_str)) else { return false }
+        let n = nonce12()?
+        store.save_secret_sealed(secret_name, seed, mgr.master_key, n) catch { err => fail Error.Store { err } }
+        if secret_name == SECRET_MSK {
+            let msk = plasma.crypto.CrossSigningKeyPair.from_seed(seed)
+            store.upsert_cross_signing_key(plasma.store.StoredCrossSigningKey {
+                user_id: mgr.user_id.clone(),
+                usage: "master",
+                pubkey: msk.public_b64(),
+                raw_json: build_master_json_from_pair(msk, mgr.user_id),
+                verified: true,
+            }) catch { err => fail Error.Store { err } }
+        } else if secret_name == SECRET_SSK {
+            let ssk = plasma.crypto.CrossSigningKeyPair.from_seed(seed)
+            self_sign_own_device_with_ssk(mgr, mut mc, mut store, ssk)?
+            let _ = try query_and_store_devices(mut mgr, mut mc, mut store, [mgr.user_id.clone()])
+        } else if secret_name == SECRET_BACKUP {
+            let _ = try restore_backup_with_key(mut mgr, mut mc, mut store, plasma.crypto.BackupKey.new(seed))
+        }
+        return true
+    }
     false
+}
+
+priv fn handle_secret_request(
+    mut mgr: E2eeManager,
+    mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore,
+    ev: plasma.matrix.RawMatrixEvent,
+    n: std.json.DocNode,
+    now_ms: i64,
+) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    if ev.sender != mgr.user_id { return }
+    if value(n, "action") != "request" { return }
+    let req_dev_id = value(n, "requesting_device_id")
+    let req_id = value(n, "request_id")
+    let secret_name = value(n, "name")
+    if req_dev_id.is_empty() || req_dev_id == mgr.device_id || req_id.is_empty() { return }
+    let allowed = secret_name == SECRET_MSK || secret_name == SECRET_SSK || secret_name == SECRET_USK || secret_name == SECRET_BACKUP
+    if !allowed { return }
+
+    let devices = store.load_device_keys(mgr.user_id) catch { err => fail Error.Store { err } }
+    let all_cs = store.load_all_cross_signing_keys() catch { err => fail Error.Store { err } }
+    let target: Option<plasma.model.DeviceInfo> = .None
+    for dev in devices {
+        if dev.device_id == req_dev_id && !dev.blacklisted {
+            let trust = compute_device_trust(mut store, all_cs, mgr.user_id, dev)?
+            if trust == .VerifiedCrossSigned || trust == .VerifiedLocal || dev.verified {
+                target = .Some(dev.clone())
+            }
+        }
+    }
+    let .Some(dev) = target else { return }
+    let secret_opt = store.load_secret_sealed(secret_name, mgr.master_key) catch { err => fail Error.Store { err } }
+    let .Some(secret_bytes) = secret_opt else { return }
+    let .Some(seed) = decode_secret_32(secret_bytes) else { return }
+    let secret_b64 = std.enc.base64_str(seed, .StandardNoPad)
+    let session = session_for(mgr, mut mc, mut store, dev)?
+    let payload = "{\"type\":\"m.secret.send\",\"content\":{\"request_id\":${q(req_id)},\"secret\":${q(secret_b64)}}"
+    payload.push(",\"sender\":${q(mgr.user_id)},\"sender_device\":${q(mgr.device_id)},\"recipient\":${q(dev.user_id)}")
+    payload.push(",\"recipient_keys\":{\"ed25519\":${q(dev.ed25519_key)}},\"keys\":{\"ed25519\":${q(mgr.account.identity_ed25519_b64())}}}")
+    let next_secret = secret()?
+    let encrypted = session.encrypt(payload, next_secret) catch { err => fail crypto_error(err) }
+    let content = "{\"algorithm\":\"$OLM\",\"sender_key\":${q(mgr.account.identity_curve25519_b64())},\"ciphertext\":{"
+    content.push("${q(dev.curve25519_key)}:{\"type\":${encrypted.msg_type},\"body\":${q(encrypted.body)}}}}")
+    save_olm(mgr, mut store, dev.curve25519_key, session, now_ms)?
+    send_device(mut mc, "m.room.encrypted", device_map(dev.user_id, dev.device_id, content))?
 }
 
 priv fn handle_room_key_request(
@@ -180,6 +256,11 @@ pub fn process_to_device(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClien
             if receive_key(mut mgr, mut mc, mut store, ev.sender, doc.root(), now_ms)? { received = true }
         } else if ev.event_type == "m.room_key_request" {
             handle_room_key_request(mut mgr, mut mc, mut store, ev, doc.root(), now_ms) catch {
+                Error.Crypto { .. } => continue
+                _ => ?
+            }
+        } else if ev.event_type == "m.secret.request" {
+            handle_secret_request(mut mgr, mut mc, mut store, ev, doc.root(), now_ms) catch {
                 Error.Crypto { .. } => continue
                 _ => ?
             }

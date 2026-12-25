@@ -128,6 +128,7 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .InviteMember { room_id, user_id } => .Some(.InviteMember { room_id, user_id })
         .StartVerification { user_id, device_id } =>
             .Some(.StartVerification { user_id, device_id })
+        .StartSelfVerification => .Some(.StartSelfVerification)
         .ConfirmSas => .Some(.ConfirmSas)
         .CancelSas => .Some(.CancelSas)
         .SendTyping { room_id, typing } => .Some(.SendTyping { room_id, typing })
@@ -271,6 +272,10 @@ pub fn apply_engine_event(
             s.toast_text = .Some(message)
             true
         }
+        .Notice { message } => {
+            s.toast_text = .Some(message)
+            true
+        }
         .MediaReady { mxc_uri, data } => {
             pending_media.push(PendingMedia { mxc_uri, data })
             true
@@ -319,6 +324,31 @@ pub fn collect_missing_room_media(
     out
 }
 
+pub fn should_auto_load_older(
+    s: plasma.ui.PlasmaUiState,
+    mut auto_loaded_rooms: Set<str>,
+) -> Option<str> {
+    if !s.logged_in || s.demo_mode { return .None }
+    let .Some(rid_ref) = s.selected_room_id else { return .None }
+    let rid = rid_ref.clone()
+    if auto_loaded_rooms.contains(rid) { return .None }
+    let is_valid_room = false
+    for r in s.snapshot.rooms {
+        if r.room_id == rid && !(r.kind is .Space) {
+            is_valid_room = true
+            break
+        }
+    }
+    if !is_valid_room { return .None }
+    let is_empty = match s.snapshot.messages_by_room.get_view(rid) {
+        .None => true
+        .Some(msgs) => msgs.is_empty()
+    }
+    if !is_empty { return .None }
+    let _ = auto_loaded_rooms.insert(rid.clone())
+    .Some(rid)
+}
+
 pub fn apply_render_modal(mut state: plasma.ui.PlasmaUiState, modal_name: str) {
     let name = ascii_lower(modal_name.trim())
     match name {
@@ -330,6 +360,27 @@ pub fn apply_render_modal(mut state: plasma.ui.PlasmaUiState, modal_name: str) {
             state.modal = .Permissions
         }
         "security" => {
+            if state.snapshot.sas.is_none() {
+                state.snapshot.sas = .Some(plasma.model.SasVerificationState {
+                    txn_id: "render_sas",
+                    peer_user_id: "@grier:matrix.org",
+                    peer_device_id: "GC6Yf0dR6u",
+                    stage: .ShowingSas,
+                    emojis: [
+                        plasma.model.SasEmoji { symbol: "⚽", description: "Ball" },
+                        plasma.model.SasEmoji { symbol: "⏰", description: "Clock" },
+                        plasma.model.SasEmoji { symbol: "📌", description: "Pin" },
+                        plasma.model.SasEmoji { symbol: "🎅", description: "Santa" },
+                        plasma.model.SasEmoji { symbol: "🐷", description: "Pig" },
+                        plasma.model.SasEmoji { symbol: "✏️", description: "Pencil" },
+                        plasma.model.SasEmoji { symbol: "🔧", description: "Spanner" },
+                    ],
+                    decimal_a: 8247,
+                    decimal_b: 9076,
+                    decimal_c: 3908,
+                    has_decimals: true,
+                })
+            }
             state.modal = .Security
         }
         "search" => {

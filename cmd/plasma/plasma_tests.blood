@@ -292,3 +292,26 @@ test "collect_missing_room_media deduplicates visible image attachments" {
     let cmds2 = collect_missing_room_media(s, mut requested)
     assert cmds2.is_empty()
 }
+
+test "StartSelfVerification mapping, Notice toast, and should_auto_load_older deduplication" {
+    provide { std.sys.Host } {
+        let cmd = action_to_cmd(.StartSelfVerification)?
+        assert cmd is .Some(.StartSelfVerification)
+    }
+
+    let s = plasma.ui.PlasmaUiState.new_login("https://matrix.org")
+    s.logged_in = true
+    s.demo_mode = false
+    let media: Vec<PendingMedia> = []
+    let tracker = NotificationTracker {}
+    let notifs: Vec<plasma.platform.NotificationRequest> = []
+    assert apply_engine_event(mut s, .Notice { message: "Loaded 15 older messages" }, mut media, mut tracker, mut notifs)
+    assert s.toast_text == .Some("Loaded 15 older messages")
+
+    s.snapshot.rooms.push(plasma.model.RoomSummary { room_id: "!empty:x", name: "Empty Room" })
+    s.selected_room_id = .Some("!empty:x")
+    let auto_set: Set<str> = Set.new()
+    assert should_auto_load_older(s, mut auto_set) == .Some("!empty:x")
+    // Must not trigger twice for the same room.
+    assert should_auto_load_older(s, mut auto_set).is_none()
+}

@@ -233,6 +233,49 @@ priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.
     (items, threads)
 }
 
+priv fn load_direct_room_ids(mut store: plasma.store.PlasmaStore) -> Set<str> needs { std.sys.Fs } fails { Error } {
+    let ids: Set<str> = Set.new()
+    let raw_opt = store.get_account_data("", "m.direct") catch { err => fail Error.Store { err } }
+    let .Some(raw) = raw_opt else { return ids }
+    let .Ok(doc) = try document(raw) else { return ids }
+    let root = doc.root()
+    if !root.is_object() { return ids }
+    let it = root.fields()
+    while it.next(root) is .Some(entry) {
+        let arr = entry.value
+        if !arr.is_array() { continue }
+        let eit = arr.elems()
+        while eit.next(arr) is .Some(el) {
+            if el.as_str() is .Some(rid) {
+                if !rid.is_empty() { let _ = ids.insert(rid) }
+            }
+        }
+    }
+    ids
+}
+
+priv fn fallback_room_name(room: plasma.model.RoomSummary, members: [plasma.model.RoomMember], me: str) -> str {
+    if !room.name.is_empty() && room.name != room.room_id {
+        return room.name.clone()
+    }
+    if room.canonical_alias is .Some(alias) {
+        if !alias.is_empty() { return alias.clone() }
+    }
+    let others: Vec<str> = []
+    for m in members {
+        if m.user_id == me { continue }
+        if m.membership == .Join || m.membership == .Invite {
+            let label = if m.display_name.is_empty() { m.user_id.clone() } else { m.display_name.clone() }
+            others.push(label)
+            if others.len() >= 2 { break }
+        }
+    }
+    if !others.is_empty() {
+        return std.text.join(others, ", ")
+    }
+    room.room_id.clone()
+}
+
 pub fn project_snapshot(mut store: plasma.store.PlasmaStore, session: Option<plasma.model.SessionInfo>,
     connection: plasma.model.ConnectionStatus, own_fingerprint: str, typing_by_room: Map<str, Vec<str>>,
     sas: Option<plasma.model.SasVerificationState>) -> plasma.model.UiSnapshot needs { std.sys.Fs } fails { Error } {
@@ -244,6 +287,7 @@ pub fn project_snapshot(mut store: plasma.store.PlasmaStore, session: Option<pla
         if dev.trust == .VerifiedCrossSigned { dev.verified = true }
     }
     let cs_status = compute_cross_signing_status(mut store, all_cs, devices, session)?
+    let direct_rooms = load_direct_room_ids(mut store)?
     let snap = plasma.model.UiSnapshot {
         session: session.clone(),
         connection: connection.clone(),
@@ -278,6 +322,8 @@ pub fn project_snapshot(mut store: plasma.store.PlasmaStore, session: Option<pla
             member.status_msg = sm
             if member.membership == .Join { room.member_count += 1 }
         }
+        if direct_rooms.contains(room.room_id) { room.kind = .DirectMessage }
+        room.name = fallback_room_name(room, members, me)
         let window = store.get_meta("window:${room.room_id}") catch { err => fail Error.Store { err } }
         let limit = std.num.parse_u64(window ?? "200") ?? 200
         let events = store.load_recent_events(room.room_id, limit) catch { err => fail Error.Store { err } }

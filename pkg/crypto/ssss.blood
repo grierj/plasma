@@ -34,7 +34,7 @@ pub fn decode_recovery_key(encoded: str) -> [u8; 32] fails { OlmError } {
     defer std.mem.volatile_zero(mut raw)
     let count: u64 = 0
     for c in encoded.chars() {
-        if std.text.is_whitespace(c) { continue }
+        if std.text.is_whitespace(c) || c == '-' { continue }
         count += 1
         if count > 48 { fail .InvalidLength }
         let digit: u64 = 0
@@ -91,6 +91,23 @@ pub fn decrypt_secret(key: [u8; 32], secret_name: str, secret: SsssSecret) -> Ve
     aes256_ctr_xor(fixed32(keys[..32]), fixed16(iv), cipher)
 }
 
+priv fn verify_ssss_key_mac_inner(key: [u8; 32], iv_b64: str, mac_b64: str) -> bool fails { OlmError } {
+    let iv = unb64(iv_b64)?
+    let expected_mac = unb64(mac_b64)?
+    if iv.len() != 16 || expected_mac.len() != 32 { return false }
+    let keys: [u8; 64] = [0; 64]
+    defer std.mem.volatile_zero(mut keys)
+    hkdf("", key, "", mut keys)
+    let zero32: [u8; 32] = [0; 32]
+    let cipher = aes256_ctr_xor(fixed32(keys[..32]), fixed16(iv), zero32)
+    std.crypto.ct_eq(expected_mac, std.crypto.hmac_sha256(keys[32..], cipher))
+}
+
+/// Validates a candidate 32-byte SSSS key against `m.secret_storage.key.<id>` metadata (`iv` and `mac`).
+pub fn verify_ssss_key_mac(key: [u8; 32], iv_b64: str, mac_b64: str) -> bool {
+    verify_ssss_key_mac_inner(key, iv_b64, mac_b64) ?? false
+}
+
 pub struct EncryptedAttachment {
     pub ciphertext: Vec<u8>
     pub key_b64url: str
@@ -114,7 +131,7 @@ pub fn encrypt_attachment(plain: [u8], key: [u8; 32], iv: [u8; 16]) -> Encrypted
 
 pub fn decrypt_attachment(ciphertext: [u8], key_b64url: str, iv_b64: str, sha256_b64: str) -> Vec<u8> fails { OlmError } {
     if !std.crypto.ct_eq(std.crypto.sha256(ciphertext), unb64(sha256_b64)?) { fail .InvalidMac }
-    let key = std.enc.base64_decode_vec(key_b64url, .UrlNoPad) catch {
+    let key = std.enc.base64_decode_vec(strip_b64_pad(key_b64url), .UrlNoPad) catch {
         std.Malformed { .. } => fail .InvalidEncoding
     }
     defer key.zeroize()
@@ -181,7 +198,7 @@ pub fn decode_encrypted_file_json(raw_json: str) -> (str, str, str, str) fails {
     }
     let .Some(k_val) = key_obj.get_view("k") else { fail .InvalidKey }
     let .Some(key_b64url) = k_val.as_str() else { fail .InvalidKey }
-    let raw_key = std.enc.base64_decode_vec(key_b64url, .UrlNoPad) catch {
+    let raw_key = std.enc.base64_decode_vec(strip_b64_pad(key_b64url), .UrlNoPad) catch {
         std.Malformed { .. } => fail .InvalidEncoding
     }
     defer raw_key.zeroize()

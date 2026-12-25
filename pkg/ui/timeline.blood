@@ -734,7 +734,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         radius: 8.0,
         pad: ui.Insets.xy(7.0, 0.0),
     })
-    let sas_waiting = s.snapshot.sas is .Some(sas) && sas.stage is .ShowingSas
+    let sas_waiting = s.snapshot.sas is .Some(sas) && sas.stage is .Requested | .Ready | .Started | .Accepted | .KeyExchanged | .ShowingSas
     let cs_ok = s.snapshot.cross_signing.initialized
     let hdr_shield_st = v.style(ui.Style {
         border_w: 1.0,
@@ -809,6 +809,44 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         }
 
         v.rect("tl_div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        // Prominent Verification Banner when an interactive SAS verification is active or requested
+        if s.snapshot.sas is .Some(sas) {
+            if sas.stage is .Requested | .Ready | .Started | .Accepted | .KeyExchanged | .ShowingSas {
+                let banner_st = v.style(ui.Style {
+                    bg: .Some(p.amber_tint),
+                    border_w: 1.0,
+                    border: .Some(p.amber.with_alpha(0.55)),
+                    pad: ui.Insets.xy(16.0, 8.0),
+                })
+                let b_txt_st = v.style(ui.Style {
+                    color: .Some(p.amber),
+                    font: ui.Font.sized(12.0, ui.FACE_BOLD),
+                })
+                let b_open_st = v.style(pill_button_style(
+                    p.amber, p.accent_hover, p.on_accent, 7.0, 10.0, 4.0, 11.0, ui.FACE_BOLD
+                ))
+                let b_cancel_st = v.style(ui.Style {
+                    border_w: 1.0,
+                    border: .Some(p.border),
+                    ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, 7.0, 10.0, 4.0, 11.0, ui.FACE_SEMIBOLD)
+                })
+                let b_msg = match sas.stage {
+                    .ShowingSas => "Verification ready with ${ellipsize(sas.peer_device_id, 14)} — compare codes"
+                    .Requested => "Verification pending with ${ellipsize(sas.peer_device_id, 14)}..."
+                    _ => "Verification handshake in progress with ${ellipsize(sas.peer_device_id, 14)}..."
+                }
+                v.row("sas_banner", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0, style: banner_st }) { mut v =>
+                    v.canvas_static("sb_lk", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                        paint_lock_icon(p.amber, 12.0, mut c)
+                    }
+                    v.text("sb_msg", b_msg, b_txt_st)
+                    v.space()
+                    v.button_box("sb_open_btn", "Open Verification", .Hug, .Fixed { pt: 26.0 }, b_open_st, .OpenSecurity)
+                    v.button_box("sb_cancel_btn", "Cancel", .Hug, .Fixed { pt: 26.0 }, b_cancel_st, .CancelSas)
+                }
+            }
+        }
 
         // Scrollable Grouped Message Feed
         let messages: Vec<plasma.model.TimelineItem> = match s.snapshot.messages_by_room.get_cloned(room.room_id) {

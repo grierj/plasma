@@ -496,8 +496,25 @@ test "Megolm key backup curve25519-aes-sha2 vector, recovery key, and tamper rej
     let enc = encrypt_backup_session(backup_key.public_key_bytes(), ephemeral_secret, session_json)?
     assert enc.ephemeral == "D6poTtKIZ7l/Smot7l34zpdOdrcBjj8iocTPJnhXDyA"
     assert enc.ciphertext == "7g87OZk4Sqk0gNRYu05pRP3pSqF9G5aSQwz0qhqXHYpe48ZBzQXCD3qWK/QicUV1wYtv74+pNKKUskBW0iIKuw"
-    assert enc.mac == "3di005XUbNc"
+    // Element / vodozemac / libolm empty-input MAC.
+    assert enc.mac == "eVXRAeIZTRo"
     assert decrypt_backup_session(backup_key, enc)? == session_json
+
+    // Legacy Plasma v0.1 ciphertext-MAC remains accepted for backward compatibility.
+    let legacy_enc = EncryptedBackupSession {
+        ephemeral: enc.ephemeral.clone(),
+        ciphertext: enc.ciphertext.clone(),
+        mac: "3di005XUbNc",
+    }
+    assert decrypt_backup_session(backup_key, legacy_enc)? == session_json
+
+    // Real vodozemac 0.10.0 PkEncryption.encrypt output vector (to_base64 returns ephemeral, mac, ciphertext).
+    let vodo_enc = EncryptedBackupSession {
+        ephemeral: "yO5+a6amsnW0EDqNqxTg6AxAi/4PXT+aAGs4icCVYFA",
+        ciphertext: "7REoU3BSo6BkORAr+AENXohSFpcGzInKZPk9D7b2iRSIwKu9WioyddMOBDiELjd9R8alhGr+RU87VEg4BrjkkA",
+        mac: "dFB9FTDbDzM",
+    }
+    assert decrypt_backup_session(backup_key, vodo_enc)? == r#"{"algorithm":"m.megolm.v1.aes-sha2","session_key":"vodo"}"#
 
     // JSON serialization roundtrip.
     let encoded_json = std.json.encode(enc)
@@ -505,12 +522,15 @@ test "Megolm key backup curve25519-aes-sha2 vector, recovery key, and tamper rej
     assert decoded_enc == enc
     assert decrypt_backup_session(backup_key, decoded_enc)? == session_json
 
-    // Recovery key roundtrip.
+    // Recovery key roundtrip (spaces and hyphens accepted).
     let rec = backup_key.to_recovery_key()
     let restored = BackupKey.from_recovery_key(rec)?
     assert std.crypto.ct_eq(restored.secret_bytes(), backup_key.secret_bytes())
     assert restored.public_key_b64() == backup_key.public_key_b64()
     assert decrypt_backup_session(restored, enc)? == session_json
+    let rec_hyphen = rec.replace(" ", "-")
+    let restored_hyphen = BackupKey.from_recovery_key(rec_hyphen)?
+    assert std.crypto.ct_eq(restored_hyphen.secret_bytes(), backup_key.secret_bytes())
     assert (try BackupKey.from_recovery_key("not a valid recovery key")).is_err()
 
     // Tamper & key mismatch rejection.
@@ -525,7 +545,9 @@ test "Megolm key backup curve25519-aes-sha2 vector, recovery key, and tamper rej
     let bad_ct_bytes = unb64(enc.ciphertext)?
     bad_ct_bytes[0] ^= 1
     let bad_ct = EncryptedBackupSession { ephemeral: enc.ephemeral.clone(), ciphertext: b64(bad_ct_bytes), mac: enc.mac.clone() }
-    assert (try decrypt_backup_session(backup_key, bad_ct)).err() is .Some(.InvalidMac)
+    assert (try decrypt_backup_session(backup_key, bad_ct)).err() is .Some(.InvalidPadding) || (try decrypt_backup_session(backup_key, bad_ct)).err() is .Some(.InvalidEncoding) || (try decrypt_backup_session(backup_key, bad_ct)).err() is .Some(.InvalidMac)
+    let bad_legacy_ct = EncryptedBackupSession { ephemeral: enc.ephemeral.clone(), ciphertext: b64(bad_ct_bytes), mac: "3di005XUbNc" }
+    assert (try decrypt_backup_session(backup_key, bad_legacy_ct)).err() is .Some(.InvalidMac)
 
     let wrong_key = BackupKey.new([0x33; 32])
     assert (try decrypt_backup_session(wrong_key, enc)).err() is .Some(.InvalidMac)
@@ -538,6 +560,27 @@ test "Megolm key backup curve25519-aes-sha2 vector, recovery key, and tamper rej
 
     backup_key.wipe()
     assert std.crypto.ct_eq(backup_key.secret_bytes(), zero_pub)
+}
+
+test "Element-style padded Base64 SSSS key verification and secret decryption" {
+    let ssss_key: [u8; 32] = [0x44; 32]
+    let wrong_key: [u8; 32] = [0x45; 32]
+    // Bit 63 is intentionally set in iv_pad; verify_ssss_key_mac must use the exact IV from server.
+    assert verify_ssss_key_mac(ssss_key, "AAECAwQFBgeICQoLDA0ODw==", "9mgluHDEhw05A4uyKmB7E503dLAR0B0IhOlpErOv1a4=")
+    assert !verify_ssss_key_mac(wrong_key, "AAECAwQFBgeICQoLDA0ODw==", "9mgluHDEhw05A4uyKmB7E503dLAR0B0IhOlpErOv1a4=")
+    assert !verify_ssss_key_mac(ssss_key, "short", "9mgluHDEhw05A4uyKmB7E503dLAR0B0IhOlpErOv1a4=")
+
+    let sec = SsssSecret {
+        iv: "d3d3d3d3d3d3d3d3d3d3dw==",
+        ciphertext: "4hAt2jlhqCOM/iYIw3xNjyHt43GD/ymbYs7/hcAt+tsb6bSYy2BXZSTRAJE=",
+        mac: "5/QtJnT/0cXEEzsv2IyN65t/x5UqhqCCHde3DJuPIyM=",
+    }
+    let pt = decrypt_secret(ssss_key, "m.megolm_backup.v1", sec)?
+    let pt_str = std.text.from_utf8_slice(pt)?
+    assert pt_str == "ERERERERERERERERERERERERERERERERERERERERERE="
+    let decoded_seed = unb64(pt_str)?
+    assert decoded_seed.len() == 32 && decoded_seed[0] == 0x11 && decoded_seed[31] == 0x11
+    assert (try decrypt_secret(wrong_key, "m.megolm_backup.v1", sec)).err() is .Some(.InvalidMac)
 }
 
 test "local secret AES-GCM envelope roundtrip and tamper rejection" {

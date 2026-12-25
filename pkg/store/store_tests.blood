@@ -78,22 +78,28 @@ test "event replay preserves sequence, exclusive pages and decrypted payloads" {
             s.append_event("r", r"$c", "a", "m.room.encrypted", 10, "third", .Some("clear"))?
             s.append_event("r", r"$d", "a", "m.room.message", 40, "fourth", .None)?
             s.append_event("r", r"$a", "a", "m.room.message", 99, "duplicate", .None)?
-            let pending = s.load_undecrypted_events("r")?
-            assert pending.len() == 1 && pending[0].event_id == r"$b"
-            s.update_event_decrypted(r"$b", "decoded")?
+        let pending = s.load_undecrypted_events("r")?
+        assert pending.len() == 1 && pending[0].event_id == r"$b"
+        s.update_event_decrypted(r"$b", "decoded")?
         }
         let s = PlasmaStore.open(path)?
         defer PlasmaStore.close(move s)
         assert s.load_undecrypted_events("r")?.is_empty()
         assert s.load_recent_events("r", 0)?.is_empty()
         assert s.load_recent_events("r", 20)?.len() == 4
+        // load_recent_events orders by origin_server_ts DESC, seq DESC then reverses to chronological.
         let page = s.load_recent_events("r", 2)?
-        assert page.len() == 2 && page[0].event_id == r"$c" && page[1].event_id == r"$d"
-        let earlier = s.load_events_before("r", page[0].seq, 2)?
-        assert earlier.len() == 2 && earlier[0].raw_json == "first"
-        assert earlier[1].decrypted_json == .Some("decoded")
-        assert earlier[0].seq < earlier[1].seq && earlier[1].seq < page[0].seq
-        assert s.load_events_before("r", earlier[0].seq, 2)?.is_empty()
+        assert page.len() == 2 && page[0].event_id == r"$d" && page[1].event_id == r"$a"
+        assert page[0].origin_server_ts == 40 && page[1].origin_server_ts == 50
+        let all_events = s.load_recent_events("r", 10)?
+        assert all_events.len() == 4
+        assert all_events[0].event_id == r"$c" && all_events[1].event_id == r"$b"
+        assert all_events[2].event_id == r"$d" && all_events[3].event_id == r"$a"
+        assert all_events[1].decrypted_json == .Some("decoded")
+        // Verify load_events_before still paginates strictly by seq ($a=1, $b=2, $c=4, $d=5).
+        let by_seq = s.load_events_before("r", all_events[2].seq, 2)?
+        assert by_seq.len() == 2 && by_seq[0].event_id == r"$b" && by_seq[1].event_id == r"$c"
+        assert s.load_events_before("r", all_events[3].seq, 2)?.is_empty()
     }
 }
 
@@ -183,7 +189,7 @@ test "v1 to v2 live migration preserves v1 data and initializes v2 tables" {
             let s = PlasmaStore.open(path)?
             defer PlasmaStore.close(move s)
             let versions = query<i64>(mut s, "PRAGMA user_version", [], { st => try read_version(st) })?
-            assert versions.len() == 1 && versions[0] == SCHEMA_VERSION && versions[0] == 2
+            assert versions.len() == 1 && versions[0] == SCHEMA_VERSION && versions[0] == 3
             assert s.get_sync_token()? == .Some("tok_v1")
             assert s.get_meta("v1_keep")? == .Some("still_here")
             let rooms = s.load_rooms()?
@@ -472,5 +478,42 @@ test "local search index supports case-insensitive, escaped wildcard and room-fi
         assert pct.len() == 1 && pct[0].event_id == r"$m3"
         let under = s.search_local_events("ready_now!", .None, 10)?
         assert under.len() == 1 && under[0].event_id == r"$m3"
+    }
+}
+
+test "v2 to v3 migration preserves data and orders backfilled older events chronologically" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_store_v3_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("migrate_v2_v3.db")?
+        {
+            let db = bsqlite.Database.open_rw(path) catch {
+                e => fail Error.Open { message: std.text.show(e) }
+            }
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(MIGRATION_1) catch { e => fail sql_error(e) }
+            let _ = db.exec(MIGRATION_2) catch { e => fail sql_error(e) }
+            let _ = db.exec("INSERT INTO events(room_id, event_id, sender, event_type, origin_server_ts, raw_json, decrypted_json) VALUES ('!r:x', '$$new1', '@a:x', 'm.room.message', 5000, 'n1', NULL), ('!r:x', '$$new2', '@a:x', 'm.room.message', 6000, 'n2', NULL);") catch {
+                e => fail sql_error(e)
+            }
+        }
+        let s = PlasmaStore.open(path)?
+        defer PlasmaStore.close(move s)
+        let versions = query<i64>(mut s, "PRAGMA user_version", [], { st => try read_version(st) })?
+        assert versions.len() == 1 && versions[0] == 3
+        // Insert older backfilled events AFTER newer synced events (higher seq, lower origin_server_ts).
+        s.append_event("!r:x", r"$old1", "@a:x", "m.room.message", 1000, "o1", .None)?
+        s.append_event("!r:x", r"$old2", "@a:x", "m.room.message", 2000, "o2", .None)?
+        let latest2 = s.load_recent_events("!r:x", 2)?
+        assert latest2.len() == 2 && latest2[0].event_id == r"$new1" && latest2[1].event_id == r"$new2"
+        let all4 = s.load_recent_events("!r:x", 10)?
+        assert all4.len() == 4
+        assert all4[0].event_id == r"$old1" && all4[1].event_id == r"$old2"
+        assert all4[2].event_id == r"$new1" && all4[3].event_id == r"$new2"
+        // Undecrypted events are ordered chronologically by origin_server_ts ASC.
+        s.append_event("!r:x", r"$u_new", "@a:x", "m.room.encrypted", 9000, "un", .None)?
+        s.append_event("!r:x", r"$u_old", "@a:x", "m.room.encrypted", 500, "uo", .None)?
+        let undec = s.load_undecrypted_events("!r:x")?
+        assert undec.len() == 2 && undec[0].event_id == r"$u_old" && undec[1].event_id == r"$u_new"
     }
 }

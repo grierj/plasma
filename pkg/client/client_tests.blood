@@ -714,3 +714,139 @@ test "vibe_synergy kv_meta persists and restores across engine restarts" {
         }
     }
 }
+
+test "Element padded SSSS backup restore via recovery key and m.pbkdf2 passphrase" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_ssss_pass_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(dir.join("bob.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let (_, room) = setup(mut alice, mut bob, HOME)?
+            let _ = alice.send_message(room, "Historical encrypted note", .None)?
+
+            // Build Element-style padded-Base64 SSSS encrypted under PBKDF2 passphrase.
+            let passphrase = "correct horse battery staple"
+            let salt = "ElementSalt12345"
+            let iters: u32 = 1000
+            let ssss_key = plasma.crypto.derive_key_from_passphrase(passphrase, salt, iters) catch {
+                err => fail crypto_error(err)
+            }
+            let backup_secret = secret()?
+            let bk = plasma.crypto.BackupKey.new(backup_secret)
+            let key_id = "elemKey1"
+
+            let zero32: [u8; 32] = [0; 32]
+            let chk = plasma.crypto.encrypt_secret(ssss_key, "", zero32, iv16()?)
+            let key_meta = "{\"algorithm\":\"m.secret_storage.v1.aes-hmac-sha2\",\"iv\":${q("${chk.iv}==")},\"mac\":${q("${chk.mac}=")},\"passphrase\":{\"algorithm\":\"m.pbkdf2\",\"salt\":${q(salt)},\"iterations\":$iters}}"
+            plasma.matrix.set_account_data(mut alice.mc, "m.secret_storage.key.$key_id", key_meta)?
+            plasma.matrix.set_account_data(mut alice.mc, "m.secret_storage.default_key", "{\"key\":${q(key_id)}}")?
+
+            let bk_b64_pad = std.enc.base64_str(backup_secret, .Standard)
+            let enc_bk_sec = plasma.crypto.encrypt_secret(ssss_key, SECRET_BACKUP, std.bytes.of_str(bk_b64_pad), iv16()?)
+            let bk_ad = "{\"encrypted\":{${q(key_id)}:{\"iv\":${q("${enc_bk_sec.iv}==")},\"ciphertext\":${q(enc_bk_sec.ciphertext)},\"mac\":${q("${enc_bk_sec.mac}=")}}}}"
+            plasma.matrix.set_account_data(mut alice.mc, SECRET_BACKUP, bk_ad)?
+
+            // Create key backup version and upload Alice's session (uses empty-input MAC like vodozemac).
+            let ver = plasma.matrix.create_key_backup_version(mut alice.mc, BACKUP_ALGO, "{\"public_key\":${q(bk.public_key_b64())}}")?
+            alice.store.save_secret_sealed(SECRET_BACKUP, backup_secret, .None, nonce12()?)?
+            alice.store.set_meta("backup_version", ver)?
+            assert alice.backup_inbound_sessions()? >= 1
+
+            // New device logs in, sees backup metadata via activate(), rejects wrong passphrase, restores with right passphrase.
+            let alice2 = PlasmaEngine.open(dir.join("alice2.db")?, HOME)?
+            defer PlasmaEngine.close(move alice2)
+            let _ = alice2.login_password(HOME, "alice", "alice-pass", "Alice Web")?
+            assert alice2.snapshot()?.cross_signing.backup_enabled
+            alice2.sync_once(0)?
+            assert messages(mut alice2, room)?[0].kind == .EncryptedPending
+
+            let wrong_res = try alice2.restore_from_recovery_key("wrong passphrase")
+            assert wrong_res is .Err(Error.InvalidState { .. })
+
+            let restored = alice2.restore_from_recovery_key(passphrase)?
+            assert restored >= 1
+            assert messages(mut alice2, room)?[0].body == "Historical encrypted note"
+        }
+    }
+}
+
+test "wildcard self-verification, multi-key MAC, and secret gossiping restore backup" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_self_ver_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice1 = PlasmaEngine.open(dir.join("alice1.db")?, HOME)?
+            defer PlasmaEngine.close(move alice1)
+            let bob = PlasmaEngine.open(dir.join("bob.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let (_, room) = setup(mut alice1, mut bob, HOME)?
+            let _ = alice1.send_message(room, "Gossiped secret history", .None)?
+            let _ = alice1.bootstrap_cross_signing(.Some("alice-pass"))?
+            assert alice1.backup_inbound_sessions()? >= 1
+
+            // New 2nd Alice device starts wildcard self-verification ("Verify with Another Device").
+            let alice2 = PlasmaEngine.open(dir.join("alice2.db")?, HOME)?
+            defer PlasmaEngine.close(move alice2)
+            let _ = alice2.login_password(HOME, "alice", "alice-pass", "Alice Desktop 2")?
+            alice2.sync_once(0)?
+            assert messages(mut alice2, room)?[0].kind == .EncryptedPending
+
+            alice2.start_self_verification()?
+            for _ in 0..4 {
+                alice1.sync_once(0)?
+                alice2.sync_once(0)?
+            }
+            let s1 = alice1.snapshot()?.sas.get()?
+            let s2 = alice2.snapshot()?.sas.get()?
+            assert s1.stage == .ShowingSas && s2.stage == .ShowingSas
+            for i in 0..7 { assert s1.emojis[i].symbol == s2.emojis[i].symbol }
+
+            // Both devices confirm; multi-key MAC (device + master key) succeeds and triggers m.secret.request.
+            alice1.confirm_sas()?
+            alice2.sync_once(0)?
+            alice2.confirm_sas()?
+            // Roundtrip m.secret.request -> Olm m.secret.send -> auto-restore Megolm backup.
+            alice1.sync_once(0)?
+            alice2.sync_once(0)?
+            assert alice1.snapshot()?.sas.get()?.stage == .Verified
+            assert alice2.snapshot()?.sas.get()?.stage == .Verified
+            assert messages(mut alice2, room)?[0].body == "Gossiped secret history"
+            let a2_snap = alice2.snapshot()?
+            assert a2_snap.cross_signing.initialized
+        }
+    }
+}
+
+test "load_older_messages_counted falls back when prev_batch is None and walks state-heavy pages" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_backfill_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let _ = alice.login_password(HOME, "alice", "a", "A")?
+            let room = alice.create_room("history-room", "Topic", .None, false, true)?
+            let _ = alice.send_message(room, "oldest message", .None)?
+            let _ = alice.send_message(room, "middle message", .None)?
+            let _ = alice.send_message(room, "newest message", .None)?
+            // Clear prev_batch_token to simulate a room with no token from sync.
+            let r = summary(mut alice.store, room)?
+            r.prev_batch_token = .None
+            alice.store.upsert_room(r)?
+            let loaded = alice.load_older_messages_counted(room, 10)?
+            assert loaded >= 3
+            let items = messages(mut alice, room)?
+            assert items.len() == 3
+            assert items[0].body == "oldest message" && items[2].body == "newest message"
+        }
+    }
+}

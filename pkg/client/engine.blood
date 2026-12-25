@@ -88,6 +88,14 @@ priv fn activate(mut e: PlasmaEngine, session: plasma.model.SessionInfo) needs {
     mc.allow_insecure_local = loopback(session.homeserver)
     let mgr = E2eeManager.open_with_key(mut e.store, session.user_id, session.device_id, e.master_key)?
     ensure_keys_uploaded(mut mgr, mut mc, mut e.store, 50)?
+    // Best-effort refresh of own devices, cross-signing keys, and server backup metadata.
+    let _ = try query_and_store_devices(mut mgr, mut mc, mut e.store, [session.user_id.clone()])
+    if (try plasma.matrix.get_key_backup_version(mc, .None)) is .Ok(.Some(ver_info)) {
+        if !ver_info.version.is_empty() {
+            let _ = try e.store.set_meta("backup_version", ver_info.version)
+            let _ = try e.store.set_meta("backup_count", "${ver_info.count}")
+        }
+    }
     e.sync_token = e.store.get_sync_token() catch { err => fail Error.Store { err } }
     e.sliding_pos = e.store.get_meta("sliding_pos") catch { err => fail Error.Store { err } }
     e.mc = mc
@@ -210,7 +218,14 @@ pub fn PlasmaEngine.start_sas_verification(mut e: PlasmaEngine, user_id: str, de
     sas_begin(mut mgr, mut e.mc, mut e.store, user_id, device_id, txn, true, now_ms())?
 }
 
-pub fn PlasmaEngine.confirm_sas(mut e: PlasmaEngine) needs { http.Client, std.sys.Fs } fails { Error } {
+pub fn PlasmaEngine.start_self_verification(mut e: PlasmaEngine) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
+    defer { e.e2ee = .Some(move mgr) }
+    let txn = std.enc.hex_str(random_bytes(16)?)
+    sas_begin_self(mut mgr, mut e.mc, mut e.store, txn, now_ms())?
+}
+
+pub fn PlasmaEngine.confirm_sas(mut e: PlasmaEngine) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
     let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
     defer { e.e2ee = .Some(move mgr) }
     sas_confirm(mut mgr, mut e.mc, mut e.store)?

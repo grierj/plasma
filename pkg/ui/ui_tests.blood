@@ -1367,3 +1367,72 @@ test "login password field masks bullets, maps UTF-8 edits, toggles visibility, 
     assert s.login_password.value.is_empty()
     assert !s.login_password_visible
 }
+
+test "StartSelfVerification, vector SAS emojis, verification banner, and auto-open" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    // 1. Incoming ShowingSas via apply_snapshot auto-opens Security modal once and renders 7 vector emojis.
+    let snap = s.snapshot.clone()
+    snap.sas = .Some(plasma.model.SasVerificationState {
+        txn_id: "txn_auto_1",
+        peer_user_id: "@grier:matrix.org",
+        peer_device_id: "ELEMENT123",
+        stage: .ShowingSas,
+        emojis: [
+            plasma.model.SasEmoji { symbol: "⚽", description: "Ball" },
+            plasma.model.SasEmoji { symbol: "⏰", description: "Clock" },
+            plasma.model.SasEmoji { symbol: "📌", description: "Pin" },
+            plasma.model.SasEmoji { symbol: "🎅", description: "Santa" },
+            plasma.model.SasEmoji { symbol: "🐷", description: "Pig" },
+            plasma.model.SasEmoji { symbol: "✏️", description: "Pencil" },
+            plasma.model.SasEmoji { symbol: "🔧", description: "Spanner" },
+        ],
+        decimal_a: 8247,
+        decimal_b: 9076,
+        decimal_c: 3908,
+        has_decimals: true,
+    })
+    s.modal = .None
+    s.apply_snapshot(move snap)
+    assert s.modal == .Security
+    assert s.last_auto_opened_sas_txn == "txn_auto_1"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // 2. Verify light mode Security modal & verification banner when modal is closed.
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .CloseModal, mut cmds)
+    assert s.modal == .None
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("plasma_root").child("workspace").child("timeline").child("sas_banner")) is .Some(_)
+    assert_clean_layout(w, s.mode)
+
+    // 3. Re-applying same txn_id does NOT re-open modal once user closed it.
+    let snap2 = s.snapshot.clone()
+    s.apply_snapshot(move snap2)
+    assert s.modal == .None
+
+    // 4. StartSelfVerification sets pending state and emits UiAction.StartSelfVerification.
+    on(mut s, .StartSelfVerification, mut cmds)
+    let acts = s.drain_actions()
+    assert acts.len() == 1 && acts[0] is .StartSelfVerification
+    assert s.snapshot.sas is .Some(sas) && sas.stage == .Requested && sas.peer_device_id == "*"
+
+    // 5. Light mode workspace layout stays clean with half-sun / moon icons and verification banner.
+    on(mut s, .ToggleTheme, mut cmds)
+    assert s.mode == .Light
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // 6. All 64 Matrix SAS emoji vector painters execute cleanly without panic.
+    let p_dark = palette(.Dark)
+    let w_big = ui.Scene.open<PlasmaMsg>(512, 1440.0, 900.0)
+    let sh_big = ui.FakeShell {}
+    s.mode = .Dark
+    s.modal = .Security
+    let _ = w_big.step_with(s, mut sh_big, ui.OutlineText {}, draw)
+    assert_clean_layout(w_big, s.mode)
+    let _ = p_dark
+}

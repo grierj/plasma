@@ -56,7 +56,9 @@ pub fn encrypt_backup_session(
     defer std.mem.volatile_zero(mut hmac_key)
     let iv = fixed16(keys[64..])
     let ciphertext = aes256_cbc_encrypt(aes_key, iv, session_json)
-    let mac = std.crypto.hmac_sha256(hmac_key, ciphertext)
+    // Matrix m.megolm_backup.v1.curve25519-aes-sha2 matches libolm/vodozemac PkEncryption:
+    // the 8-byte MAC is computed over the empty string.
+    let mac = std.crypto.hmac_sha256(hmac_key, "")
     EncryptedBackupSession {
         ephemeral: b64(std.crypto.x25519_public(ephemeral_secret)),
         ciphertext: b64(ciphertext),
@@ -79,8 +81,12 @@ pub fn decrypt_backup_session(backup_key: BackupKey, data: EncryptedBackupSessio
     defer std.mem.volatile_zero(mut aes_key)
     let hmac_key = fixed32(keys[32..64])
     defer std.mem.volatile_zero(mut hmac_key)
-    let expected_mac = std.crypto.hmac_sha256(hmac_key, ciphertext)
-    if !std.crypto.ct_eq(expected_mac[..8], mac) { fail .InvalidMac }
+    // Accept both Element/vodozemac/libolm empty-input MAC and legacy Plasma v0.1 ciphertext MAC.
+    let expected_mac_empty = std.crypto.hmac_sha256(hmac_key, "")
+    let expected_mac_ct = std.crypto.hmac_sha256(hmac_key, ciphertext)
+    if !std.crypto.ct_eq(expected_mac_empty[..8], mac) && !std.crypto.ct_eq(expected_mac_ct[..8], mac) {
+        fail .InvalidMac
+    }
     let iv = fixed16(keys[64..])
     let plain = aes256_cbc_decrypt(aes_key, iv, ciphertext)?
     defer plain.zeroize()

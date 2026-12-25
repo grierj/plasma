@@ -756,17 +756,12 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
         bg: .Some(p.sidebar_bg),
         border_w: 1.0,
         border: .Some(p.border),
-        radius: 8.0,
-        pad: ui.Insets.xy(4.0, 5.0),
-    })
-    let emoji_tag_st = v.style(ui.Style {
-        color: .Some(p.accent),
-        font: ui.Font.aligned(11.0, ui.FACE_MONO, .Center),
-        text_align: .Some(.Center),
+        radius: 10.0,
+        pad: ui.Insets.xy(5.0, 7.0),
     })
     let emoji_lbl_st = v.style(ui.Style {
-        color: .Some(p.text_secondary),
-        font: ui.Font.aligned(9.5, ui.FACE_SEMIBOLD, .Center),
+        color: .Some(p.text_primary),
+        font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center),
         text_align: .Some(.Center),
     })
     let dec_st = v.style(ui.Style {
@@ -787,7 +782,7 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
     let cs = s.snapshot.cross_signing
     let sliding_on = s.sliding_sync_active || s.snapshot.sync_mode == "sliding"
 
-    v.col("modal_card", ui.Box { w: .Fixed { pt: 580.0 }, gap: 9.0, style: card_st }) { mut v =>
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 620.0 }, gap: 9.0, style: card_st }) { mut v =>
         studio_header("Security, Cross-Signing & Recovery", "Olm v3 · Megolm v1 · SSSS Key Backup · SAS Verification", p, mut v)
 
         // OS Keyring & Sync Mode bar
@@ -829,6 +824,7 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
                 }
                 v.text("bk_st", bk_txt, body_st)
                 v.space()
+                v.button_box("verify_other_btn", "Verify with Another Device", .Hug, .Fixed { pt: 26.0 }, act_btn_st, .StartSelfVerification)
                 v.button_box("backup_now_btn", "Backup Now", .Hug, .Fixed { pt: 26.0 }, sub_btn_st, .BackupSessions)
             }
 
@@ -839,7 +835,7 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
             }
 
             v.row("restore_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                v.text_field("recovery_input", "Paste 48-char recovery key...", s.recovery_key_input, spec, on_recovery_key_change)
+                v.text_field("recovery_input", "Paste recovery key or security passphrase...", s.recovery_key_input, spec, on_recovery_key_change)
                 v.on_key(ui.KeyIn.Enter, ui.Mods {}, .RestoreRecoveryKey)
                 v.button_box("restore_key_btn", "Restore", .Hug, .Fixed { pt: 32.0 }, act_btn_st, .RestoreRecoveryKey)
             }
@@ -847,7 +843,7 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
 
         // Interactive SAS Verification Section (direct child of modal_card!)
         if s.snapshot.sas is .Some(sas) {
-            v.col("sas_box", ui.Box { w: .Fill, gap: 7.0, style: box_st }) { mut v =>
+            v.col("sas_box", ui.Box { w: .Fill, gap: 8.0, style: box_st }) { mut v =>
                 v.row("sas_top", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                     let peer_str = "SAS: "
                     peer_str.push(ellipsize(sas.peer_user_id, 20))
@@ -857,20 +853,28 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
                     v.text("peer", peer_str, body_st)
                     v.space()
                     let st_txt = match sas.stage {
-                        .Verified | .Confirmed => "Verified"
-                        .Cancelled => "Cancelled"
-                        _ => "Compare Codes"
+                        .Verified => "Verified"
+                        .Confirmed => "Confirming..."
+                        .Cancelled => match sas.cancel_reason {
+                            .Some(r) if !r.is_empty() => "Cancelled: ${ellipsize(r, 26)}"
+                            _ => "Cancelled"
+                        }
+                        .Requested => "Waiting for other device..."
+                        .ShowingSas => "Compare Codes"
+                        _ => "Handshaking..."
                     }
                     v.text("stage", st_txt, if sas.stage is .Verified | .Confirmed { mono_key_st } else { muted_st })
                 }
 
                 if !sas.emojis.is_empty() {
-                    v.row("sas_emojis_grid", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 5.0 }) { mut v =>
+                    v.row("sas_emojis_grid", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
                         for e_i in 0..sas.emojis.len() {
                             let em = sas.emojis[e_i]
-                            v.col_at("em", e_i, ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 2.0, style: emoji_card_st }) { mut v =>
-                                v.text_box("tag", sas_ascii_tag(em.description), .Fill, .Hug, emoji_tag_st)
-                                v.text_box("dsc", ellipsize(em.description, 7), .Fill, .Hug, emoji_lbl_st)
+                            v.col_at("em", e_i, ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 4.0, style: emoji_card_st }) { mut v =>
+                                v.canvas_static("ico", ui.Size { w: 28.0, h: 28.0 }) { mut c =>
+                                    paint_sas_emoji(em.description, p, 28.0, mut c)
+                                }
+                                v.text_box("dsc", ellipsize(em.description, 11), .Fill, .Hug, emoji_lbl_st)
                             }
                         }
                     }
@@ -881,10 +885,14 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
                     v.text_box("sas_decimals", dec_line, .Fill, .Hug, dec_st)
                 }
 
-                if sas.stage is .ShowingSas | .KeyExchanged | .Accepted | .Started | .Ready {
+                if sas.stage is .ShowingSas {
                     v.row("sas_btns", ui.Box { w: .Fill, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
                         v.button_box("sas_cancel_btn", "Don't Match", .Hug, .Fixed { pt: 30.0 }, mismatch_btn_st, .CancelSas)
                         v.button_box("sas_confirm_btn", "They Match", .Hug, .Fixed { pt: 30.0 }, match_btn_st, .ConfirmSas)
+                    }
+                } else if sas.stage is .Requested | .Ready | .Started | .Accepted | .KeyExchanged {
+                    v.row("sas_btns", ui.Box { w: .Fill, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+                        v.button_box("sas_cancel_btn", "Cancel", .Hug, .Fixed { pt: 30.0 }, mismatch_btn_st, .CancelSas)
                     }
                 }
             }

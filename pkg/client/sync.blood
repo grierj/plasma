@@ -439,7 +439,12 @@ priv fn fetch_sync_response(mut e: PlasmaEngine, timeout_ms: u64) -> (plasma.mat
             }
         }
     }
-    let params = plasma.matrix.SyncParams { since: e.sync_token.clone(), timeout_ms }
+    let initial_filter: Option<str> = if e.sync_token.is_none() {
+        .Some(r#"{"room":{"state":{"lazy_load_members":true},"timeline":{"limit":30}}}"#)
+    } else {
+        .None
+    }
+    let params = plasma.matrix.SyncParams { since: e.sync_token.clone(), timeout_ms, filter: initial_filter }
     let resp = plasma.matrix.sync(mut e.mc, params) catch { err => fail Error.Matrix { err } }
     (resp, false)
 }
@@ -510,18 +515,87 @@ pub fn PlasmaEngine.sync_once(mut e: PlasmaEngine, timeout_ms: u64) needs { http
     e.connection = .Synced
 }
 
-pub fn PlasmaEngine.load_older_messages(mut e: PlasmaEngine, room_id: str, limit: u64) needs { http.Client, std.sys.Fs } fails { Error } {
+pub fn PlasmaEngine.load_older_messages_counted(mut e: PlasmaEngine, room_id: str, limit: u64) -> u64 needs { http.Client, std.sys.Fs } fails { Error } {
     let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
     let room = summary(mut e.store, room_id)?
-    let .Some(token) = room.prev_batch_token.clone() else { return }
-    let page = plasma.matrix.get_messages(mut e.mc, room_id, token, true, limit) catch { err => fail Error.Matrix { err } }
-    for offset in 0..page.chunk.len() {
-        let index = page.chunk.len() - 1 - offset
-        append_remote(mgr, mut e.store, room_id, page.chunk[index])?
+    let meta = load_room_meta(mut e.store, room_id)?
+    let token = match room.prev_batch_token.clone() {
+        .Some(t) => t
+        .None => {
+            if (e.store.get_meta("history_start:$room_id") catch { err => fail Error.Store { err } }) == .Some("1") {
+                return 0
+            }
+            e.sync_token.clone() ?? ""
+        }
     }
-    let window = e.store.get_meta("window:$room_id") catch { err => fail Error.Store { err } }
-    let size = std.num.parse_u64(window ?? "200") ?? 200
-    e.store.set_meta("window:$room_id", "${size + page.chunk.len()}") catch { err => fail Error.Store { err } }
-    room.prev_batch_token = page.end.clone()
+    let known_members: Set<str> = Set.new()
+    for m in e.store.load_members(room_id) catch { err => fail Error.Store { err } } {
+        let _ = known_members.insert(m.user_id.clone())
+    }
+    let visible_added: u64 = 0
+    let total_fetched: u64 = 0
+    let next_token: Option<str> = .None
+    let enc_changed = false
+    for _ in 0..4 {
+        let page = plasma.matrix.get_messages(mut e.mc, room_id, token, true, limit) catch { err => fail Error.Matrix { err } }
+        if page.chunk.is_empty() {
+            e.store.set_meta("history_start:$room_id", "1") catch { err => fail Error.Store { err } }
+            next_token = .None
+            break
+        }
+        total_fetched += page.chunk.len()
+        for offset in 0..page.chunk.len() {
+            let index = page.chunk.len() - 1 - offset
+            let ev = page.chunk[index].clone()
+            let sk_opt = ev.state_key.clone()
+            if sk_opt is .Some(sk) {
+                if ev.event_type == "m.room.member" && !known_members.contains(sk) {
+                    apply_state(mut e.store, mut room, mut meta, ev)?
+                    let _ = known_members.insert(sk)
+                } else if ev.event_type == "m.room.encryption" && !room.is_encrypted {
+                    apply_state(mut e.store, mut room, mut meta, ev)?
+                    enc_changed = true
+                }
+            } else {
+                append_remote(mgr, mut e.store, room_id, ev)?
+                if ev.event_type == "m.room.message" || ev.event_type == "m.room.encrypted" {
+                    visible_added += 1
+                }
+            }
+        }
+        match page.end.clone() {
+            .None => {
+                e.store.set_meta("history_start:$room_id", "1") catch { err => fail Error.Store { err } }
+                next_token = .None
+                break
+            }
+            .Some(end_tok) if end_tok.is_empty() || end_tok == token => {
+                e.store.set_meta("history_start:$room_id", "1") catch { err => fail Error.Store { err } }
+                next_token = .None
+                break
+            }
+            .Some(end_tok) => {
+                token = end_tok.clone()
+                next_token = .Some(end_tok)
+            }
+        }
+        if visible_added >= 15 { break }
+    }
+    if total_fetched > 0 {
+        let window = e.store.get_meta("window:$room_id") catch { err => fail Error.Store { err } }
+        let size = std.num.parse_u64(window ?? "200") ?? 200
+        let grow = if total_fetched > limit { total_fetched } else { limit }
+        e.store.set_meta("window:$room_id", "${size + grow}") catch { err => fail Error.Store { err } }
+    }
+    if enc_changed {
+        sync_meta_into_room(mut room, meta)
+        save_room_meta(mut e.store, room_id, meta)?
+    }
+    room.prev_batch_token = next_token
     e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+    visible_added
+}
+
+pub fn PlasmaEngine.load_older_messages(mut e: PlasmaEngine, room_id: str, limit: u64) needs { http.Client, std.sys.Fs } fails { Error } {
+    let _ = e.load_older_messages_counted(room_id, limit)?
 }

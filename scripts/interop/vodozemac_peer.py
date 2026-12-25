@@ -174,28 +174,17 @@ def decode_recovery_key(encoded: str) -> bytes:
 def encrypt_backup_blob(
     backup_pub_bytes: bytes,
     plaintext_bytes: bytes,
-    ephemeral_priv: X25519PrivateKey | None = None,
+    _ephemeral_priv: X25519PrivateKey | None = None,
 ) -> dict[str, str]:
-    """Encrypt a backup session under m.megolm_backup.v1.curve25519-aes-sha2 (spec MAC over ciphertext)."""
-    eph_priv = ephemeral_priv or X25519PrivateKey.generate()
-    eph_pub_bytes = eph_priv.public_key().public_bytes_raw()
-    shared = eph_priv.exchange(X25519PublicKey.from_public_bytes(backup_pub_bytes))
-    hkdf_out = HKDF(
-        algorithm=hashes.SHA256(),
-        length=80,
-        salt=b"\x00" * 32,
-        info=b"",
-    ).derive(shared)
-    aes_key, mac_key, iv = hkdf_out[:32], hkdf_out[32:64], hkdf_out[64:80]
-    padder = sym_padding.PKCS7(128).padder()
-    padded = padder.update(plaintext_bytes) + padder.finalize()
-    enc = Cipher(algorithms.AES(aes_key), modes.CBC(iv)).encryptor()
-    ciphertext = enc.update(padded) + enc.finalize()
-    mac = hmac.new(mac_key, ciphertext, hashlib.sha256).digest()[:8]
+    """Encrypt a backup session under m.megolm_backup.v1.curve25519-aes-sha2 via real vodozemac.PkEncryption."""
+    pub = vodozemac.Curve25519PublicKey.from_bytes(backup_pub_bytes)
+    enc = vodozemac.PkEncryption.from_key(pub)
+    msg = enc.encrypt(plaintext_bytes)
+    ephemeral_b64, mac_b64, ciphertext_b64 = msg.to_base64()
     return {
-        "ephemeral": b64_encode_unpadded(eph_pub_bytes),
-        "ciphertext": b64_encode_unpadded(ciphertext),
-        "mac": b64_encode_unpadded(mac),
+        "ephemeral": ephemeral_b64,
+        "ciphertext": ciphertext_b64,
+        "mac": mac_b64,
     }
 
 
@@ -205,34 +194,15 @@ def decrypt_backup_blob(
     ciphertext_b64: str,
     mac_b64: str,
 ) -> bytes:
-    """Independently decrypt m.megolm_backup.v1.curve25519-aes-sha2 using X25519+HKDF+AES-CBC+HMAC-SHA256."""
+    """Decrypt m.megolm_backup.v1.curve25519-aes-sha2 strictly via Element Rust vodozemac.PkDecryption."""
     secret_bytes = decode_recovery_key(recovery_key)
-    eph_pub_bytes = b64_decode(ephemeral_b64)
-    if len(eph_pub_bytes) != 32:
-        raise ValueError(f"Expected 32-byte ephemeral key, got {len(eph_pub_bytes)}")
-    ciphertext = b64_decode(ciphertext_b64)
-    mac = b64_decode(mac_b64)
-    if len(mac) != 8:
-        raise ValueError(f"Expected 8-byte truncated MAC, got {len(mac)}")
-
-    priv_key = X25519PrivateKey.from_private_bytes(secret_bytes)
-    shared = priv_key.exchange(X25519PublicKey.from_public_bytes(eph_pub_bytes))
-    hkdf_out = HKDF(
-        algorithm=hashes.SHA256(),
-        length=80,
-        salt=b"\x00" * 32,
-        info=b"",
-    ).derive(shared)
-    aes_key, mac_key, iv = hkdf_out[:32], hkdf_out[32:64], hkdf_out[64:80]
-
-    expected_mac = hmac.new(mac_key, ciphertext, hashlib.sha256).digest()[:8]
-    if not hmac.compare_digest(expected_mac, mac):
-        raise ValueError("Backup blob HMAC-SHA256 verification failed")
-
-    dec = Cipher(algorithms.AES(aes_key), modes.CBC(iv)).decryptor()
-    padded = dec.update(ciphertext) + dec.finalize()
-    unpadder = sym_padding.PKCS7(128).unpadder()
-    return unpadder.update(padded) + unpadder.finalize()
+    vdec = vodozemac.PkDecryption.from_key(vodozemac.Curve25519SecretKey.from_bytes(secret_bytes))
+    msg = vodozemac.Message.from_base64(
+        ciphertext_b64.rstrip("="),
+        mac_b64.rstrip("="),
+        ephemeral_b64.rstrip("="),
+    )
+    return vdec.decrypt(msg)
 
 
 def verify_backup_file(backup_path: Path) -> str:
@@ -1411,7 +1381,21 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
             server.shutdown()
             server.server_close()
 
-    log("self-test 6/6: Base58 recovery key + backup decrypt + full bidirectional mock HTTP setup & verify-and-reply ok")
+    log("self-test 6/7: Base58 recovery key + vodozemac.PkDecryption backup + full bidirectional mock HTTP ok")
+    # 7. SAS multi-key MAC check (device + cross-signing master key)
+    sas_a = vodozemac.Sas()
+    sas_b = vodozemac.Sas()
+    est_a = sas_a.diffie_hellman(sas_b.public_key)
+    est_b = sas_b.diffie_hellman(sas_a.public_key)
+    info = "MATRIX_KEY_VERIFICATION_MAC@a:localhostDEVA@b:localhostDEVBtxn1"
+    dev_kid = "ed25519:DEVA"
+    msk_pub = acc_a.ed25519_key.to_base64()
+    msk_kid = f"ed25519:{msk_pub}"
+    joined = ",".join(sorted([dev_kid, msk_kid]))
+    est_b.verify_mac(acc_a.ed25519_key.to_base64(), info + dev_kid, est_a.calculate_mac(acc_a.ed25519_key.to_base64(), info + dev_kid))
+    est_b.verify_mac(msk_pub, info + msk_kid, est_a.calculate_mac(msk_pub, info + msk_kid))
+    est_b.verify_mac(joined, info + "KEY_IDS", est_a.calculate_mac(joined, info + "KEY_IDS"))
+    log("self-test 7/7: vodozemac SAS multi-key MAC (device + master key) ok")
     log("ALL SELF-TESTS PASSED!")
     return 0
 
