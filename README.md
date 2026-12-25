@@ -176,7 +176,7 @@ Spins up a local Matrix Synapse container and runs a real Rust `vodozemac` peer 
 
 ```bash
 ./packaging/build-release.sh
-# Produces dist/plasma-v0.1.0-linux-x86_64.tar.gz and dist/SHA256SUMS
+# Produces dist/plasma-v0.1.1-linux-x86_64.tar.gz and dist/SHA256SUMS
 # Bundle layout: bin/plasma, lib/libwgpu_native.so, share/applications/plasma.desktop,
 #                share/icons/hicolor/scalable/apps/plasma.svg, INSTALL.md, README.md,
 #                LICENSE, THIRD_PARTY_NOTICES.md, and inner SHA256SUMS
