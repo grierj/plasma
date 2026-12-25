@@ -1018,3 +1018,244 @@ test "Light Alabaster and Dark Obsidian full audits at 1440x900 and 1280x800 wit
     let _ = w_l2.step_with(s_light, mut sh_l2, ui.OutlineText {}, draw)
     assert_clean_layout(w_l2, s_light.mode)
 }
+
+priv fn send_konami_chord(mut w: ui.Scene<PlasmaMsg>, mut sh: ui.FakeShell, mut s: PlasmaUiState, mods: ui.Mods) {
+    let seq: [ui.KeyIn; 10] = [
+        .Up, .Up, .Down, .Down, .Left, .Right, .Left, .Right,
+        .Char { ch: 'b' }, .Char { ch: 'a' },
+    ]
+    for i in 0..10u64 {
+        w.input_with(mut s, .Key { key: seq[i], mods }, draw, on_scene)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+test "Slop Mode global Alt+Konami unlocks and exits back to prior theme" {
+    let s = PlasmaUiState.new_demo(.Light)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.mode == .Light && s.konami_step == 0u8
+
+    // Mismatch resets cleanly
+    let alt_mods = ui.Mods { opt: true }
+    w.input_with(mut s, .Key { key: .Up, mods: alt_mods }, draw, on_scene)
+    assert s.konami_step == 1u8
+    w.input_with(mut s, .Key { key: .Left, mods: alt_mods }, draw, on_scene)
+    assert s.konami_step == 0u8
+    assert s.mode == .Light
+
+    // Full Alt+Konami unlocks Slop Mode
+    send_konami_chord(mut w, mut sh, mut s, alt_mods)
+    assert s.mode == .Slop
+    assert s.pre_slop_mode == .Light
+    assert s.konami_step == 0u8
+    assert s.toast_text is .Some(t1) && t1.contains("Slop Mode Unlocked")
+    let a1 = s.drain_actions()
+    assert a1.len() == 1 && a1[0] is .SetSlopMode { enabled } && enabled
+
+    // Repeating Alt+Konami exits cleanly back to prior Light theme
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    send_konami_chord(mut w, mut sh, mut s, alt_mods)
+    assert s.mode == .Light
+    assert s.toast_text is .Some(t2) && t2.contains("sanity restored")
+    let a2 = s.drain_actions()
+    assert a2.len() == 1 && a2[0] is .SetSlopMode { enabled } && !enabled
+}
+
+test "Slop Mode secret triggers: modal bare Konami, /delve & /synergy, 7-click emblem, Escape the Synergy" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // 1. Secret slash commands are omitted from autocomplete
+    assert compute_autocomplete_items(s, "/del").is_empty()
+    assert compute_autocomplete_items(s, "/syn").is_empty()
+
+    // 2. Typing /delve toggles Slop Mode locally without sending a Matrix message
+    let comp_id = composer_field_id()
+    let before_msgs = (s.snapshot.messages_by_room.get_cloned("!hq_general:plasma.chat") ?? []).len()
+    w.input_with(mut s, .Focus { id: comp_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, comp_id, type_change(0, "/delve"), draw, on_scene)
+    let _ = s.drain_actions()
+    w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods {} }, draw, on_scene)
+    assert s.mode == .Slop
+    assert s.composer.value == ""
+    let delve_acts = s.drain_actions()
+    assert delve_acts.len() == 1 && delve_acts[0] is .SetSlopMode { enabled } && enabled
+    assert (s.snapshot.messages_by_room.get_cloned("!hq_general:plasma.chat") ?? []).len() == before_msgs
+
+    // 3. Typing /synergy toggles Slop Mode back off without sending a Matrix message
+    assert w.edit_field_with(mut s, comp_id, type_change(0, "/synergy"), draw, on_scene)
+    let _ = s.drain_actions()
+    w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods {} }, draw, on_scene)
+    assert s.mode == .Dark
+    let syn_acts = s.drain_actions()
+    assert syn_acts.len() == 1 && syn_acts[0] is .SetSlopMode { enabled } && !enabled
+    assert (s.snapshot.messages_by_room.get_cloned("!hq_general:plasma.chat") ?? []).len() == before_msgs
+
+    // 4. Bare Konami inside ModalKind.Settings unlocks Slop Mode
+    let settings_btn = ui.key("plasma_root").child("workspace").child("sidebar").child("profile_bar").child("profile_settings_btn")
+    w.input_with(mut s, .Activate { id: settings_btn }, draw, on_scene)
+    assert s.modal == .Settings
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    send_konami_chord(mut w, mut sh, mut s, ui.Mods {})
+    assert s.mode == .Slop
+    let _ = s.drain_actions()
+
+    // 5. Settings modal shows "Escape the Synergy" button while in Slop Mode and exits cleanly
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    let esc_syn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("settings_footer")
+        .child("escape_synergy_btn")
+    w.input_with(mut s, .Activate { id: esc_syn }, draw, on_scene)
+    assert s.mode == .Dark
+    let _ = s.drain_actions()
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // 6. 7 consecutive clicks on Space Rail Home orb toggles Slop Mode
+    let home_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("rail")
+        .child("home_slot")
+        .child("home_orb_wrap")
+        .child("home_orb")
+    for _ in 0..6u64 {
+        w.input_with(mut s, .Activate { id: home_btn }, draw, on_scene)
+        assert s.mode == .Dark
+    }
+    w.input_with(mut s, .Activate { id: home_btn }, draw, on_scene)
+    assert s.mode == .Slop
+
+    // 7. 7 consecutive clicks on Login screen emblem also toggles Slop Mode
+    let ls = PlasmaUiState.new_login("https://plasma.chat")
+    let lw = ui.Scene.open<PlasmaMsg>(256, 1280.0, 800.0)
+    let lsh = ui.FakeShell {}
+    let _ = lw.step_with(ls, mut lsh, ui.OutlineText {}, draw)
+    let emblem_btn = ui.key("plasma_root")
+        .child("login_screen")
+        .child("login_card")
+        .child("brand_row")
+        .child("emblem_orb")
+    for _ in 0..7u64 {
+        lw.input_with(mut ls, .Activate { id: emblem_btn }, draw, on_scene)
+    }
+    assert ls.mode == .Slop
+    let _ = lw.step_with(ls, mut lsh, ui.OutlineText {}, draw)
+    assert_clean_layout(lw, ls.mode)
+}
+
+test "Slop Mode 5 draft transformer chips, model selector cycle, and hero collapse toggle" {
+    let s = PlasmaUiState.new_demo(.Slop)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let chips_base = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("composer_outer")
+        .child("slop_chips_row")
+
+    // 1. Make it more LinkedIn
+    s.composer.set("Shipped E2EE.")
+    w.input_with(mut s, .Activate { id: chips_base.child("slop_chip_linkedin") }, draw, on_scene)
+    assert s.composer.value.contains("Thrilled to share a quick update: Shipped E2EE.")
+    assert s.composer.value.contains("#Synergy #Matrix")
+
+    // 2. Make it longer
+    s.composer.set("Tests pass")
+    w.input_with(mut s, .Activate { id: chips_base.child("slop_chip_longer") }, draw, on_scene)
+    assert s.composer.value == "In today's fast-paced digital world, Tests pass -- a true testament to resilience and alignment."
+
+    // 3. Add empathy
+    s.composer.set("Merge conflicts are rough.")
+    w.input_with(mut s, .Activate { id: chips_base.child("slop_chip_empathy") }, draw, on_scene)
+    assert s.composer.value == "I hear you, and honestly? That's rare. Merge conflicts are rough."
+
+    // 4. More em dashes --
+    s.composer.set("Hello, world. Ship it")
+    w.input_with(mut s, .Activate { id: chips_base.child("slop_chip_emdashes") }, draw, on_scene)
+    assert s.composer.value == "Hello -- world -- Ship it"
+
+    s.composer.set("plain words here")
+    w.input_with(mut s, .Activate { id: chips_base.child("slop_chip_emdashes") }, draw, on_scene)
+    assert s.composer.value.contains(" -- ")
+
+    // 5. Add hype
+    s.composer.set("Pure Blood UI.")
+    w.input_with(mut s, .Activate { id: chips_base.child("slop_chip_hype") }, draw, on_scene)
+    assert s.composer.value == "Pure Blood UI. This isn't just a message -- it's a statement."
+
+    // 6. Model selector pill cycles through all 4 satirical models
+    let model_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("composer_outer")
+        .child("composer_card")
+        .child("composer_row")
+        .child("slop_model_btn")
+    assert slop_model_label(s.slop_model_idx) == "Plasma-5 Ultra Thinking"
+    w.input_with(mut s, .Activate { id: model_btn }, draw, on_scene)
+    assert slop_model_label(s.slop_model_idx) == "Matrix-4o Synergy"
+    w.input_with(mut s, .Activate { id: model_btn }, draw, on_scene)
+    assert slop_model_label(s.slop_model_idx) == "Olm-Next Quantum"
+    w.input_with(mut s, .Activate { id: model_btn }, draw, on_scene)
+    assert slop_model_label(s.slop_model_idx) == "Vibe-3.5 Turbo"
+    w.input_with(mut s, .Activate { id: model_btn }, draw, on_scene)
+    assert slop_model_label(s.slop_model_idx) == "Plasma-5 Ultra Thinking"
+
+    // 7. Hero CTA toast & collapse toggle ("Hide 2.0" -> "Show 2.0")
+    let cta_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("messages_scroll")
+        .child("slop_hero_section")
+        .child("slop_hero_card")
+        .child("hero_ctas")
+        .child("slop_cta_start")
+    w.input_with(mut s, .Activate { id: cta_btn }, draw, on_scene)
+    assert s.toast_text is .Some(tt) && tt.contains("10,000+ rooms aligned")
+
+    let hide_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("messages_scroll")
+        .child("slop_hero_section")
+        .child("slop_hero_card")
+        .child("slop_hero_top")
+        .child("slop_hero_toggle")
+    w.input_with(mut s, .Activate { id: hide_btn }, draw, on_scene)
+    assert s.slop_hero_collapsed
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+}
+
+test "Slop Mode full layout lint audit at 1440x900 and 1280x800 reports zero findings" {
+    let s1 = PlasmaUiState.new_demo(.Slop)
+    // Exercise edited + redacted + reacted + own + incoming annotations all at once
+    if s1.snapshot.messages_by_room.get_cloned("!hq_general:plasma.chat") is .Some(msgs) {
+        if msgs.len() >= 2 {
+            msgs[0].edited = true
+            msgs[1].redacted = true
+            msgs[1].kind = .Redacted
+            msgs[1].body = ""
+        }
+        s1.snapshot.messages_by_room.insert("!hq_general:plasma.chat", move msgs)
+    }
+    let w1 = ui.Scene.open<PlasmaMsg>(1024, 1440.0, 900.0)
+    let sh1 = ui.FakeShell {}
+    let _ = w1.step_with(s1, mut sh1, ui.OutlineText {}, draw)
+    assert_clean_layout(w1, s1.mode)
+
+    let s2 = PlasmaUiState.new_demo(.Slop)
+    let w2 = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(s2, mut sh2, ui.OutlineText {}, draw)
+    assert_clean_layout(w2, s2.mode)
+}

@@ -12,6 +12,16 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
     }
     v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true, shift: true }, .ToggleTheme)
 
+    // Secret global Alt+Konami code (uses opt: true so caret arrows & letter typing are never stolen)
+    v.key(ui.KeyIn.Up, ui.Mods { opt: true }, .KonamiKey { key: .Up })
+    v.key(ui.KeyIn.Down, ui.Mods { opt: true }, .KonamiKey { key: .Down })
+    v.key(ui.KeyIn.Left, ui.Mods { opt: true }, .KonamiKey { key: .Left })
+    v.key(ui.KeyIn.Right, ui.Mods { opt: true }, .KonamiKey { key: .Right })
+    v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods { opt: true }, .KonamiKey { key: .B })
+    v.key(ui.KeyIn.Char { ch: 'B' }, ui.Mods { opt: true, shift: true }, .KonamiKey { key: .B })
+    v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods { opt: true }, .KonamiKey { key: .A })
+    v.key(ui.KeyIn.Char { ch: 'A' }, ui.Mods { opt: true, shift: true }, .KonamiKey { key: .A })
+
     let has_escape_target = s.modal is .None
         && (s.active_thread_root_id is .Some(_)
             || s.show_autocomplete
@@ -72,7 +82,7 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
                 ))
                 v.col("toast_layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, style: toast_wrap_st }) { mut v =>
                     v.row("toast_card", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0, style: toast_card_st }) { mut v =>
-                        v.text("msg", ellipsize(toast, 44), toast_txt_st)
+                        v.text("msg", ellipsize(toast, 68), toast_txt_st)
                         v.button_box("dismiss_toast", "x", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }, dismiss_st, .DismissToast)
                     }
                 }
@@ -429,24 +439,42 @@ priv const CUSTOM_ROLE_PALETTE: [u32; 6] = [
     0x6c72ff, 0x2dc770, 0xf0b232, 0xe05d44, 0x14b8a6, 0xec4899,
 ]
 
+priv fn toggle_slop_mode(mut s: PlasmaUiState) {
+    if s.mode is .Slop {
+        s.mode = if s.pre_slop_mode is .Slop { .Dark } else { s.pre_slop_mode }
+        s.toast_text = .Some("Exited Slop Mode — sanity restored.")
+        s.actions.push(.SetSlopMode { enabled: false })
+    } else {
+        s.pre_slop_mode = s.mode
+        s.mode = .Slop
+        s.slop_hero_collapsed = false
+        s.toast_text = .Some("Slop Mode Unlocked: Synergy maximized! (Konami again to escape)")
+        s.actions.push(.SetSlopMode { enabled: true })
+    }
+}
+
 /// Main state reducer for `ui.app.Runner` and `ui.app.run`.
 pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg>) {
     match move msg {
         .Noop => {}
 
         .LoginHomeserverChanged(ch) => {
+            s.emblem_clicks = 0u8
             let _ = s.login_homeserver.apply_change(ch)
             s.login_error = .None
         }
         .LoginUsernameChanged(ch) => {
+            s.emblem_clicks = 0u8
             let _ = s.login_username.apply_change(ch)
             s.login_error = .None
         }
         .LoginPasswordChanged(ch) => {
+            s.emblem_clicks = 0u8
             let _ = s.login_password.apply_change(ch)
             s.login_error = .None
         }
         .SubmitLogin => {
+            s.emblem_clicks = 0u8
             let hs = s.login_homeserver.value.trim()
             let user = s.login_username.value.trim()
             let pass = s.login_password.value.clone()
@@ -459,6 +487,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             }
         }
         .EnterDemoMode => {
+            s.emblem_clicks = 0u8
             let snap = plasma.model.build_demo_workspace()
             s.logged_in = true
             s.demo_mode = true
@@ -475,18 +504,25 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
 
         .SelectHome => {
+            s.emblem_clicks += 1u8
+            if s.emblem_clicks >= 7u8 {
+                s.emblem_clicks = 0u8
+                toggle_slop_mode(mut s)
+            }
             s.selected_space_id = .None
             if default_room_for_space(s.snapshot, .None) is .Some(rid) {
                 activate_room(mut s, rid, false, mut cmds)
             }
         }
         .SelectSpace { space_id } => {
+            s.emblem_clicks = 0u8
             s.selected_space_id = .Some(space_id.clone())
             if default_room_for_space(s.snapshot, .Some(space_id)) is .Some(rid) {
                 activate_room(mut s, rid, false, mut cmds)
             }
         }
         .SelectRoom { room_id } => {
+            s.emblem_clicks = 0u8
             let sync_sp = for r in s.snapshot.rooms {
                 if r.room_id == room_id && r.parent_space_id is .Some(_) {
                     break true
@@ -561,6 +597,15 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 s.actions.push(.EditMessage { room_id: rid, event_id: ev_copy, new_body: body })
                 s.editing_event_id = .None
                 s.composer.set("")
+                cmds.focus(composer_field_id())
+                return
+            }
+
+            // Secret local-only Slop Mode slash commands (never sent to Matrix)
+            let low_body = lower_ascii_str(body)
+            if low_body == "/delve" || low_body == "/synergy" {
+                s.composer.set("")
+                toggle_slop_mode(mut s)
                 cmds.focus(composer_field_id())
                 return
             }
@@ -1218,9 +1263,14 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
 
         .ToggleTheme => {
-            s.mode = match s.mode {
-                .Dark => .Light
-                .Light => .Dark
+            s.emblem_clicks = 0u8
+            match s.mode {
+                .Dark => { s.mode = .Light }
+                .Light => { s.mode = .Dark }
+                .Slop => {
+                    s.mode = if s.pre_slop_mode is .Slop { .Dark } else { s.pre_slop_mode }
+                    s.actions.push(.SetSlopMode { enabled: false })
+                }
             }
         }
         .InviteFieldChanged(ch) => {
@@ -1469,6 +1519,46 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
 
         .DismissToast => {
             s.toast_text = .None
+        }
+        .KonamiKey { key } => {
+            let (next_step, triggered) = konami_advance(s.konami_step, key)
+            s.konami_step = next_step
+            if triggered {
+                toggle_slop_mode(mut s)
+            }
+        }
+        .EmblemClicked => {
+            s.emblem_clicks += 1u8
+            if s.emblem_clicks >= 7u8 {
+                s.emblem_clicks = 0u8
+                toggle_slop_mode(mut s)
+            }
+        }
+        .ToggleSlopMode => {
+            toggle_slop_mode(mut s)
+        }
+        .ExitSlopMode => {
+            if s.mode is .Slop {
+                toggle_slop_mode(mut s)
+            }
+        }
+        .ToggleSlopHero => {
+            s.slop_hero_collapsed = !s.slop_hero_collapsed
+        }
+        .ApplySlopTransform { kind } => {
+            let next_draft = slop_transform_draft(kind, s.composer.value)
+            s.composer.set(next_draft)
+            cmds.focus(composer_field_id())
+        }
+        .CycleSlopModel => {
+            s.slop_model_idx = (s.slop_model_idx + 1u8) % SLOP_MODEL_COUNT
+        }
+        .SlopHeroAction { kind } => {
+            if kind == 0u8 {
+                s.toast_text = .Some("Synergy pipeline initialized: 10,000+ rooms aligned.")
+            } else {
+                s.toast_text = .Some("Demo buffering in 8K Quantum HDR... synergy at 114%.")
+            }
         }
         .Logout => {
             s.actions.push(.Logout)

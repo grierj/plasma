@@ -928,6 +928,10 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         })
 
         v.scroll("messages_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 2.0 }) { mut v =>
+            if s.mode is .Slop {
+                draw_slop_hero_section(s, p, mut v)
+            }
+
             // Room welcome card + Load older history trigger
             v.row("welcome_card", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: welcome_card_st }) { mut v =>
                 v.col("welcome_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 3.0 }) { mut v =>
@@ -1072,6 +1076,9 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                 }
 
                                 draw_markdown_body(item, p, mut v)
+                                if s.mode is .Slop {
+                                    draw_slop_message_annotations(item, me_id, p, mut v)
+                                }
                                 if is_selected {
                                     draw_selected_extra_actions(item, p, mut v)
                                 }
@@ -1090,6 +1097,9 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
 
                         v.col("body_col", ui.Box { w: .Fill, min_w: 0.0, gap: 5.0 }) { mut v =>
                             draw_markdown_body(item, p, mut v)
+                            if s.mode is .Slop {
+                                draw_slop_message_annotations(item, me_id, p, mut v)
+                            }
                             if item.edited || is_selected {
                                 v.row("cont_bar", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                                     if item.edited {
@@ -1234,6 +1244,21 @@ priv fn draw_composer_area(
             }
         }
 
+        if s.mode is .Slop {
+            let chip_st = v.style(ui.Style {
+                border_w: 1.0,
+                border: .Some(p.accent_border),
+                ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 999.0, 7.0, 3.0, 10.0, ui.FACE_SEMIBOLD)
+            })
+            v.row("slop_chips_row", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                v.button_box("slop_chip_linkedin", "Make it more LinkedIn", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .LinkedIn })
+                v.button_box("slop_chip_longer", "Make it longer", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .Longer })
+                v.button_box("slop_chip_empathy", "Add empathy", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .Empathy })
+                v.button_box("slop_chip_emdashes", "More em dashes --", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .EmDashes })
+                v.button_box("slop_chip_hype", "Add hype", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .Hype })
+            }
+        }
+
         v.col("composer_card", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
             if s.editing_event_id is .Some(_) {
                 v.row("compose_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
@@ -1257,6 +1282,8 @@ priv fn draw_composer_area(
 
             let placeholder = if !can_post {
                 "You do not have permission to post in this room"
+            } else if s.mode is .Slop {
+                "What would you like to manifest today?"
             } else if room.kind is .DirectMessage {
                 let ph = "Message @"
                 ph.push(ellipsize(room.name, 20))
@@ -1293,9 +1320,38 @@ priv fn draw_composer_area(
                 }
                 v.text_field("composer_input", placeholder, s.composer, spec, on_composer_change)
                 v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendComposer)
-                let submit_lbl = if s.editing_event_id is .Some(_) { "Save" } else { "Send" }
+                if s.mode is .Slop {
+                    let model_btn_st = v.style(ui.Style {
+                        border_w: 1.0,
+                        border: .Some(p.emerald.with_alpha(0.50)),
+                        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.emerald, 999.0, 9.0, 5.0, 10.0, ui.FACE_BOLD)
+                    })
+                    v.button_box("slop_model_btn", slop_model_label(s.slop_model_idx), .Hug, .Fixed { pt: 32.0 }, model_btn_st, .CycleSlopModel)
+                }
+                let submit_lbl = if s.editing_event_id is .Some(_) {
+                    "Save"
+                } else if s.mode is .Slop {
+                    "Send with AI"
+                } else {
+                    "Send"
+                }
                 v.button_box("send_btn", submit_lbl, .Hug, .Fixed { pt: 36.0 }, send_btn_st, .SendComposer)
             }
+        }
+
+        if s.mode is .Slop {
+            let slop_foot_st = v.style(ui.Style {
+                color: .Some(p.text_muted),
+                font: ui.Font.aligned(10.0, ui.FACE_REGULAR, .Center),
+                text_align: .Some(.Center),
+            })
+            v.text_box(
+                "slop_composer_footer",
+                "PlasmaAI can make mistakes, including friends.  Trusted by 10,000+ rooms worldwide",
+                .Fill,
+                .Hug,
+                slop_foot_st,
+            )
         }
     }
 }

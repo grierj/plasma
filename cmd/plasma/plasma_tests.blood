@@ -43,6 +43,18 @@ test "CLI argument parsing covers flags and rejects invalid inputs" {
     assert tiny.is_err()
 }
 
+test "hidden --slop-mode flag parses cleanly and is omitted from usage_text" {
+    let args = parse_args(["--demo", "--slop-mode", "--headless-render", "/tmp/plasma-slop.png"])?
+    assert args.demo
+    assert args.mode == .Slop
+    assert args.headless_render == .Some("/tmp/plasma-slop.png")
+
+    let usage = usage_text()
+    assert !usage.contains("--slop-mode")
+    assert !usage.contains("slop")
+    assert !usage.contains("SYNERGY")
+}
+
 test "MIME and msgtype inference covers images, audio, video, and files" {
     let (m1, t1) = infer_attachment_media("/tmp/photo.PNG")
     assert m1 == "image/png" && t1 == "m.image"
@@ -132,6 +144,8 @@ test "action_to_cmd maps all Phase 1-4 UiAction variants including file attachme
             is .Some(.SetSlidingSync { enabled }) && enabled
         assert (action_to_cmd(.ExecuteSlash { room_id: "!r:x", command: "/shrug hi" })?)
             is .Some(.ExecuteSlash { room_id, input }) && room_id == "!r:x" && input == "/shrug hi"
+        assert (action_to_cmd(.SetSlopMode { enabled: true })?)
+            is .Some(.SetVibeSynergy { enabled }) && enabled
 
         // SendAttachment reads real file bytes and infers filename/MIME/msgtype
         let tmp_dir = std.path.join(std.sys.temp_dir_for(std.path.host_flavor()), "plasma-cmd-attach-test")
@@ -202,6 +216,13 @@ test "apply_engine_event skips first snapshot notifications and notifies on subs
     // MediaReady queues pending media
     assert apply_engine_event(mut s, .MediaReady { mxc_uri: "mxc://x/abc", data: [1u8, 2u8] }, mut media, mut tracker, mut notifs)
     assert media.len() == 1 && media[0].mxc_uri == "mxc://x/abc"
+
+    // VibeSynergy event toggles Slop Mode cleanly and restores prior mode
+    s.mode = .Light
+    assert apply_engine_event(mut s, .VibeSynergy { enabled: true }, mut media, mut tracker, mut notifs)
+    assert s.mode == .Slop && s.pre_slop_mode == .Light
+    assert apply_engine_event(mut s, .VibeSynergy { enabled: false }, mut media, mut tracker, mut notifs)
+    assert s.mode == .Light
 
     // LoggedOut resets login state and notification tracker
     assert apply_engine_event(mut s, .LoggedOut, mut media, mut tracker, mut notifs)
