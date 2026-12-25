@@ -1,0 +1,47 @@
+namespace plasma.matrix
+
+priv fn object_field(mut w: std.json.Writer, key: str, data: str) fails { Error } {
+    w.field_raw(key, data) catch { e => fail Error.Json { message: e.format() } }
+}
+
+pub fn upload_keys(mut c: MatrixClient, device_keys_json: Option<str>, one_time_keys_json: Option<str>) -> Map<str, u64> needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if device_keys_json is .Some(device) { object_field(mut w, "device_keys", device)? }
+    if one_time_keys_json is .Some(keys) { object_field(mut w, "one_time_keys", keys)? }
+    w.end_object()
+    let doc = document(post_json(mut c, "/_matrix/client/v3/keys/upload", w.finish())?)?
+    key_counts(doc.root(), "one_time_key_counts")
+}
+
+pub fn query_keys(mut c: MatrixClient, user_ids: [str]) -> str needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("device_keys")
+    w.begin_object()
+    for id in user_ids {
+        w.key(id)
+        w.begin_array()
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+    post_json(mut c, "/_matrix/client/v3/keys/query", w.finish())?
+}
+
+priv fn wrap_json(key: str, data: str) -> str fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    object_field(mut w, key, data)?
+    w.end_object()
+    w.finish()
+}
+
+pub fn claim_keys(mut c: MatrixClient, one_time_keys_map_json: str) -> str needs { http.Client } fails { Error } {
+    post_json(mut c, "/_matrix/client/v3/keys/claim", wrap_json("one_time_keys", one_time_keys_map_json)?)?
+}
+
+pub fn send_to_device(mut c: MatrixClient, event_type: str, txn_id: str, messages_json: str) needs { http.Client } fails { Error } {
+    let path = "/_matrix/client/v3/sendToDevice/${component(event_type)}/${component(txn_id)}"
+    let _ = request_json(mut c, .Put, path, "", .Some(wrap_json("messages", messages_json)?))?
+}

@@ -1,0 +1,305 @@
+namespace plasma.matrix
+
+test "Both mock adapters share a homeserver" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    let other = hs.share()
+    defer MockHomeserver.close(move other)
+    provide { MockMatrixHttp(hs) } {
+        assert discover_homeserver("@alice:example.test")? == "https://matrix.test"
+        let c = MatrixClient.new("https://matrix.test")
+        assert versions(c)?.contains("v1.11")
+    }
+    provide { MockMatrixApp(other) } {
+        assert http.call(.Get, "/_matrix/client/versions").status == 200
+    }
+}
+
+priv fn signed_in(name: str) -> MatrixClient needs { http.Client } fails { Error } {
+    let c = MatrixClient.new("https://matrix.test/")
+    let _ = login_password(mut c, name, "secret", "Plasma")?
+    c
+}
+
+priv fn find_event(events: [RawMatrixEvent], kind: str) -> RawMatrixEvent fails { Error } {
+    for e in events {
+        if e.event_type == kind { return e.clone() }
+    }
+    fail Error.Json { message: "Missing $kind" }
+}
+
+test "Password and token login, session restore, whoami, profile, bad password and logout" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let c = MatrixClient.new("https://matrix.test///")
+        assert build_url(c, "/path", "a=b") == "https://matrix.test/path?a=b"
+        assert login_flows(c)? == ["m.login.password", "m.login.token"]
+        let sess = login_password(mut c, "alice", "p\"ass", "Desktop")?
+        assert sess.user_id == "@alice:matrix.test"
+        assert to_session(c).is_some()
+        let restored = MatrixClient.from_session(sess)
+        let (uid, did) = whoami(restored)?
+        assert uid == sess.user_id
+        assert did == .Some(sess.device_id.clone())
+        assert get_profile(mut c, uid)?.display_name == .Some("alice")
+        let bad = try login_password(mut c, "alice", "wrong", "Laptop")
+        assert bad is .Err(Error.Api { status: 403, errcode: "M_FORBIDDEN", .. })
+        assert to_session(c).is_some()
+        logout(mut c)?
+        assert to_session(c).is_none()
+        let expired = try whoami(restored)
+        assert expired is .Err(Error.Api { status: 401, errcode: "M_UNKNOWN_TOKEN", .. })
+        let token_session = login_token(mut c, "bob", "Phone")?
+        assert token_session.user_id == "@bob:matrix.test"
+    }
+}
+
+test "API rate limit and non-JSON errors preserve status" {
+    let err = parse_api_error(429, r#"{"errcode":"M_LIMIT_EXCEEDED","error":"wait","retry_after_ms":987}"#)
+    assert err is .Api { status: 429, errcode: "M_LIMIT_EXCEEDED", error: "wait", retry_after_ms: .Some(987) }
+    assert parse_api_error(502, "Bad gateway") is .Api { status: 502, errcode: "M_UNKNOWN", .. }
+}
+
+test "Room and space state, encoded child keys, and power levels roundtrip" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let c = signed_in("alice")?
+        let channel = create_room(mut c, CreateRoomRequest { name: "Dev", topic: "Matrix" })?
+        let space = create_room(mut c, CreateRoomRequest { name: "Plasma", is_space: true })?
+        set_space_child(mut c, space, channel, ["matrix.test"], "a", true)?
+        set_room_name(mut c, channel, "New \"name\"")?
+        set_room_topic(mut c, channel, "New topic")?
+        let pl = plasma.model.PowerLevels.default()
+        pl.set_user_level("@alice:matrix.test", 100)
+        pl.set_user_level("@bob:matrix.test", -10)
+        set_power_levels(mut c, channel, pl)?
+        let state = get_room_state(mut c, channel)?
+        let levels = plasma.model.PowerLevels.from_json(find_event(state, "m.room.power_levels")?.content_json)?
+        assert levels.user_level("@bob:matrix.test") == -10
+        assert levels.can_edit_power_levels("@alice:matrix.test")
+        assert find_event(state, "m.room.encryption")?.content_json.contains("m.megolm.v1.aes-sha2")
+        assert response_field(find_event(state, "m.room.name")?.content_json, "name")? == "New \"name\""
+        assert response_field(find_event(state, "m.room.topic")?.content_json, "topic")? == "New topic"
+        let space_state = get_room_state(mut c, space)?
+        assert find_event(space_state, "m.space.child")?.state_key == .Some(channel.clone())
+        assert find_event(space_state, "m.room.create")?.content_json.contains("m.space")
+        assert (try find_event(space_state, "m.room.encryption")).is_err()
+        let _ = send_state_event(mut c, channel, "org.test", "a/b+%🔑", "{}")?
+        assert find_event(get_room_state(mut c, channel)?, "org.test")?.state_key == .Some("a/b+%🔑")
+    }
+}
+
+test "Messages, replies, threads, edits, reactions, receipts, typing and incremental redaction" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let c = signed_in("alice")?
+        let room = create_room(mut c, CreateRoomRequest { name: "Chat", enable_encryption: false })?
+        let initial = sync(mut c, SyncParams {})?
+        assert initial.joined.len() == 1
+        let msg = send_message(mut c, room, "hello", .Some("<b>hello</b>"), "m.text", .None, .None)?
+        let edit = send_edit(mut c, room, msg, "hi", .Some("<b>hi</b>"))?
+        let reaction = send_reaction(mut c, room, msg, "💡")?
+        let thread = send_message(mut c, room, "reply", .None, "m.text", .Some(edit.clone()), .Some(msg.clone()))?
+        set_typing(mut c, room, true, 15000)?
+        send_read_receipt(mut c, room, thread)?
+        let delta = sync(mut c, SyncParams { since: .Some(initial.next_batch.clone()) })?
+        assert delta.joined.len() == 1
+        let events = delta.joined[0].timeline_events
+        assert events.len() == 4
+        assert events[0].event_id == msg
+        assert events[0].content_json.contains("org.matrix.custom.html")
+        assert events[1].content_json.contains("m.new_content")
+        assert events[1].content_json.contains("m.replace")
+        assert events[2].event_id == reaction
+        assert events[2].content_json.contains("m.annotation")
+        assert events[3].content_json.contains("m.in_reply_to")
+        assert events[3].content_json.contains("m.thread")
+        assert find_event(delta.joined[0].ephemeral_events, "m.typing")?.content_json.contains("@alice:matrix.test")
+        assert find_event(delta.joined[0].ephemeral_events, "m.receipt")?.content_json.contains(thread)
+        let redaction = redact_event(mut c, room, reaction, "oops")?
+        let encrypted = send_encrypted(mut c, room, "m.megolm.v1.aes-sha2", "key", "cipher", "session", "dev")?
+        let latest = sync(mut c, SyncParams { since: .Some(delta.next_batch.clone()) })?
+        assert latest.joined[0].timeline_events.len() == 2
+        assert latest.joined[0].timeline_events[0].redacts == .Some(reaction.clone())
+        assert latest.joined[0].timeline_events[1].event_id == encrypted
+        let empty = sync(mut c, SyncParams { since: .Some(latest.next_batch.clone()) })?
+        assert empty.joined.is_empty()
+        let page = get_messages(mut c, room, "", true, 2)?
+        assert page.chunk[0].event_id == encrypted
+        assert page.chunk[1].event_id == redaction
+        let older = get_messages(mut c, room, page.end ?? "", true, 4)?
+        assert older.chunk.len() == 4
+        assert older.chunk[1].content_json == "{}"
+        assert older.chunk[3].event_id == msg
+        assert older.end.is_none()
+        let forward = get_messages(mut c, room, "0", false, 1)?
+        assert forward.chunk[0].event_id == msg
+    }
+}
+
+test "Invite, join by alias, unread counts, kick, leave and ban" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let a = signed_in("alice")?
+        let b = signed_in("bob")?
+        let bob = "@bob:matrix.test"
+        let room = create_room(mut a, CreateRoomRequest {
+            name: "Chat", room_alias_name: .Some("chat"), invite: [bob.clone()]
+        })?
+        let invite = sync(mut b, SyncParams {})?
+        assert invite.invited[0].room_id == room
+        assert !invite.invited[0].invite_state.is_empty()
+        assert join_room(mut b, "#chat:matrix.test")? == room
+        assert get_members(mut a, room)?.len() == 2
+        let id = send_message(mut a, room, "ping", .None, "m.text", .None, .None)?
+        let joined = sync(mut b, SyncParams { since: .Some(invite.next_batch.clone()) })?
+        assert joined.joined[0].notification_count == 1
+        send_read_receipt(mut b, room, id)?
+        assert sync(mut b, SyncParams {})?.joined[0].notification_count == 0
+        kick_user(mut a, room, bob, "test")?
+        assert sync(mut b, SyncParams { since: .Some(joined.next_batch.clone()) })?.left[0].room_id == room
+        invite_user(mut a, room, bob)?
+        let _ = join_room(mut b, room)?
+        leave_room(mut b, room)?
+        assert sync(mut b, SyncParams {})?.left.len() == 1
+        ban_user(mut a, room, bob, "test")?
+        let denied = try join_room(mut b, room)
+        assert denied is .Err(Error.Api { status: 403, .. })
+    }
+}
+
+test "Device key discovery, consumable one-time keys, per-device delivery and retries" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let a = signed_in("alice")?
+        let b = signed_in("bob")?
+        let other = signed_in("bob")?
+        let bob = "@bob:matrix.test"
+        let device = b.device_id.clone() ?? ""
+        let before = sync(mut a, SyncParams {})?
+        let keys = "{\"device_id\":\"$device\",\"user_id\":\"$bob\",\"keys\":{\"ed25519:$device\":\"pub\"}}"
+        let otks = r#"{"signed_curve25519:A":{"key":"single"},"curve25519:B":"plain"}"#
+        let counts = upload_keys(mut b, .Some(keys), .Some(otks))?
+        assert counts.get_cloned("signed_curve25519") == .Some(1)
+        assert sync(mut b, SyncParams {})?.otks_count.get_cloned("curve25519") == .Some(1)
+        let update = sync(mut a, SyncParams { since: .Some(before.next_batch.clone()) })?
+        assert update.device_lists_changed == [bob.clone()]
+        let query = query_keys(mut a, [bob.clone()])?
+        assert query.contains("ed25519:$device")
+        let claim = "{\"$bob\":{\"$device\":\"signed_curve25519\"}}"
+        assert claim_keys(mut a, claim)?.contains("single")
+        assert !claim_keys(mut a, claim)?.contains("single")
+        let remaining = upload_keys(mut b, .None, .None)?
+        assert remaining.get_cloned("signed_curve25519").is_none()
+        assert remaining.get_cloned("curve25519") == .Some(1)
+        let messages = "{\"$bob\":{\"$device\":{\"ciphertext\":\"payload\"}}}"
+        send_to_device(mut a, "m.room.encrypted", "txn/42", messages)?
+        send_to_device(mut a, "m.room.encrypted", "txn/42", messages)?
+        assert sync(mut other, SyncParams {})?.to_device.is_empty()
+        let delivered = sync(mut b, SyncParams {})?
+        assert delivered.to_device.len() == 1
+        assert delivered.to_device[0].event_type == "m.room.encrypted"
+        assert delivered.to_device[0].sender == "@alice:matrix.test"
+        assert delivered.to_device[0].content_json.contains("payload")
+        assert sync(mut b, SyncParams {})?.to_device.is_empty()
+    }
+}
+
+test "Binary media upload, authenticated download, thumbnails and public legacy download" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let c = signed_in("alice")?
+        let data: Vec<u8> = [0, 255, 1, 128, 3]
+        let mxc = upload_media(mut c, "image/png", "🎨 a&b.png", data)?
+        assert mxc.starts_with("mxc://matrix.test/")
+        assert download_media(mut c, mxc)? == data
+        assert download_thumbnail(mut c, mxc, 90, 60, "scale")? == data
+        let id = plasma.model.MxcUri.parse(mxc)?.media_id()
+        let guest = MatrixClient.new("https://matrix.test")
+        assert request_bytes(mut guest, .Get, "/_matrix/media/v3/download/matrix.test/$id", "", .None, .None)? == data
+        assert request_bytes(mut guest, .Get, "/_matrix/media/v3/thumbnail/matrix.test/$id", "", .None, .None)? == data
+        assert (try download_media(mut c, "https://example.test/x")) is .Err(Error.InvalidUrl { .. })
+    }
+}
+
+test "404 media fallback, discovery fallback, sync timeout and URL encoding" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/.well-known/matrix/client" }, 404, "{}"))
+        assert discover_homeserver("example.test")? == "https://example.test"
+        let c = MatrixClient.new("https://matrix.test")
+        c.access_token = .Some("abc")
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Prefix { prefix: "/_matrix/client/v1/media/" }, 404, "{}"))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Prefix { prefix: "/_matrix/media/v3/" }, 200, "legacy"))
+        assert download_media(mut c, "mxc://matrix.test/abc")? == std.bytes.of_str("legacy")
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/_matrix/client/v3/sync" }, 200, r#"{"next_batch":"ok"}"#))
+        let _ = sync(mut c, SyncParams { since: .Some("s&+"), timeout_ms: 95000, filter: .Some("{}") })?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4
+        assert reqs[3].timeout.headers_ms > 95000
+        assert reqs[3].timeout.total_ms > 95000
+        assert reqs[3].url.contains("since=s%26%2B")
+        assert reqs[3].headers.get("Authorization") == .Some("Bearer abc")
+    }
+}
+
+test "Sync preserves arbitrary raw fields, redacts, account data and limited timelines" {
+    let raw = r#"{"next_batch":"s1","device_lists":{"left":["@a:test"]},"account_data":{"events":[{"type":"m.direct","content":{}}]},"rooms":{"join":{"!a:test":{"timeline":{"limited":true,"prev_batch":"older","events":[{"type":"m.room.redaction","event_id":"$redaction","content":{"redacts":"$abc"},"unsigned":{"age":4}}]},"unread_notifications":{"notification_count":8,"highlight_count":2}}}}}"#
+    let result = parse_sync_response(raw)?
+    assert result.device_lists_left == ["@a:test"]
+    assert result.account_data[0].event_type == "m.direct"
+    assert result.joined[0].timeline_limited
+    assert result.joined[0].prev_batch == .Some("older")
+    assert result.joined[0].highlight_count == 2
+    assert result.joined[0].timeline_events[0].redacts == .Some(r"$abc")
+    assert result.joined[0].timeline_events[0].raw_json.contains("unsigned")
+    assert (try parse_sync_response("{}")) is .Err(Error.Json { .. })
+    assert (try parse_sync_response("{")) is .Err(Error.Json { .. })
+}
+
+test "App requests share authenticated room state and decode path segments once" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    let app = hs.share()
+    defer MockHomeserver.close(move app)
+    provide { MockMatrixHttp(hs), MockMatrixApp(app) } {
+        let c = signed_in("alice")?
+        let room = create_room(mut c, CreateRoomRequest { name: "Test" })?
+        let token = c.access_token.clone() ?? ""
+        let auth = "Authorization: Bearer $token\r\nContent-Type: application/json"
+        let path = room_path(room, "state/org.example/a%2Fb%2B%252F")
+        let response = http.call(.Put, path, auth, r#"{"note":"from app"}"#)
+        assert response.status == 200
+        let posted = find_event(get_room_state(mut c, room)?, "org.example")?
+        assert posted.state_key == .Some("a/b+%2F")
+        assert response_field(posted.content_json, "note")? == "from app"
+        let _ = send_message(mut c, room, "one", .None, "m.text", .None, .None)?
+        let _ = send_message(mut c, room, "two", .None, "m.text", .None, .None)?
+        let page = http.call(.Get, room_path(room, "messages?dir=f&limit=1"), auth)
+        assert page.status == 200
+        let data = match page.body {
+            .Bytes(bytes) => std.text.from_utf8(bytes)?
+            _ => ""
+        }
+        assert data.contains("one") && !data.contains("two")
+    }
+}
+
+test "Loopback HTTP requires explicit opt-in and cannot enable remote HTTP" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let local = MatrixClient.new("http://127.0.0.1:8008/")
+        assert (try versions(local)) is .Err(Error.InvalidUrl { .. })
+        local.allow_insecure_local = true
+        assert !versions(local)?.is_empty()
+        let remote = MatrixClient.new("http://example.test/")
+        remote.allow_insecure_local = true
+        assert (try versions(remote)) is .Err(Error.InvalidUrl { .. })
+    }
+}

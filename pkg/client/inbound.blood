@@ -1,0 +1,134 @@
+namespace plasma.client
+
+priv fn olm_message(n: std.json.DocNode, own: str) -> Option<plasma.crypto.OlmMessage> {
+    if value(n, "algorithm") != OLM { return .None }
+    let msg = n.get("ciphertext")?.get(own)?
+    let kind = msg.get("type")?.as_u64()?
+    if kind > 1 { return .None }
+    .Some(plasma.crypto.OlmMessage { msg_type: kind.to_u8(), body: field(msg, "body")? })
+}
+
+priv fn open_olm(mut mgr: E2eeManager, mut store: plasma.store.PlasmaStore, sender: str,
+    msg: plasma.crypto.OlmMessage) -> Option<(plasma.crypto.OlmSession, Vec<u8>)> needs { std.sys.Fs } fails { Error } {
+    let sessions = store.load_olm_sessions(sender) catch { err => fail Error.Store { err } }
+    for row in sessions {
+        let .Ok(s) = try plasma.crypto.OlmSession.unpickle(mgr.pickle_key, row.pickle) else { continue }
+        if (try s.decrypt(msg)) is .Ok(plain) { return .Some((s, plain)) }
+    }
+    if msg.msg_type != 0 { return .None }
+    let .Ok(pair) = try plasma.crypto.OlmSession.create_inbound(mut mgr.account, sender, msg.body) else { return .None }
+    persist(mgr, mut store)?
+    .Some(pair)
+}
+
+priv fn known_sender(mut store: plasma.store.PlasmaStore, user: str, curve: str, ed: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let devices = store.load_device_keys(user) catch { err => fail Error.Store { err } }
+    for dev in devices {
+        if !dev.blacklisted && dev.curve25519_key == curve && dev.ed25519_key == ed { return true }
+    }
+    false
+}
+
+priv fn receive_key(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore,
+    user: str, n: std.json.DocNode, ts: i64) -> bool needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(msg) = olm_message(n, mgr.account.identity_curve25519_b64()) else { return false }
+    let sender = value(n, "sender_key")
+    let .Some(pair) = open_olm(mut mgr, mut store, sender, msg)? else { return false }
+    let (session, bytes) = pair
+    let .Ok(plain) = try std.text.from_utf8(bytes) else { return false }
+    let .Ok(doc) = try document(plain) else { return false }
+    let root = doc.root()
+    if value(root, "sender") != user || value(root, "recipient") != mgr.user_id { return false }
+    let .Some(keys) = root.get("recipient_keys") else { return false }
+    if value(keys, "ed25519") != mgr.account.identity_ed25519_b64() { return false }
+    let .Some(sender_keys) = root.get("keys") else { return false }
+    let ed = value(sender_keys, "ed25519")
+    if !known_sender(mut store, user, sender, ed)? {
+        query_and_store_devices(mut mgr, mut mc, mut store, [user.clone()])?
+        if !known_sender(mut store, user, sender, ed)? { return false }
+    }
+    save_olm(mgr, mut store, sender, session, ts)?
+    if value(root, "type") != "m.room_key" { return false }
+    let .Some(content) = root.get("content") else { return false }
+    if value(content, "algorithm") != MEGOLM { return false }
+    let room = value(content, "room_id")
+    let id = value(content, "session_id")
+    let .Ok(group) = try plasma.crypto.InboundGroupSession.from_session_key(value(content, "session_key")) else { return false }
+    if room.is_empty() || group.session_id() != id { return false }
+    let old = store.load_inbound_group_session(room, sender, id) catch { err => fail Error.Store { err } }
+    if old is .Some(row) {
+        if (try plasma.crypto.InboundGroupSession.unpickle(mgr.pickle_key, row.pickle)) is .Ok(existing) {
+            if existing.first_known_index() <= group.first_known_index() { return false }
+        }
+    }
+    store.set_meta("owner:$sender:$id", user) catch { err => fail Error.Store { err } }
+    save_inbound(mgr, mut store, room, sender, group)?
+    true
+}
+
+pub fn process_to_device(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore,
+    events: [plasma.matrix.RawMatrixEvent], now_ms: i64) -> bool needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let received = false
+    for ev in events {
+        let .Ok(doc) = try document(ev.content_json) else { continue }
+        if ev.event_type == "m.room.encrypted" {
+            if receive_key(mut mgr, mut mc, mut store, ev.sender, doc.root(), now_ms)? { received = true }
+        } else if ev.event_type.starts_with("m.key.verification.") {
+            sas_event(mut mgr, mut mc, mut store, ev, doc.root()) catch {
+                Error.Crypto { .. } => continue
+                _ => ?
+            }
+        }
+    }
+    received
+}
+
+priv fn decrypt_group(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, saved: plasma.store.StoredInboundGroupSession,
+    ciphertext: str, event_id: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let .Ok(group) = try plasma.crypto.InboundGroupSession.unpickle(mgr.pickle_key, saved.pickle) else { return .None }
+    let .Ok(message) = try group.decrypt(ciphertext) else { return .None }
+    let .Ok(plain) = try std.text.from_utf8(message.plaintext) else { return .None }
+    let .Ok(doc) = try document(plain) else { return .None }
+    if value(doc.root(), "room_id") != saved.room_id { return .None }
+    if !event_id.is_empty() {
+        let key = "index:${saved.sender_key}:${saved.session_id}:${message.message_index}"
+        let used = store.get_meta(key) catch { err => fail Error.Store { err } }
+        if used is .Some(first) {
+            if first != event_id { return .None }
+        } else {
+            store.set_meta(key, event_id) catch { err => fail Error.Store { err } }
+        }
+    }
+    save_inbound(mgr, mut store, saved.room_id, saved.sender_key, group)?
+    .Some(plain)
+}
+
+pub fn try_decrypt_event(mut mgr: E2eeManager, mut store: plasma.store.PlasmaStore, room_id: str, sender_key: str,
+    session_id: str, ciphertext: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let row = store.load_inbound_group_session(room_id, sender_key, session_id) catch { err => fail Error.Store { err } }
+    let .Some(saved) = row else { return .None }
+    decrypt_group(mgr, mut store, saved, ciphertext, "")?
+}
+
+priv fn decrypt_content(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, room: str, user: str,
+    event_id: str, content: std.json.DocNode) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    if value(content, "algorithm") != MEGOLM { return .None }
+    let curve = value(content, "sender_key")
+    let id = value(content, "session_id")
+    let owner = store.get_meta("owner:$curve:$id") catch { err => fail Error.Store { err } }
+    if owner != .Some(user.clone()) { return .None }
+    let row = store.load_inbound_group_session(room, curve, id) catch { err => fail Error.Store { err } }
+    let .Some(saved) = row else { return .None }
+    decrypt_group(mgr, mut store, saved, value(content, "ciphertext"), event_id)?
+}
+
+pub fn retry_undecrypted_events(mut mgr: E2eeManager, mut store: plasma.store.PlasmaStore, room_id: str) needs { std.sys.Fs } fails { Error } {
+    let rows = store.load_undecrypted_events(room_id) catch { err => fail Error.Store { err } }
+    for row in rows {
+        let .Ok(doc) = try document(row.raw_json) else { continue }
+        let .Some(content) = doc.root().get("content") else { continue }
+        if decrypt_content(mgr, mut store, room_id, row.sender, row.event_id, content)? is .Some(plain) {
+            store.update_event_decrypted(row.event_id, plain) catch { err => fail Error.Store { err } }
+        }
+    }
+}

@@ -1,0 +1,40 @@
+namespace plasma.client
+
+@derive(Eq, Show)
+pub enum Error {
+    Crypto { message: str }
+    Matrix { err: plasma.matrix.Error }
+    Store { err: plasma.store.Error }
+    Random { message: str }
+    Json { message: str }
+    NotLoggedIn
+    InvalidState { message: str }
+}
+
+priv fn crypto_error(err: plasma.crypto.OlmError) -> Error {
+    .Crypto { message: std.text.show(err) }
+}
+
+priv fn document(raw: str) -> std.json.Doc fails { Error } {
+    std.json.Doc.parse(raw) catch { err => fail Error.Json { message: err.format() } }
+}
+
+priv fn q(s: str) -> str { std.json.encode(s) }
+
+priv fn field(n: std.json.DocNode, key: str) -> Option<str> { n.get(key)?.as_str() }
+
+priv fn value(n: std.json.DocNode, key: str) -> str { field(n, key) ?? "" }
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let data = std.sys.Random.bytes(n) catch { err => fail Error.Random { message: std.text.show(err) } }
+    if data.len() != n { fail Error.Random { message: "Short random read" } }
+    data
+}
+
+priv fn secret() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, random_bytes(32)?)
+    out
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }

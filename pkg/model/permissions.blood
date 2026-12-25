@@ -1,0 +1,234 @@
+namespace plasma.model
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RoleTier {
+    Owner
+    Admin
+    Moderator
+    Trusted
+    Member
+    Muted
+}
+
+pub fn RoleTier.from_level(level: i64) -> RoleTier {
+    if level >= 100 {
+        .Owner
+    } else if level >= 75 {
+        .Admin
+    } else if level >= 50 {
+        .Moderator
+    } else if level >= 25 {
+        .Trusted
+    } else if level >= 0 {
+        .Member
+    } else {
+        .Muted
+    }
+}
+
+pub fn RoleTier.default_level(tier: RoleTier) -> i64 {
+    match tier {
+        .Owner => 100
+        .Admin => 75
+        .Moderator => 50
+        .Trusted => 25
+        .Member => 0
+        .Muted => -10
+    }
+}
+
+pub fn RoleTier.label(tier: RoleTier) -> str {
+    match tier {
+        .Owner => "Owner"
+        .Admin => "Admin"
+        .Moderator => "Moderator"
+        .Trusted => "Trusted"
+        .Member => "Member"
+        .Muted => "Muted"
+    }
+}
+
+pub fn RoleTier.section_label(tier: RoleTier) -> str {
+    match tier {
+        .Owner => "OWNERS"
+        .Admin => "ADMINS"
+        .Moderator => "MODERATORS"
+        .Trusted => "TRUSTED"
+        .Member => "MEMBERS"
+        .Muted => "MUTED"
+    }
+}
+
+pub struct RolePreset {
+    pub id: str
+    pub name: str
+    pub level: i64
+    pub description: str
+}
+
+pub fn default_role_presets() -> Vec<RolePreset> {
+    [
+        RolePreset { id: "owner", name: "Owner", level: 100, description: "Full control over room settings, roles, and moderation" },
+        RolePreset { id: "admin", name: "Admin", level: 75, description: "Manage channels, permissions, bans, and server settings" },
+        RolePreset { id: "moderator", name: "Moderator", level: 50, description: "Kick, ban, redact messages, and edit room state" },
+        RolePreset { id: "trusted", name: "Trusted", level: 25, description: "Verified regular member with elevated voice" },
+        RolePreset { id: "member", name: "Member", level: 0, description: "Send messages, react, and invite others" },
+        RolePreset { id: "muted", name: "Muted", level: -10, description: "Read-only access without posting privileges" },
+    ]
+}
+
+pub struct PowerLevels {
+    pub users_default: i64 = 0
+    pub events_default: i64 = 0
+    pub state_default: i64 = 50
+    pub ban: i64 = 50
+    pub kick: i64 = 50
+    pub invite: i64 = 0
+    pub redact: i64 = 50
+    pub users: Map<str, i64> = Map.new()
+    pub events: Map<str, i64> = Map.new()
+    pub notifications_room: i64 = 50
+}
+
+pub fn PowerLevels.default() -> PowerLevels {
+    let events: Map<str, i64> = Map.new()
+    events.insert("m.room.avatar", 50)
+    events.insert("m.room.canonical_alias", 50)
+    events.insert("m.room.encryption", 100)
+    events.insert("m.room.history_visibility", 100)
+    events.insert("m.room.name", 50)
+    events.insert("m.room.power_levels", 100)
+    events.insert("m.room.server_acl", 100)
+    events.insert("m.room.tombstone", 100)
+    PowerLevels { events }
+}
+
+pub fn PowerLevels.user_level(pl: PowerLevels, user_id: str) -> i64 {
+    match pl.users.get_cloned(user_id) {
+        .Some(lv) => lv
+        .None => pl.users_default
+    }
+}
+
+pub fn PowerLevels.role_of(pl: PowerLevels, user_id: str) -> RoleTier {
+    RoleTier.from_level(pl.user_level(user_id))
+}
+
+pub fn PowerLevels.set_user_level(mut pl: PowerLevels, user_id: str, level: i64) {
+    pl.users.insert(user_id.clone(), level)
+}
+
+pub fn PowerLevels.event_level(pl: PowerLevels, event_type: str, is_state: bool) -> i64 {
+    match pl.events.get_cloned(event_type) {
+        .Some(lv) => lv
+        .None => if is_state { pl.state_default } else { pl.events_default }
+    }
+}
+
+pub fn PowerLevels.can_send(pl: PowerLevels, user_id: str, event_type: str) -> bool {
+    pl.user_level(user_id) >= pl.event_level(event_type, false)
+}
+
+pub fn PowerLevels.can_send_message(pl: PowerLevels, user_id: str) -> bool {
+    pl.can_send(user_id, "m.room.message")
+}
+
+pub fn PowerLevels.can_redact(pl: PowerLevels, user_id: str) -> bool {
+    pl.user_level(user_id) >= pl.redact
+}
+
+pub fn PowerLevels.can_kick(pl: PowerLevels, user_id: str) -> bool {
+    pl.user_level(user_id) >= pl.kick
+}
+
+pub fn PowerLevels.can_ban(pl: PowerLevels, user_id: str) -> bool {
+    pl.user_level(user_id) >= pl.ban
+}
+
+pub fn PowerLevels.can_invite(pl: PowerLevels, user_id: str) -> bool {
+    pl.user_level(user_id) >= pl.invite
+}
+
+pub fn PowerLevels.can_change_state(pl: PowerLevels, user_id: str, event_type: str) -> bool {
+    pl.user_level(user_id) >= pl.event_level(event_type, true)
+}
+
+pub fn PowerLevels.can_edit_power_levels(pl: PowerLevels, user_id: str) -> bool {
+    pl.can_change_state(user_id, "m.room.power_levels")
+}
+
+pub fn PowerLevels.can_notify_room(pl: PowerLevels, user_id: str) -> bool {
+    pl.user_level(user_id) >= pl.notifications_room
+}
+
+pub fn PowerLevels.to_json(pl: PowerLevels) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"ban":"#)
+    out.push_i64(pl.ban)
+    out.push_str(r#","events":{"#)
+    let first_ev = true
+    pl.events.for_each { k, v =>
+        if !first_ev { out.push_str(",") }
+        first_ev = false
+        std.json.push_str_with(mut out, k, std.json.PutStrOptions {})
+        out.push_str(":")
+        out.push_i64(v)
+    }
+    out.push_str(r#"},"events_default":"#)
+    out.push_i64(pl.events_default)
+    out.push_str(r#","invite":"#)
+    out.push_i64(pl.invite)
+    out.push_str(r#","kick":"#)
+    out.push_i64(pl.kick)
+    out.push_str(r#","notifications":{"room":"#)
+    out.push_i64(pl.notifications_room)
+    out.push_str(r#"},"redact":"#)
+    out.push_i64(pl.redact)
+    out.push_str(r#","state_default":"#)
+    out.push_i64(pl.state_default)
+    out.push_str(r#","users":{"#)
+    let first_u = true
+    pl.users.for_each { k, v =>
+        if !first_u { out.push_str(",") }
+        first_u = false
+        std.json.push_str_with(mut out, k, std.json.PutStrOptions {})
+        out.push_str(":")
+        out.push_i64(v)
+    }
+    out.push_str(r#"},"users_default":"#)
+    out.push_i64(pl.users_default)
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+priv fn read_i64_map(c: std.json.Cursor, mut out: Map<str, i64>) fails { std.json.Bad } {
+    let cur = c
+    while cur.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let val = f.value.as_i64()?
+        out.insert(key, val)
+    }
+}
+
+pub fn PowerLevels.from_json(raw: str) -> PowerLevels fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes)
+    let pl = PowerLevels {}
+    pl.users_default = c.i64_or("users_default", 0)?
+    pl.events_default = c.i64_or("events_default", 0)?
+    pl.state_default = c.i64_or("state_default", 50)?
+    pl.ban = c.i64_or("ban", 50)?
+    pl.kick = c.i64_or("kick", 50)?
+    pl.invite = c.i64_or("invite", 0)?
+    pl.redact = c.i64_or("redact", 50)?
+    if c.opt_field("users")? is .Some(u) {
+        read_i64_map(u, mut pl.users)?
+    }
+    if c.opt_field("events")? is .Some(e) {
+        read_i64_map(e, mut pl.events)?
+    }
+    if c.opt_field("notifications")? is .Some(n) {
+        pl.notifications_room = n.i64_or("room", 50)?
+    }
+    pl
+}

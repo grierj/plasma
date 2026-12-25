@@ -1,0 +1,223 @@
+namespace plasma.ui
+
+/// Vector painter for the signature Plasma orbital emblem (used on Login card and Home rail orb).
+pub fn paint_plasma_emblem(p: PlasmaPalette, side: f32, on_accent_bg: bool, mut c: ui.canvas.Ctx) {
+    let half = side * 0.5
+    let center = ui.canvas.Pt.new(half, half)
+    let primary = if on_accent_bg { p.on_accent } else { p.accent }
+    let secondary = if on_accent_bg { color_hex(0xdce0ff, 0.90) } else { p.emerald }
+    let halo_ink = if on_accent_bg {
+        color_hex(0xffffff, 0.30)
+    } else {
+        color_hex(0x6c72ff, 0.28)
+    }
+
+    let r_outer = side * 0.38
+    let r_mid = side * 0.26
+    let r_core = side * 0.14
+
+    let halo_st = ui.canvas.StrokeStyle {
+        width: if side > 40.0 { 2.2 } else { 1.6 },
+        ink: halo_ink,
+        caps: ui.CAP_ROUND,
+    }
+    c.arc(center, r_outer, 0.0, 6.28318, halo_st)
+
+    let arc_a = ui.canvas.StrokeStyle {
+        width: if side > 40.0 { 3.0 } else { 2.2 },
+        ink: primary,
+        caps: ui.CAP_ROUND,
+    }
+    c.arc(center, r_outer, -0.85, 1.85, arc_a)
+
+    let arc_b = ui.canvas.StrokeStyle {
+        width: if side > 40.0 { 2.6 } else { 2.0 },
+        ink: secondary,
+        caps: ui.CAP_ROUND,
+    }
+    c.arc(center, r_mid, 2.15, 4.95, arc_b)
+
+    // Stylized vector plasma bolt / diamond core in filled triangles
+    let top = ui.canvas.Pt.new(half, half - r_core * 1.35)
+    let right = ui.canvas.Pt.new(half + r_core * 1.15, half)
+    let bottom = ui.canvas.Pt.new(half, half + r_core * 1.35)
+    let left = ui.canvas.Pt.new(half - r_core * 1.15, half)
+    c.tri_solid(top, right, left, primary, 0u32)
+    c.tri_solid(left, right, bottom, secondary, 0u32)
+}
+
+priv fn on_hs_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .LoginHomeserverChanged(move ch)
+}
+
+priv fn on_user_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .LoginUsernameChanged(move ch)
+}
+
+priv fn on_pass_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .LoginPasswordChanged(move ch)
+}
+
+priv fn masked_password_note(raw: str) -> str {
+    if raw.is_empty() {
+        "Credentials authenticate directly against Matrix /_matrix/client/v3/login"
+    } else {
+        let count: u64 = 0
+        let at: u64 = 0
+        while at < raw.len() {
+            let dec = std.text.decode_char(raw, at)
+            at += dec.len
+            count += 1
+        }
+        let dots_n = if count > 16 { 16 } else { count }
+        let out: str = "Masked ("
+        for _ in 0..dots_n {
+            out.push("•")
+        }
+        out.push(") · ")
+        std.text.push_u64(mut out, count)
+        out.push(" chars")
+        out
+    }
+}
+
+/// Draws the centered Plasma Obsidian login experience.
+pub fn draw_login(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let screen_st = v.style(ui.Style {
+        bg: .Some(p.rail_bg),
+        pad: ui.Insets.all(24.0),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 16.0,
+        pad: ui.Insets.all(28.0),
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: 0.35,
+    })
+    let orb_wrap_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: 16.0,
+        squircle: true,
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(22.0, ui.FACE_BOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(11.0, ui.FACE_BOLD),
+    })
+    let field_st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 8.0),
+        radius: 9.0,
+        bg: .Some(p.input_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        hover_border: .Some(p.accent_border),
+        pressed_border: .Some(p.accent),
+        color: .Some(p.text_primary),
+        caret_ink: .Some(p.accent),
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR),
+    })
+    let note_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+    })
+    let theme_btn_st = v.style(pill_button_style(
+        p.sidebar_bg, p.hover_bg, p.text_secondary, 8.0, 10.0, 5.0, 11.5, ui.FACE_SEMIBOLD
+    ))
+    let primary_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 10.0, 16.0, 9.0, 13.5, ui.FACE_BOLD
+    ))
+    let secondary_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_primary, 10.0, 16.0, 8.0, 13.0, ui.FACE_SEMIBOLD)
+    })
+    let err_box_st = v.style(ui.Style {
+        bg: .Some(p.coral_tint),
+        border_w: 1.0,
+        border: .Some(p.coral),
+        radius: 9.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let err_txt_st = v.style(ui.Style {
+        color: .Some(p.coral),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+    })
+    let footer_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.aligned(11.0, ui.FACE_MONO, .Center),
+        text_align: .Some(.Center),
+    })
+
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: 38.0 },
+        font: .Some(ui.Font.sized(13.5, ui.FACE_REGULAR)),
+        style: field_st,
+    }
+
+    v.col("login_screen", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: screen_st }) { mut v =>
+        v.col("login_card", ui.Box { w: .Fixed { pt: 432.0 }, gap: 16.0, style: card_st }) { mut v =>
+            v.row("brand_row", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+                v.col("emblem_orb", ui.Box { w: .Fixed { pt: 52.0 }, h: .Fixed { pt: 52.0 }, align: .Center, justify: .Center, style: orb_wrap_st }) { mut v =>
+                    v.canvas_static("emblem_canvas", ui.Size { w: 44.0, h: 44.0 }) { mut c =>
+                        paint_plasma_emblem(p, 44.0, false, mut c)
+                    }
+                }
+                v.col("brand_titles", ui.Box { w: .Fill, min_w: 0.0, gap: 3.0 }) { mut v =>
+                    v.text("app_title", "Plasma", title_st)
+                    v.text("app_sub", "Native GPU Matrix workspace", sub_st)
+                }
+                let mode_label = match p.mode {
+                    .Dark => "Light"
+                    .Light => "Dark"
+                }
+                v.button_box("login_theme_btn", mode_label, .Hug, .Fixed { pt: 28.0 }, theme_btn_st, .ToggleTheme)
+            }
+
+            if s.login_error is .Some(err_msg) {
+                v.col("error_banner", ui.Box { w: .Fill, style: err_box_st }) { mut v =>
+                    v.text_box("error_text", err_msg, .Fill, .Hug, err_txt_st)
+                }
+            }
+
+            v.col("hs_group", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                v.text("hs_label", "HOMESERVER", label_st)
+                v.text_field("hs_input", "https://matrix.org", s.login_homeserver, spec, on_hs_change)
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitLogin)
+            }
+
+            v.col("user_group", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                v.text("user_label", "USERNAME OR MATRIX ID", label_st)
+                v.text_field("user_input", "@alice:matrix.org", s.login_username, spec, on_user_change)
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitLogin)
+            }
+
+            v.col("pass_group", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                v.text("pass_label", "PASSWORD", label_st)
+                v.text_field("pass_input", "Enter account password", s.login_password, spec, on_pass_change)
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitLogin)
+                v.text_box("pass_mask_note", masked_password_note(s.login_password.value), .Fill, .Hug, note_st)
+            }
+
+            v.col("actions_group", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                let sign_in_label = if s.login_busy { "Signing In…" } else { "Sign In" }
+                v.button_box("sign_in_btn", sign_in_label, .Fill, .Fixed { pt: 40.0 }, primary_btn_st, .SubmitLogin)
+                v.button_box("demo_mode_btn", "Explore Demo Mode", .Fill, .Fixed { pt: 38.0 }, secondary_btn_st, .EnterDemoMode)
+            }
+
+            v.text_box("footer_badge", "Pure Blood · Matrix C-S v3 · Olm/Megolm E2EE", .Fill, .Hug, footer_st)
+        }
+    }
+}

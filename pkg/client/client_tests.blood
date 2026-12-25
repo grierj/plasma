@@ -1,0 +1,334 @@
+namespace plasma.client
+
+priv const HOME: str = "https://matrix.test"
+
+priv fn messages(mut engine: PlasmaEngine, room: str) -> Vec<plasma.model.TimelineItem> needs { std.sys.Fs } fails { Error } {
+    let snapshot = engine.snapshot()?
+    snapshot.messages_by_room.get_cloned(room) ?? []
+}
+
+priv fn setup(mut alice: PlasmaEngine, mut bob: PlasmaEngine, home: str) -> (str, str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let a = alice.login_password(home, "alice", "alice-pass", "Desktop")?
+    let b = bob.login_password(home, "bob", "bob-pass", "Laptop")?
+    assert a.user_id != b.user_id
+    let space = alice.create_space("Plasma HQ", "Headquarters")?
+    let room = alice.create_room("secret-chat", "Private", .Some(space.clone()), true, false)?
+    alice.invite_user(room, b.user_id)?
+    bob.sync_once(0)?
+    assert bob.snapshot()?.rooms[0].is_encrypted
+    assert bob.join_room(room)? == room
+    alice.sync_once(0)?
+    assert alice.snapshot()?.rooms[0].member_count == 2
+    (space, room)
+}
+
+priv fn exchange(mut alice: PlasmaEngine, mut bob: PlasmaEngine, room: str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let id = alice.send_message(room, "Hello Bob, top secret!", .None)?
+    bob.sync_once(0)?
+    let first = messages(mut bob, room)?
+    assert first.len() == 1
+    assert first[0].encrypted && first[0].body == "Hello Bob, top secret!"
+    assert first[0].event_id == id
+    let reply = bob.send_message(room, "Loud and clear Alice!", .Some(id.clone()))?
+    let _ = bob.edit_message(room, reply, "Loud and clear Alice! (edited)")?
+    bob.toggle_reaction(room, id, "🔥", false, .None)?
+    let pl = alice.snapshot()?.rooms[0].power_levels.clone()
+    pl.set_user_level("@bob:matrix.test", 50)
+    alice.update_power_levels(room, pl)?
+    alice.sync_once(0)?
+    let items = messages(mut alice, room)?
+    assert items.len() == 2
+    assert items[1].edited && items[1].body == "Loud and clear Alice! (edited)"
+    assert items[1].reply_to.is_some()
+    assert items[0].reactions.len() == 1 && items[0].reactions[0].key == "🔥"
+    assert !items[0].reactions[0].reacted_by_me
+    assert alice.snapshot()?.rooms[0].power_levels.role_of("@bob:matrix.test") == .Moderator
+    bob.sync_once(0)?
+    assert messages(mut bob, room)?[0].reactions[0].reacted_by_me
+}
+
+test "Alice and Bob exchange encrypted messages and restore both devices" {
+    provide { std.sys.Host } {
+        let dir_a = std.r#test.TempDir.with_prefix("plasma_alice_")?
+        defer std.r#test.TempDir.close_quiet(move dir_a)
+        let dir_b = std.r#test.TempDir.with_prefix("plasma_bob_")?
+        defer std.r#test.TempDir.close_quiet(move dir_b)
+        let path_a = dir_a.join("alice.db")?
+        let path_b = dir_b.join("bob.db")?
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let (space, room, fingerprint) = {
+                let alice = PlasmaEngine.open(path_a, HOME)?
+                defer PlasmaEngine.close(move alice)
+                let bob = PlasmaEngine.open(path_b, HOME)?
+                defer PlasmaEngine.close(move bob)
+                let (space, room) = setup(mut alice, mut bob, HOME)?
+                let counts = plasma.matrix.upload_keys(mut alice.mc, .None, .None)?
+                assert counts.get_cloned("signed_curve25519") == .Some(50)
+                exchange(mut alice, mut bob, room)?
+                (space, room, alice.snapshot()?.own_device_fingerprint)
+            }
+            let alice = PlasmaEngine.open(path_a, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(path_b, HOME)?
+            defer PlasmaEngine.close(move bob)
+            assert alice.restore_session()? && bob.restore_session()?
+            let snap = alice.snapshot()?
+            assert snap.own_device_fingerprint == fingerprint && !fingerprint.is_empty()
+            assert snap.spaces[0].space_id == space && snap.spaces[0].child_room_ids.contains(room)
+            assert snap.rooms[0].parent_space_id == .Some(space.clone())
+            assert snap.devices.len() == 2 && bob.snapshot()?.devices.len() == 2
+            assert messages(mut alice, room)?[1].edited
+            assert messages(mut bob, room)?[0].body == "Hello Bob, top secret!"
+            let _ = alice.send_message(room, "after restart", .None)?
+            bob.sync_once(0)?
+            assert messages(mut bob, room)?[2].body == "after restart"
+        }
+    }
+}
+
+priv fn tcp_exchange(path_a: str, path_b: str, port: u16) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let home = "http://127.0.0.1:$port"
+    let alice = PlasmaEngine.open(path_a, home)?
+    defer PlasmaEngine.close(move alice)
+    let bob = PlasmaEngine.open(path_b, home)?
+    defer PlasmaEngine.close(move bob)
+    let (_, room) = setup(mut alice, mut bob, home)?
+    exchange(mut alice, mut bob, room)?
+}
+
+test "live TCP Matrix transport carries Olm and Megolm messages in both directions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_tcp_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_a = dir.join("a.db")?
+        let path_b = dir.join("b.db")?
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: 0u16 })?
+        defer http.ServerHandle.release(move handle)
+        let queue = std.sync.Channel.new<http.BoundServer>(1)
+        defer std.sync.Channel.close_drain(move queue, { move pending => http.BoundServer.close(move pending) })
+        match queue.send(move server) {
+            .Ok(_) => {}
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                http.BoundServer.close(move item)
+                fail Error.InvalidState { message: "Unable to transfer listener" }
+            }
+        }
+        scope {
+            let task = fork {
+                let srv = queue.recv() catch { err => fail Error.InvalidState { message: "Listener channel closed" } }
+                provide { plasma.matrix.MockMatrixApp(hs), http.Exchange.FromApp, http.Ticker.None,
+                    http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                    http.BoundServer.run(move srv) catch { err => fail Error.InvalidState { message: "Server failed" } }
+                }
+            }
+            let outcome = provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig {
+                allow_http: true, allow_private_ips: true
+            }) } {
+                try tcp_exchange(path_a, path_b, handle.port())
+            }
+            handle.shutdown()
+            let served = std.tasks.Task.join(move task)
+            if outcome is .Err(err) { fail err }
+            assert served.is_ok()
+        }
+    }
+}
+
+test "late room keys, pagination, redaction, and rotation when a member leaves" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_history_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(dir.join("bob.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let (_, room) = setup(mut alice, mut bob, HOME)?
+            let first = alice.send_message(room, "page one", .None)?
+            let original = alice.store.load_outbound_group_session(room)?.get()?
+            // Simulate a limited sync gap and a separately delivered room key.
+            let skipped = plasma.matrix.sync(mut bob.mc, plasma.matrix.SyncParams { since: bob.sync_token.clone() })?
+            assert skipped.to_device.len() == 1
+            bob.sync_token = .Some(skipped.next_batch.clone())
+            let second = alice.send_message(room, "page two", .Some(first.clone()))?
+            bob.sync_once(0)?
+            let locked = messages(mut bob, room)?
+            assert locked.len() == 1 && locked[0].kind == .EncryptedPending
+            let mgr = bob.e2ee.take().get()?
+            assert process_to_device(mut mgr, mut bob.mc, mut bob.store, skipped.to_device, now_ms())?
+            retry_undecrypted_events(mut mgr, mut bob.store, room)?
+            bob.e2ee = .Some(mgr)
+            assert messages(mut bob, room)?[0].body == "page two"
+            bob.load_older_messages(room, 10)?
+            let history = messages(mut bob, room)?
+            assert history.len() == 2 && history[0].body == "page one"
+            assert history[1].reply_to.clone().get()?.preview == "page one"
+            alice.redact_message(room, second, "removed")?
+            bob.sync_once(0)?
+            let redacted = messages(mut bob, room)?
+            assert redacted[1].redacted && redacted[1].kind == .Redacted && redacted[1].body.is_empty()
+            bob.leave_room(room)?
+            alice.sync_once(0)?
+            assert alice.store.load_outbound_group_session(room)?.is_none()
+            let _ = alice.send_message(room, "only Alice", .None)?
+            let fresh = alice.store.load_outbound_group_session(room)?.get()?
+            assert fresh.session_id != original.session_id && fresh.shared_devices_json == "[]"
+            bob.sync_once(0)?
+            assert bob.snapshot()?.rooms.is_empty()
+        }
+    }
+}
+
+test "SAS emoji and decimals agree and trust requires both confirmations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_sas_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let a = PlasmaEngine.open(dir.join("a.db")?, HOME)?
+            defer PlasmaEngine.close(move a)
+            let b = PlasmaEngine.open(dir.join("b.db")?, HOME)?
+            defer PlasmaEngine.close(move b)
+            let alice = a.login_password(HOME, "alice", "a", "A")?
+            let bob = b.login_password(HOME, "bob", "b", "B")?
+            a.start_sas_verification(bob.user_id, bob.device_id)?
+            for i in 0..3 {
+                b.sync_once(0)?
+                a.sync_once(0)?
+            }
+            let left = a.snapshot()?.sas.get()?
+            let right = b.snapshot()?.sas.get()?
+            assert left.stage == .ShowingSas && right.stage == .ShowingSas
+            assert left.emojis.len() == 7 && right.emojis.len() == 7
+            for i in 0..7 { assert left.emojis[i].symbol == right.emojis[i].symbol }
+            assert left.decimal_a == right.decimal_a && left.decimal_b == right.decimal_b && left.decimal_c == right.decimal_c
+            a.confirm_sas()?
+            b.sync_once(0)?
+            assert !b.store.load_device_keys(alice.user_id)?[0].verified
+            b.confirm_sas()?
+            a.sync_once(0)?
+            assert a.snapshot()?.sas.get()?.stage == .Verified
+            assert b.snapshot()?.sas.get()?.stage == .Verified
+            assert a.store.load_device_keys(bob.user_id)?[0].verified
+            assert b.store.load_device_keys(alice.user_id)?[0].verified
+        }
+    }
+}
+
+test "worker delivers snapshots and closes the engine on shutdown and channel close" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_worker_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("worker.db")?
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let commands = std.sync.Channel.unbounded<EngineCmd>()
+            defer std.sync.Channel.release(move commands)
+            let events = std.sync.Channel.unbounded<EngineEvent>()
+            defer std.sync.Channel.release(move events)
+            let sink = events.sink()
+            defer std.sync.Sink.release(move sink)
+            assert commands.send(.RestoreSession).is_ok()
+            assert commands.send(.Login { homeserver: HOME, username: "alice", password: "a" }).is_ok()
+            assert commands.send(.SyncNow).is_ok()
+            assert commands.send(.Logout).is_ok()
+            assert commands.send(.Shutdown).is_ok()
+            run_worker(path, HOME, commands, sink)
+            assert events.recv()? is .LoggedOut
+            assert events.recv()? is .Snapshot(_)
+            assert events.recv()? is .Snapshot(_)
+            assert events.recv()? is .LoggedOut
+            assert events.recv()? is .Stopped
+            commands.close()
+            run_worker(path, HOME, commands, sink)
+            assert events.recv()? is .Stopped
+        }
+    }
+}
+
+test "plaintext Markdown, reaction removal, typing and cached media" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_plain_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let a = PlasmaEngine.open(dir.join("a.db")?, HOME)?
+            defer PlasmaEngine.close(move a)
+            let b = PlasmaEngine.open(dir.join("b.db")?, HOME)?
+            defer PlasmaEngine.close(move b)
+            let _ = a.login_password(HOME, "alice", "a", "A")?
+            let bob = b.login_password(HOME, "bob", "b", "B")?
+            let room = a.create_room("Lobby", "", .None, false, true)?
+            let _ = b.join_room(room)?
+            plasma.matrix.set_typing(mut b.mc, room, true, 5000)?
+            let original = a.send_message(room, "**hello**", .None)?
+            a.toggle_reaction(room, original, "🔥", false, .None)?
+            a.sync_once(0)?
+            let snap = a.snapshot()?
+            assert snap.rooms[0].typing_users.contains(bob.user_id)
+            let items = messages(mut a, room)?
+            assert !items[0].encrypted && items[0].formatted_html.clone().get()?.contains("<strong>hello</strong>")
+            let mine = items[0].reactions[0].my_event_id.clone()
+            assert mine.is_some()
+            a.toggle_reaction(room, original, "🔥", true, mine)?
+            assert messages(mut a, room)?[0].reactions.is_empty()
+            let bytes: Vec<u8> = [0, 255, 123]
+            let uri = plasma.matrix.upload_media(mut a.mc, "application/octet-stream", "bytes", bytes)?
+            assert a.fetch_media(uri)? == bytes
+            assert a.store.get_media(uri)?.get()?.data == bytes
+            a.mc.access_token = .None
+            assert a.fetch_media(uri)? == bytes
+        }
+    }
+}
+
+test "replays stay encrypted and key counts recover after claims" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_replay_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let a = PlasmaEngine.open(dir.join("a.db")?, HOME)?
+            defer PlasmaEngine.close(move a)
+            let b = PlasmaEngine.open(dir.join("b.db")?, HOME)?
+            defer PlasmaEngine.close(move b)
+            let (_, room) = setup(mut a, mut b, HOME)?
+            let _ = a.send_message(room, "authenticated", .None)?
+            let row = a.store.load_recent_events(room, 1)?
+            let doc = document(row[0].raw_json)?
+            let content = doc.root().get("content").get()?.encode()
+            let _ = plasma.matrix.send_event(mut a.mc, room, "m.room.encrypted", content)?
+            let _ = plasma.matrix.send_event(mut b.mc, room, "m.room.encrypted", content)?
+            b.sync_once(0)?
+            let items = messages(mut b, room)?
+            assert items.len() == 3 && items[0].body == "authenticated"
+            assert items[1].body.is_empty() && items[2].body.is_empty()
+            let b_session = b.store.load_session()?.get()?
+            let request = device_map(b_session.user_id, b_session.device_id, q("signed_curve25519"))
+            for i in 0..25 { let _ = plasma.matrix.claim_keys(mut a.mc, request)? }
+            let low = plasma.matrix.upload_keys(mut b.mc, .None, .None)?
+            assert low.get_cloned("signed_curve25519") == .Some(24)
+            b.sync_once(0)?
+            let full = plasma.matrix.upload_keys(mut b.mc, .None, .None)?
+            assert full.get_cloned("signed_curve25519") == .Some(50)
+            let old = a.store.load_outbound_group_session(room)?.get()?
+            old.message_count = 100
+            a.store.save_outbound_group_session(old)?
+            let _ = a.send_message(room, "after rotation", .None)?
+            let rotated = a.store.load_outbound_group_session(room)?.get()?
+            assert rotated.session_id != old.session_id
+            b.sync_once(0)?
+            assert messages(mut b, room)?[3].body == "after rotation"
+        }
+    }
+}

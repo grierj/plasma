@@ -1,0 +1,51 @@
+namespace plasma.crypto
+
+// Plasma-local, versioned state format. Derive independent encryption, MAC
+// and IV keys per record type. A synthetic IV avoids repeating the CBC
+// prefix across different snapshots without requiring a random capability.
+// Equal plaintext snapshots under the same key produce equal pickles.
+priv fn seal_state(key: [u8], context: str, move state: Vec<u8>) -> str {
+    let keys: [u8; 96] = [0; 96]
+    defer std.mem.volatile_zero(mut keys)
+    hkdf("", key, context, mut keys)
+    let digest = std.crypto.hmac_sha256(keys[64..], state)
+    let iv = fixed16(digest[..16])
+    let cipher = aes256_cbc_encrypt(fixed32(keys[..32]), iv, state)
+    state.zeroize()
+    let out = Vec.with_capacity<u8>(48 + cipher.len())
+    out.push_bytes(iv)
+    out.push_bytes(cipher)
+    let mac = std.crypto.hmac_sha256(keys[32..64], out)
+    out.push_bytes(mac)
+    b64(out)
+}
+
+priv fn open_state(key: [u8], context: str, encoded: str) -> Vec<u8> fails { OlmError } {
+    let data = unb64(encoded)?
+    if data.len() < 64 || data.len() % 16 != 0 { fail .InvalidPickle }
+    let keys: [u8; 96] = [0; 96]
+    defer std.mem.volatile_zero(mut keys)
+    hkdf("", key, context, mut keys)
+    let end = data.len() - 32
+    let mac = std.crypto.hmac_sha256(keys[32..64], data[..end])
+    if !std.crypto.ct_eq(mac, data[end..]) { fail .InvalidMac }
+    aes256_cbc_decrypt(fixed32(keys[..32]), fixed16(data[..16]), data[16..end])?
+}
+
+priv fn read_key(mut r: std.bytes.Reader) -> [u8; 32] fails { OlmError } {
+    let .Some(data) = r.take(32) else { fail .InvalidPickle }
+    fixed32(data)
+}
+
+priv fn read_index(mut r: std.bytes.Reader) -> u32 fails { OlmError } {
+    let .Some(n) = r.u32_be() else { fail .InvalidPickle }
+    n
+}
+
+priv fn read_flag(mut r: std.bytes.Reader) -> bool fails { OlmError } {
+    let .Some(flag) = r.u8() else { fail .InvalidPickle }
+    if flag > 1 { fail .InvalidPickle }
+    flag == 1
+}
+
+priv fn write_flag(mut out: Vec<u8>, flag: bool) { out.push(if flag { 1 } else { 0 }) }

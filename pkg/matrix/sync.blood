@@ -1,0 +1,174 @@
+namespace plasma.matrix
+
+pub struct SyncParams {
+    pub since: Option<str> = .None
+    pub timeout_ms: u64 = 30000
+    pub set_presence: str = "online"
+    pub filter: Option<str> = .None
+}
+
+pub struct RawMatrixEvent {
+    pub event_type: str
+    pub event_id: str = ""
+    pub sender: str = ""
+    pub state_key: Option<str> = .None
+    pub origin_server_ts: i64 = 0
+    pub content_json: str = "{}"
+    pub raw_json: str = "{}"
+    pub redacts: Option<str> = .None
+}
+
+pub struct JoinedRoomSync {
+    pub room_id: str
+    pub state_events: Vec<RawMatrixEvent>
+    pub timeline_events: Vec<RawMatrixEvent>
+    pub timeline_limited: bool
+    pub prev_batch: Option<str>
+    pub ephemeral_events: Vec<RawMatrixEvent>
+    pub notification_count: u64
+    pub highlight_count: u64
+}
+
+pub struct InvitedRoomSync {
+    pub room_id: str
+    pub invite_state: Vec<RawMatrixEvent>
+}
+
+pub struct LeftRoomSync {
+    pub room_id: str
+    pub state_events: Vec<RawMatrixEvent>
+    pub timeline_events: Vec<RawMatrixEvent>
+}
+
+pub struct SyncResponse {
+    pub next_batch: str
+    pub joined: Vec<JoinedRoomSync>
+    pub invited: Vec<InvitedRoomSync>
+    pub left: Vec<LeftRoomSync>
+    pub account_data: Vec<RawMatrixEvent>
+    pub to_device: Vec<RawMatrixEvent>
+    pub device_lists_changed: Vec<str>
+    pub device_lists_left: Vec<str>
+    pub otks_count: Map<str, u64>
+}
+
+priv fn parse_event(n: std.json.DocNode) -> RawMatrixEvent fails { Error } {
+    let event = RawMatrixEvent {
+        event_type: required_string(n, "type")?,
+        event_id: string_field(n, "event_id") ?? "",
+        sender: string_field(n, "sender") ?? "",
+        state_key: string_field(n, "state_key"),
+        raw_json: raw_node(n),
+        redacts: string_field(n, "redacts")
+    }
+    if n.get("origin_server_ts") is .Some(ts) { event.origin_server_ts = ts.as_i64() ?? 0 }
+    if n.get("content") is .Some(content) {
+        event.content_json = raw_node(content)
+        if event.redacts.is_none() && event.event_type == "m.room.redaction" {
+            event.redacts = string_field(content, "redacts")
+        }
+    }
+    event
+}
+
+priv fn event_array(list: std.json.DocNode) -> Vec<RawMatrixEvent> fails { Error } {
+    if !list.is_array() { fail Error.Json { message: "Expected an event array" } }
+    let events: Vec<RawMatrixEvent> = []
+    let it = list.elems()
+    while it.next(list) is .Some(n) { events.push(parse_event(n)?) }
+    events
+}
+
+priv fn event_section(n: std.json.DocNode, section: str) -> Vec<RawMatrixEvent> fails { Error } {
+    let .Some(block) = n.get(section) else { return [] }
+    let .Some(list) = block.get("events") else { return [] }
+    event_array(list)?
+}
+
+priv fn parse_joined(room_id: str, room: std.json.DocNode) -> JoinedRoomSync fails { Error } {
+    let joined = JoinedRoomSync {
+        room_id: room_id.clone(),
+        state_events: event_section(room, "state")?,
+        timeline_events: event_section(room, "timeline")?,
+        ephemeral_events: event_section(room, "ephemeral")?,
+        timeline_limited: false, prev_batch: .None, notification_count: 0, highlight_count: 0
+    }
+    if room.get("timeline") is .Some(timeline) {
+        joined.prev_batch = string_field(timeline, "prev_batch")
+        if timeline.get("limited") is .Some(v) { joined.timeline_limited = v.as_bool() ?? false }
+    }
+    if room.get("unread_notifications") is .Some(unread) {
+        joined.notification_count = number_field(unread, "notification_count")
+        joined.highlight_count = number_field(unread, "highlight_count")
+    }
+    joined
+}
+
+priv fn key_counts(n: std.json.DocNode, key: str) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    if n.get(key) is .Some(obj) {
+        let it = obj.fields()
+        while it.next(obj) is .Some(f) {
+            if f.value.as_u64() is .Some(count) { out.insert(f.key_str(), count) }
+        }
+    }
+    out
+}
+
+pub fn parse_sync_response(raw_json: str) -> SyncResponse fails { Error } {
+    let doc = document(raw_json)?
+    let n = doc.root()
+    let out = SyncResponse {
+        next_batch: required_string(n, "next_batch")?,
+        joined: [], invited: [], left: [],
+        account_data: event_section(n, "account_data")?,
+        to_device: event_section(n, "to_device")?,
+        device_lists_changed: [], device_lists_left: [],
+        otks_count: key_counts(n, "device_one_time_keys_count")
+    }
+    if n.get("device_lists") is .Some(lists) {
+        out.device_lists_changed = strings(lists, "changed")
+        out.device_lists_left = strings(lists, "left")
+    }
+    if n.get("rooms") is .Some(rooms) {
+        if rooms.get("join") is .Some(joined) {
+            let it = joined.fields()
+            while it.next(joined) is .Some(f) {
+                out.joined.push(parse_joined(f.key_str(), f.value)?)
+            }
+        }
+        if rooms.get("invite") is .Some(invited) {
+            let it = invited.fields()
+            while it.next(invited) is .Some(f) {
+                out.invited.push(InvitedRoomSync {
+                    room_id: f.key_str(), invite_state: event_section(f.value, "invite_state")?
+                })
+            }
+        }
+        if rooms.get("leave") is .Some(left) {
+            let it = left.fields()
+            while it.next(left) is .Some(f) {
+                out.left.push(LeftRoomSync {
+                    room_id: f.key_str(), state_events: event_section(f.value, "state")?,
+                    timeline_events: event_section(f.value, "timeline")?
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn sync(mut c: MatrixClient, params: SyncParams) -> SyncResponse needs { http.Client } fails { Error } {
+    if params.timeout_ms > std.u64.MAX - 30000 {
+        fail Error.Http { message: "Sync timeout exceeds the HTTP timeout range" }
+    }
+    let query = "timeout=${params.timeout_ms}&set_presence=${component(params.set_presence)}"
+    if params.since is .Some(since) { query.push("&since=${component(since)}") }
+    if params.filter is .Some(filter) { query.push("&filter=${component(filter)}") }
+    let timeout = http.ClientTimeout {
+        headers_ms: params.timeout_ms + 15000, total_ms: params.timeout_ms + 30000,
+        idle_ms: params.timeout_ms + 15000
+    }
+    let bytes = execute(c, .Get, "/_matrix/client/v3/sync", query, .None, .None, timeout)?
+    parse_sync_response(json_text(bytes)?)?
+}

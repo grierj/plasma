@@ -1,0 +1,242 @@
+namespace plasma.matrix
+
+priv fn room_path(room_id: str, action: str) -> str {
+    "/_matrix/client/v3/rooms/${component(room_id)}/$action"
+}
+
+priv fn put_event(mut c: MatrixClient, path: str, content: str) -> str needs { http.Client } fails { Error } {
+    let raw = request_json(mut c, .Put, path, "", .Some(content.clone()))?
+    response_field(raw, "event_id")?
+}
+
+pub fn send_state_event(mut c: MatrixClient, room_id: str, event_type: str, state_key: str, content_json: str) -> str needs { http.Client } fails { Error } {
+    let action = "state/${component(event_type)}"
+    if !state_key.is_empty() { action.push("/${component(state_key)}") }
+    put_event(mut c, room_path(room_id, action), content_json)?
+}
+
+pub fn send_event(mut c: MatrixClient, room_id: str, event_type: str, content_json: str) -> str needs { http.Client } fails { Error } {
+    let action = "send/${component(event_type)}/${next_txn_id(mut c)}"
+    put_event(mut c, room_path(room_id, action), content_json)?
+}
+
+priv fn text_fields(mut w: std.json.Writer, body: str, html: Option<str>, msgtype: str) {
+    w.field_str("msgtype", msgtype)
+    w.field_str("body", body)
+    if html is .Some(formatted) {
+        w.field_str("format", "org.matrix.custom.html")
+        w.field_str("formatted_body", formatted)
+    }
+}
+
+pub fn send_message(mut c: MatrixClient, room_id: str, body: str, formatted_html: Option<str>, msgtype: str,
+    reply_to: Option<str>, thread_root: Option<str>) -> str needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    text_fields(mut w, body, formatted_html, msgtype)
+    if reply_to.is_some() || thread_root.is_some() {
+        w.key("m.relates_to")
+        w.begin_object()
+        let reply = reply_to.clone()
+        if thread_root is .Some(root) {
+            w.field_str("rel_type", "m.thread")
+            w.field_str("event_id", root)
+            w.field_bool("is_falling_back", reply.is_none())
+            if reply.is_none() { reply = .Some(root.clone()) }
+        }
+        if reply is .Some(target) {
+            w.key("m.in_reply_to")
+            w.begin_object()
+            w.field_str("event_id", target)
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_object()
+    send_event(mut c, room_id, "m.room.message", w.finish())?
+}
+
+pub fn send_edit(mut c: MatrixClient, room_id: str, original_event_id: str, new_body: str,
+    formatted_html: Option<str>) -> str needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let fallback: Option<str> = .None
+    if formatted_html is .Some(html) { fallback = .Some("* $html") }
+    text_fields(mut w, "* $new_body", fallback, "m.text")
+    w.key("m.new_content")
+    w.begin_object()
+    text_fields(mut w, new_body, formatted_html, "m.text")
+    w.end_object()
+    w.key("m.relates_to")
+    w.begin_object()
+    w.field_str("rel_type", "m.replace")
+    w.field_str("event_id", original_event_id)
+    w.end_object()
+    w.end_object()
+    send_event(mut c, room_id, "m.room.message", w.finish())?
+}
+
+pub fn send_reaction(mut c: MatrixClient, room_id: str, event_id: str, key: str) -> str needs { http.Client } fails { Error } {
+    let relation = "{\"rel_type\":\"m.annotation\",\"event_id\":${quote(event_id)},\"key\":${quote(key)}}"
+    send_event(mut c, room_id, "m.reaction", "{\"m.relates_to\":$relation}")?
+}
+
+pub fn send_encrypted(mut c: MatrixClient, room_id: str, algorithm: str, sender_key: str, ciphertext: str,
+    session_id: str, device_id: str) -> str needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("algorithm", algorithm)
+    w.field_str("sender_key", sender_key)
+    w.field_str("ciphertext", ciphertext)
+    w.field_str("session_id", session_id)
+    w.field_str("device_id", device_id)
+    w.end_object()
+    send_event(mut c, room_id, "m.room.encrypted", w.finish())?
+}
+
+pub fn redact_event(mut c: MatrixClient, room_id: str, event_id: str, reason: str) -> str needs { http.Client } fails { Error } {
+    let action = "redact/${component(event_id)}/${next_txn_id(mut c)}"
+    put_event(mut c, room_path(room_id, action), string_object("reason", reason))?
+}
+
+pub struct MessagesPage {
+    pub start: str
+    pub end: Option<str>
+    pub chunk: Vec<RawMatrixEvent>
+}
+
+priv fn chunk(n: std.json.DocNode) -> Vec<RawMatrixEvent> fails { Error } {
+    let .Some(events) = n.get("chunk") else { fail Error.Json { message: "Missing chunk" } }
+    event_array(events)?
+}
+
+pub fn get_messages(mut c: MatrixClient, room_id: str, from_token: str, backward: bool, limit: u64) -> MessagesPage needs { http.Client } fails { Error } {
+    let dir = if backward { "b" } else { "f" }
+    let query = "dir=$dir&limit=$limit"
+    if !from_token.is_empty() { query.push("&from=${component(from_token)}") }
+    let doc = document(get_json(c, room_path(room_id, "messages"), query)?)?
+    let n = doc.root()
+    MessagesPage { start: string_field(n, "start") ?? "", end: string_field(n, "end"), chunk: chunk(n)? }
+}
+
+pub fn get_room_state(mut c: MatrixClient, room_id: str) -> Vec<RawMatrixEvent> needs { http.Client } fails { Error } {
+    let doc = document(get_json(c, room_path(room_id, "state"))?)?
+    event_array(doc.root())?
+}
+
+pub fn get_members(mut c: MatrixClient, room_id: str) -> Vec<RawMatrixEvent> needs { http.Client } fails { Error } {
+    let doc = document(get_json(c, room_path(room_id, "members"))?)?
+    chunk(doc.root())?
+}
+
+pub struct CreateRoomRequest {
+    pub name: str
+    pub topic: str = ""
+    pub is_public: bool = false
+    pub is_direct: bool = false
+    pub is_space: bool = false
+    pub enable_encryption: bool = true
+    pub invite: Vec<str> = []
+    pub room_alias_name: Option<str> = .None
+}
+
+pub fn create_room(mut c: MatrixClient, req: CreateRoomRequest) -> str needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", req.name)
+    w.field_str("topic", req.topic)
+    w.field_str("visibility", if req.is_public { "public" } else { "private" })
+    w.field_bool("is_direct", req.is_direct)
+    w.field("invite", req.invite)
+    w.field_opt("room_alias_name", req.room_alias_name)
+    if req.is_space {
+        w.key("creation_content")
+        w.begin_object()
+        w.field_str("type", "m.space")
+        w.end_object()
+    } else if req.enable_encryption {
+        w.key("initial_state")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "m.room.encryption")
+        w.field_str("state_key", "")
+        w.key("content")
+        w.begin_object()
+        w.field_str("algorithm", "m.megolm.v1.aes-sha2")
+        w.end_object()
+        w.end_object()
+        w.end_array()
+    }
+    w.end_object()
+    response_field(post_json(mut c, "/_matrix/client/v3/createRoom", w.finish())?, "room_id")?
+}
+
+pub fn join_room(mut c: MatrixClient, room_id_or_alias: str) -> str needs { http.Client } fails { Error } {
+    let path = "/_matrix/client/v3/join/${component(room_id_or_alias)}"
+    response_field(post_json(mut c, path, "{}")?, "room_id")?
+}
+
+pub fn leave_room(mut c: MatrixClient, room_id: str) needs { http.Client } fails { Error } {
+    let _ = post_json(mut c, room_path(room_id, "leave"), "{}")?
+}
+
+pub fn invite_user(mut c: MatrixClient, room_id: str, user_id: str) needs { http.Client } fails { Error } {
+    let _ = post_json(mut c, room_path(room_id, "invite"), string_object("user_id", user_id))?
+}
+
+priv fn moderation_body(user_id: str, reason: str) -> str {
+    "{\"user_id\":${quote(user_id)},\"reason\":${quote(reason)}}"
+}
+
+pub fn kick_user(mut c: MatrixClient, room_id: str, user_id: str, reason: str) needs { http.Client } fails { Error } {
+    let _ = post_json(mut c, room_path(room_id, "kick"), moderation_body(user_id, reason))?
+}
+
+pub fn ban_user(mut c: MatrixClient, room_id: str, user_id: str, reason: str) needs { http.Client } fails { Error } {
+    let _ = post_json(mut c, room_path(room_id, "ban"), moderation_body(user_id, reason))?
+}
+
+pub fn set_room_name(mut c: MatrixClient, room_id: str, name: str) needs { http.Client } fails { Error } {
+    let _ = send_state_event(mut c, room_id, "m.room.name", "", string_object("name", name))?
+}
+
+pub fn set_room_topic(mut c: MatrixClient, room_id: str, topic: str) needs { http.Client } fails { Error } {
+    let _ = send_state_event(mut c, room_id, "m.room.topic", "", string_object("topic", topic))?
+}
+
+pub fn set_power_levels(mut c: MatrixClient, room_id: str, pl: plasma.model.PowerLevels) needs { http.Client } fails { Error } {
+    let _ = send_state_event(mut c, room_id, "m.room.power_levels", "", pl.to_json())?
+}
+
+pub fn set_space_child(mut c: MatrixClient, space_id: str, child_id: str, via: Vec<str>, order: str,
+    suggested: bool) needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("via", via)
+    w.field_str("order", order)
+    w.field_bool("suggested", suggested)
+    w.end_object()
+    let _ = send_state_event(mut c, space_id, "m.space.child", child_id, w.finish())?
+}
+
+pub fn set_typing(mut c: MatrixClient, room_id: str, typing: bool, timeout_ms: u64) needs { http.Client } fails { Error } {
+    let .Some(user) = c.user_id else { fail Error.AuthRequired {} }
+    let path = room_path(room_id, "typing/${component(user)}")
+    let body = "{\"typing\":$typing,\"timeout\":$timeout_ms}"
+    let _ = request_json(mut c, .Put, path, "", .Some(body))?
+}
+
+pub fn send_read_receipt(mut c: MatrixClient, room_id: str, event_id: str) needs { http.Client } fails { Error } {
+    let path = room_path(room_id, "receipt/m.read/${component(event_id)}")
+    let _ = post_json(mut c, path, "{}")?
+}
+
+pub struct UserProfile {
+    pub display_name: Option<str>
+    pub avatar_url: Option<str>
+}
+
+pub fn get_profile(mut c: MatrixClient, user_id: str) -> UserProfile needs { http.Client } fails { Error } {
+    let doc = document(get_json(c, "/_matrix/client/v3/profile/${component(user_id)}")?)?
+    UserProfile { display_name: string_field(doc.root(), "displayname"), avatar_url: string_field(doc.root(), "avatar_url") }
+}

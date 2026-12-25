@@ -1,0 +1,47 @@
+namespace plasma
+
+test "CLI argument parsing covers flags and rejects invalid inputs" {
+    let args = parse_args(["--demo", "--light", "--headless-render", "/tmp/out.png", "--frames", "6", "--width", "1280", "--height", "800"])?
+    assert args.demo
+    assert args.mode == .Light
+    assert args.headless_render == .Some("/tmp/out.png")
+    assert args.frames == 6
+    assert args.width == 1280.0
+    assert args.height == 800.0
+
+    let bad = try parse_args(["--bogus"])
+    assert bad.is_err()
+    let missing = try parse_args(["--homeserver"])
+    assert missing.is_err()
+    let tiny = try parse_args(["--width", "100"])
+    assert tiny.is_err()
+}
+
+test "action_to_cmd and apply_engine_event bridge state cleanly" {
+    let c1 = action_to_cmd(.SendMessage {
+        room_id: "!r:x",
+        body: "hi",
+        reply_to_event_id: .Some(r"$e1"),
+    })
+    assert c1 is .Some(.SendMessage { room_id, body, reply_to })
+        && room_id == "!r:x" && body == "hi" && reply_to == .Some(r"$e1")
+
+    assert action_to_cmd(.SelectRoom { room_id: "!r:x" }) is .None
+    assert action_to_cmd(.SendTyping { room_id: "!r:x", typing: true }) is .None
+
+    let s = plasma.ui.PlasmaUiState.new_login("https://matrix.org")
+    let media: Vec<PendingMedia> = []
+    assert apply_engine_event(mut s, .LoginFailed { message: "bad password" }, mut media)
+    assert s.login_error == .Some("bad password")
+    assert !s.login_busy
+
+    let snap = plasma.model.build_demo_workspace()
+    assert apply_engine_event(mut s, .Snapshot(move snap), mut media)
+    assert s.logged_in && s.login_error is .None
+    assert s.snapshot.spaces.len() == 3
+
+    assert apply_engine_event(mut s, .LoggedOut, mut media)
+    assert !s.logged_in
+
+    assert !apply_engine_event(mut s, .Stopped, mut media)
+}

@@ -1,0 +1,246 @@
+namespace plasma.model
+
+@derive(Eq, Show)
+pub enum IdError {
+    Empty
+    MissingPrefix { expected: str }
+    MissingColon
+    InvalidFormat { value: str, reason: str }
+}
+
+priv fn has_whitespace(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+priv fn split_sigil_colon(raw: str, prefix: str) -> (str, str) fails { IdError } {
+    if raw.is_empty() { fail IdError.Empty {} }
+    if !raw.starts_with(prefix) {
+        fail IdError.MissingPrefix { expected: prefix.clone() }
+    }
+    if has_whitespace(raw) {
+        fail IdError.InvalidFormat { value: raw.clone(), reason: "contains whitespace" }
+    }
+    let colon = raw.find(":") catch {
+        NotFound => fail IdError.MissingColon {}
+    }
+    if colon <= prefix.len() || colon + 1 >= raw.len() {
+        fail IdError.InvalidFormat { value: raw.clone(), reason: "empty localpart or server name" }
+    }
+    let local: str = {
+        let v: view str = raw[prefix.len()..colon]
+        v.to_owned()
+    }
+    let server: str = {
+        let v: view str = raw[(colon + 1)..]
+        v.to_owned()
+    }
+    (local, server)
+}
+
+@derive(Eq, Hash, Show)
+pub struct UserId {
+    pub raw: str
+}
+
+pub fn UserId.parse(raw: str) -> UserId fails { IdError } {
+    let _ = split_sigil_colon(raw, "@")?
+    UserId { raw: raw.clone() }
+}
+
+pub fn UserId.localpart(u: UserId) -> str {
+    let colon = u.raw.find(":") catch { NotFound => return "" }
+    if colon <= 1 || colon > u.raw.len() { return "" }
+    let v: view str = u.raw[1..colon]
+    v.to_owned()
+}
+
+pub fn UserId.server(u: UserId) -> str {
+    let colon = u.raw.find(":") catch { NotFound => return "" }
+    if colon + 1 >= u.raw.len() { return "" }
+    let v: view str = u.raw[(colon + 1)..]
+    v.to_owned()
+}
+
+pub fn UserId.as_str(u: UserId) -> view str from { u } { u.raw }
+
+@derive(Eq, Hash, Show)
+pub struct RoomId {
+    pub raw: str
+}
+
+pub fn RoomId.parse(raw: str) -> RoomId fails { IdError } {
+    let _ = split_sigil_colon(raw, "!")?
+    RoomId { raw: raw.clone() }
+}
+
+pub fn RoomId.server(r: RoomId) -> str {
+    let colon = r.raw.find(":") catch { NotFound => return "" }
+    if colon + 1 >= r.raw.len() { return "" }
+    let v: view str = r.raw[(colon + 1)..]
+    v.to_owned()
+}
+
+pub fn RoomId.as_str(r: RoomId) -> view str from { r } { r.raw }
+
+@derive(Eq, Hash, Show)
+pub struct EventId {
+    pub raw: str
+}
+
+pub fn EventId.parse(raw: str) -> EventId fails { IdError } {
+    if raw.is_empty() { fail IdError.Empty {} }
+    if !raw.starts_with("$") {
+        fail IdError.MissingPrefix { expected: "$" }
+    }
+    if raw.len() < 2 || has_whitespace(raw) {
+        fail IdError.InvalidFormat { value: raw.clone(), reason: "invalid event id" }
+    }
+    EventId { raw: raw.clone() }
+}
+
+pub fn EventId.as_str(e: EventId) -> view str from { e } { e.raw }
+
+@derive(Eq, Hash, Show)
+pub struct RoomAlias {
+    pub raw: str
+}
+
+pub fn RoomAlias.parse(raw: str) -> RoomAlias fails { IdError } {
+    let _ = split_sigil_colon(raw, "#")?
+    RoomAlias { raw: raw.clone() }
+}
+
+pub fn RoomAlias.server(a: RoomAlias) -> str {
+    let colon = a.raw.find(":") catch { NotFound => return "" }
+    if colon + 1 >= a.raw.len() { return "" }
+    let v: view str = a.raw[(colon + 1)..]
+    v.to_owned()
+}
+
+pub fn RoomAlias.localpart(a: RoomAlias) -> str {
+    let colon = a.raw.find(":") catch { NotFound => return "" }
+    if colon <= 1 || colon > a.raw.len() { return "" }
+    let v: view str = a.raw[1..colon]
+    v.to_owned()
+}
+
+pub fn RoomAlias.as_str(a: RoomAlias) -> view str from { a } { a.raw }
+
+@derive(Eq, Hash, Show)
+pub struct DeviceId {
+    pub raw: str
+}
+
+pub fn DeviceId.new(raw: str) -> DeviceId fails { IdError } {
+    if raw.is_empty() { fail IdError.Empty {} }
+    if has_whitespace(raw) {
+        fail IdError.InvalidFormat { value: raw.clone(), reason: "device id contains whitespace" }
+    }
+    DeviceId { raw: raw.clone() }
+}
+
+pub fn DeviceId.as_str(d: DeviceId) -> view str from { d } { d.raw }
+
+@derive(Eq, Hash, Show)
+pub struct MxcUri {
+    pub raw: str
+}
+
+pub fn MxcUri.parse(raw: str) -> MxcUri fails { IdError } {
+    if raw.is_empty() { fail IdError.Empty {} }
+    if !raw.starts_with("mxc://") {
+        fail IdError.MissingPrefix { expected: "mxc://" }
+    }
+    if has_whitespace(raw) {
+        fail IdError.InvalidFormat { value: raw.clone(), reason: "contains whitespace" }
+    }
+    let rest: str = {
+        let v: view str = raw[6..]
+        v.to_owned()
+    }
+    let slash = rest.find("/") catch {
+        NotFound => fail IdError.InvalidFormat { value: raw.clone(), reason: "missing media id" }
+    }
+    if slash == 0 || slash + 1 >= rest.len() {
+        fail IdError.InvalidFormat { value: raw.clone(), reason: "empty server or media id" }
+    }
+    let tail: str = {
+        let v: view str = rest[(slash + 1)..]
+        v.to_owned()
+    }
+    if tail.contains("/") {
+        fail IdError.InvalidFormat { value: raw.clone(), reason: "unexpected slash in media id" }
+    }
+    MxcUri { raw: raw.clone() }
+}
+
+pub fn MxcUri.server(m: MxcUri) -> str {
+    if !m.raw.starts_with("mxc://") { return "" }
+    let rest: str = {
+        let v: view str = m.raw[6..]
+        v.to_owned()
+    }
+    let slash = rest.find("/") catch { NotFound => return "" }
+    if slash == 0 { return "" }
+    let v: view str = rest[0..slash]
+    v.to_owned()
+}
+
+pub fn MxcUri.media_id(m: MxcUri) -> str {
+    if !m.raw.starts_with("mxc://") { return "" }
+    let rest: str = {
+        let v: view str = m.raw[6..]
+        v.to_owned()
+    }
+    let slash = rest.find("/") catch { NotFound => return "" }
+    if slash + 1 >= rest.len() { return "" }
+    let v: view str = rest[(slash + 1)..]
+    v.to_owned()
+}
+
+priv fn trim_trailing_slash(base: str) -> str {
+    if base.ends_with("/") && base.len() > 1 {
+        let v: view str = base[0..(base.len() - 1)]
+        v.to_owned()
+    } else {
+        base.clone()
+    }
+}
+
+pub fn MxcUri.download_url(m: MxcUri, homeserver: str, authenticated_v1: bool) -> str {
+    let base = trim_trailing_slash(homeserver)
+    let srv = m.server()
+    let mid = m.media_id()
+    let out = base
+    if authenticated_v1 {
+        out.push("/_matrix/client/v1/media/download/")
+    } else {
+        out.push("/_matrix/media/v3/download/")
+    }
+    std.url.encode_component(mut out, srv)
+    out.push("/")
+    std.url.encode_component(mut out, mid)
+    out
+}
+
+pub fn MxcUri.thumbnail_url(m: MxcUri, homeserver: str, width: u32, height: u32, method: str, authenticated_v1: bool) -> str {
+    let base = trim_trailing_slash(homeserver)
+    let srv = m.server()
+    let mid = m.media_id()
+    let out = base
+    if authenticated_v1 {
+        out.push("/_matrix/client/v1/media/thumbnail/")
+    } else {
+        out.push("/_matrix/media/v3/thumbnail/")
+    }
+    std.url.encode_component(mut out, srv)
+    out.push("/")
+    std.url.encode_component(mut out, mid)
+    out.push("?width=${width}&height=${height}&method=")
+    std.url.encode_component(mut out, method)
+    out
+}

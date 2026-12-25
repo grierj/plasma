@@ -1,0 +1,166 @@
+namespace plasma.client
+
+priv fn sas_send(mut mc: plasma.matrix.MatrixClient, state: plasma.model.SasVerificationState, kind: str, fields: str)
+    needs { http.Client } fails { Error } {
+    let content = "{\"transaction_id\":${q(state.txn_id)}$fields}"
+    send_device(mut mc, "m.key.verification.$kind", device_map(state.peer_user_id, state.peer_device_id, content))?
+}
+
+priv fn sas_begin(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore,
+    user: str, device: str, txn: str, initiator: bool, ts: i64) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    query_and_store_devices(mut mgr, mut mc, mut store, [user.clone()])?
+    let active = store.get_meta("active:$user") catch { err => fail Error.Store { err } }
+    let ids = std.json.decode<Vec<str>>(active ?? "[]") ?? []
+    if !ids.contains(device) { fail crypto_error(.UnknownKey) }
+    let devices = store.load_device_keys(user) catch { err => fail Error.Store { err } }
+    let ed = ""
+    for dev in devices {
+        if dev.device_id == device && !dev.blacklisted { ed = dev.ed25519_key.clone() }
+    }
+    if ed.is_empty() { fail crypto_error(.UnknownKey) }
+    mgr.peer_ed = ed
+    mgr.initiator = initiator
+    mgr.sas_session = .Some(plasma.crypto.SasSession.new(secret()?))
+    mgr.peer_mac = false
+    mgr.peer_pub = ""
+    mgr.start_json = ""
+    mgr.commitment = ""
+    let state = plasma.model.SasVerificationState {
+        txn_id: txn.clone(), peer_user_id: user.clone(), peer_device_id: device.clone(),
+        stage: if initiator { .Requested } else { .Ready }
+    }
+    let fields = ",\"from_device\":${q(mgr.device_id)},\"methods\":[\"m.sas.v1\"]"
+    if initiator {
+        fields.push(",\"timestamp\":$ts")
+        sas_send(mut mc, state, "request", fields)?
+    } else {
+        sas_send(mut mc, state, "ready", fields)?
+    }
+    mgr.sas_state = .Some(state)
+}
+
+priv fn sas_cancel(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, reason: str, notify: bool)
+    needs { http.Client } fails { Error } {
+    let .Some(state) = mgr.sas_state.clone() else { return }
+    if state.stage == .Verified { return }
+    state.stage = .Cancelled
+    state.cancel_reason = .Some(reason.clone())
+    mgr.sas_session = .None
+    mgr.sas_state = .Some(state.clone())
+    if notify { sas_send(mut mc, state, "cancel", ",\"code\":\"m.user\",\"reason\":${q(reason)}")? }
+}
+
+priv fn sas_macs(mgr: E2eeManager, state: plasma.model.SasVerificationState, sending: bool) -> (str, str, str) fails { Error } {
+    let .Some(session) = mgr.sas_session else { fail crypto_error(.UnknownKey) }
+    let shared = session.compute_shared_secret(mgr.peer_pub) catch { err => fail crypto_error(err) }
+    let us = "${mgr.user_id}${mgr.device_id}"
+    let them = "${state.peer_user_id}${state.peer_device_id}"
+    let order = if sending { "$us$them" } else { "$them$us" }
+    let info = "MATRIX_KEY_VERIFICATION_MAC$order${state.txn_id}"
+    let id = if sending { "ed25519:${mgr.device_id}" } else { "ed25519:${state.peer_device_id}" }
+    let ed = if sending { mgr.account.identity_ed25519_b64() } else { mgr.peer_ed.clone() }
+    (id.clone(), plasma.crypto.calculate_mac(shared, "$info$id", ed), plasma.crypto.calculate_mac(shared, "${info}KEY_IDS", id))
+}
+
+priv fn sas_finish(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore,
+    mut state: plasma.model.SasVerificationState) needs { http.Client, std.sys.Fs } fails { Error } {
+    if state.stage != .Confirmed || !mgr.peer_mac { return }
+    let devices = store.load_device_keys(state.peer_user_id) catch { err => fail Error.Store { err } }
+    for dev in devices {
+        if dev.device_id != state.peer_device_id || dev.ed25519_key != mgr.peer_ed || dev.blacklisted { continue }
+        sas_send(mut mc, state, "done", "")?
+        store.set_device_verified(state.peer_user_id, state.peer_device_id, true) catch { err => fail Error.Store { err } }
+        state.stage = .Verified
+        mgr.sas_session = .None
+        return
+    }
+    fail crypto_error(.InvalidKey)
+}
+
+priv fn sas_confirm(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore) needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(state) = mgr.sas_state.clone() else { fail crypto_error(.UnknownKey) }
+    if state.stage != .ShowingSas { fail Error.InvalidState { message: "SAS is not ready" } }
+    let (id, mac, keys) = sas_macs(mgr, state, true)?
+    sas_send(mut mc, state, "mac", ",\"mac\":{${q(id)}:${q(mac)}},\"keys\":${q(keys)}")?
+    state.stage = .Confirmed
+    sas_finish(mut mgr, mut mc, mut store, mut state)?
+    mgr.sas_state = .Some(state)
+}
+
+priv fn show_sas(mgr: E2eeManager, session: plasma.crypto.SasSession, mut state: plasma.model.SasVerificationState) fails { Error } {
+    let us = "${mgr.user_id}|${mgr.device_id}|${session.public_key_b64()}"
+    let them = "${state.peer_user_id}|${state.peer_device_id}|${mgr.peer_pub}"
+    let order = if mgr.initiator { "$us|$them" } else { "$them|$us" }
+    let info = "MATRIX_KEY_VERIFICATION_SAS|$order|${state.txn_id}"
+    let shared = session.compute_shared_secret(mgr.peer_pub) catch { err => fail crypto_error(err) }
+    let (a, b, c) = plasma.crypto.derive_decimals(shared, info)
+    state.decimal_a = a
+    state.decimal_b = b
+    state.decimal_c = c
+    state.has_decimals = true
+    for pair in plasma.crypto.derive_emoji(shared, info) {
+        state.emojis.push(plasma.model.SasEmoji { symbol: pair.symbol.clone(), description: pair.description.clone() })
+    }
+    state.stage = .ShowingSas
+}
+
+priv fn sas_event(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore,
+    ev: plasma.matrix.RawMatrixEvent, n: std.json.DocNode) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let txn = value(n, "transaction_id")
+    if txn.is_empty() { return }
+    let from = value(n, "from_device")
+    if ev.event_type == "m.key.verification.request" {
+        if mgr.sas_session.is_some() || from.is_empty() { return }
+        sas_begin(mut mgr, mut mc, mut store, ev.sender, from, txn, false, 0)?
+        return
+    }
+    let .Some(state) = mgr.sas_state.clone() else { return }
+    let .Some(session) = mgr.sas_session else { return }
+    if txn != state.txn_id || state.peer_user_id != ev.sender || (!from.is_empty() && from != state.peer_device_id) { return }
+    let key = session.public_key_b64()
+    match ev.event_type {
+        "m.key.verification.cancel" => return sas_cancel(mut mgr, mut mc, value(n, "reason"), false)?
+        "m.key.verification.ready" if state.stage == .Requested => {
+            let fields = ",\"from_device\":${q(mgr.device_id)},\"method\":\"m.sas.v1\""
+            fields.push(r#","key_agreement_protocols":["curve25519-hkdf-sha256"],"hashes":["sha256"],"message_authentication_codes":["hkdf-hmac-sha256.v2"],"short_authentication_string":["emoji","decimal"]"#)
+            mgr.start_json = plasma.crypto.canonicalize_str("{\"transaction_id\":${q(txn)}$fields}") catch { err => fail crypto_error(err) }
+            sas_send(mut mc, state, "start", fields)?
+            state.stage = .Started
+        }
+        "m.key.verification.start" if state.stage == .Ready && value(n, "method") == "m.sas.v1" => {
+            let canonical = plasma.crypto.canonicalize_str(ev.content_json) catch { err => fail crypto_error(err) }
+            let commitment = plasma.crypto.commitment(key, canonical)
+            let fields = r#","method":"m.sas.v1","key_agreement_protocol":"curve25519-hkdf-sha256","hash":"sha256","message_authentication_code":"hkdf-hmac-sha256.v2","short_authentication_string":["emoji","decimal"]"#
+            fields.push(",\"commitment\":${q(commitment)}")
+            sas_send(mut mc, state, "accept", fields)?
+            state.stage = .Accepted
+        }
+        "m.key.verification.accept" if state.stage == .Started => {
+            mgr.commitment = value(n, "commitment")
+            sas_send(mut mc, state, "key", ",\"key\":${q(key)}")?
+            state.stage = .Accepted
+        }
+        "m.key.verification.key" if state.stage == .Accepted => {
+            mgr.peer_pub = value(n, "key")
+            if mgr.initiator {
+                if !std.crypto.ct_eq(mgr.commitment, plasma.crypto.commitment(mgr.peer_pub, mgr.start_json)) {
+                    return sas_cancel(mut mgr, mut mc, "Commitment mismatch", true)?
+                }
+            } else {
+                sas_send(mut mc, state, "key", ",\"key\":${q(key)}")?
+            }
+            show_sas(mgr, session, mut state)?
+        }
+        "m.key.verification.mac" if state.stage == .ShowingSas || state.stage == .Confirmed => {
+            let (id, mac, keys) = sas_macs(mgr, state, false)?
+            let .Some(obj) = n.get("mac") else { return }
+            if !std.crypto.ct_eq(mac, value(obj, id)) || !std.crypto.ct_eq(keys, value(n, "keys")) {
+                return sas_cancel(mut mgr, mut mc, "MAC mismatch", true)?
+            }
+            mgr.peer_mac = true
+            sas_finish(mut mgr, mut mc, mut store, mut state)?
+        }
+        _ => return
+    }
+    mgr.sas_state = .Some(state)
+}

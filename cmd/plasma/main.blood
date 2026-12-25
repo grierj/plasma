@@ -1,0 +1,210 @@
+namespace plasma
+
+priv const MAIN_WIN_ID: u8 = 0u8
+
+priv struct AppHost {
+    ui: plasma.ui.PlasmaUiState
+    width: f32
+    height: f32
+    restore_sent: bool = false
+}
+
+priv linear struct WorkerStart {
+    db_path: str
+    homeserver: str
+    cmd_rx: std.sync.Channel<plasma.client.EngineCmd>
+    evt_tx: std.sync.Sink<plasma.client.EngineEvent>
+}
+
+priv fn live_shell(app: AppHost, mut sh: ui.app.Shell<u8, plasma.ui.PlasmaMsg>) {
+    let spec = ui.app.WindowSpec {
+        kind: ui.app.WindowKind.Standard {
+            initial_size: ui.app.Size { w: app.width, h: app.height },
+            min: .Some(ui.app.Size { w: 960.0, h: 640.0 }),
+        },
+        theme: plasma.ui.kit_theme_of(app.ui.mode),
+        motion: .Full,
+        capacity: 1024u64,
+    }
+    sh.window_with(MAIN_WIN_ID, "Plasma", spec)
+    sh.every("engine_poll", std.time.millis(50), .Noop)
+}
+
+priv fn live_draw(_wid: u8, app: AppHost, mut v: ui.View<plasma.ui.PlasmaMsg>) {
+    plasma.ui.draw(app.ui, mut v)
+}
+
+priv fn live_update(mut app: AppHost, move msg: plasma.ui.PlasmaMsg, mut cmds: ui.Cmds<plasma.ui.PlasmaMsg>) {
+    plasma.ui.on(mut app.ui, move msg, mut cmds)
+}
+
+priv fn drop_cmd(move _c: plasma.client.EngineCmd) {}
+priv fn drop_evt(move _e: plasma.client.EngineEvent) {}
+
+priv fn drop_worker_start(move ws: WorkerStart) {
+    let WorkerStart { db_path: _, homeserver: _, cmd_rx, evt_tx } = ws
+    std.sync.Channel.close_drain(move cmd_rx, drop_cmd)
+    std.sync.Sink.release(move evt_tx)
+}
+
+priv fn run_headless_render(args: CliArgs, out_path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let theme = plasma.ui.kit_theme_of(args.mode)
+    let sh = ui.Window.open(args.width, args.height, "Plasma", theme, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("plasma: failed to open headless Vulkan window (check wgpu-native and Vulkan drivers)")
+        return 2u8
+    }
+    let state = if args.login_screen {
+        let ls = plasma.ui.PlasmaUiState.new_login(args.homeserver)
+        ls.mode = args.mode
+        ls
+    } else {
+        plasma.ui.PlasmaUiState.new_demo(args.mode)
+    }
+    let w = ui.Scene.open<plasma.ui.PlasmaMsg>(1024, args.width, args.height)
+    let f: u64 = 0
+    while f < args.frames {
+        if f > 0 { w.invalidate() }
+        let kind = w.step_host_with(state, mut sh, plasma.ui.draw)
+        let _ = sh.present(mut w, kind, w.wants_frame())
+        f += 1
+    }
+    let ok = sh.screenshot(out_path)
+    sh.close()
+    if !ok {
+        std.sys.Stdio.eprintln("plasma: failed to write screenshot to $out_path")
+        return 3u8
+    }
+    std.sys.Stdio.write_out("rendered $out_path (${args.frames} frames)\n") ?? ()
+    0u8
+}
+
+priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, ui.WindowHost, std.tasks.Tasks, http.Client } {
+    let data_dir = resolve_data_dir(args.data_dir)
+    std.sys.Fs.make_dir_all(data_dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("plasma: failed to create data dir '$data_dir': $e")
+            return 2u8
+        }
+    }
+    let db_path = std.path.join(data_dir, "plasma.db")
+    let cmd_ch = std.sync.Channel.unbounded<plasma.client.EngineCmd>()
+    let cmd_sink = cmd_ch.sink()
+    let evt_ch = std.sync.Channel.unbounded<plasma.client.EngineEvent>()
+    let evt_sink = evt_ch.sink()
+
+    let start_q = std.sync.Channel.new<WorkerStart>(1)
+    let hs = args.homeserver.clone()
+    match start_q.send(WorkerStart {
+        db_path,
+        homeserver: hs,
+        cmd_rx: move cmd_ch,
+        evt_tx: move evt_sink,
+    }) {
+        .Ok(_) => {}
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            drop_worker_start(move item)
+            std.sync.Sink.release(move cmd_sink)
+            std.sync.Channel.close_drain(move evt_ch, drop_evt)
+            std.sync.Channel.close_drain(move start_q, drop_worker_start)
+            std.sys.Stdio.eprintln("plasma: failed to initialize worker queue")
+            return 2u8
+        }
+    }
+
+    if !args.login_screen {
+        let _ = cmd_sink.try_send(.RestoreSession)
+    }
+
+    let initial_ui = plasma.ui.PlasmaUiState.new_login(args.homeserver)
+    initial_ui.mode = args.mode
+    let app = AppHost { ui: move initial_ui, width: args.width, height: args.height }
+    let pending_media: Vec<PendingMedia> = []
+
+    scope {
+        let worker = fork {
+            let start_res = try start_q.recv()
+            if move start_res is .Ok(start) {
+                plasma.client.run_worker(start.db_path, start.homeserver, start.cmd_rx, start.evt_tx)
+                drop_worker_start(move start)
+            }
+        }
+
+        let r = ui.app.Runner.open<u8, plasma.ui.PlasmaMsg>()
+        defer r.close()
+        loop {
+            let dirty = false
+            loop {
+                match evt_ch.try_recv() {
+                    .Ok(ev) => {
+                        if apply_engine_event(mut app.ui, move ev, mut pending_media) {
+                            dirty = true
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+            if !pending_media.is_empty() {
+                let _ = r.with_window(MAIN_WIN_ID) { mut win =>
+                    if upload_pending_media(mut app.ui, mut win, mut pending_media) {
+                        dirty = true
+                    }
+                }
+            }
+            if dirty { r.invalidate_all() }
+
+            if !r.next(mut app, live_shell, live_draw, live_update) {
+                break
+            }
+
+            let actions = app.ui.drain_actions()
+            for act in move actions {
+                if action_to_cmd(move act) is .Some(cmd) {
+                    let _ = cmd_sink.try_send(move cmd)
+                }
+            }
+        }
+
+        let _ = cmd_sink.try_send(.Shutdown)
+        cmd_sink.close()
+        std.sync.Sink.release(move cmd_sink)
+        worker.join()
+    }
+    std.sync.Channel.close_drain(move evt_ch, drop_evt)
+    std.sync.Channel.close_drain(move start_q, drop_worker_start)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks } {
+        let raw_args = std.os.args()
+        let args = parse_args(raw_args) catch {
+            err => {
+                std.sys.Stdio.eprintln("plasma: ${err.message}\n")
+                std.sys.Stdio.eprintln(usage_text())
+                return 2u8
+            }
+        }
+        if args.show_help {
+            std.sys.Stdio.write_out("${usage_text()}\n") ?? ()
+            return 0u8
+        }
+        if args.show_version {
+            std.sys.Stdio.write_out("plasma 0.1.0 (blood 0.0.22)\n") ?? ()
+            return 0u8
+        }
+        if args.headless_render is .Some(out_path) {
+            return run_headless_render(args, out_path)
+        }
+        if args.demo {
+            let demo_state = plasma.ui.PlasmaUiState.new_demo(args.mode)
+            return ui.app.run("Plasma — Demo", args.width, args.height, move demo_state, plasma.ui.draw, plasma.ui.on)
+        }
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            run_live(args)
+        }
+    }
+}

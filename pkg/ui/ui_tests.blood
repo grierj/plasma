@@ -1,0 +1,579 @@
+namespace plasma.ui
+
+priv fn type_change(at: u64, text: str) -> ui.FieldChange {
+    ui.FieldChange {
+        operation: .Type,
+        selection: ui.FieldSelection { anchor: at, caret: at },
+        text: text.clone(),
+    }
+}
+
+priv fn assert_clean_layout(w: ui.Scene<PlasmaMsg>, mode: ThemeMode) {
+    let cfg = ui.LayoutLintConfig {
+        theme: kit_theme_of(mode),
+        check_viewport_read: true,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW,
+    }
+    let findings = ui.lint_layout(w, cfg)
+    if !findings.is_empty() {
+        for fi in 0..findings.len() {
+            let f0 = findings[fi]
+            let msg = "layout finding [${f0.rule.slug()}] node=${f0.node} other=${f0.other}: ${f0.detail} rect=(${f0.rect.x},${f0.rect.y},${f0.rect.w},${f0.rect.h}) measured=${f0.measured} limit=${f0.limit}"
+            let _ = dbg(msg)
+        }
+        assert false
+    }
+    assert findings.is_empty()
+}
+
+test "version and theme formatting helpers" {
+    assert version() == "0.1.0"
+    assert initials_of("Aria Chen") == "AC"
+    assert initials_of("@devon:plasma.chat") == "DE"
+    assert initials_of("Grier") == "GR"
+    assert format_unread(0) == ""
+    assert format_unread(7) == "7"
+    assert format_unread(142) == "99+"
+    assert format_timestamp(1735081200000) == "23:00"
+    assert ellipsize("short", 10) == "short"
+    assert ellipsize("abcdefghijk", 6) == "abcde…"
+
+    let dark = palette(.Dark)
+    let light = palette(.Light)
+    assert dark.mode == .Dark && light.mode == .Light
+    assert role_color(dark, .Owner).r > 0.8
+    assert role_color(dark, .Trusted).g > 0.5
+}
+
+test "pure state reducer, markdown parser, fuzzy switcher, permissions, and SAS flows" {
+    // 1. Login -> validation error -> Login UiAction -> EnterDemoMode
+    let s = PlasmaUiState.new_login("https://plasma.chat")
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .SubmitLogin, mut cmds)
+    assert s.login_error is .Some(_)
+    on(mut s, .LoginUsernameChanged(type_change(0, "@grier:plasma.chat")), mut cmds)
+    on(mut s, .LoginPasswordChanged(type_change(0, "secret123")), mut cmds)
+    on(mut s, .SubmitLogin, mut cmds)
+    assert s.login_busy
+    let a_login = s.drain_actions()
+    assert a_login.len() == 1 && a_login[0] is .Login { username, .. } && username == "@grier:plasma.chat"
+
+    on(mut s, .EnterDemoMode, mut cmds)
+    assert s.logged_in && s.demo_mode
+    assert s.selected_space_id == .Some("!space_hq:plasma.chat")
+    assert s.selected_room_id == .Some("!hq_general:plasma.chat")
+
+    // 2. Markdown parser extracts paragraphs and fenced blood code blocks cleanly via pkg/md
+    let md_blocks = parse_markdown_blocks("Hello **Plasma** `0.0.22`\n\n```blood\nlet x = 1\n```")
+    assert md_blocks.len() == 2
+    assert md_blocks[0] is .Paragraph { text, .. } && text == "Hello Plasma 0.0.22"
+    assert md_blocks[1] is .CodeBlock { lang, code } && lang == "blood" && code == "let x = 1"
+
+    // 3. Space switching & room selection
+    on(mut s, .SelectSpace { space_id: "!space_blood:matrix.org" }, mut cmds)
+    assert s.selected_room_id == .Some("!bl_general:matrix.org")
+    let _ = s.drain_actions()
+
+    // 4. Quick Switcher fuzzy search via fuzzy.Matcher.rank_lines
+    on(mut s, .OpenQuickSwitcher, mut cmds)
+    assert s.modal == .QuickSwitcher
+    on(mut s, .SwitcherQueryChanged(type_change(0, "e2ee")), mut cmds)
+    let hits = rank_switcher_rooms(s, s.switcher_query.value)
+    assert !hits.is_empty() && s.snapshot.rooms[hits[0]].room_id == "!hq_e2ee:plasma.chat"
+    on(mut s, .SwitcherConfirmTop, mut cmds)
+    assert s.modal == .None && s.selected_room_id == .Some("!hq_e2ee:plasma.chat")
+    let _ = s.drain_actions()
+
+    // 5. Optimistic local echo send, reply, edit, reaction toggle, and redaction
+    on(mut s, .ComposerChanged(type_change(0, "Hello Megolm!")), mut cmds)
+    on(mut s, .SendComposer, mut cmds)
+    let send_acts = s.drain_actions()
+    assert send_acts.len() == 2
+    assert send_acts[1] is .SendMessage { room_id, body, reply_to_event_id }
+        && room_id == "!hq_e2ee:plasma.chat"
+        && body == "Hello Megolm!"
+        && reply_to_event_id is .None
+
+    on(mut s, .StartReply { event_id: r"$ev_e2_1" }, mut cmds)
+    assert s.reply_to is .Some(rep) && rep.event_id == r"$ev_e2_1"
+    on(mut s, .ComposerChanged(type_change(0, "NIST vectors verified")), mut cmds)
+    on(mut s, .SendComposer, mut cmds)
+    let rep_acts = s.drain_actions()
+    assert rep_acts[1] is .SendMessage { reply_to_event_id, .. } && reply_to_event_id == .Some(r"$ev_e2_1")
+
+    on(mut s, .StartEdit { event_id: r"$ev_e2_2" }, mut cmds)
+    assert s.editing_event_id == .Some(r"$ev_e2_2")
+    s.composer.set("Edited milestone plan")
+    on(mut s, .SendComposer, mut cmds)
+    let ed_acts = s.drain_actions()
+    assert ed_acts.len() == 1 && ed_acts[0] is .EditMessage { event_id, new_body, .. }
+        && event_id == r"$ev_e2_2"
+        && new_body == "Edited milestone plan"
+
+    on(mut s, .ToggleReaction { event_id: r"$ev_e2_1", key: "✅" }, mut cmds)
+    let rx_acts = s.drain_actions()
+    assert rx_acts.len() == 1 && rx_acts[0] is .ToggleReaction { event_id, key, reacted_by_me, .. }
+        && event_id == r"$ev_e2_1" && key == "✅" && reacted_by_me
+
+    on(mut s, .RedactMessage { event_id: r"$ev_e2_2" }, mut cmds)
+    let red_acts = s.drain_actions()
+    assert red_acts.len() == 1 && red_acts[0] is .RedactMessage { event_id, .. } && event_id == r"$ev_e2_2"
+
+    // 6. Permissions threshold editor & SAS Confirm / Cancel & Theme / Drawer toggles
+    on(mut s, .OpenPermissions, mut cmds)
+    assert s.modal == .Permissions
+    on(mut s, .PermAdjustThreshold { field: "ban", delta: 25 }, mut cmds)
+    on(mut s, .PermSave, mut cmds)
+    let perm_acts = s.drain_actions()
+    assert perm_acts.len() == 1 && perm_acts[0] is .UpdatePowerLevels { power_levels, .. } && power_levels.ban == 75
+
+    on(mut s, .OpenSecurity, mut cmds)
+    on(mut s, .ConfirmSas, mut cmds)
+    assert s.snapshot.sas is .Some(sas_ok) && sas_ok.stage == .Confirmed
+    let sas_acts1 = s.drain_actions()
+    assert sas_acts1.len() == 1 && sas_acts1[0] is .ConfirmSas
+
+    on(mut s, .CancelSas, mut cmds)
+    assert s.snapshot.sas is .Some(sas_no) && sas_no.stage == .Cancelled
+    let sas_acts2 = s.drain_actions()
+    assert sas_acts2.len() == 1 && sas_acts2[0] is .CancelSas
+
+    on(mut s, .ToggleTheme, mut cmds)
+    assert s.mode == .Light
+    on(mut s, .ToggleMembers, mut cmds)
+    assert !s.show_members
+}
+
+test "login screen layout audit, login submission, and Explore Demo Mode transition" {
+    let s = PlasmaUiState.new_login("https://plasma.chat")
+    let w = ui.Scene.open<PlasmaMsg>(256, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert !s.logged_in
+    assert_clean_layout(w, s.mode)
+
+    // Clicking Sign In with empty username/password shows validation error cleanly
+    let sign_in_id = ui.key("plasma_root").child("login_screen").child("login_card").child("actions_group").child("sign_in_btn")
+    w.input_with(mut s, .Activate { id: sign_in_id }, draw, on_scene)
+    assert s.login_error is .Some(_)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Typing username & password and pressing Sign In emits UiAction.Login
+    let u_id = login_username_id()
+    let p_id = login_password_id()
+    w.input_with(mut s, .Focus { id: u_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, u_id, type_change(0, "@grier:plasma.chat"), draw, on_scene)
+    w.input_with(mut s, .Focus { id: p_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, p_id, type_change(0, "hunter2"), draw, on_scene)
+    w.input_with(mut s, .Activate { id: sign_in_id }, draw, on_scene)
+    assert s.login_busy
+    let login_acts = s.drain_actions()
+    assert login_acts.len() == 1
+    assert login_acts[0] is .Login { username, .. } && username == "@grier:plasma.chat"
+
+    // Clicking Explore Demo Mode transitions to 4-pane chat view
+    let demo_btn_id = ui.key("plasma_root").child("login_screen").child("login_card").child("actions_group").child("demo_mode_btn")
+    w.input_with(mut s, .Activate { id: demo_btn_id }, draw, on_scene)
+    assert s.logged_in && s.demo_mode
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("plasma_root").child("workspace").child("rail")) is .Some(rail_r) && rail_r.w == 72.0
+    assert w.rect_of(ui.key("plasma_root").child("workspace").child("sidebar")) is .Some(sb_r) && sb_r.w == 248.0
+    assert w.rect_of(ui.key("plasma_root").child("workspace").child("timeline")) is .Some(_)
+    assert w.rect_of(ui.key("plasma_root").child("workspace").child("members_drawer")) is .Some(mem_r) && mem_r.w == 240.0
+    assert_clean_layout(w, s.mode)
+}
+
+test "demo workspace clean layout audit at 1440x900 and 1280x800" {
+    let s1 = PlasmaUiState.new_demo(.Dark)
+    let w1 = ui.Scene.open<PlasmaMsg>(512, 1440.0, 900.0)
+    let sh1 = ui.FakeShell {}
+    let _ = w1.step_with(s1, mut sh1, ui.OutlineText {}, draw)
+    assert_clean_layout(w1, s1.mode)
+
+    let s2 = PlasmaUiState.new_demo(.Dark)
+    let w2 = ui.Scene.open<PlasmaMsg>(512, 1280.0, 800.0)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(s2, mut sh2, ui.OutlineText {}, draw)
+    assert_clean_layout(w2, s2.mode)
+}
+
+test "switching Spaces and Home updates active room and sidebar" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.selected_space_id == .Some("!space_hq:plasma.chat")
+    assert s.selected_room_id == .Some("!hq_general:plasma.chat")
+
+    // Click Blood Lang Space (index 1) on the Space Rail
+    let sp1_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("rail")
+        .child("spaces_scroll")
+        .child("space_row").index(1)
+        .child("sq_wrap")
+        .child("sq_btn")
+    w.input_with(mut s, .Activate { id: sp1_btn }, draw, on_scene)
+    assert s.selected_space_id == .Some("!space_blood:matrix.org")
+    assert s.selected_room_id == .Some("!bl_general:matrix.org")
+    let acts = s.drain_actions()
+    assert acts.len() == 1
+    assert acts[0] is .SelectRoom { room_id } && room_id == "!bl_general:matrix.org"
+
+    // Click Home Orb to view Direct Messages
+    let home_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("rail")
+        .child("home_slot")
+        .child("home_orb_wrap")
+        .child("home_orb")
+    w.input_with(mut s, .Activate { id: home_btn }, draw, on_scene)
+    assert s.selected_space_id is .None
+    assert s.selected_room_id == .Some("!dm_aria:matrix.org")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+}
+
+test "selecting channel, typing in composer, and sending appends optimistic local echo and UiAction" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Select #e2ee-dev (room index 2 in ENGINEERING category index 2)
+    let e2ee_row = ui.key("plasma_root")
+        .child("workspace")
+        .child("sidebar")
+        .child("channels_scroll")
+        .child("cat_block").index(2)
+        .child("chan_row").index(2)
+    w.input_with(mut s, .Activate { id: e2ee_row }, draw, on_scene)
+    assert s.selected_room_id == .Some("!hq_e2ee:plasma.chat")
+    let _ = s.drain_actions()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let before_len = match s.snapshot.messages_by_room.get_view("!hq_e2ee:plasma.chat") {
+        .Some(list) => list.len()
+        .None => 0
+    }
+    assert before_len == 2
+
+    // Focus composer, type message, and click Send
+    let comp_id = composer_field_id()
+    w.input_with(mut s, .Focus { id: comp_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, comp_id, type_change(0, "Shipping Megolm ratchet v1!"), draw, on_scene)
+
+    let send_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("composer_outer")
+        .child("composer_card")
+        .child("composer_row")
+        .child("send_btn")
+    w.input_with(mut s, .Activate { id: send_btn }, draw, on_scene)
+
+    assert s.composer.value == ""
+    let after_msgs = s.snapshot.messages_by_room.get_cloned("!hq_e2ee:plasma.chat") ?? []
+    assert after_msgs.len() == 3
+    let last_msg = after_msgs[2]
+    assert last_msg.body == "Shipping Megolm ratchet v1!"
+    assert last_msg.pending_local_echo && last_msg.encrypted
+
+    let acts = s.drain_actions()
+    assert acts.len() == 2
+    assert acts[0] is .SendTyping { room_id, typing } && room_id == "!hq_e2ee:plasma.chat" && typing
+    assert acts[1] is .SendMessage { room_id, body, reply_to_event_id }
+        && room_id == "!hq_e2ee:plasma.chat"
+        && body == "Shipping Megolm ratchet v1!"
+        && reply_to_event_id is .None
+
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+}
+
+test "reply, edit, toggle reaction, and redact message flows" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // 1. Toggle existing reaction 🔥 on message 0 ($ev_hq_1)
+    let rx_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("messages_scroll")
+        .child("msg_group").index(0)
+        .child("head_row")
+        .child("body_col")
+        .child("reactions_row")
+        .child("rx_0")
+    w.input_with(mut s, .Activate { id: rx_btn }, draw, on_scene)
+    let rx_acts = s.drain_actions()
+    assert rx_acts.len() == 1
+    assert rx_acts[0] is .ToggleReaction { event_id, key, reacted_by_me, .. }
+        && event_id == r"$ev_hq_1"
+        && key == "🔥"
+        && reacted_by_me
+
+    // 2. Start Reply on message 0 ($ev_hq_1), type reply, send
+    let reply_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("messages_scroll")
+        .child("msg_group").index(0)
+        .child("head_row")
+        .child("body_col")
+        .child("meta_bar")
+        .child("msg_actions")
+        .child("act_reply")
+    w.input_with(mut s, .Activate { id: reply_btn }, draw, on_scene)
+    assert s.reply_to is .Some(rep) && rep.event_id == r"$ev_hq_1"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let comp_id = composer_field_id()
+    w.input_with(mut s, .Focus { id: comp_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, comp_id, type_change(0, "Confirmed on Linux Vulkan!"), draw, on_scene)
+    w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods {} }, draw, on_scene)
+    let rep_acts = s.drain_actions()
+    assert rep_acts.len() == 2
+    assert rep_acts[1] is .SendMessage { reply_to_event_id, body, .. }
+        && reply_to_event_id == .Some(r"$ev_hq_1")
+        && body == "Confirmed on Linux Vulkan!"
+    assert s.reply_to is .None
+
+    // 3. Select own message ($ev_hq_5 at index 4), click Edit, save updated body
+    let own_msg_card = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("messages_scroll")
+        .child("msg_group").index(4)
+    w.input_with(mut s, .Activate { id: own_msg_card }, draw, on_scene)
+    assert s.selected_event_id == .Some(r"$ev_hq_5")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let edit_btn = own_msg_card
+        .child("head_row")
+        .child("body_col")
+        .child("meta_bar")
+        .child("msg_actions")
+        .child("act_edit")
+    w.input_with(mut s, .Activate { id: edit_btn }, draw, on_scene)
+    assert s.editing_event_id == .Some(r"$ev_hq_5")
+    s.composer.set("Updated m.room.power_levels explanation!")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Focus { id: comp_id }, draw, on_scene)
+    w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods {} }, draw, on_scene)
+    let edit_acts = s.drain_actions()
+    assert edit_acts.len() == 1
+    assert edit_acts[0] is .EditMessage { event_id, new_body, .. }
+        && event_id == r"$ev_hq_5"
+        && new_body == "Updated m.room.power_levels explanation!"
+    assert s.editing_event_id is .None
+
+    // 4. Redact message ($ev_hq_5) via Delete action button
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let del_btn = own_msg_card
+        .child("head_row")
+        .child("body_col")
+        .child("meta_bar")
+        .child("msg_actions")
+        .child("act_del")
+    w.input_with(mut s, .Activate { id: del_btn }, draw, on_scene)
+    let del_acts = s.drain_actions()
+    assert del_acts.len() == 1
+    assert del_acts[0] is .RedactMessage { event_id, .. } && event_id == r"$ev_hq_5"
+    let hq_msgs = s.snapshot.messages_by_room.get_cloned("!hq_general:plasma.chat") ?? []
+    assert hq_msgs[4].redacted
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+}
+
+test "Ctrl+K Quick Switcher filters with fuzzy.Matcher and jumps to selected room" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Press Ctrl+K (cmd: true) to open Quick Switcher
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw, on_scene)
+    assert s.modal == .QuickSwitcher
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Type fuzzy query "cmplr" -> matches "compiler" in Blood Lang space
+    let sw_id = switcher_field_id()
+    w.input_with(mut s, .Focus { id: sw_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, sw_id, type_change(0, "cmplr"), draw, on_scene)
+    let ranked = rank_switcher_rooms(s, s.switcher_query.value)
+    assert !ranked.is_empty()
+    assert s.snapshot.rooms[ranked[0]].room_id == "!bl_compiler:matrix.org"
+
+    // Press Enter inside Quick Switcher to jump to top match
+    w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods {} }, draw, on_scene)
+    assert s.modal == .None
+    assert s.selected_room_id == .Some("!bl_compiler:matrix.org")
+    assert s.selected_space_id == .Some("!space_blood:matrix.org")
+    let acts = s.drain_actions()
+    assert acts.len() == 1
+    assert acts[0] is .SelectRoom { room_id } && room_id == "!bl_compiler:matrix.org"
+}
+
+test "Permissions modal adjusts threshold and emits UiAction.UpdatePowerLevels" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let roles_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("tl_header")
+        .child("hdr_roles_btn")
+    w.input_with(mut s, .Activate { id: roles_btn }, draw, on_scene)
+    assert s.modal == .Permissions
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Raise kick threshold from 50 -> 75
+    let kick_inc = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("perm_cols")
+        .child("perm_right_scroll")
+        .child("th_kick")
+        .child("inc")
+    w.input_with(mut s, .Activate { id: kick_inc }, draw, on_scene)
+    assert s.perm_draft is .Some(d) && d.kick == 75
+
+    // Click Save Permissions
+    let save_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("perm_footer")
+        .child("perm_save_btn")
+    w.input_with(mut s, .Activate { id: save_btn }, draw, on_scene)
+    assert s.modal == .None
+    let acts = s.drain_actions()
+    assert acts.len() == 1
+    assert acts[0] is .UpdatePowerLevels { room_id, power_levels }
+        && room_id == "!hq_general:plasma.chat"
+        && power_levels.kick == 75
+}
+
+test "Security modal SAS Confirm and Cancel update state and emit UiAction" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let shield_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("tl_header")
+        .child("hdr_shield_btn")
+    w.input_with(mut s, .Activate { id: shield_btn }, draw, on_scene)
+    assert s.modal == .Security
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Confirm SAS match
+    let confirm_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("sas_box")
+        .child("sas_btns")
+        .child("sas_confirm_btn")
+    w.input_with(mut s, .Activate { id: confirm_btn }, draw, on_scene)
+    assert s.snapshot.sas is .Some(sas1) && sas1.stage == .Confirmed
+    let acts1 = s.drain_actions()
+    assert acts1.len() == 1 && acts1[0] is .ConfirmSas
+
+    // Reset SAS to ShowingSas and test Cancel ("Don't Match")
+    if std.mem.replace(mut s.snapshot.sas, .None) is .Some(sas_reset) {
+        sas_reset.stage = .ShowingSas
+        s.snapshot.sas = .Some(move sas_reset)
+    }
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let cancel_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("sas_box")
+        .child("sas_btns")
+        .child("sas_cancel_btn")
+    w.input_with(mut s, .Activate { id: cancel_btn }, draw, on_scene)
+    assert s.snapshot.sas is .Some(sas2) && sas2.stage == .Cancelled
+    let acts2 = s.drain_actions()
+    assert acts2.len() == 1 && acts2[0] is .CancelSas
+}
+
+test "Theme toggle Dark/Light, Member Drawer toggle, and remaining modals render cleanly" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.mode == .Dark && s.show_members
+
+    // Toggle theme Dark -> Light
+    let theme_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("sidebar")
+        .child("profile_bar")
+        .child("profile_theme_btn")
+    w.input_with(mut s, .Activate { id: theme_btn }, draw, on_scene)
+    assert s.mode == .Light
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Toggle Member Drawer off via Ctrl+M and verify drawer disappears cleanly
+    w.input_with(mut s, .Key { key: .Char { ch: 'm' }, mods: ui.Mods { cmd: true } }, draw, on_scene)
+    assert !s.show_members
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("plasma_root").child("workspace").child("members_drawer")) is .None
+    assert_clean_layout(w, s.mode)
+
+    // Toggle Member Drawer back on and toggle Light -> Dark
+    w.input_with(mut s, .Key { key: .Char { ch: 'm' }, mods: ui.Mods { cmd: true } }, draw, on_scene)
+    w.input_with(mut s, .Activate { id: theme_btn }, draw, on_scene)
+    assert s.show_members && s.mode == .Dark
+
+    // Audit CreateRoom, Settings, and MemberCard modals as well
+    let new_chan_btn = ui.key("plasma_root").child("workspace").child("sidebar").child("sb_header").child("new_channel_btn")
+    w.input_with(mut s, .Activate { id: new_chan_btn }, draw, on_scene)
+    assert s.modal == .CreateRoom && s.create_encrypted
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Escape closes CreateRoom modal
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_scene)
+    assert s.modal == .None
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Settings modal audit
+    let settings_btn = ui.key("plasma_root").child("workspace").child("sidebar").child("profile_bar").child("profile_settings_btn")
+    w.input_with(mut s, .Activate { id: settings_btn }, draw, on_scene)
+    assert s.modal == .Settings
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_scene)
+    assert s.modal == .None
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // MemberCard modal audit (click @devon:plasma.chat in MODERATORS tier index 2)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let mod_member = ui.key("plasma_root")
+        .child("workspace")
+        .child("members_drawer")
+        .child("members_scroll")
+        .child("tier_sec").index(2)
+        .child("mem_row").index(0)
+    w.input_with(mut s, .Activate { id: mod_member }, draw, on_scene)
+    assert s.modal == .MemberCard { user_id: "@devon:plasma.chat" }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+}

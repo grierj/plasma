@@ -1,0 +1,69 @@
+namespace plasma.matrix
+
+@derive(Eq, Show)
+pub enum Error {
+    Http { message: str }
+    Api { status: u16, errcode: str, error: str, retry_after_ms: Option<u64> }
+    Json { message: str }
+    InvalidUrl { message: str }
+    AuthRequired
+    DiscoveryFailed { message: str }
+}
+
+pub fn parse_api_error(status: u16, raw_json: str) -> Error {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw_json))
+    .Api {
+        status,
+        errcode: c.str_or("errcode", "M_UNKNOWN") ?? "M_UNKNOWN",
+        error: c.str_or("error", "HTTP $status") ?? "HTTP $status",
+        retry_after_ms: c.opt_u64("retry_after_ms") ?? .None
+    }
+}
+
+priv fn document(raw: str) -> std.json.Doc fails { Error } {
+    std.json.Doc.parse(raw) catch {
+        e => fail Error.Json { message: e.format() }
+    }
+}
+
+priv fn string_field(n: std.json.DocNode, key: str) -> Option<str> {
+    n.get(key)?.as_str()
+}
+
+priv fn required_string(n: std.json.DocNode, key: str) -> str fails { Error } {
+    let .Some(value) = string_field(n, key) else {
+        fail Error.Json { message: "Expected string field '$key'" }
+    }
+    value
+}
+
+priv fn response_field(raw: str, key: str) -> str fails { Error } {
+    let doc = document(raw)?
+    required_string(doc.root(), key)?
+}
+
+priv fn number_field(n: std.json.DocNode, key: str) -> u64 {
+    let .Some(value) = n.get(key) else { return 0 }
+    value.as_u64() ?? 0
+}
+
+priv fn strings(n: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if n.get(key) is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(item) {
+            if item.as_str() is .Some(s) { out.push(s) }
+        }
+    }
+    out
+}
+
+priv fn raw_node(n: std.json.DocNode) -> str {
+    std.text.from_utf8_slice(n.raw_bytes()) ?? "null"
+}
+
+priv fn quote(value: str) -> str { std.json.encode(value) }
+
+priv fn string_object(key: str, value: str) -> str {
+    "{${quote(key)}:${quote(value)}}"
+}

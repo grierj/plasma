@@ -1,0 +1,81 @@
+namespace plasma.store
+
+@derive(Eq, Show)
+pub enum Error {
+    Open { message: str }
+    Sql { message: str }
+    Corrupt { message: str }
+}
+
+pub const SCHEMA_VERSION: i64 = 1
+
+priv const MIGRATION_1: str = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS kv_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rooms(
+    room_id TEXT PRIMARY KEY, name TEXT NOT NULL, canonical_alias TEXT, topic TEXT NOT NULL,
+    avatar_mxc TEXT, kind INTEGER NOT NULL, parent_space_id TEXT, category_name TEXT NOT NULL,
+    is_encrypted INTEGER NOT NULL, unread_count INTEGER NOT NULL, highlight_count INTEGER NOT NULL,
+    prev_batch TEXT, last_activity_ts INTEGER NOT NULL, last_message_preview TEXT NOT NULL,
+    power_levels_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS space_children(
+    space_id TEXT NOT NULL, child_id TEXT NOT NULL, sort_order TEXT NOT NULL,
+    suggested INTEGER NOT NULL, PRIMARY KEY (space_id, child_id)
+);
+CREATE TABLE IF NOT EXISTS room_members(
+    room_id TEXT NOT NULL, user_id TEXT NOT NULL, display_name TEXT NOT NULL,
+    avatar_mxc TEXT, membership INTEGER NOT NULL, power_level INTEGER NOT NULL,
+    PRIMARY KEY (room_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS events(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL, event_id TEXT NOT NULL UNIQUE,
+    sender TEXT NOT NULL, event_type TEXT NOT NULL, origin_server_ts INTEGER NOT NULL,
+    raw_json TEXT NOT NULL, decrypted_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_events_room_seq ON events(room_id, seq);
+CREATE TABLE IF NOT EXISTS device_keys(
+    user_id TEXT NOT NULL, device_id TEXT NOT NULL, curve25519 TEXT NOT NULL,
+    ed25519 TEXT NOT NULL, display_name TEXT NOT NULL, verified INTEGER NOT NULL,
+    blacklisted INTEGER NOT NULL, raw_json TEXT NOT NULL, PRIMARY KEY (user_id, device_id)
+);
+CREATE TABLE IF NOT EXISTS olm_sessions(
+    sender_key TEXT NOT NULL, session_id TEXT NOT NULL, pickle TEXT NOT NULL,
+    last_used_ts INTEGER NOT NULL, PRIMARY KEY (sender_key, session_id)
+);
+CREATE TABLE IF NOT EXISTS inbound_group_sessions(
+    room_id TEXT NOT NULL, sender_key TEXT NOT NULL, session_id TEXT NOT NULL,
+    pickle TEXT NOT NULL, PRIMARY KEY (room_id, sender_key, session_id)
+);
+CREATE TABLE IF NOT EXISTS outbound_group_sessions(
+    room_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, pickle TEXT NOT NULL,
+    created_ts INTEGER NOT NULL, message_count INTEGER NOT NULL, shared_devices_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS media_cache(
+    mxc_uri TEXT PRIMARY KEY, content_type TEXT NOT NULL, data BLOB NOT NULL, fetched_ts INTEGER NOT NULL
+);
+PRAGMA user_version = 1;
+COMMIT;
+"""
+
+priv fn migrate(mut s: PlasmaStore) needs { std.sys.Fs } fails { Error } {
+    let _ = s.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;") catch {
+        e => fail sql_error(e)
+    }
+    let versions = query<i64>(mut s, "PRAGMA user_version", [], { st => try read_version(st) })?
+    if versions.len() != 1 || versions[0] < 0 || versions[0] > SCHEMA_VERSION {
+        fail Error.Corrupt { message: "unsupported schema version" }
+    }
+    if versions[0] == 0 {
+        let _ = s.db.exec(MIGRATION_1) catch {
+            e => {
+                let _ = s.db.exec("ROLLBACK") catch { rollback => fail sql_error(rollback) }
+                fail sql_error(e)
+            }
+        }
+    }
+}
+
+priv fn read_version(st: bsqlite.Statement) -> i64 fails { Error } {
+    integer(st, 0)?
+}

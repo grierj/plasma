@@ -1,0 +1,87 @@
+namespace plasma.matrix
+
+priv fn pair_json(key: str, value: str) -> str { "${quote(key)}:$value" }
+priv fn fields_json(entries: Vec<str>) -> str { "{${std.text.join(entries, ",")}}" }
+priv fn list_json(entries: Vec<str>) -> str { "[${std.text.join(entries, ",")}]" }
+
+priv fn counts_json(d: MockDevice) -> str {
+    let counts: Map<str, u64> = Map.new()
+    for key in d.otks.keys_view() {
+        let parts = std.text.split_once(key, ":") catch { NotFound => continue }
+        let count = counts.get_cloned(parts.before) ?? 0
+        counts.insert(parts.before, count + 1)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    counts.for_each { alg, count => w.field_u64(alg, count) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn mock_keys(mut s: MockState, device: str, user: str, action: str, n: std.json.DocNode) -> (u16, str, Vec<u8>) {
+    if action == "upload" {
+        let counts = "{}"
+        if n.get("device_keys").is_some() {
+            s.seq += 1
+            s.changed.insert(user.clone(), s.seq)
+        }
+        let _ = s.devices.modify(device) { mut d =>
+            if n.get("device_keys") is .Some(keys) { d.keys = raw_node(keys) }
+            if n.get("one_time_keys") is .Some(otks) {
+                let it = otks.fields()
+                while it.next(otks) is .Some(f) { d.otks.insert(f.key_str(), raw_node(f.value)) }
+            }
+            counts = counts_json(d)
+        }
+        return reply(200, "{\"one_time_key_counts\":$counts}")
+    }
+    if action != "query" && action != "claim" { return problem(404, "M_UNRECOGNIZED", "Unknown keys API") }
+    let key = if action == "query" { "device_keys" } else { "one_time_keys" }
+    let .Some(users) = n.get(key) else { return problem(400, "M_BAD_JSON", "Missing keys") }
+    let result: Vec<str> = []
+    let it = users.fields()
+    while it.next(users) is .Some(f) {
+        let uid = f.key_str()
+        let requested = strings(users, uid)
+        let devices: Vec<str> = []
+        let all_devices = s.devices.values_view_mut()
+        for d in mut all_devices {
+            if d.user != uid { continue }
+            if action == "query" {
+                if !d.keys.is_empty() && (requested.is_empty() || requested.contains(d.id)) {
+                    devices.push(pair_json(d.id, d.keys))
+                }
+            } else if f.value.get(d.id) is .Some(want) {
+                let .Some(alg) = want.as_str() else { continue }
+                let selected = ""
+                for name in d.otks.keys_view() {
+                    if name.starts_with("$alg:") {
+                        selected = name.clone()
+                        break
+                    }
+                }
+                if !selected.is_empty() {
+                    if d.otks.remove(selected) is .Some(value) {
+                        devices.push(pair_json(d.id, fields_json([pair_json(selected, value)])))
+                    }
+                }
+            }
+        }
+        if !devices.is_empty() || action == "query" { result.push(pair_json(uid, fields_json(devices))) }
+    }
+    reply(200, "{\"failures\":{},${pair_json(key, fields_json(result))}}")
+}
+
+priv fn deliver(mut s: MockState, sender: str, kind: str, n: std.json.DocNode) {
+    let .Some(messages) = n.get("messages") else { return }
+    let all_devices = s.devices.values_view_mut()
+    for d in mut all_devices {
+        let .Some(user) = messages.get(d.user) else { continue }
+        let content = match user.get(d.id) {
+            .Some(value) => value
+            .None => user.get("*") ?? continue
+        }
+        d.inbox.push("{\"sender\":${quote(sender)},\"type\":${quote(kind)},\"content\":${raw_node(content)}}")
+        s.seq += 1
+    }
+}

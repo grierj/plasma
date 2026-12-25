@@ -1,0 +1,213 @@
+namespace plasma.matrix
+
+priv struct MockDevice {
+    user: str
+    id: str
+    keys: str = ""
+    otks: Map<str, str> = Map.new()
+    inbox: Vec<str> = []
+}
+
+priv struct MockEvent {
+    seq: u64
+    id: str
+    kind: str
+    sender: str
+    key: Option<str>
+    content: str
+    redacts: Option<str> = .None
+}
+
+priv struct MockRoom {
+    id: str
+    members: Map<str, str> = Map.new()
+    state: Map<str, MockEvent> = Map.new()
+    timeline: Vec<MockEvent> = []
+    ephemeral: Vec<(u64, str)> = []
+    typing: Set<str> = Set.new()
+    receipts: Map<str, u64> = Map.new()
+}
+
+priv struct MockState {
+    server: str
+    seq: u64 = 0
+    passwords: Map<str, str> = Map.new()
+    tokens: Map<str, str> = Map.new()
+    devices: Map<str, MockDevice> = Map.new()
+    changed: Map<str, u64> = Map.new()
+    rooms: Map<str, MockRoom> = Map.new()
+    aliases: Map<str, str> = Map.new()
+    media: Map<str, (str, Vec<u8>)> = Map.new()
+    transactions: Map<str, str> = Map.new()
+}
+
+pub struct MockHomeserver {
+    priv state: std.sync.Shared<std.sync.Mutex<MockState>>
+}
+
+pub fn MockHomeserver.new(server_name: str) -> MockHomeserver {
+    MockHomeserver { state: std.sync.Shared.new_mutex(MockState { server: server_name.clone() }) }
+}
+
+pub fn MockHomeserver.share(hs: MockHomeserver) -> MockHomeserver {
+    MockHomeserver { state: hs.state.share() }
+}
+
+pub fn MockHomeserver.close(move hs: MockHomeserver) {
+    let MockHomeserver { state } = move hs
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn reply(status: u16, json: str) -> (u16, str, Vec<u8>) {
+    (status, "application/json", std.bytes.of_str(json))
+}
+
+priv fn problem(status: u16, code: str, message: str) -> (u16, str, Vec<u8>) {
+    reply(status, "{\"errcode\":${quote(code)},\"error\":${quote(message)}}")
+}
+
+pub fn handle_request(hs: MockHomeserver, method: http.Method, target: str, auth_header: Option<str>,
+    content_type: Option<str>, body: [u8]) -> (u16, str, Vec<u8>) {
+    let path = target.clone()
+    let query = ""
+    if (try std.text.split_once(target, "?")) is .Ok(pair) {
+        path = pair.before
+        query = pair.after
+    }
+    let parts: Vec<str> = []
+    for segment in path.split("/") {
+        if segment.is_empty() && parts.is_empty() { continue }
+        let decoded = ""
+        std.enc.push_percent_decode(mut decoded, segment) catch {
+            std.Malformed { .. } => return problem(400, "M_INVALID_PARAM", "Bad path escape")
+        }
+        parts.push(decoded)
+    }
+    hs.state.with_mutex { mut s =>
+        route(mut s, method, parts, query, auth_header, content_type, body)
+    }
+}
+
+priv fn route(mut s: MockState, method: http.Method, p: Vec<str>, query: str, auth: Option<str>,
+    content_type: Option<str>, body: [u8]) -> (u16, str, Vec<u8>) {
+    if p == [".well-known", "matrix", "client"] {
+        return reply(200, "{\"m.homeserver\":${string_object("base_url", "https://${s.server}")}}")
+    }
+    if p == ["_matrix", "client", "versions"] {
+        return reply(200, r#"{"versions":["v1.1","v1.11"]}"#)
+    }
+    let v3 = p.len() >= 4 && p[0] == "_matrix" && p[1] == "client" && p[2] == "v3"
+    let legacy = p.len() >= 4 && p[0] == "_matrix" && p[1] == "media" && p[2] == "v3"
+    let media = p.len() >= 5 && p[0] == "_matrix" && p[1] == "client" && p[2] == "v1" && p[3] == "media"
+    if legacy && method == .Get { return get_media(s, p, 3) }
+    if !v3 && !media && !legacy { return problem(404, "M_UNRECOGNIZED", "Unsupported endpoint") }
+    if v3 && p[3] == "login" {
+        if method == .Get {
+            return reply(200, r#"{"flows":[{"type":"m.login.password"},{"type":"m.login.token"}]}"#)
+        }
+        if method == .Post {
+            let doc = std.json.Doc.parse_bytes(body) catch { e => return problem(400, "M_BAD_JSON", e.format()) }
+            return mock_login(mut s, doc.root())
+        }
+    }
+    let bearer = auth.clone() ?? ""
+    let .Some(device) = s.tokens.get_cloned(bearer) else {
+        return problem(401, "M_UNKNOWN_TOKEN", "Invalid or expired access token")
+    }
+    let .Some(identity) = s.devices.get_view(device) else {
+        return problem(401, "M_UNKNOWN_TOKEN", "Unknown device")
+    }
+    let user = identity.user.clone()
+    if media && method == .Get { return get_media(s, p, 4) }
+    if legacy && p[3] == "upload" && method == .Post {
+        s.seq += 1
+        let id = "media${s.seq}"
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(body)
+        s.media.insert(id.clone(), (content_type.clone() ?? "application/octet-stream", data.into_vec()))
+        return reply(200, string_object("content_uri", "mxc://${s.server}/$id"))
+    }
+    if !v3 { return problem(404, "M_UNRECOGNIZED", "Unsupported endpoint") }
+    let action = p[3].clone()
+    if action == "account" && p.len() == 5 && p[4] == "whoami" && method == .Get {
+        return reply(200, "{\"user_id\":${quote(user)},\"device_id\":${quote(device)}}")
+    }
+    if action == "logout" && method == .Post {
+        let _ = s.tokens.remove(bearer)
+        let _ = s.devices.remove(device)
+        s.seq += 1
+        s.changed.insert(user, s.seq)
+        return reply(200, "{}")
+    }
+    if action == "profile" && p.len() == 5 && method == .Get {
+        let id = plasma.model.UserId.parse(p[4]) catch { e => return problem(400, "M_INVALID_PARAM", "Invalid user: $e") }
+        return reply(200, string_object("displayname", id.localpart()))
+    }
+    if action == "sync" && method == .Get { return reply(200, mock_sync(mut s, user, device, query)) }
+    let json = if body.len() == 0 { "{}" } else { std.text.from_utf8_slice(body) ?? "" }
+    let doc = std.json.Doc.parse(json) catch { e => return problem(400, "M_BAD_JSON", e.format()) }
+    let n = doc.root()
+    if !n.is_object() { return problem(400, "M_BAD_JSON", "Expected an object") }
+    if action == "keys" && p.len() == 5 && method == .Post {
+        return mock_keys(mut s, device, user, p[4], n)
+    }
+    if action == "createRoom" && method == .Post { return mock_create(mut s, user, n) }
+    let txn = "$device:${std.json.encode(p)}"
+    if method == .Put {
+        if s.transactions.get_cloned(txn) is .Some(previous) { return reply(200, previous) }
+        if action == "sendToDevice" && p.len() == 6 {
+            deliver(mut s, user, p[4], n)
+            s.transactions.insert(txn, "{}")
+            return reply(200, "{}")
+        }
+    }
+    if (action == "join" && p.len() == 5) || (action == "rooms" && p.len() >= 6) {
+        let id = s.aliases.get_cloned(p[4]) ?? p[4].clone()
+        let .Some(index) = s.rooms.index_of_opt(id) else { return problem(404, "M_NOT_FOUND", "Unknown room") }
+        let rooms = s.rooms.values_view_mut()
+        let (status, response) = room_request(mut rooms[index], user, method, p, query, n, s.seq + 1)
+        if status == 200 && method != .Get { s.seq += 1 }
+        if status == 200 && method == .Put && p.len() >= 6 && (p[5] == "send" || p[5] == "redact") {
+            s.transactions.insert(txn, response.clone())
+        }
+        return reply(status, response)
+    }
+    problem(404, "M_UNRECOGNIZED", "Unsupported endpoint")
+}
+
+priv fn get_media(s: MockState, p: Vec<str>, at: u64) -> (u16, str, Vec<u8>) {
+    if p.len() == at + 3 && (p[at] == "download" || p[at] == "thumbnail") && p[at + 1] == s.server {
+        if s.media.get_cloned(p[at + 2]) is .Some((mime, data)) { return (200, mime, data) }
+    }
+    problem(404, "M_NOT_FOUND", "Unknown media")
+}
+
+// First login registers the password. Token logins accept a mock user name or MXID.
+priv fn mock_login(mut s: MockState, n: std.json.DocNode) -> (u16, str, Vec<u8>) {
+    let kind = string_field(n, "type") ?? ""
+    let name = ""
+    let password = string_field(n, "password") ?? ""
+    if kind == "m.login.password" {
+        if n.get("identifier") is .Some(id) { name = string_field(id, "user") ?? "" }
+        if name.is_empty() { name = string_field(n, "user") ?? "" }
+        if password.is_empty() { return problem(403, "M_FORBIDDEN", "Missing password") }
+    } else if kind == "m.login.token" {
+        name = string_field(n, "token") ?? ""
+    }
+    if name.is_empty() { return problem(403, "M_FORBIDDEN", "Invalid credentials") }
+    let user = if name.starts_with("@") { name.clone() } else { "@$name:${s.server}" }
+    if kind == "m.login.password" {
+        if s.passwords.get_view(user) is .Some(saved) {
+            if saved != password { return problem(403, "M_FORBIDDEN", "Invalid password") }
+        } else {
+            s.passwords.insert(user.clone(), password)
+        }
+    }
+    s.seq += 1
+    let id = "DEV${s.seq}"
+    let token = "mock_token_${s.seq}"
+    s.tokens.insert("Bearer $token", id.clone())
+    s.devices.insert(id.clone(), MockDevice { user: user.clone(), id: id.clone() })
+    s.changed.insert(user.clone(), s.seq)
+    reply(200, "{\"user_id\":${quote(user)},\"device_id\":\"$id\",\"access_token\":\"$token\"}")
+}

@@ -1,0 +1,119 @@
+namespace plasma.crypto
+
+// UTF-8 is ordered by scalar value. For UTF-16 ordering the supplementary
+// planes sort before U+E000..FFFF, at the position of the surrogate range.
+priv fn utf16_order(a: str, b: str) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x == y { continue }
+        if x >= 0xf0 && y >= 0xee && y < 0xf0 { return .Less }
+        if y >= 0xf0 && x >= 0xee && x < 0xf0 { return .Greater }
+        return x.cmp(y)
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn emit_json(mut out: std.bytes.Bytes, v: std.json.Value, signing: bool) fails { OlmError } {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(x) => out.push_str(if x { "true" } else { "false" }),
+        .Number(n) => {
+            let i = std.num.parse_i64(n.text) catch {
+                std.Malformed { .. } => fail .InvalidEncoding,
+                std.Overflow { .. } => fail .InvalidEncoding,
+            }
+            if i < -9007199254740991 || i > 9007199254740991 { fail .InvalidEncoding }
+            out.push_i64(i)
+        },
+        .Str(s) => std.json.push_str(mut out, s),
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i != 0 { out.push_byte(',') }
+                emit_json(mut out, items.get(i), false)?
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            let order = Vec.with_capacity<u64>(keys.len())
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { a, b => utf16_order(keys.get(a), keys.get(b)) }
+            out.push_byte('{')
+            let first = true
+            for j in 0..order.len() {
+                let i = order[j]
+                let key: view str = keys.get(i)
+                if j > 0 && keys.get(order[j - 1]) == key { fail .InvalidEncoding }
+                if signing && (key == "unsigned" || key == "signatures") { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                std.json.push_str(mut out, key)
+                out.push_byte(':')
+                emit_json(mut out, values.get(i), false)?
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn canonical(v: std.json.Value, signing: bool) -> str fails { OlmError } {
+    let out = std.bytes.Bytes.new()
+    emit_json(mut out, v, signing)?
+    out.to_str() catch { std.Malformed { .. } => fail .InvalidEncoding }
+}
+
+pub fn canonicalize(v: std.json.Value) -> str fails { OlmError } { canonical(v, false)? }
+
+priv fn parse_json(json: str) -> std.json.Value fails { OlmError } {
+    std.json.Value.parse(json) catch { std.json.Bad { .. } => fail .InvalidEncoding }
+}
+
+pub fn canonicalize_str(json: str) -> str fails { OlmError } { canonicalize(parse_json(json)?)? }
+
+pub fn canonicalize_for_signing(v: std.json.Value) -> str fails { OlmError } {
+    if !v.is_object() { fail .InvalidEncoding }
+    canonical(v, true)?
+}
+
+priv fn replace_field(v: std.json.Value, field: str, move replacement: std.json.Value) -> std.json.Value fails { OlmError } {
+    let .Object { keys, values } = v else { fail .InvalidEncoding }
+    let obj = std.json.object()
+    let found = false
+    for i in 0..keys.len() {
+        if keys.get(i) == field {
+            if found { fail .InvalidEncoding }
+            found = true
+        } else {
+            obj.push(keys.get(i), values.get(i))
+        }
+    }
+    obj.push(field, replacement)
+    obj.finish()
+}
+
+pub fn sign_json(json_str: str, entity_id: str, key_id: str, ed25519_seed: [u8; 32]) -> str fails { OlmError } {
+    let v = parse_json(json_str)?
+    let signature = b64(std.crypto.ed25519_sign_bytes(ed25519_seed, canonicalize_for_signing(v)?))
+    let empty = std.json.object().finish()
+    let signatures: view std.json.Value = v.get_view("signatures") ?? empty
+    let entity: view std.json.Value = signatures.get_view(entity_id) ?? empty
+    let signed = replace_field(entity, key_id, .Str(signature))?
+    let merged = replace_field(signatures, entity_id, move signed)?
+    canonicalize(replace_field(v, "signatures", move merged)?)?
+}
+
+priv fn verify_signed(json_str: str, entity_id: str, key_id: str, public: [u8; 32]) -> bool fails { OlmError } {
+    let v = parse_json(json_str)?
+    let .Some(signatures) = v.get_view("signatures") else { return false }
+    let .Some(entity) = signatures.get_view(entity_id) else { return false }
+    let .Some(value) = entity.get_view(key_id) else { return false }
+    let .Some(sig) = value.as_str_view() else { return false }
+    let bytes = unb64(sig)?
+    if bytes.len() != 64 { return false }
+    std.crypto.ed25519_verify_bytes(public, canonicalize_for_signing(v)?, bytes) is .Valid
+}
+
+pub fn verify_json(json_str: str, entity_id: str, key_id: str, ed25519_pub: [u8; 32]) -> bool {
+    verify_signed(json_str, entity_id, key_id, ed25519_pub) ?? false
+}

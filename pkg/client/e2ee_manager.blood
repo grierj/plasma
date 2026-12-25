@@ -1,0 +1,186 @@
+namespace plasma.client
+
+priv const OLM: str = "m.olm.v1.curve25519-aes-sha2"
+priv const MEGOLM: str = "m.megolm.v1.aes-sha2"
+
+pub struct E2eeManager {
+    pub account: plasma.crypto.OlmAccount
+    pub pickle_key: [u8; 32]
+    pub user_id: str
+    pub device_id: str
+    pub keys_uploaded: bool = false
+    pub sas_session: Option<plasma.crypto.SasSession> = .None
+    pub sas_state: Option<plasma.model.SasVerificationState> = .None
+    priv initiator: bool = false
+    priv start_json: str = ""
+    priv commitment: str = ""
+    priv peer_pub: str = ""
+    priv peer_mac: bool = false
+    priv peer_ed: str = ""
+}
+
+priv fn persist(mgr: E2eeManager, mut store: plasma.store.PlasmaStore) needs { std.sys.Fs } fails { Error } {
+    store.save_crypto_account(mgr.account.pickle(mgr.pickle_key), std.enc.hex_str(mgr.pickle_key)) catch { err => fail Error.Store { err } }
+}
+
+pub fn E2eeManager.open(mut store: plasma.store.PlasmaStore, user_id: str, device_id: str) -> E2eeManager
+    needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let saved = store.load_crypto_account() catch { err => fail Error.Store { err } }
+    let identity = q(user_id)
+    identity.push(q(device_id))
+    let owner = store.get_meta("account_owner") catch { err => fail Error.Store { err } }
+    if saved is .Some(record) {
+        if owner == .Some(identity.clone()) || owner.is_none() {
+            let (pickle, hex) = record
+            let key: [u8; 32] = [0; 32]
+            if (std.enc.hex_decode(hex, mut key) ?? 0) != 32 { fail crypto_error(.InvalidPickle) }
+            let account = plasma.crypto.OlmAccount.unpickle(key, pickle) catch { err => fail crypto_error(err) }
+            let uploaded = store.get_meta("uploaded_device") catch { err => fail Error.Store { err } }
+            return E2eeManager {
+                account, pickle_key: key, user_id: user_id.clone(), device_id: device_id.clone(),
+                keys_uploaded: uploaded == .Some(identity)
+            }
+        }
+    }
+    let seed: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut seed, random_bytes(64)?)
+    let mgr = E2eeManager {
+        account: plasma.crypto.OlmAccount.new(seed), pickle_key: secret()?,
+        user_id: user_id.clone(), device_id: device_id.clone()
+    }
+    store.delete_meta("uploaded_device") catch { err => fail Error.Store { err } }
+    persist(mgr, mut store)?
+    store.set_meta("account_owner", identity) catch { err => fail Error.Store { err } }
+    mgr
+}
+
+pub fn own_fingerprint(mgr: E2eeManager) -> str {
+    let key = mgr.account.identity_ed25519_b64()
+    let out = ""
+    for i in 0..key.len() {
+        if i > 0 && i % 4 == 0 { out.push(" ") }
+        out.push(key[i..i + 1])
+    }
+    out
+}
+
+priv fn signed(mgr: E2eeManager, fields: str) -> str fails { Error } {
+    let canonical = plasma.crypto.canonicalize_str("{$fields}") catch { err => fail crypto_error(err) }
+    let sig = mgr.account.sign(canonical)
+    let id = "ed25519:${mgr.device_id}"
+    "{$fields,\"signatures\":{${q(mgr.user_id)}:{${q(id)}:${q(sig)}}}}"
+}
+
+priv fn device_json(mgr: E2eeManager) -> str fails { Error } {
+    let curve = "curve25519:${mgr.device_id}"
+    let ed = "ed25519:${mgr.device_id}"
+    let fields = "\"user_id\":${q(mgr.user_id)},\"device_id\":${q(mgr.device_id)}"
+    fields.push(",\"algorithms\":[\"$OLM\",\"$MEGOLM\"]")
+    fields.push(",\"keys\":{${q(curve)}:${q(mgr.account.identity_curve25519_b64())},${q(ed)}:${q(mgr.account.identity_ed25519_b64())}}")
+    signed(mgr, fields)?
+}
+
+priv fn upload(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore,
+    count: u64) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let pending = mgr.account.unpublished_otk_count()
+    if count > pending {
+        let n = count - pending
+        let entropy = random_bytes(n * 32)?
+        mgr.account.generate_one_time_keys(n, entropy) catch { err => fail crypto_error(err) }
+        // Persist before the HTTP request so an ambiguous response cannot lose private keys.
+        persist(mgr, mut store)?
+    }
+    let doc = document(mgr.account.one_time_keys_json())?
+    let .Some(keys) = doc.root().get("curve25519") else { fail crypto_error(.InvalidKey) }
+    let entries: Vec<str> = []
+    let it = keys.fields()
+    while it.next(keys) is .Some(f) {
+        let name = "signed_curve25519:${f.key_str()}"
+        let obj = signed(mgr, "\"key\":${f.value.encode()}")?
+        entries.push("${q(name)}:$obj")
+    }
+    let otks = "{${std.text.join(entries, ",")}}"
+    let device: Option<str> = if mgr.keys_uploaded { .None } else { .Some(device_json(mgr)?) }
+    let _ = plasma.matrix.upload_keys(mut mc, device, .Some(otks)) catch { err => fail Error.Matrix { err } }
+    mgr.account.mark_keys_as_published()
+    persist(mgr, mut store)?
+    if device is .Some(raw) {
+        store.upsert_device_key(plasma.model.DeviceInfo {
+            user_id: mgr.user_id.clone(), device_id: mgr.device_id.clone(), verified: true,
+            curve25519_key: mgr.account.identity_curve25519_b64(), ed25519_key: mgr.account.identity_ed25519_b64()
+        }, raw) catch { err => fail Error.Store { err } }
+        store.set_meta("uploaded_device", "${q(mgr.user_id)}${q(mgr.device_id)}") catch { err => fail Error.Store { err } }
+        mgr.keys_uploaded = true
+    }
+}
+
+pub fn ensure_keys_uploaded(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore, min_otks: u64) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    if !mgr.keys_uploaded { upload(mut mgr, mut mc, mut store, std.num.min(min_otks, 50))? }
+}
+
+pub fn replenish_otks_if_needed(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore, otks_count: Map<str, u64>) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let count = otks_count.get_cloned("signed_curve25519") ?? 0
+    if count < 25 { upload(mut mgr, mut mc, mut store, 50 - count)? }
+}
+
+priv fn valid_key(s: str) -> bool {
+    let raw: [u8; 32] = [0; 32]
+    (std.enc.base64_decode_into(s, .StandardNoPad, mut raw) ?? 0) == 32
+}
+
+priv fn verify_device_key_sig(n: std.json.DocNode, user: str, device: str, ed: str) -> bool {
+    let key: [u8; 32] = [0; 32]
+    if (std.enc.base64_decode_into(ed, .StandardNoPad, mut key) ?? 0) != 32 { return false }
+    plasma.crypto.verify_json(n.encode(), user, "ed25519:$device", key)
+}
+
+priv fn decode_device(n: std.json.DocNode, user: str, id: str) -> Option<plasma.model.DeviceInfo> {
+    if value(n, "user_id") != user || value(n, "device_id") != id { return .None }
+    let keys = n.get("keys")?
+    let ed = field(keys, "ed25519:$id")?
+    let curve = field(keys, "curve25519:$id")?
+    if !valid_key(curve) || !verify_device_key_sig(n, user, id, ed) { return .None }
+    let dev = plasma.model.DeviceInfo {
+        user_id: user.clone(), device_id: id.clone(), curve25519_key: curve, ed25519_key: ed
+    }
+    if n.get("unsigned") is .Some(extra) { dev.display_name = value(extra, "device_display_name") }
+    .Some(dev)
+}
+
+pub fn query_and_store_devices(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore, user_ids: [str]) needs { http.Client, std.sys.Fs } fails { Error } {
+    if user_ids.len() == 0 { return }
+    let raw = plasma.matrix.query_keys(mut mc, user_ids) catch { err => fail Error.Matrix { err } }
+    let doc = document(raw)?
+    let .Some(users) = doc.root().get("device_keys") else { fail crypto_error(.InvalidMessage) }
+    for user in user_ids {
+        let .Some(devices) = users.get(user) else { continue }
+        let old = store.load_device_keys(user) catch { err => fail Error.Store { err } }
+        let active: Vec<str> = []
+        let it = devices.fields()
+        while it.next(devices) is .Some(f) {
+            let id = f.key_str()
+            let .Some(dev) = decode_device(f.value, user, id) else { continue }
+            if user == mgr.user_id && id == mgr.device_id {
+                if dev.ed25519_key != mgr.account.identity_ed25519_b64() || dev.curve25519_key != mgr.account.identity_curve25519_b64() {
+                    fail crypto_error(.InvalidKey)
+                }
+                dev.verified = true
+            }
+            for previous in old {
+                if previous.device_id != id { continue }
+                dev.blacklisted = previous.blacklisted
+                if previous.ed25519_key == dev.ed25519_key && previous.curve25519_key == dev.curve25519_key {
+                    dev.verified = previous.verified
+                } else {
+                    dev.blacklisted = true
+                }
+            }
+            store.upsert_device_key(dev, f.value.encode()) catch { err => fail Error.Store { err } }
+            active.push(id)
+        }
+        store.set_meta("active:$user", std.json.encode(active)) catch { err => fail Error.Store { err } }
+    }
+}

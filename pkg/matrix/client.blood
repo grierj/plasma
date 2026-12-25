@@ -1,0 +1,125 @@
+namespace plasma.matrix
+
+pub struct MatrixClient {
+    pub homeserver: str
+    pub access_token: Option<str> = .None
+    pub user_id: Option<str> = .None
+    pub device_id: Option<str> = .None
+    pub txn_counter: u64 = 0
+    pub allow_insecure_local: bool = false
+}
+
+pub fn MatrixClient.new(homeserver: str) -> MatrixClient {
+    MatrixClient { homeserver: homeserver.clone() }
+}
+
+pub fn MatrixClient.from_session(sess: plasma.model.SessionInfo) -> MatrixClient {
+    MatrixClient {
+        homeserver: sess.homeserver.clone(),
+        user_id: .Some(sess.user_id.clone()),
+        device_id: .Some(sess.device_id.clone()),
+        access_token: .Some(sess.access_token.clone())
+    }
+}
+
+pub fn to_session(c: MatrixClient) -> Option<plasma.model.SessionInfo> {
+    let user_id = c.user_id.clone()?
+    let device_id = c.device_id.clone()?
+    let access_token = c.access_token.clone()?
+    .Some(plasma.model.SessionInfo { homeserver: c.homeserver.clone(), user_id, device_id, access_token })
+}
+
+pub fn next_txn_id(mut c: MatrixClient) -> str {
+    c.txn_counter += 1
+    "plasma-${std.sync.next_unique_id()}-${c.txn_counter}"
+}
+
+priv fn component(value: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, value)
+    out
+}
+
+priv fn base_url(home: str) -> str {
+    let end = home.len()
+    while end > 0 && home.byte(end - 1) == '/' { end -= 1 }
+    let base: view str = home[0..end]
+    base.to_owned()
+}
+
+pub fn build_url(c: MatrixClient, path: str, query: str) -> str {
+    let url = base_url(c.homeserver)
+    if !path.starts_with("/") { url.push("/") }
+    url.push(path)
+    if !query.is_empty() {
+        if !query.starts_with("?") { url.push("?") }
+        url.push(query)
+    }
+    url
+}
+
+priv fn valid_base(home: str, allow_local: bool) -> bool {
+    let url = std.url.parse(home) catch { std.Malformed { .. } => return false }
+    if url.host.is_empty() || !url.userinfo.is_empty() || url.query.is_some() || url.fragment.is_some() {
+        return false
+    }
+    let local = url.host == "localhost" || url.host == "127.0.0.1" || url.host == "[::1]" || url.host == "::1"
+    url.scheme == "https" || (url.scheme == "http" && allow_local && local)
+}
+
+priv fn execute(c: MatrixClient, method: http.Method, path: str, query: str, body: Option<http.ClientBody>,
+    content_type: Option<str>, timeout: http.ClientTimeout) -> Vec<u8> needs { http.Client } fails { Error } {
+    if !valid_base(c.homeserver, c.allow_insecure_local) {
+        fail Error.InvalidUrl { message: "Expected HTTPS or explicitly enabled loopback HTTP" }
+    }
+    let req = http.ClientRequest.new(method, build_url(c, path, query))
+    req.timeout = timeout
+    if body is .Some(data) { req.body = data.clone() }
+    if c.access_token is .Some(tok) {
+        req.headers.set("Authorization", "Bearer $tok") catch {
+            _ => fail Error.Http { message: "Invalid authorization header" }
+        }
+    }
+    if content_type is .Some(mime) {
+        req.headers.set("Content-Type", mime) catch {
+            _ => fail Error.Http { message: "Invalid content type" }
+        }
+    }
+    let res = http.Client.execute(req) catch {
+        e => fail Error.Http { message: e.describe() }
+    }
+    if res.status >= 400 {
+        fail parse_api_error(res.status, std.text.from_utf8(res.body) ?? "")
+    }
+    res.body
+}
+
+pub fn request_bytes(mut c: MatrixClient, method: http.Method, path: str, query: str,
+    body: Option<http.ClientBody>, content_type: Option<str>) -> Vec<u8> needs { http.Client } fails { Error } {
+    execute(c, method, path, query, body, content_type, http.ClientTimeout.default())?
+}
+
+priv fn json_text(data: Vec<u8>) -> str fails { Error } {
+    std.text.from_utf8(data) catch {
+        std.Malformed { .. } => fail Error.Json { message: "Response is not UTF-8" }
+    }
+}
+
+priv fn get_json(c: MatrixClient, path: str, query: str = "") -> str needs { http.Client } fails { Error } {
+    json_text(execute(c, .Get, path, query, .None, .None, http.ClientTimeout.default())?)?
+}
+
+pub fn request_json(mut c: MatrixClient, method: http.Method, path: str, query: str,
+    body_json: Option<str>) -> str needs { http.Client } fails { Error } {
+    let body: Option<http.ClientBody> = .None
+    let mime: Option<str> = .None
+    if body_json is .Some(data) {
+        body = .Some(http.ClientBody.Json { data: data.clone() })
+        mime = .Some("application/json")
+    }
+    json_text(request_bytes(mut c, method, path, query, body, mime)?)?
+}
+
+priv fn post_json(mut c: MatrixClient, path: str, json: str) -> str needs { http.Client } fails { Error } {
+    request_json(mut c, .Post, path, "", .Some(json.clone()))?
+}

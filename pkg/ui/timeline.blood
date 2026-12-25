@@ -1,0 +1,911 @@
+namespace plasma.ui
+
+priv enum MdBlockItem {
+    Heading { level: u64, text: str }
+    Paragraph { text: str, strong_lead: bool }
+    CodeBlock { lang: str, code: str }
+    Quote { text: str }
+    Bullet { marker: str, text: str }
+    Rule
+}
+
+priv fn trim_trailing_newlines(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 {
+        let b = raw.byte(end - 1)
+        if b == '\n' || b == '\r' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    let slice: view str = raw[0..end]
+    slice.to_owned()
+}
+
+priv fn flatten_inlines(mut inlines: md.Inlines, bytes: [u8]) -> (str, bool) {
+    let out: str = ""
+    let depth_strong: u64 = 0
+    let saw_any = false
+    let first_was_strong = false
+    inlines.parse(bytes) { ev =>
+        match ev {
+            .Text { text } => {
+                let s = std.text.from_utf8_lossy(text)
+                if !saw_any && !s.trim().is_empty() {
+                    saw_any = true
+                    first_was_strong = depth_strong > 0
+                }
+                out.push(s)
+            }
+            .Code { text } => {
+                let s = std.text.from_utf8_lossy(text)
+                if !saw_any { saw_any = true }
+                out.push(s)
+            }
+            .Autolink { text, .. } => {
+                let s = std.text.from_utf8_lossy(text)
+                if !saw_any { saw_any = true }
+                out.push(s)
+            }
+            .Html { text } => {
+                let s = std.text.from_utf8_lossy(text)
+                out.push(s)
+            }
+            .Open { tag } => {
+                if tag is .Strong { depth_strong += 1 }
+            }
+            .Close { tag } => {
+                if tag is .Strong && depth_strong > 0 { depth_strong -= 1 }
+            }
+            .Break { kind } => {
+                match kind {
+                    .Soft => out.push(" ")
+                    .Hard => out.push("\n")
+                }
+            }
+            .Link { .. } | .EndLink | .Image { .. } | .EndImage => {}
+        }
+    }
+    (out.trim(), first_was_strong)
+}
+
+priv fn parse_markdown_blocks(body: str) -> Vec<MdBlockItem> {
+    let blocks: Vec<MdBlockItem> = []
+    if body.trim().is_empty() {
+        return blocks
+    }
+
+    md.parse_events(body, .Gfm) { batch, mut inlines =>
+        let in_quote: u64 = 0
+        let pending_marker: Option<str> = .None
+        let ordered_next: u64 = 1
+
+        for i in 0..batch.events.len() {
+            let ev = batch.events[i]
+            match ev {
+                .Quote { count } => {
+                    in_quote += count
+                }
+                .EndQuote { count } => {
+                    if in_quote >= count { in_quote -= count } else { in_quote = 0 }
+                }
+                .Item { kind, position, task } => {
+                    let mk: str = match task {
+                        .Checked => "[x]"
+                        .Unchecked => "[ ]"
+                        .None => match kind {
+                            .Bullet => "•"
+                            .Ordered { start } => {
+                                if position is .First { .. } {
+                                    ordered_next = start
+                                }
+                                let num_s: str = ""
+                                std.text.push_u64(mut num_s, ordered_next)
+                                num_s.push(".")
+                                ordered_next += 1
+                                num_s
+                            }
+                        }
+                    }
+                    pending_marker = .Some(move mk)
+                }
+                .EndItem => {
+                    pending_marker = .None
+                }
+                .EndList { .. } => {
+                    pending_marker = .None
+                }
+                .Heading { level, text } => {
+                    let (clean, _) = flatten_inlines(mut inlines, text.slice(batch.text))
+                    if !clean.is_empty() {
+                        blocks.push(.Heading { level, text: move clean })
+                    }
+                }
+                .Para { text, .. } => {
+                    let (clean, strong_lead) = flatten_inlines(mut inlines, text.slice(batch.text))
+                    if !clean.is_empty() {
+                        if std.mem.replace(mut pending_marker, .None) is .Some(mk) {
+                            blocks.push(.Bullet { marker: mk.clone(), text: move clean })
+                        } else if in_quote > 0 {
+                            blocks.push(.Quote { text: move clean })
+                        } else {
+                            blocks.push(.Paragraph { text: move clean, strong_lead })
+                        }
+                    }
+                }
+                .Code { info, text } => {
+                    let lang = std.text.from_utf8_lossy(info.slice(batch.text)).trim()
+                    let raw_code = std.text.from_utf8_lossy(text.slice(batch.text))
+                    let code = trim_trailing_newlines(raw_code)
+                    blocks.push(.CodeBlock { lang, code })
+                }
+                .Rule => {
+                    blocks.push(.Rule)
+                }
+                .Raw { text } | .Table { text, .. } => {
+                    let raw = trim_trailing_newlines(std.text.from_utf8_lossy(text.slice(batch.text)))
+                    if !raw.is_empty() {
+                        blocks.push(.CodeBlock { lang: "", code: move raw })
+                    }
+                }
+            }
+        }
+    }
+
+    if blocks.is_empty() {
+        blocks.push(.Paragraph { text: body.trim(), strong_lead: false })
+    }
+    blocks
+}
+
+priv fn draw_markdown_body(
+    msg_item: plasma.model.TimelineItem,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let para_st = v.style(ui.Style {
+        color: .Some(if msg_item.kind is .Notice { p.text_secondary } else { p.text_primary }),
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR),
+    })
+    let para_strong_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(13.5, ui.FACE_MEDIUM),
+    })
+    let redacted_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(p.coral),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+    })
+
+    if msg_item.redacted || msg_item.kind is .Redacted {
+        v.text_box("redacted_txt", "🗑 Message deleted", .Fill, .Hug, redacted_st)
+        return
+    }
+    if msg_item.kind is .EncryptedPending {
+        v.text_box("enc_wait", "Waiting for Megolm session key…", .Fill, .Hug, redacted_st)
+        return
+    }
+    if msg_item.kind is .DecryptionFailed {
+        v.text_box("enc_err", "⚠ Unable to decrypt message (missing Megolm key)", .Fill, .Hug, err_st)
+        return
+    }
+
+    let h1_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(16.0, ui.FACE_BOLD),
+    })
+    let h2_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(14.5, ui.FACE_BOLD),
+    })
+    let code_box_st = v.style(ui.Style {
+        bg: .Some(p.code_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 8.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let code_lang_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.sized(10.5, ui.FACE_MONO),
+    })
+    let code_txt_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.0, ui.FACE_MONO),
+    })
+    let quote_rail_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        radius: 1.5,
+    })
+    let quote_txt_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+    })
+    let bullet_mk_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.sized(13.5, ui.FACE_BOLD),
+    })
+    let rule_st = v.style(ui.Style {
+        bg: .Some(p.border),
+    })
+
+    let blocks = parse_markdown_blocks(msg_item.body)
+    v.col("md_blocks", ui.Box { w: .Fill, min_w: 0.0, gap: 6.0 }) { mut v =>
+        for b_ix in 0..blocks.len() {
+            match blocks[b_ix] {
+                .Heading { level, text } => {
+                    v.text_box("h_${b_ix}", text, .Fill, .Hug, if level <= 1 { h1_st } else { h2_st })
+                }
+                .Paragraph { text, strong_lead } => {
+                    let body_txt = if msg_item.kind is .Emote {
+                        let em = "* "
+                        em.push(msg_item.sender_name)
+                        em.push(" ")
+                        em.push(text)
+                        em
+                    } else {
+                        text.clone()
+                    }
+                    v.text_box("p_${b_ix}", body_txt, .Fill, .Hug, if strong_lead { para_strong_st } else { para_st })
+                }
+                .CodeBlock { lang, code } => {
+                    v.col_at("code", b_ix, ui.Box { w: .Fill, min_w: 0.0, gap: 5.0, style: code_box_st }) { mut v =>
+                        if !lang.is_empty() {
+                            v.text("lang", lang, code_lang_st)
+                        }
+                        v.text_box("src", code, .Fill, .Hug, code_txt_st)
+                    }
+                }
+                .Quote { text } => {
+                    v.row_at("quote", b_ix, ui.Box { w: .Fill, min_w: 0.0, gap: 8.0, align: .Center }) { mut v =>
+                        v.stack("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 20.0 }, style: quote_rail_st }) { _ => {} }
+                        v.text_box("qtxt", text, .Fill, .Hug, quote_txt_st)
+                    }
+                }
+                .Bullet { marker, text } => {
+                    v.row_at("li", b_ix, ui.Box { w: .Fill, min_w: 0.0, gap: 7.0, align: .Start }) { mut v =>
+                        v.text("mk", marker, bullet_mk_st)
+                        v.text_box("itxt", text, .Fill, .Hug, para_st)
+                    }
+                }
+                .Rule => {
+                    v.rect("hr_${b_ix}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+                }
+            }
+        }
+    }
+}
+
+priv fn sender_role_in_room(s: PlasmaUiState, room: plasma.model.RoomSummary, user_id: str) -> plasma.model.RoleTier {
+    if room.power_levels.users.contains(user_id) {
+        return room.power_levels.role_of(user_id)
+    }
+    if s.snapshot.members_by_room.get_view(room.room_id) is .Some(members) {
+        for i in 0..members.len() {
+            if members[i].user_id == user_id {
+                return plasma.model.RoleTier.from_level(members[i].power_level)
+            }
+        }
+    }
+    room.power_levels.role_of(user_id)
+}
+
+priv fn is_grouped_continuation(prev: plasma.model.TimelineItem, cur: plasma.model.TimelineItem) -> bool {
+    if cur.reply_to is .Some(_) { return false }
+    if prev.redacted || cur.redacted { return false }
+    if prev.sender != cur.sender { return false }
+    let diff = if cur.origin_server_ts >= prev.origin_server_ts {
+        cur.origin_server_ts - prev.origin_server_ts
+    } else {
+        prev.origin_server_ts - cur.origin_server_ts
+    }
+    diff <= 300000
+}
+
+priv fn on_composer_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .ComposerChanged(move ch)
+}
+
+priv fn draw_message_actions(
+    item: plasma.model.TimelineItem,
+    can_edit: bool,
+    can_delete: bool,
+    is_selected: bool,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    if item.redacted || item.kind is .Redacted { return }
+
+    let act_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 6.0, 7.0, 2.5, 10.5, ui.FACE_SEMIBOLD)
+    })
+    let del_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.coral.with_alpha(0.45)),
+        ..pill_button_style(p.coral_tint, p.hover_bg, p.coral, 6.0, 7.0, 2.5, 10.5, ui.FACE_SEMIBOLD)
+    })
+
+    v.row("msg_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        v.button_box("act_like", "+1", .Hug, .Fixed { pt: 22.0 }, act_btn_st, .QuickReact { event_id: item.event_id.clone(), key: "👍" })
+        if is_selected {
+            v.button_box("act_fire", "+fire", .Hug, .Fixed { pt: 22.0 }, act_btn_st, .QuickReact { event_id: item.event_id.clone(), key: "🔥" })
+        }
+        v.button_box("act_reply", "Reply", .Hug, .Fixed { pt: 22.0 }, act_btn_st, .StartReply { event_id: item.event_id.clone() })
+        if is_selected && can_edit {
+            v.button_box("act_edit", "Edit", .Hug, .Fixed { pt: 22.0 }, act_btn_st, .StartEdit { event_id: item.event_id.clone() })
+        }
+        if is_selected && can_delete {
+            v.button_box("act_del", "Delete", .Hug, .Fixed { pt: 22.0 }, del_btn_st, .RedactMessage { event_id: item.event_id.clone() })
+        }
+    }
+}
+
+priv fn draw_message_media_and_reactions(
+    s: PlasmaUiState,
+    item: plasma.model.TimelineItem,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    if !item.redacted && item.media is .Some(media) {
+        let media_card_st = v.style(ui.Style {
+            bg: .Some(p.elevated_bg),
+            border_w: 1.0,
+            border: .Some(p.border),
+            radius: 10.0,
+            pad: ui.Insets.all(10.0),
+        })
+        let media_lbl_st = v.style(ui.Style {
+            color: .Some(p.text_secondary),
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        })
+        let fetch_btn_st = v.style(pill_button_style(
+            p.accent_tint, p.hover_bg, p.accent, 7.0, 10.0, 4.0, 11.0, ui.FACE_BOLD
+        ))
+
+        v.col("media_box", ui.Box { w: .Hug, gap: 6.0, style: media_card_st }) { mut v =>
+            if lookup_image(s, .Some(media.url.clone())) is .Some(img_id) {
+                let iw = if media.w > 0 && media.w <= 360 { media.w.to_f32() } else { 240.0 }
+                let ih = if media.h > 0 && media.h <= 260 { media.h.to_f32() } else { 160.0 }
+                v.image("inline_img", ui.Size { w: iw, h: ih }, img_id)
+            }
+            let fname = if media.filename.is_empty() { "attachment" } else { ellipsize(media.filename, 28) }
+            v.row("media_meta", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("fname", fname, media_lbl_st)
+                if !media.url.is_empty() && lookup_image(s, .Some(media.url.clone())) is .None {
+                    v.button_box("load_media", "Load", .Hug, .Fixed { pt: 24.0 }, fetch_btn_st, .SelectMessage { event_id: item.event_id.clone() })
+                }
+            }
+        }
+    }
+
+    if !item.redacted && !item.reactions.is_empty() {
+        v.row("reactions_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            for rx_i in 0..item.reactions.len() {
+                let rx = item.reactions[rx_i]
+                let rx_st = v.style(ui.Style {
+                    border_w: 1.0,
+                    border: .Some(if rx.reacted_by_me { p.accent } else { p.border }),
+                    ..pill_button_style(
+                        if rx.reacted_by_me { p.accent_tint } else { p.elevated_bg },
+                        p.hover_bg,
+                        if rx.reacted_by_me { p.accent } else { p.text_secondary },
+                        999.0, 9.0, 3.0, 11.5, ui.FACE_SEMIBOLD
+                    )
+                })
+                let lbl = reaction_label(rx.key)
+                lbl.push(" ")
+                std.text.push_u64(mut lbl, rx.count)
+                v.button_box(
+                    "rx_${rx_i}",
+                    lbl,
+                    .Hug,
+                    .Fixed { pt: 24.0 },
+                    rx_st,
+                    .ToggleReaction { event_id: item.event_id.clone(), key: rx.key.clone() },
+                )
+            }
+        }
+    }
+}
+
+/// Draws the main chat canvas: 54pt header, scrollable grouped timeline, typing bar, and elevated Composer.
+pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let canvas_st = v.style(ui.Style {
+        bg: .Some(p.canvas_bg),
+    })
+    let div_st = v.style(ui.Style {
+        bg: .Some(p.border),
+    })
+
+    let .Some(room_ix) = active_room_index(s) else {
+        let empty_title_st = v.style(ui.Style {
+            color: .Some(p.text_primary),
+            font: ui.Font.aligned(16.0, ui.FACE_BOLD, .Center),
+            text_align: .Some(.Center),
+        })
+        let empty_sub_st = v.style(ui.Style {
+            color: .Some(p.text_muted),
+            font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center),
+            text_align: .Some(.Center),
+        })
+        v.col("timeline", ui.Box { w: .Fill, h: .Fill, min_w: 0.0, align: .Center, justify: .Center, gap: 8.0, style: canvas_st }) { mut v =>
+            v.text("empty_t", "No channel selected", empty_title_st)
+            v.text("empty_s", "Pick a channel from the sidebar or press Ctrl+K to jump anywhere.", empty_sub_st)
+        }
+        return
+    }
+
+    let room = s.snapshot.rooms[room_ix]
+    let me_id = current_user_id(s)
+
+    let header_st = v.style(ui.Style {
+        pad: ui.Insets.xy(16.0, 10.0),
+    })
+    let sigil_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.sized(17.0, ui.FACE_BOLD),
+    })
+    let rname_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(15.0, ui.FACE_BOLD),
+    })
+    let topic_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+    let e2ee_chip_st = v.style(ui.Style {
+        bg: .Some(if room.is_encrypted { p.emerald_tint } else { p.elevated_bg }),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(8.0, 2.5),
+    })
+    let e2ee_chip_txt = v.style(ui.Style {
+        color: .Some(if room.is_encrypted { p.emerald } else { p.text_muted }),
+        font: ui.Font.aligned(10.5, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+
+    let hdr_pill_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 8.0, 9.0, 5.0, 11.5, ui.FACE_SEMIBOLD)
+    })
+    let hdr_pill_active_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        ..pill_button_style(p.accent_tint, p.hover_bg, p.accent, 8.0, 9.0, 5.0, 11.5, ui.FACE_BOLD)
+    })
+    let sas_waiting = s.snapshot.sas is .Some(sas) && sas.stage is .ShowingSas
+    let hdr_shield_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(if sas_waiting { p.amber } else { p.border }),
+        ..pill_button_style(
+            if sas_waiting { p.amber_tint } else { p.elevated_bg },
+            p.hover_bg,
+            if sas_waiting { p.amber } else { p.emerald },
+            8.0, 9.0, 5.0, 11.5, ui.FACE_BOLD
+        )
+    })
+
+    v.col("timeline", ui.Box { w: .Fill, h: .Fill, min_w: 0.0, style: canvas_st }) { mut v =>
+        // 54pt Top Channel Header
+        v.row("tl_header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 8.0, style: header_st }) { mut v =>
+            let sigil = if room.kind is .DirectMessage { "@" } else { "#" }
+            v.text("sigil", sigil, sigil_st)
+            v.text("rname", ellipsize(room.name, 18), rname_st)
+            v.row("e2ee_chip", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, gap: 4.0, style: e2ee_chip_st }) { mut v =>
+                if room.is_encrypted {
+                    v.canvas_static("lk", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+                        paint_lock_icon(p.emerald, 10.0, mut c)
+                    }
+                    v.text("lbl", "E2EE", e2ee_chip_txt)
+                } else {
+                    v.text("lbl", "Public", e2ee_chip_txt)
+                }
+            }
+            if !room.topic.is_empty() {
+                v.rect("hdr_vsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: div_st })
+                let max_topic: u64 = if s.show_members { 46 } else { 72 }
+                v.text("rtopic", ellipsize(room.topic, max_topic), topic_st)
+            }
+            v.space()
+            v.button_box("hdr_jump_btn", "Ctrl+K", .Hug, .Fixed { pt: 28.0 }, hdr_pill_st, .OpenQuickSwitcher)
+            v.button_box("hdr_shield_btn", "Shield", .Hug, .Fixed { pt: 28.0 }, hdr_shield_st, .OpenSecurity)
+            v.button_box("hdr_roles_btn", "Roles", .Hug, .Fixed { pt: 28.0 }, hdr_pill_st, .OpenPermissions)
+            v.button_box(
+                "hdr_members_btn",
+                "Members",
+                .Hug,
+                .Fixed { pt: 28.0 },
+                if s.show_members { hdr_pill_active_st } else { hdr_pill_st },
+                .ToggleMembers,
+            )
+        }
+
+        v.rect("tl_div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        // Scrollable Grouped Message Feed
+        let messages: Vec<plasma.model.TimelineItem> = match s.snapshot.messages_by_room.get_cloned(room.room_id) {
+            .Some(list) => list
+            .None => []
+        }
+
+        let welcome_card_st = v.style(ui.Style {
+            bg: .Some(p.elevated_bg),
+            border_w: 1.0,
+            border: .Some(p.border),
+            radius: 12.0,
+            pad: ui.Insets.xy(14.0, 9.0),
+        })
+        let welcome_title_st = v.style(ui.Style {
+            color: .Some(p.text_primary),
+            font: ui.Font.sized(15.5, ui.FACE_BOLD),
+        })
+        let welcome_sub_st = v.style(ui.Style {
+            color: .Some(p.text_secondary),
+            font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+        })
+        let older_btn_st = v.style(ui.Style {
+            border_w: 1.0,
+            border: .Some(p.border),
+            ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_muted, 8.0, 12.0, 4.0, 11.5, ui.FACE_SEMIBOLD)
+        })
+
+        let msg_head_idle_st = v.style(ui.Style {
+            hover_bg: .Some(p.hover_bg.with_alpha(0.55)),
+            radius: 10.0,
+            pad: ui.Insets.xy(10.0, 5.0),
+        })
+        let msg_head_sel_st = v.style(ui.Style {
+            bg: .Some(p.hover_bg),
+            hover_bg: .Some(p.active_bg),
+            border_w: 1.0,
+            border: .Some(p.accent_border),
+            radius: 10.0,
+            pad: ui.Insets.xy(10.0, 5.0),
+        })
+        let msg_cont_idle_st = v.style(ui.Style {
+            hover_bg: .Some(p.hover_bg.with_alpha(0.55)),
+            radius: 8.0,
+            pad: ui.Insets.xy(10.0, 2.5),
+        })
+        let msg_cont_sel_st = v.style(ui.Style {
+            bg: .Some(p.hover_bg),
+            hover_bg: .Some(p.active_bg),
+            border_w: 1.0,
+            border: .Some(p.accent_border),
+            radius: 8.0,
+            pad: ui.Insets.xy(10.0, 2.5),
+        })
+
+        let ts_st = v.style(ui.Style {
+            color: .Some(p.text_muted),
+            font: ui.Font.sized(11.0, ui.FACE_MONO),
+        })
+        let ts_gutter_st = v.style(ui.Style {
+            color: .Some(p.text_muted),
+            font: ui.Font.aligned(10.0, ui.FACE_MONO, .Center),
+            text_align: .Some(.Center),
+        })
+        let edited_st = v.style(ui.Style {
+            color: .Some(p.text_muted),
+            font: ui.Font.sized(10.5, ui.FACE_REGULAR),
+        })
+        let verified_st = v.style(ui.Style {
+            color: .Some(p.emerald),
+            font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
+        })
+        let unverified_enc_st = v.style(ui.Style {
+            color: .Some(p.text_muted),
+            font: ui.Font.sized(10.5, ui.FACE_REGULAR),
+        })
+        let reply_rail_st = v.style(ui.Style {
+            bg: .Some(p.accent),
+            radius: 1.5,
+        })
+        let reply_who_st = v.style(ui.Style {
+            color: .Some(p.accent),
+            font: ui.Font.sized(11.5, ui.FACE_BOLD),
+        })
+        let reply_prev_st = v.style(ui.Style {
+            color: .Some(p.text_muted),
+            font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        })
+
+        v.scroll("messages_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 2.0 }) { mut v =>
+            // Room welcome card + Load older history trigger
+            v.row("welcome_card", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: welcome_card_st }) { mut v =>
+                v.col("welcome_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 3.0 }) { mut v =>
+                    let w_head = if room.kind is .DirectMessage {
+                        room.name.clone()
+                    } else {
+                        let s_out = "Welcome to #"
+                        s_out.push(room.name)
+                        s_out
+                    }
+                    v.text("wt", ellipsize(w_head, 36), welcome_title_st)
+                    let w_desc = if room.is_encrypted {
+                        "Messages here are end-to-end encrypted with Olm v3 / Megolm v1."
+                    } else {
+                        "Start of visible Matrix room timeline."
+                    }
+                    v.text_box("ws", w_desc, .Fill, .Hug, welcome_sub_st)
+                }
+                v.button_box("load_older_btn", "Load Older", .Hug, .Fixed { pt: 28.0 }, older_btn_st, .LoadOlder)
+            }
+
+            for i in 0..messages.len() {
+                let item = messages[i]
+                let cont = if i > 0 {
+                    is_grouped_continuation(messages[i - 1], item)
+                } else {
+                    false
+                }
+                let is_selected = match s.selected_event_id {
+                    .Some(sel_ev) => sel_ev == item.event_id
+                    .None => false
+                }
+                let can_edit = item.sender == me_id && !item.redacted
+                let can_delete = (item.sender == me_id || room.power_levels.can_redact(me_id)) && !item.redacted
+
+                if !cont {
+                    let s_tier = sender_role_in_room(s, room, item.sender)
+                    let s_col = role_color(p, s_tier)
+                    let sender_name_st = v.style(ui.Style {
+                        color: .Some(s_col),
+                        font: ui.Font.sized(13.5, ui.FACE_BOLD),
+                    })
+                    let role_pill_st = v.style(ui.Style {
+                        bg: .Some(s_col.with_alpha(0.16)),
+                        corners: .Capsule,
+                        radius: 999.0,
+                        pad: ui.Insets.xy(6.0, 1.5),
+                    })
+                    let role_pill_txt = v.style(ui.Style {
+                        color: .Some(s_col),
+                        font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    let av_st = v.style(ui.Style {
+                        bg: .Some(user_color(p, item.sender)),
+                        radius: 14.0,
+                        squircle: true,
+                    })
+                    let av_txt_st = v.style(ui.Style {
+                        color: .Some(p.on_accent),
+                        font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+
+                    v.col_at("msg_group", i, ui.Box { w: .Fill, min_w: 0.0, gap: 6.0, style: if is_selected { msg_head_sel_st } else { msg_head_idle_st } }) { mut v =>
+                        v.on_click(.SelectMessage { event_id: item.event_id.clone() })
+
+                        // Optional Quote / Reply Reference Bar (3pt Plasma Indigo left stripe)
+                        if item.reply_to is .Some(rep) {
+                            v.row("reply_ref", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 8.0 }) { mut v =>
+                                v.stack("reply_rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: reply_rail_st }) { _ => {} }
+                                let who = "@"
+                                who.push(ellipsize(rep.sender_name, 16))
+                                v.text("r_who", who, reply_who_st)
+                                let max_prev: u64 = if s.show_members { 42 } else { 62 }
+                                v.text("r_prev", ellipsize(rep.preview, max_prev), reply_prev_st)
+                            }
+                        }
+
+                        v.row("head_row", ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: 12.0 }) { mut v =>
+                            v.col("avatar", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: av_st }) { mut v =>
+                                if lookup_image(s, item.sender_avatar) is .Some(img_id) {
+                                    v.image("img", ui.Size { w: 40.0, h: 40.0 }, img_id)
+                                } else {
+                                    let disp = if item.sender_name.is_empty() { item.sender } else { item.sender_name }
+                                    v.text("ini", initials_of(disp), av_txt_st)
+                                }
+                            }
+
+                            v.col("body_col", ui.Box { w: .Fill, min_w: 0.0, gap: 5.0 }) { mut v =>
+                                v.row("meta_bar", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 7.0 }) { mut v =>
+                                    let sname = if item.sender_name.is_empty() { item.sender.clone() } else { item.sender_name.clone() }
+                                    v.text("sender", ellipsize(sname, 20), sender_name_st)
+                                    if !(s_tier is .Member) {
+                                        v.row("role_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: role_pill_st }) { mut v =>
+                                            v.text("rl", s_tier.label(), role_pill_txt)
+                                        }
+                                    }
+                                    v.text("ts", format_timestamp(item.origin_server_ts), ts_st)
+                                    if item.encrypted {
+                                        v.row("e2e", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                                            let lk_col = if item.verified_sender { p.emerald } else { p.text_muted }
+                                            v.canvas_static("lk", ui.Size { w: 9.0, h: 9.0 }) { mut c =>
+                                                paint_lock_icon(lk_col, 9.0, mut c)
+                                            }
+                                            if item.verified_sender {
+                                                v.text("lbl", "Verified", verified_st)
+                                            } else {
+                                                v.text("lbl", "E2EE", unverified_enc_st)
+                                            }
+                                        }
+                                    }
+                                    if item.edited {
+                                        v.text("edited", "(edited)", edited_st)
+                                    }
+                                    if item.pending_local_echo {
+                                        v.text("echo", "· local", edited_st)
+                                    }
+                                    v.space()
+                                    draw_message_actions(item, can_edit, can_delete, is_selected, p, mut v)
+                                }
+
+                                draw_markdown_body(item, p, mut v)
+                                draw_message_media_and_reactions(s, item, p, mut v)
+                            }
+                        }
+                    }
+                } else {
+                    // Compact Continuation Row
+                    v.row_at("msg_cont", i, ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: 12.0, style: if is_selected { msg_cont_sel_st } else { msg_cont_idle_st } }) { mut v =>
+                        v.on_click(.SelectMessage { event_id: item.event_id.clone() })
+
+                        v.col("gutter", ui.Box { w: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
+                            v.text("ts", format_timestamp(item.origin_server_ts), ts_gutter_st)
+                        }
+
+                        v.col("body_col", ui.Box { w: .Fill, min_w: 0.0, gap: 5.0 }) { mut v =>
+                            draw_markdown_body(item, p, mut v)
+                            if item.edited || is_selected {
+                                v.row("cont_bar", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                    if item.edited {
+                                        v.text("edited", "(edited)", edited_st)
+                                    }
+                                    v.space()
+                                    draw_message_actions(item, can_edit, can_delete, is_selected, p, mut v)
+                                }
+                            }
+                            draw_message_media_and_reactions(s, item, p, mut v)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Typing Indicator + Elevated Composer Card
+        draw_composer_area(s, room, p, mut v)
+    }
+}
+
+priv fn draw_composer_area(
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let outer_st = v.style(ui.Style {
+        pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 14.0, specified: true },
+    })
+    let typing_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 12.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let banner_rail_st = v.style(ui.Style {
+        bg: .Some(if s.editing_event_id is .Some(_) { p.amber } else { p.accent }),
+        radius: 1.5,
+    })
+    let banner_txt_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+    })
+    let cancel_btn_st = v.style(pill_button_style(
+        p.sidebar_bg, p.hover_bg, p.text_muted, 6.0, 8.0, 3.0, 10.5, ui.FACE_BOLD
+    ))
+    let lock_badge_st = v.style(ui.Style {
+        bg: .Some(if room.is_encrypted { p.emerald_tint } else { p.sidebar_bg }),
+        radius: 8.0,
+        pad: ui.Insets.xy(8.0, 6.0),
+    })
+    let lock_txt_st = v.style(ui.Style {
+        color: .Some(if room.is_encrypted { p.emerald } else { p.text_muted }),
+        font: ui.Font.aligned(11.5, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let field_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 7.0),
+        radius: 8.0,
+        bg: .Some(p.input_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        hover_border: .Some(p.accent_border),
+        pressed_border: .Some(p.accent),
+        color: .Some(p.text_primary),
+        caret_ink: .Some(p.accent),
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR),
+    })
+    let send_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 9.0, 14.0, 7.0, 13.0, ui.FACE_BOLD
+    ))
+
+    let me_id = current_user_id(s)
+    let can_post = room.power_levels.can_send_message(me_id)
+
+    v.col("composer_outer", ui.Box { w: .Fill, gap: 6.0, style: outer_st }) { mut v =>
+        if !room.typing_users.is_empty() {
+            let t_line = "● "
+            t_line.push(std.text.join(room.typing_users.clone(), ", "))
+            if room.typing_users.len() == 1 {
+                t_line.push(" is typing…")
+            } else {
+                t_line.push(" are typing…")
+            }
+            v.text("typing_bar", ellipsize(t_line, 56), typing_st)
+        }
+
+        v.col("composer_card", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+            if s.editing_event_id is .Some(_) {
+                v.row("compose_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.stack("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: banner_rail_st }) { _ => {} }
+                    v.text("lbl", "Editing message", banner_txt_st)
+                    v.space()
+                    v.button_box("cancel_ctx", "Cancel", .Hug, .Fixed { pt: 22.0 }, cancel_btn_st, .CancelComposeContext)
+                }
+            } else if s.reply_to is .Some(rep) {
+                v.row("compose_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.stack("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: banner_rail_st }) { _ => {} }
+                    let r_lbl = "Replying to "
+                    r_lbl.push(ellipsize(rep.sender_name, 16))
+                    r_lbl.push(": ")
+                    r_lbl.push(ellipsize(rep.preview, 32))
+                    v.text("lbl", r_lbl, banner_txt_st)
+                    v.space()
+                    v.button_box("cancel_ctx", "Cancel", .Hug, .Fixed { pt: 22.0 }, cancel_btn_st, .CancelComposeContext)
+                }
+            }
+
+            let placeholder = if !can_post {
+                "You do not have permission to post in this room"
+            } else if room.kind is .DirectMessage {
+                let ph = "Message @"
+                ph.push(ellipsize(room.name, 20))
+                ph
+            } else {
+                let ph = "Message #"
+                ph.push(ellipsize(room.name, 20))
+                if room.is_encrypted { ph.push(" (Megolm E2EE)") }
+                ph
+            }
+
+            let spec = ui.FieldSpec {
+                w: .Fill,
+                h: .Fixed { pt: 36.0 },
+                font: .Some(ui.Font.sized(13.5, ui.FACE_REGULAR)),
+                style: field_st,
+            }
+
+            v.row("composer_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.row("e2ee_ind", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: lock_badge_st }) { mut v =>
+                    if room.is_encrypted {
+                        v.canvas_static("lk", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                            paint_lock_icon(p.emerald, 12.0, mut c)
+                        }
+                    } else {
+                        v.text("lk", "#", lock_txt_st)
+                    }
+                }
+                v.text_field("composer_input", placeholder, s.composer, spec, on_composer_change)
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendComposer)
+                let submit_lbl = if s.editing_event_id is .Some(_) { "Save" } else { "Send" }
+                v.button_box("send_btn", submit_lbl, .Hug, .Fixed { pt: 36.0 }, send_btn_st, .SendComposer)
+            }
+        }
+    }
+}

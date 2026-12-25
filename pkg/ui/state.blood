@@ -1,0 +1,369 @@
+namespace plasma.ui
+
+/// Active modal overlay kind.
+@derive(Eq, Show)
+pub enum ModalKind {
+    None
+    QuickSwitcher
+    Permissions
+    CreateRoom
+    CreateSpace
+    Security
+    Settings
+    MemberCard { user_id: str }
+}
+
+/// Outbound commands emitted by `plasma.ui` for the Matrix client / crypto engine bridge.
+pub enum UiAction {
+    Login { homeserver: str, username: str, password: str }
+    Logout
+    SendMessage { room_id: str, body: str, reply_to_event_id: Option<str> }
+    EditMessage { room_id: str, event_id: str, new_body: str }
+    ToggleReaction { room_id: str, event_id: str, key: str, reacted_by_me: bool, my_event_id: Option<str> }
+    RedactMessage { room_id: str, event_id: str }
+    CreateRoom { name: str, topic: str, parent_space_id: Option<str>, is_encrypted: bool, is_public: bool }
+    CreateSpace { name: str, topic: str }
+    SelectRoom { room_id: str }
+    LoadOlder { room_id: str }
+    UpdatePowerLevels { room_id: str, power_levels: plasma.model.PowerLevels }
+    KickMember { room_id: str, user_id: str }
+    BanMember { room_id: str, user_id: str }
+    InviteMember { room_id: str, user_id: str }
+    StartVerification { user_id: str, device_id: str }
+    ConfirmSas
+    CancelSas
+    SendTyping { room_id: str, typing: bool }
+    FetchMedia { mxc_uri: str }
+}
+
+/// Interactive UI messages handled by `plasma.ui.on`.
+pub enum PlasmaMsg {
+    Noop
+    LoginHomeserverChanged(ui.FieldChange)
+    LoginUsernameChanged(ui.FieldChange)
+    LoginPasswordChanged(ui.FieldChange)
+    SubmitLogin
+    EnterDemoMode
+    SelectHome
+    SelectSpace { space_id: str }
+    SelectRoom { room_id: str }
+    ToggleCategory { category: str }
+    LoadOlder
+    ComposerChanged(ui.FieldChange)
+    SendComposer
+    SelectMessage { event_id: str }
+    StartReply { event_id: str }
+    StartEdit { event_id: str }
+    CancelComposeContext
+    ToggleReaction { event_id: str, key: str }
+    QuickReact { event_id: str, key: str }
+    RedactMessage { event_id: str }
+    ToggleMembers
+    OpenQuickSwitcher
+    OpenPermissions
+    OpenCreateRoom
+    OpenCreateSpace
+    OpenSecurity
+    OpenSettings
+    OpenMemberCard { user_id: str }
+    CloseModal
+    EscapePressed
+    SwitcherQueryChanged(ui.FieldChange)
+    SwitcherConfirmTop
+    SwitcherPickRoom { room_id: str }
+    PermSelectRole { role: plasma.model.RoleTier }
+    PermAdjustThreshold { field: str, delta: i64 }
+    PermCycleMemberRole { user_id: str, promote: bool }
+    PermSave
+    CreateNameChanged(ui.FieldChange)
+    CreateTopicChanged(ui.FieldChange)
+    ToggleCreateEncrypted
+    ToggleCreatePublic
+    SubmitCreateRoom
+    SubmitCreateSpace
+    StartDeviceVerification { user_id: str, device_id: str }
+    ConfirmSas
+    CancelSas
+    ToggleTheme
+    InviteFieldChanged(ui.FieldChange)
+    SubmitInvite
+    KickMember { user_id: str }
+    BanMember { user_id: str }
+    PromoteMember { user_id: str, level: i64 }
+    DismissToast
+    Logout
+}
+
+/// Retained application UI state for Plasma.
+pub struct PlasmaUiState {
+    pub mode: ThemeMode = .Dark
+    pub logged_in: bool = false
+    pub demo_mode: bool = false
+    pub login_homeserver: ui.TextField = ui.TextField {}
+    pub login_username: ui.TextField = ui.TextField {}
+    pub login_password: ui.TextField = ui.TextField {}
+    pub login_error: Option<str> = .None
+    pub login_busy: bool = false
+    pub snapshot: plasma.model.UiSnapshot = plasma.model.UiSnapshot {}
+    pub selected_space_id: Option<str> = .None
+    pub selected_room_id: Option<str> = .None
+    pub collapsed_categories: Set<str> = Set.new()
+    pub composer: ui.TextField = ui.TextField {}
+    pub reply_to: Option<plasma.model.ReplyRef> = .None
+    pub editing_event_id: Option<str> = .None
+    pub selected_event_id: Option<str> = .None
+    pub show_members: bool = true
+    pub modal: ModalKind = .None
+    pub switcher_query: ui.TextField = ui.TextField {}
+    pub perm_draft: Option<plasma.model.PowerLevels> = .None
+    pub perm_selected_role: plasma.model.RoleTier = .Owner
+    pub create_name: ui.TextField = ui.TextField {}
+    pub create_topic: ui.TextField = ui.TextField {}
+    pub create_encrypted: bool = true
+    pub create_public: bool = false
+    pub invite_user_field: ui.TextField = ui.TextField {}
+    pub image_ids: Map<str, ui.ImageId> = Map.new()
+    pub actions: Vec<UiAction> = []
+    pub toast_text: Option<str> = .None
+    pub local_echo_seq: u64 = 1
+}
+
+/// Stable node `ui.Id` for the login homeserver input field.
+pub fn login_homeserver_id() -> ui.Id {
+    ui.key("plasma_root").child("login_screen").child("login_card").child("hs_group").child("hs_input")
+}
+
+/// Stable node `ui.Id` for the login username input field.
+pub fn login_username_id() -> ui.Id {
+    ui.key("plasma_root").child("login_screen").child("login_card").child("user_group").child("user_input")
+}
+
+/// Stable node `ui.Id` for the login password input field.
+pub fn login_password_id() -> ui.Id {
+    ui.key("plasma_root").child("login_screen").child("login_card").child("pass_group").child("pass_input")
+}
+
+/// Stable node `ui.Id` for the main message composer input field.
+pub fn composer_field_id() -> ui.Id {
+    ui.key("plasma_root").child("workspace").child("timeline").child("composer_outer").child("composer_card").child("composer_row").child("composer_input")
+}
+
+/// Stable node `ui.Id` for the Quick Switcher fuzzy search input field.
+pub fn switcher_field_id() -> ui.Id {
+    ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("switcher_search").child("switcher_input")
+}
+
+/// Stable node `ui.Id` for the Create Room / Create Space name input field.
+pub fn create_name_id() -> ui.Id {
+    ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("create_name_group").child("create_name_input")
+}
+
+/// Stable node `ui.Id` for the Create Room / Create Space topic input field.
+pub fn create_topic_id() -> ui.Id {
+    ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("create_topic_group").child("create_topic_input")
+}
+
+/// Stable node `ui.Id` for the Settings quick-invite input field.
+pub fn invite_user_id() -> ui.Id {
+    ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("invite_row").child("invite_input")
+}
+
+/// Constructs a fresh login screen state pre-populated with `homeserver`.
+pub fn PlasmaUiState.new_login(homeserver: str) -> PlasmaUiState {
+    let hs = ui.TextField {}
+    let default_hs = if homeserver.trim().is_empty() { "https://matrix.org" } else { homeserver.trim() }
+    hs.set(default_hs)
+    PlasmaUiState {
+        mode: .Dark,
+        logged_in: false,
+        demo_mode: false,
+        login_homeserver: move hs,
+        show_members: true,
+        create_encrypted: true,
+    }
+}
+
+priv fn pick_default_room_for_space(snap: plasma.model.UiSnapshot, space_id: Option<str>) -> Option<str> {
+    match space_id {
+        .Some(sid) => {
+            for r in snap.rooms {
+                if r.kind is .Channel && r.parent_space_id is .Some(ps) && ps == sid && r.name == "general" {
+                    return .Some(r.room_id.clone())
+                }
+            }
+            for r in snap.rooms {
+                if r.kind is .Channel && r.parent_space_id is .Some(ps) && ps == sid {
+                    return .Some(r.room_id.clone())
+                }
+            }
+            .None
+        }
+        .None => {
+            for r in snap.rooms {
+                if r.kind is .DirectMessage {
+                    return .Some(r.room_id.clone())
+                }
+            }
+            if snap.rooms.get_view(0) is .Some(first) {
+                .Some(first.room_id.clone())
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Constructs a populated demo workspace state in `mode` using `plasma.model.build_demo_workspace()`.
+pub fn PlasmaUiState.new_demo(mode: ThemeMode) -> PlasmaUiState {
+    let snap = plasma.model.build_demo_workspace()
+    let space_id: Option<str> = if snap.spaces.get_view(0) is .Some(sp) {
+        .Some(sp.space_id.clone())
+    } else {
+        .None
+    }
+    let room_id = pick_default_room_for_space(snap, space_id)
+    let hs = ui.TextField {}
+    hs.set("https://plasma.chat")
+    PlasmaUiState {
+        mode,
+        logged_in: true,
+        demo_mode: true,
+        login_homeserver: move hs,
+        snapshot: move snap,
+        selected_space_id: move space_id,
+        selected_room_id: move room_id,
+        show_members: true,
+        create_encrypted: true,
+    }
+}
+
+/// Drains and returns all queued `UiAction` commands accumulated since the last drain.
+pub fn PlasmaUiState.drain_actions(mut s: PlasmaUiState) -> Vec<UiAction> {
+    std.mem.replace(mut s.actions, [])
+}
+
+/// Free-function alias for `PlasmaUiState.drain_actions`.
+pub fn drain_actions(mut s: PlasmaUiState) -> Vec<UiAction> {
+    s.drain_actions()
+}
+
+/// Applies an updated engine `UiSnapshot`, transitioning out of the login spinner when a session arrives
+/// and preserving valid active Space/Room selections.
+pub fn PlasmaUiState.apply_snapshot(mut s: PlasmaUiState, move snap: plasma.model.UiSnapshot) {
+    if snap.session is .Some(_) {
+        s.logged_in = true
+        s.login_busy = false
+        s.login_error = .None
+    }
+    s.snapshot = move snap
+    let space_valid = match s.selected_space_id {
+        .Some(sid) => for sp in s.snapshot.spaces {
+            if sp.space_id == sid { break true }
+        } else {
+            false
+        }
+        .None => true
+    }
+    if !space_valid {
+        s.selected_space_id = if s.snapshot.spaces.get_view(0) is .Some(sp) {
+            .Some(sp.space_id.clone())
+        } else {
+            .None
+        }
+    }
+    let room_valid = match s.selected_room_id {
+        .Some(rid) => for r in s.snapshot.rooms {
+            if r.room_id == rid { break true }
+        } else {
+            false
+        }
+        .None => false
+    }
+    if !room_valid {
+        if s.selected_space_id is .None && s.snapshot.spaces.get_view(0) is .Some(sp) {
+            let has_dm = for r in s.snapshot.rooms {
+                if r.kind is .DirectMessage { break true }
+            } else {
+                false
+            }
+            if !has_dm {
+                s.selected_space_id = .Some(sp.space_id.clone())
+            }
+        }
+        s.selected_room_id = pick_default_room_for_space(s.snapshot, s.selected_space_id)
+    }
+}
+
+/// Free-function alias for `PlasmaUiState.apply_snapshot`.
+pub fn apply_snapshot(mut s: PlasmaUiState, move snap: plasma.model.UiSnapshot) {
+    s.apply_snapshot(move snap)
+}
+
+/// Registers an uploaded GPU texture `ui.ImageId` for a Matrix `mxc://` media URI.
+pub fn PlasmaUiState.set_image(mut s: PlasmaUiState, mxc_uri: str, id: ui.ImageId) {
+    s.image_ids.insert(mxc_uri.clone(), id)
+}
+
+/// Free-function alias for `PlasmaUiState.set_image`.
+pub fn set_image(mut s: PlasmaUiState, mxc_uri: str, id: ui.ImageId) {
+    s.set_image(mxc_uri, id)
+}
+
+/// Looks up an uploaded `ui.ImageId` for `mxc_uri` when present and non-empty.
+pub fn lookup_image(s: PlasmaUiState, mxc_uri: Option<str>) -> Option<ui.ImageId> {
+    let .Some(uri) = mxc_uri else { return .None }
+    if uri.is_empty() { return .None }
+    match s.image_ids.get_cloned(uri) {
+        .Some(id) => if id.is_none() { .None } else { .Some(id) }
+        .None => .None
+    }
+}
+
+/// Returns the active user ID (`"@grier:plasma.chat"` fallback when in demo/offline state).
+pub fn current_user_id(s: PlasmaUiState) -> str {
+    if s.snapshot.session is .Some(sess) && !sess.user_id.is_empty() {
+        sess.user_id.clone()
+    } else {
+        "@grier:plasma.chat"
+    }
+}
+
+/// Returns the active user's display name.
+pub fn current_display_name(s: PlasmaUiState) -> str {
+    if s.snapshot.session is .Some(sess) {
+        if !sess.display_name.is_empty() {
+            return sess.display_name.clone()
+        }
+        if !sess.user_id.is_empty() {
+            return initials_of(sess.user_id)
+        }
+    }
+    "Grier"
+}
+
+/// Finds the currently selected `RoomSummary` if any.
+pub fn active_room_index(s: PlasmaUiState) -> Option<u64> {
+    let .Some(rid) = s.selected_room_id else { return .None }
+    for i in 0..s.snapshot.rooms.len() {
+        if s.snapshot.rooms[i].room_id == rid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Finds the currently selected `SpaceSummary` index if any.
+pub fn active_space_index(s: PlasmaUiState) -> Option<u64> {
+    let .Some(sid) = s.selected_space_id else { return .None }
+    for i in 0..s.snapshot.spaces.len() {
+        if s.snapshot.spaces[i].space_id == sid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Default room helper exposed to sibling UI files.
+pub fn default_room_for_space(snap: plasma.model.UiSnapshot, space_id: Option<str>) -> Option<str> {
+    pick_default_room_for_space(snap, space_id)
+}

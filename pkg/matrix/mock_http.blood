@@ -1,0 +1,97 @@
+namespace plasma.matrix
+
+priv struct PendingBody {
+    data: Vec<u8>
+    offset: u64 = 0
+}
+
+priv struct MockBodies {
+    next: u32 = 0
+    pending: Map<u32, PendingBody> = Map.new()
+}
+
+priv fn mock_execute(hs: MockHomeserver, req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+    let url = http.parse_url(req.url) catch {
+        http.BadUrl { .. } => fail http.ClientError.Request {
+            method: req.method, url: req.url.clone(), kind: .InvalidUrl { detail: "Invalid request URL" }
+        }
+    }
+    let payload: Vec<u8> = match req.body {
+        .Empty => []
+        .Bytes { data } => data.clone()
+        .Text { data } | .Json { data } => std.bytes.of_str(data)
+    }
+    let (status, mime, body) = handle_request(hs, req.method, url.target,
+        req.headers.get("Authorization"), req.headers.get("Content-Type"), payload)
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", mime) catch {
+        err => fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .InvalidHeader { err } }
+    }
+    http.ClientResponse { status, headers, body, method: req.method, url: req.url.clone() }
+}
+
+pub layer MockMatrixHttp(hs: MockHomeserver): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let bodies: std.sync.Shared<std.sync.Mutex<MockBodies>> = std.sync.Shared.new_mutex(MockBodies {})
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let res = mock_execute(hs, req)?
+        let slot = bodies.with_mutex { mut b =>
+            b.next += 1
+            b.pending.insert(b.next, PendingBody { data: res.body.clone() })
+            b.next
+        }
+        let headers = res.headers
+        http.OpenedResponse.new(res.status, move headers, http.BodyHandle.mint(cap, slot, 1))
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else {
+            fail http.invalid_body_handle_error(.Get, "", "Foreign mock response")
+        }
+        let chunk = http.ClientBodyChunk {}
+        let found = bodies.with_mutex { mut b =>
+            b.pending.modify(slot) { mut pending =>
+                let start = pending.offset
+                let count = std.num.min(max_bytes, pending.data.len() - start)
+                pending.offset += count
+                chunk.data = pending.data.slice(start, pending.offset)
+                chunk.done = pending.offset == pending.data.len()
+            }
+        }
+        if !found { fail http.invalid_body_handle_error(.Get, "", "Closed mock response") }
+        chunk
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.unpack(cap, move handle) else {
+            fail http.invalid_body_handle_error(.Get, "", "Foreign mock response")
+        }
+        bodies.with_mutex { mut b => let _ = b.pending.remove(slot) }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs { out.push(try mock_execute(hs, req)) }
+        out
+    }
+}
+
+pub layer MockMatrixApp(hs: MockHomeserver): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let policy = http.RoutePolicy { encoding: .Encoded }
+        b.add(.Get, "/*path", 1, policy)?
+        b.add(.Post, "/*path", 2, policy)?
+        b.add(.Put, "/*path", 3, policy)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let target = std.text.from_utf8_slice(req.path()) ?? ""
+        let query = std.text.from_utf8_slice(req.query()) ?? ""
+        if !query.is_empty() { target.push("?$query") }
+        let (status, mime, data) = handle_request(hs, req.method(), target, req.header("Authorization"),
+            req.header("Content-Type"), req.body_bytes())
+        http.Response.bytes(status, move data).with_content_type(mime)
+    }
+}

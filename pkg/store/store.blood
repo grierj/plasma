@@ -1,0 +1,599 @@
+namespace plasma.store
+
+pub linear struct PlasmaStore {
+    priv db: bsqlite.Database
+}
+
+pub fn PlasmaStore.open(path: str) -> PlasmaStore needs { std.sys.Fs } fails { Error } {
+    let db = bsqlite.Database.open_rw(path) catch {
+        e => fail Error.Open { message: std.text.show(e) }
+    }
+    let s = PlasmaStore { db: move db }
+    migrate(mut s) catch {
+        e => {
+            PlasmaStore.close(move s)
+            fail e
+        }
+    }
+    move s
+}
+
+pub fn PlasmaStore.close(move s: PlasmaStore) needs { std.sys.Fs } {
+    let PlasmaStore { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn sql_error(e: bsqlite.Error) -> Error {
+    Error.Sql { message: std.text.show(e) }
+}
+
+priv fn finish_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    match move bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(e) => fail sql_error(e),
+        .WrongOwner(still) => {
+            loop (cur: bsqlite.Statement = move still) {
+                match move bsqlite.Statement.release_closed(move cur) {
+                    .None => break,
+                    .Some(next) => continue(move next),
+                }
+            }
+            fail sql_error(bsqlite.Error.Usage)
+        }
+    }
+}
+
+priv fn query<T>(mut s: PlasmaStore, sql: str, params: Vec<bsqlite.OwnedVal>, decode: (bsqlite.Statement) -> Result<T, Error>) -> Vec<T> needs { std.sys.Fs } fails { Error } {
+    let st = s.db.prepare(sql) catch { e => fail sql_error(e) }
+    let rows: Vec<T> = []
+    try {
+        for i in 0..params.len() {
+            st.bind((i + 1).to_u32(), params[i]) catch { e => fail sql_error(e) }
+        }
+        while (st.step(mut s.db) catch { e => fail sql_error(e) }) is .Row {
+            match decode(st) { .Ok(row) => rows.push(row), .Err(e) => fail e }
+        }
+    } catch {
+        err => {
+            finish_stmt(move st, mut s.db)?
+            fail err
+        }
+    }
+    finish_stmt(move st, mut s.db)?
+    rows
+}
+
+priv fn PlasmaStore.write(mut s: PlasmaStore, sql: str, params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { Error } {
+    let _ = query<i64>(mut s, sql, params, { _ => .Err(Error.Sql { message: "unexpected row from write" }) })?
+}
+
+priv fn text(v: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(v) }
+
+priv fn optional(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(t) => text(t)
+        .None => .Null
+    }
+}
+
+priv fn integer(st: bsqlite.Statement, i: u32) -> i64 fails { Error } {
+    let v = st.column(i) catch { e => fail sql_error(e) }
+    let .Some(n) = v.as_i64() else { fail Error.Corrupt { message: "expected integer at column $i" } }
+    n
+}
+
+priv fn string(st: bsqlite.Statement, i: u32) -> str fails { Error } {
+    let v = st.column(i) catch { e => fail sql_error(e) }
+    let .Some(t) = v.as_str() else { fail Error.Corrupt { message: "expected text at column $i" } }
+    t
+}
+
+priv fn nullable(st: bsqlite.Statement, i: u32) -> Option<str> fails { Error } {
+    let v = st.column(i) catch { e => fail sql_error(e) }
+    if v.is_null() { return .None }
+    .Some(string(st, i)?)
+}
+
+priv fn read_value(st: bsqlite.Statement) -> str fails { Error } {
+    string(st, 0)?
+}
+
+pub fn PlasmaStore.get_meta(mut s: PlasmaStore, key: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query<str>(mut s, "SELECT value FROM kv_meta WHERE key=?", [text(key)], { st => try read_value(st) })?
+    rows.get_cloned(0)
+}
+
+pub fn PlasmaStore.set_meta(mut s: PlasmaStore, key: str, value: str) needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT OR REPLACE INTO kv_meta(key,value) VALUES (?,?)", [text(key), text(value)])?
+}
+
+pub fn PlasmaStore.delete_meta(mut s: PlasmaStore, key: str) needs { std.sys.Fs } fails { Error } {
+    s.write("DELETE FROM kv_meta WHERE key=?", [text(key)])?
+}
+
+pub fn PlasmaStore.get_sync_token(mut s: PlasmaStore) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    s.get_meta("sync_token")?
+}
+
+pub fn PlasmaStore.set_sync_token(mut s: PlasmaStore, token: str) needs { std.sys.Fs } fails { Error } {
+    s.set_meta("sync_token", token)?
+}
+
+@derive(std.Json)
+priv struct SessionRecord {
+    pub homeserver: str
+    pub user_id: str
+    pub device_id: str
+    pub access_token: str
+    pub display_name: str
+    pub avatar_mxc: Option<str>
+}
+
+pub fn PlasmaStore.save_session(mut s: PlasmaStore, sess: plasma.model.SessionInfo) needs { std.sys.Fs } fails { Error } {
+    let record = SessionRecord {
+        homeserver: sess.homeserver.clone(), user_id: sess.user_id.clone(),
+        device_id: sess.device_id.clone(), access_token: sess.access_token.clone(),
+        display_name: sess.display_name.clone(), avatar_mxc: sess.avatar_mxc.clone()
+    }
+    s.set_meta("session", std.json.encode(record))?
+}
+
+pub fn PlasmaStore.load_session(mut s: PlasmaStore) -> Option<plasma.model.SessionInfo> needs { std.sys.Fs } fails { Error } {
+    let .Some(raw) = s.get_meta("session")? else { return .None }
+    let r = std.json.decode<SessionRecord>(raw) catch {
+        std.json.Bad { .. } => fail Error.Corrupt { message: "invalid session" }
+    }
+    .Some(plasma.model.SessionInfo {
+        homeserver: r.homeserver, user_id: r.user_id, device_id: r.device_id,
+        access_token: r.access_token, display_name: r.display_name, avatar_mxc: r.avatar_mxc
+    })
+}
+
+pub fn PlasmaStore.clear_session(mut s: PlasmaStore) needs { std.sys.Fs } fails { Error } {
+    s.write("DELETE FROM kv_meta WHERE key IN ('session','sync_token')", [])?
+}
+
+@derive(std.Json)
+priv struct AccountRecord {
+    pub pickle: str
+    pub pickle_key_hex: str
+}
+
+pub fn PlasmaStore.save_crypto_account(mut s: PlasmaStore, pickle: str, pickle_key_hex: str) needs { std.sys.Fs } fails { Error } {
+    let r = AccountRecord { pickle: pickle.clone(), pickle_key_hex: pickle_key_hex.clone() }
+    s.set_meta("crypto_account", std.json.encode(r))?
+}
+
+pub fn PlasmaStore.load_crypto_account(mut s: PlasmaStore) -> Option<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let .Some(raw) = s.get_meta("crypto_account")? else { return .None }
+    let r = std.json.decode<AccountRecord>(raw) catch {
+        std.json.Bad { .. } => fail Error.Corrupt { message: "invalid crypto account" }
+    }
+    .Some((r.pickle, r.pickle_key_hex))
+}
+
+priv fn count(st: bsqlite.Statement, i: u32) -> u64 fails { Error } {
+    let n = integer(st, i)?
+    if n < 0 { fail Error.Corrupt { message: "negative count" } }
+    n.to_u64()
+}
+
+priv fn bind_count(n: u64) -> bsqlite.OwnedVal fails { Error } {
+    if n > std.i64.MAX.to_u64() { fail Error.Sql { message: "count exceeds SQLite integer range" } }
+    .Int(n.to_i64())
+}
+
+priv fn blob(st: bsqlite.Statement, i: u32) -> Vec<u8> fails { Error } {
+    let v = st.column(i) catch { e => fail sql_error(e) }
+    match v {
+        .Blob(bytes) => bytes.clone()
+        _ => fail Error.Corrupt { message: "expected blob" }
+    }
+}
+
+priv fn read_power_levels(st: bsqlite.Statement, i: u32) -> plasma.model.PowerLevels fails { Error } {
+    let raw = string(st, i)?
+    plasma.model.PowerLevels.from_json(raw) catch {
+        std.json.Bad { .. } => fail Error.Corrupt { message: "invalid power levels" }
+    }
+}
+
+priv fn bind_kind(v: plasma.model.RoomKind) -> bsqlite.OwnedVal {
+    match v {
+        .Channel => .Int(0)
+        .DirectMessage => .Int(1)
+        .Space => .Int(2)
+        .Category => .Int(3)
+    }
+}
+
+priv fn read_kind(st: bsqlite.Statement, i: u32) -> plasma.model.RoomKind fails { Error } {
+    match integer(st, i)? {
+        0 => .Channel
+        1 => .DirectMessage
+        2 => .Space
+        3 => .Category
+        _ => fail Error.Corrupt { message: "invalid kind" }
+    }
+}
+
+priv fn bind_membership(v: plasma.model.Membership) -> bsqlite.OwnedVal {
+    match v {
+        .Join => .Int(0)
+        .Invite => .Int(1)
+        .Leave => .Int(2)
+        .Ban => .Int(3)
+    }
+}
+
+priv fn read_membership(st: bsqlite.Statement, i: u32) -> plasma.model.Membership fails { Error } {
+    match integer(st, i)? {
+        0 => .Join
+        1 => .Invite
+        2 => .Leave
+        3 => .Ban
+        _ => fail Error.Corrupt { message: "invalid membership" }
+    }
+}
+
+pub fn PlasmaStore.upsert_room(mut s: PlasmaStore, room: plasma.model.RoomSummary) needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT OR REPLACE INTO rooms(room_id, name, canonical_alias, topic, avatar_mxc, kind, parent_space_id, category_name, is_encrypted, unread_count, highlight_count, prev_batch, last_activity_ts, last_message_preview, power_levels_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+        text(room.room_id),
+        text(room.name),
+        optional(room.canonical_alias),
+        text(room.topic),
+        optional(room.avatar_mxc),
+        bind_kind(room.kind),
+        optional(room.parent_space_id),
+        text(room.category_name),
+        bsqlite.OwnedVal.bool(room.is_encrypted),
+        bind_count(room.unread_count)?,
+        bind_count(room.highlight_count)?,
+        optional(room.prev_batch_token),
+        .Int(room.last_activity_ts),
+        text(room.last_message_preview),
+        text(room.power_levels.to_json()),
+    ])?
+}
+
+priv fn read_rooms(st: bsqlite.Statement) -> plasma.model.RoomSummary fails { Error } {
+    plasma.model.RoomSummary {
+        room_id: string(st, 0)?,
+        name: string(st, 1)?,
+        canonical_alias: nullable(st, 2)?,
+        topic: string(st, 3)?,
+        avatar_mxc: nullable(st, 4)?,
+        kind: read_kind(st, 5)?,
+        parent_space_id: nullable(st, 6)?,
+        category_name: string(st, 7)?,
+        is_encrypted: integer(st, 8)? != 0,
+        unread_count: count(st, 9)?,
+        highlight_count: count(st, 10)?,
+        prev_batch_token: nullable(st, 11)?,
+        last_activity_ts: integer(st, 12)?,
+        last_message_preview: string(st, 13)?,
+        power_levels: read_power_levels(st, 14)?,
+    }
+}
+
+pub fn PlasmaStore.load_rooms(mut s: PlasmaStore) -> Vec<plasma.model.RoomSummary> needs { std.sys.Fs } fails { Error } {
+    query<plasma.model.RoomSummary>(mut s,
+        "SELECT room_id, name, canonical_alias, topic, avatar_mxc, kind, parent_space_id, category_name, is_encrypted, unread_count, highlight_count, prev_batch, last_activity_ts, last_message_preview, power_levels_json FROM rooms ORDER BY last_activity_ts DESC,room_id",
+        [], { st => try read_rooms(st) })?
+}
+
+pub struct SpaceChildRow {
+    pub space_id: str
+    pub child_id: str
+    pub sort_order: str
+    pub suggested: bool
+}
+
+pub fn PlasmaStore.upsert_space_child(mut s: PlasmaStore, row: SpaceChildRow) needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT OR REPLACE INTO space_children(space_id, child_id, sort_order, suggested) VALUES (?,?,?,?)", [
+        text(row.space_id),
+        text(row.child_id),
+        text(row.sort_order),
+        bsqlite.OwnedVal.bool(row.suggested),
+    ])?
+}
+
+priv fn read_space_children(st: bsqlite.Statement) -> SpaceChildRow fails { Error } {
+    SpaceChildRow {
+        space_id: string(st, 0)?,
+        child_id: string(st, 1)?,
+        sort_order: string(st, 2)?,
+        suggested: integer(st, 3)? != 0,
+    }
+}
+
+pub fn PlasmaStore.load_space_children(mut s: PlasmaStore, space_id: str) -> Vec<SpaceChildRow> needs { std.sys.Fs } fails { Error } {
+    query<SpaceChildRow>(mut s,
+        "SELECT space_id, child_id, sort_order, suggested FROM space_children WHERE space_id=? ORDER BY sort_order,child_id",
+        [text(space_id)], { st => try read_space_children(st) })?
+}
+
+pub fn PlasmaStore.load_all_space_children(mut s: PlasmaStore) -> Vec<SpaceChildRow> needs { std.sys.Fs } fails { Error } {
+    query<SpaceChildRow>(mut s,
+        "SELECT space_id, child_id, sort_order, suggested FROM space_children ORDER BY space_id,sort_order,child_id",
+        [], { st => try read_space_children(st) })?
+}
+
+pub fn PlasmaStore.upsert_member(mut s: PlasmaStore, room_id: str, m: plasma.model.RoomMember) needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT OR REPLACE INTO room_members(room_id, user_id, display_name, avatar_mxc, membership, power_level) VALUES (?,?,?,?,?,?)", [
+        text(room_id),
+        text(m.user_id),
+        text(m.display_name),
+        optional(m.avatar_mxc),
+        bind_membership(m.membership),
+        .Int(m.power_level),
+    ])?
+}
+
+priv fn read_room_members(st: bsqlite.Statement) -> plasma.model.RoomMember fails { Error } {
+    plasma.model.RoomMember {
+        user_id: string(st, 0)?,
+        display_name: string(st, 1)?,
+        avatar_mxc: nullable(st, 2)?,
+        membership: read_membership(st, 3)?,
+        power_level: integer(st, 4)?,
+    }
+}
+
+pub fn PlasmaStore.load_members(mut s: PlasmaStore, room_id: str) -> Vec<plasma.model.RoomMember> needs { std.sys.Fs } fails { Error } {
+    query<plasma.model.RoomMember>(mut s,
+        "SELECT user_id, display_name, avatar_mxc, membership, power_level FROM room_members WHERE room_id=? ORDER BY user_id",
+        [text(room_id)], { st => try read_room_members(st) })?
+}
+
+pub fn PlasmaStore.upsert_device_key(mut s: PlasmaStore, dev: plasma.model.DeviceInfo, raw_json: str) needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT OR REPLACE INTO device_keys(user_id, device_id, curve25519, ed25519, display_name, verified, blacklisted, raw_json) VALUES (?,?,?,?,?,?,?,?)", [
+        text(dev.user_id),
+        text(dev.device_id),
+        text(dev.curve25519_key),
+        text(dev.ed25519_key),
+        text(dev.display_name),
+        bsqlite.OwnedVal.bool(dev.verified),
+        bsqlite.OwnedVal.bool(dev.blacklisted),
+        text(raw_json),
+    ])?
+}
+
+priv fn read_device_keys(st: bsqlite.Statement) -> plasma.model.DeviceInfo fails { Error } {
+    plasma.model.DeviceInfo {
+        user_id: string(st, 0)?,
+        device_id: string(st, 1)?,
+        curve25519_key: string(st, 2)?,
+        ed25519_key: string(st, 3)?,
+        display_name: string(st, 4)?,
+        verified: integer(st, 5)? != 0,
+        blacklisted: integer(st, 6)? != 0,
+    }
+}
+
+pub fn PlasmaStore.load_device_keys(mut s: PlasmaStore, user_id: str) -> Vec<plasma.model.DeviceInfo> needs { std.sys.Fs } fails { Error } {
+    query<plasma.model.DeviceInfo>(mut s,
+        "SELECT user_id, device_id, curve25519, ed25519, display_name, verified, blacklisted FROM device_keys WHERE user_id=? ORDER BY device_id",
+        [text(user_id)], { st => try read_device_keys(st) })?
+}
+
+pub fn PlasmaStore.load_all_device_keys(mut s: PlasmaStore) -> Vec<plasma.model.DeviceInfo> needs { std.sys.Fs } fails { Error } {
+    query<plasma.model.DeviceInfo>(mut s,
+        "SELECT user_id, device_id, curve25519, ed25519, display_name, verified, blacklisted FROM device_keys ORDER BY user_id,device_id",
+        [], { st => try read_device_keys(st) })?
+}
+
+pub struct StoredOlmSession {
+    pub sender_key: str
+    pub session_id: str
+    pub pickle: str
+    pub last_used_ts: i64
+}
+
+pub fn PlasmaStore.save_olm_session(mut s: PlasmaStore, sess: StoredOlmSession) needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT OR REPLACE INTO olm_sessions(sender_key, session_id, pickle, last_used_ts) VALUES (?,?,?,?)", [
+        text(sess.sender_key),
+        text(sess.session_id),
+        text(sess.pickle),
+        .Int(sess.last_used_ts),
+    ])?
+}
+
+priv fn read_olm_sessions(st: bsqlite.Statement) -> StoredOlmSession fails { Error } {
+    StoredOlmSession {
+        sender_key: string(st, 0)?,
+        session_id: string(st, 1)?,
+        pickle: string(st, 2)?,
+        last_used_ts: integer(st, 3)?,
+    }
+}
+
+pub fn PlasmaStore.load_olm_sessions(mut s: PlasmaStore, sender_key: str) -> Vec<StoredOlmSession> needs { std.sys.Fs } fails { Error } {
+    query<StoredOlmSession>(mut s,
+        "SELECT sender_key, session_id, pickle, last_used_ts FROM olm_sessions WHERE sender_key=? ORDER BY last_used_ts DESC,session_id",
+        [text(sender_key)], { st => try read_olm_sessions(st) })?
+}
+
+pub struct StoredInboundGroupSession {
+    pub room_id: str
+    pub sender_key: str
+    pub session_id: str
+    pub pickle: str
+}
+
+pub fn PlasmaStore.save_inbound_group_session(mut s: PlasmaStore, sess: StoredInboundGroupSession) needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT OR REPLACE INTO inbound_group_sessions(room_id, sender_key, session_id, pickle) VALUES (?,?,?,?)", [
+        text(sess.room_id),
+        text(sess.sender_key),
+        text(sess.session_id),
+        text(sess.pickle),
+    ])?
+}
+
+priv fn read_inbound_group_sessions(st: bsqlite.Statement) -> StoredInboundGroupSession fails { Error } {
+    StoredInboundGroupSession {
+        room_id: string(st, 0)?,
+        sender_key: string(st, 1)?,
+        session_id: string(st, 2)?,
+        pickle: string(st, 3)?,
+    }
+}
+
+pub fn PlasmaStore.load_inbound_group_session(mut s: PlasmaStore, room_id: str, sender_key: str, session_id: str) -> Option<StoredInboundGroupSession> needs { std.sys.Fs } fails { Error } {
+    let rows = query<StoredInboundGroupSession>(mut s,
+        "SELECT room_id, sender_key, session_id, pickle FROM inbound_group_sessions WHERE room_id=? AND sender_key=? AND session_id=?",
+        [text(room_id), text(sender_key), text(session_id)], { st => try read_inbound_group_sessions(st) })?
+    rows.get_cloned(0)
+}
+
+pub fn PlasmaStore.load_all_inbound_group_sessions(mut s: PlasmaStore) -> Vec<StoredInboundGroupSession> needs { std.sys.Fs } fails { Error } {
+    query<StoredInboundGroupSession>(mut s,
+        "SELECT room_id, sender_key, session_id, pickle FROM inbound_group_sessions ORDER BY room_id,sender_key,session_id",
+        [], { st => try read_inbound_group_sessions(st) })?
+}
+
+pub struct StoredOutboundGroupSession {
+    pub room_id: str
+    pub session_id: str
+    pub pickle: str
+    pub created_ts: i64
+    pub message_count: u64
+    pub shared_devices_json: str
+}
+
+pub fn PlasmaStore.save_outbound_group_session(mut s: PlasmaStore, sess: StoredOutboundGroupSession) needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT OR REPLACE INTO outbound_group_sessions(room_id, session_id, pickle, created_ts, message_count, shared_devices_json) VALUES (?,?,?,?,?,?)", [
+        text(sess.room_id),
+        text(sess.session_id),
+        text(sess.pickle),
+        .Int(sess.created_ts),
+        bind_count(sess.message_count)?,
+        text(sess.shared_devices_json),
+    ])?
+}
+
+priv fn read_outbound_group_sessions(st: bsqlite.Statement) -> StoredOutboundGroupSession fails { Error } {
+    StoredOutboundGroupSession {
+        room_id: string(st, 0)?,
+        session_id: string(st, 1)?,
+        pickle: string(st, 2)?,
+        created_ts: integer(st, 3)?,
+        message_count: count(st, 4)?,
+        shared_devices_json: string(st, 5)?,
+    }
+}
+
+pub fn PlasmaStore.load_outbound_group_session(mut s: PlasmaStore, room_id: str) -> Option<StoredOutboundGroupSession> needs { std.sys.Fs } fails { Error } {
+    let rows = query<StoredOutboundGroupSession>(mut s,
+        "SELECT room_id, session_id, pickle, created_ts, message_count, shared_devices_json FROM outbound_group_sessions WHERE room_id=?",
+        [text(room_id)], { st => try read_outbound_group_sessions(st) })?
+    rows.get_cloned(0)
+}
+
+pub struct StoredMedia {
+    pub mxc_uri: str
+    pub content_type: str
+    pub data: Vec<u8>
+    pub fetched_ts: i64
+}
+
+pub fn PlasmaStore.put_media(mut s: PlasmaStore, media: StoredMedia) needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT OR REPLACE INTO media_cache(mxc_uri, content_type, data, fetched_ts) VALUES (?,?,?,?)", [
+        text(media.mxc_uri),
+        text(media.content_type),
+        bsqlite.OwnedVal.blob(media.data),
+        .Int(media.fetched_ts),
+    ])?
+}
+
+priv fn read_media_cache(st: bsqlite.Statement) -> StoredMedia fails { Error } {
+    StoredMedia {
+        mxc_uri: string(st, 0)?,
+        content_type: string(st, 1)?,
+        data: blob(st, 2)?,
+        fetched_ts: integer(st, 3)?,
+    }
+}
+
+pub fn PlasmaStore.get_media(mut s: PlasmaStore, mxc_uri: str) -> Option<StoredMedia> needs { std.sys.Fs } fails { Error } {
+    let rows = query<StoredMedia>(mut s,
+        "SELECT mxc_uri, content_type, data, fetched_ts FROM media_cache WHERE mxc_uri=?",
+        [text(mxc_uri)], { st => try read_media_cache(st) })?
+    rows.get_cloned(0)
+}
+
+pub struct StoredEvent {
+    pub seq: i64
+    pub room_id: str
+    pub event_id: str
+    pub sender: str
+    pub event_type: str
+    pub origin_server_ts: i64
+    pub raw_json: str
+    pub decrypted_json: Option<str>
+}
+
+priv fn read_events(st: bsqlite.Statement) -> StoredEvent fails { Error } {
+    StoredEvent {
+        seq: integer(st, 0)?,
+        room_id: string(st, 1)?,
+        event_id: string(st, 2)?,
+        sender: string(st, 3)?,
+        event_type: string(st, 4)?,
+        origin_server_ts: integer(st, 5)?,
+        raw_json: string(st, 6)?,
+        decrypted_json: nullable(st, 7)?,
+    }
+}
+
+
+pub fn PlasmaStore.delete_room(mut s: PlasmaStore, room_id: str) needs { std.sys.Fs } fails { Error } {
+    s.write("DELETE FROM rooms WHERE room_id=?", [text(room_id)])?
+}
+
+pub fn PlasmaStore.delete_outbound_group_session(mut s: PlasmaStore, room_id: str) needs { std.sys.Fs } fails { Error } {
+    s.write("DELETE FROM outbound_group_sessions WHERE room_id=?", [text(room_id)])?
+}
+
+pub fn PlasmaStore.set_device_verified(mut s: PlasmaStore, user_id: str, device_id: str, verified: bool) needs { std.sys.Fs } fails { Error } {
+    s.write("UPDATE device_keys SET verified=? WHERE user_id=? AND device_id=?",
+        [bsqlite.OwnedVal.bool(verified), text(user_id), text(device_id)])?
+}
+
+pub fn PlasmaStore.append_event(mut s: PlasmaStore, room_id: str, event_id: str, sender: str, event_type: str, origin_server_ts: i64, raw_json: str, decrypted_json: Option<str>) needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT OR IGNORE INTO events(room_id,event_id,sender,event_type,origin_server_ts,raw_json,decrypted_json) VALUES (?,?,?,?,?,?,?)",
+        [text(room_id), text(event_id), text(sender), text(event_type), .Int(origin_server_ts), text(raw_json), optional(decrypted_json)])?
+}
+
+pub fn PlasmaStore.update_event_decrypted(mut s: PlasmaStore, event_id: str, decrypted_json: str) needs { std.sys.Fs } fails { Error } {
+    s.write("UPDATE events SET decrypted_json=? WHERE event_id=?", [text(decrypted_json), text(event_id)])?
+}
+
+priv const EVENT_COLUMNS: str = "SELECT seq, room_id, event_id, sender, event_type, origin_server_ts, raw_json, decrypted_json FROM events WHERE room_id=?"
+
+priv fn chronological(move rows: Vec<StoredEvent>) -> Vec<StoredEvent> {
+    let out: Vec<StoredEvent> = []
+    while !rows.is_empty() {
+        let row = rows.pop() catch { NotFound => break }
+        out.push(row)
+    }
+    out
+}
+
+pub fn PlasmaStore.load_recent_events(mut s: PlasmaStore, room_id: str, limit: u64) -> Vec<StoredEvent> needs { std.sys.Fs } fails { Error } {
+    let rows = query<StoredEvent>(mut s, "$EVENT_COLUMNS ORDER BY seq DESC LIMIT ?",
+        [text(room_id), bind_count(limit)?], { st => try read_events(st) })?
+    chronological(move rows)
+}
+
+pub fn PlasmaStore.load_events_before(mut s: PlasmaStore, room_id: str, before_seq: i64, limit: u64) -> Vec<StoredEvent> needs { std.sys.Fs } fails { Error } {
+    let rows = query<StoredEvent>(mut s, "$EVENT_COLUMNS AND seq < ? ORDER BY seq DESC LIMIT ?",
+        [text(room_id), .Int(before_seq), bind_count(limit)?], { st => try read_events(st) })?
+    chronological(move rows)
+}
+
+pub fn PlasmaStore.load_undecrypted_events(mut s: PlasmaStore, room_id: str) -> Vec<StoredEvent> needs { std.sys.Fs } fails { Error } {
+    query<StoredEvent>(mut s, "$EVENT_COLUMNS AND event_type='m.room.encrypted' AND decrypted_json IS NULL ORDER BY seq",
+        [text(room_id)], { st => try read_events(st) })?
+}
+

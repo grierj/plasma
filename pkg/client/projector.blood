@@ -1,0 +1,223 @@
+namespace plasma.client
+
+priv fn initials(name: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for word in name.split(" ") {
+        if word.is_empty() { continue }
+        let first = std.text.decode_char(word, 0)
+        out.push(word[0..first.len])
+        count += 1
+        if count == 2 { break }
+    }
+    std.text.upper(out)
+}
+
+priv fn message_kind(msgtype: str) -> plasma.model.MessageKind {
+    match msgtype {
+        "m.emote" => .Emote
+        "m.notice" => .Notice
+        "m.image" => .Image
+        "m.video" => .Video
+        "m.audio" => .Audio
+        "m.file" => .File
+        _ => .Text
+    }
+}
+
+priv fn render_body(mut item: plasma.model.TimelineItem, content: std.json.DocNode) {
+    item.body = value(content, "body")
+    item.formatted_html = .None
+    if value(content, "format") == "org.matrix.custom.html" {
+        item.formatted_html = field(content, "formatted_body")
+    }
+}
+
+priv fn media_info(content: std.json.DocNode) -> Option<plasma.model.MediaInfo> {
+    let media = plasma.model.MediaInfo { url: value(content, "url"), filename: value(content, "body") }
+    if content.get("file") is .Some(file) {
+        media.url = value(file, "url")
+        media.encrypted_file_json = .Some(file.encode())
+    }
+    if media.url.is_empty() { return .None }
+    if content.get("info") is .Some(info) {
+        media.mime = value(info, "mimetype")
+        if info.get("size") is .Some(size) { media.size = size.as_u64() ?? 0 }
+        if info.get("w") is .Some(w) { media.w = std.num.min(w.as_u64() ?? 0, 4294967295).to_u32() }
+        if info.get("h") is .Some(h) { media.h = std.num.min(h.as_u64() ?? 0, 4294967295).to_u32() }
+    }
+    .Some(media)
+}
+
+priv fn reaction(mut item: plasma.model.TimelineItem, key: str, event: plasma.store.StoredEvent, me: str) {
+    let mine = event.sender == me
+    for r in mut item.reactions {
+        if r.key != key { continue }
+        r.count += 1
+        if mine {
+            r.reacted_by_me = true
+            r.my_event_id = .Some(event.event_id.clone())
+        }
+        return
+    }
+    item.reactions.push(plasma.model.ReactionCount {
+        key: key.clone(), count: 1, reacted_by_me: mine, my_event_id: if mine { .Some(event.event_id.clone()) } else { .None }
+    })
+}
+
+priv fn redactions(events: Vec<plasma.store.StoredEvent>) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    for ev in events {
+        let .Ok(doc) = try document(ev.raw_json) else { continue }
+        let root = doc.root()
+        if root.get("unsigned") is .Some(extra) {
+            if extra.get("redacted_because").is_some() { let _ = ids.insert(ev.event_id.clone()) }
+        }
+        if ev.event_type != "m.room.redaction" { continue }
+        if field(root, "redacts") is .Some(id) { let _ = ids.insert(id) }
+        if root.get("content") is .Some(c) {
+            if field(c, "redacts") is .Some(id) { let _ = ids.insert(id) }
+        }
+    }
+    ids
+}
+
+priv fn sender_verified(ev: plasma.store.StoredEvent, devices: Vec<plasma.model.DeviceInfo>) -> bool {
+    if ev.decrypted_json.is_none() { return false }
+    let .Ok(doc) = try document(ev.raw_json) else { return false }
+    let .Some(content) = doc.root().get("content") else { return false }
+    let key = value(content, "sender_key")
+    for dev in devices {
+        if dev.user_id == ev.sender && dev.curve25519_key == key && dev.verified && !dev.blacklisted { return true }
+    }
+    false
+}
+
+priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.model.RoomMember>,
+    devices: Vec<plasma.model.DeviceInfo>, me: str) -> Vec<plasma.model.TimelineItem> {
+    events.sort_by_key { ev => ev.origin_server_ts }
+    let removed = redactions(events)
+    let items: Vec<plasma.model.TimelineItem> = []
+    let indexes: Map<str, u64> = Map.new()
+    for ev in events {
+        let .Ok(doc) = try document(ev.decrypted_json.clone() ?? ev.raw_json.clone()) else { continue }
+        let root = doc.root()
+        let kind = field(root, "type") ?? ev.event_type.clone()
+        let .Some(content) = root.get("content") else { continue }
+        let redacted = removed.contains(ev.event_id)
+        let item = plasma.model.TimelineItem {
+            room_id: ev.room_id.clone(), event_id: ev.event_id.clone(), sender: ev.sender.clone(), sender_name: ev.sender.clone(),
+            origin_server_ts: ev.origin_server_ts, encrypted: ev.event_type == "m.room.encrypted", redacted
+        }
+        if content.get("m.relates_to") is .Some(rel) {
+            let target = value(rel, "event_id")
+            let relation = value(rel, "rel_type")
+            if relation == "m.replace" || relation == "m.annotation" {
+                if redacted || removed.contains(target) { continue }
+                let .Some(i) = indexes.get_cloned(target) else { continue }
+                if relation == "m.replace" && kind == "m.room.message" && items[i].sender == ev.sender {
+                    if content.get("m.new_content") is .Some(replacement) {
+                        render_body(mut items[i], replacement)
+                        items[i].edited = true
+                    }
+                } else if relation == "m.annotation" && kind == "m.reaction" {
+                    if field(rel, "key") is .Some(key) { reaction(mut items[i], key, ev, me) }
+                }
+                continue
+            }
+            if !redacted && relation == "m.thread" { item.thread_root_id = .Some(target) }
+            if !redacted && rel.get("m.in_reply_to") is .Some(reply) {
+                if indexes.get_cloned(value(reply, "event_id")) is .Some(i) {
+                    item.reply_to = .Some(plasma.model.ReplyRef {
+                        event_id: items[i].event_id.clone(), sender: items[i].sender.clone(),
+                        sender_name: items[i].sender_name.clone(), preview: items[i].body.clone()
+                    })
+                }
+            }
+        }
+        if kind != "m.room.message" && kind != "m.room.encrypted" { continue }
+        if redacted {
+            item.kind = .Redacted
+        } else if kind == "m.room.encrypted" {
+            item.kind = if value(content, "algorithm") == MEGOLM { .EncryptedPending } else { .DecryptionFailed }
+        } else {
+            item.kind = message_kind(value(content, "msgtype"))
+            render_body(mut item, content)
+            item.media = media_info(content)
+            item.verified_sender = sender_verified(ev, devices)
+        }
+        for member in members {
+            if member.user_id != item.sender { continue }
+            item.sender_name = member.display_name.clone()
+            item.sender_avatar = member.avatar_mxc.clone()
+            break
+        }
+        indexes.insert(ev.event_id.clone(), items.len())
+        items.push(item)
+    }
+    items
+}
+
+pub fn project_snapshot(mut store: plasma.store.PlasmaStore, session: Option<plasma.model.SessionInfo>,
+    connection: plasma.model.ConnectionStatus, own_fingerprint: str, typing_by_room: Map<str, Vec<str>>,
+    sas: Option<plasma.model.SasVerificationState>) -> plasma.model.UiSnapshot needs { std.sys.Fs } fails { Error } {
+    let me = if session is .Some(s) { s.user_id.clone() } else { "" }
+    let snap = plasma.model.UiSnapshot {
+        session: session.clone(), connection: connection.clone(), own_device_fingerprint: own_fingerprint.clone(),
+        sas: sas.clone(), devices: store.load_all_device_keys() catch { err => fail Error.Store { err } }
+    }
+    let rooms = store.load_rooms() catch { err => fail Error.Store { err } }
+    let children = store.load_all_space_children() catch { err => fail Error.Store { err } }
+    for room in mut rooms {
+        if room.kind == .Space {
+            let space = plasma.model.SpaceSummary {
+                space_id: room.room_id.clone(), name: room.name.clone(), initials: initials(room.name),
+                topic: room.topic.clone(), avatar_mxc: room.avatar_mxc.clone()
+            }
+            for child in children {
+                if child.space_id == room.room_id { space.child_room_ids.push(child.child_id.clone()) }
+            }
+            snap.spaces.push(space)
+            continue
+        }
+        for child in children {
+            if child.child_id == room.room_id && room.parent_space_id.is_none() { room.parent_space_id = .Some(child.space_id.clone()) }
+        }
+        let members = store.load_members(room.room_id) catch { err => fail Error.Store { err } }
+        for member in mut members {
+            member.power_level = room.power_levels.user_level(member.user_id)
+            if member.membership == .Join { room.member_count += 1 }
+        }
+        let window = store.get_meta("window:${room.room_id}") catch { err => fail Error.Store { err } }
+        let limit = std.num.parse_u64(window ?? "200") ?? 200
+        let events = store.load_recent_events(room.room_id, limit) catch { err => fail Error.Store { err } }
+        for ev in mut events {
+            if ev.raw_json.contains("\"local_echo\":true") {
+                let echo = store.get_meta("echo:${ev.event_id}") catch { err => fail Error.Store { err } }
+                ev.origin_server_ts = std.num.parse_i64(echo ?? "") ?? ev.origin_server_ts
+            }
+        }
+        let items = timeline(mut events, members, snap.devices, me)
+        if !items.is_empty() {
+            let last = items.len() - 1
+            room.last_message_preview = items[last].body.clone()
+            room.last_activity_ts = std.num.max(room.last_activity_ts, items[last].origin_server_ts)
+        }
+        room.typing_users = typing_by_room.get_cloned(room.room_id) ?? []
+        snap.messages_by_room.insert(room.room_id.clone(), items)
+        snap.members_by_room.insert(room.room_id.clone(), members)
+        snap.rooms.push(room.clone())
+    }
+    for space in mut snap.spaces {
+        for room in snap.rooms {
+            if room.parent_space_id == .Some(space.space_id.clone()) && !space.child_room_ids.contains(room.room_id) {
+                space.child_room_ids.push(room.room_id.clone())
+            }
+            if space.child_room_ids.contains(room.room_id) {
+                space.unread_count += room.unread_count
+                space.highlight_count += room.highlight_count
+            }
+        }
+    }
+    snap
+}

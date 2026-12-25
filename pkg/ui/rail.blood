@@ -1,0 +1,176 @@
+namespace plasma.ui
+
+priv fn total_dm_unreads(snap: plasma.model.UiSnapshot) -> (u64, u64) {
+    let unreads: u64 = 0
+    let highlights: u64 = 0
+    for r in snap.rooms {
+        if r.kind is .DirectMessage {
+            unreads += r.unread_count
+            highlights += r.highlight_count
+        }
+    }
+    (unreads, highlights)
+}
+
+/// Draws the 72pt vertical left Space Rail (Home/DMs orb, Space squircles, active pills, `+` New Space).
+pub fn draw_rail(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let rail_st = v.style(ui.Style {
+        bg: .Some(p.rail_bg),
+        pad: ui.Insets.xy(0.0, 12.0),
+    })
+    let active_pill_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        radius: 2.0,
+    })
+    let unread_dot_st = v.style(ui.Style {
+        bg: .Some(p.text_primary),
+        radius: 2.0,
+    })
+    let div_st = v.style(ui.Style {
+        bg: .Some(p.border),
+    })
+    let badge_pill_st = v.style(ui.Style {
+        bg: .Some(p.coral),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(5.0, 1.0),
+    })
+    let badge_txt_st = v.style(ui.Style {
+        color: .Some(p.on_accent),
+        font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let monogram_active_st = v.style(ui.Style {
+        color: .Some(p.on_accent),
+        font: ui.Font.aligned(14.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let monogram_idle_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.aligned(14.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+
+    let home_active = s.selected_space_id is .None
+    let (dm_unreads, dm_highlights) = total_dm_unreads(s.snapshot)
+
+    let home_sq_st = v.style(ui.Style {
+        bg: .Some(if home_active { p.accent } else { p.elevated_bg }),
+        hover_bg: .Some(if home_active { p.accent_hover } else { p.hover_bg }),
+        pressed_bg: .Some(p.accent),
+        radius: 14.0,
+        squircle: true,
+    })
+
+    let add_sq_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.emerald_tint),
+        pressed_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 14.0,
+        squircle: true,
+    })
+    let add_txt_st = v.style(ui.Style {
+        color: .Some(p.emerald),
+        font: ui.Font.aligned(18.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+
+    v.col("rail", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fill, gap: 10.0, align: .Center, style: rail_st }) { mut v =>
+        // Home / DMs Orb
+        v.row("home_slot", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 48.0 }, align: .Center }) { mut v =>
+            v.col("home_ind", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fill, align: .Start, justify: .Center }) { mut v =>
+                if home_active {
+                    v.rect("pill", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 28.0 }, style: active_pill_st })
+                } else if dm_unreads > 0 {
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 8.0 }, style: unread_dot_st })
+                } else {
+                    v.spacer("sp", .Fixed { pt: 4.0 }, .Fixed { pt: 4.0 })
+                }
+            }
+            v.stack("home_orb_wrap", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 } }) { mut v =>
+                v.col("home_orb", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: home_sq_st }) { mut v =>
+                    v.on_click(.SelectHome)
+                    v.canvas_static("home_emblem", ui.Size { w: 30.0, h: 30.0 }) { mut c =>
+                        paint_plasma_emblem(p, 30.0, home_active, mut c)
+                    }
+                }
+                if dm_highlights > 0 {
+                    v.col("home_badge_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                        v.row("home_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: badge_pill_st }) { mut v =>
+                            v.text("cnt", format_unread(dm_highlights), badge_txt_st)
+                        }
+                    }
+                }
+            }
+            v.spacer("home_r", .Fixed { pt: 12.0 }, .Fixed { pt: 4.0 })
+        }
+
+        // Hairline separator
+        v.rect("rail_sep", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        // Scrollable Space icons
+        v.scroll("spaces_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            for i in 0..s.snapshot.spaces.len() {
+                let sp = s.snapshot.spaces[i]
+                let is_active = match s.selected_space_id {
+                    .Some(sid) => sid == sp.space_id
+                    .None => false
+                }
+                let sp_accent = color_hex(sp.accent_rgb, 1.0)
+                let sp_sq_st = v.style(ui.Style {
+                    bg: .Some(if is_active { sp_accent } else { p.elevated_bg }),
+                    hover_bg: .Some(if is_active { sp_accent } else { p.hover_bg }),
+                    pressed_bg: .Some(sp_accent),
+                    border_w: if is_active { 0.0 } else { 1.0 },
+                    border: .Some(p.border),
+                    radius: 14.0,
+                    squircle: true,
+                })
+                let mono = if sp.initials.is_empty() { initials_of(sp.name) } else { sp.initials.clone() }
+                let uploaded = lookup_image(s, sp.avatar_mxc)
+
+                v.row_at("space_row", i, ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 48.0 }, align: .Center }) { mut v =>
+                    v.col("ind", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fill, align: .Start, justify: .Center }) { mut v =>
+                        if is_active {
+                            v.rect("pill", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 28.0 }, style: active_pill_st })
+                        } else if sp.unread_count > 0 {
+                            v.rect("dot", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 8.0 }, style: unread_dot_st })
+                        } else {
+                            v.spacer("sp", .Fixed { pt: 4.0 }, .Fixed { pt: 4.0 })
+                        }
+                    }
+                    v.stack("sq_wrap", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 } }) { mut v =>
+                        v.col("sq_btn", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: sp_sq_st }) { mut v =>
+                            v.on_click(.SelectSpace { space_id: sp.space_id.clone() })
+                            if uploaded is .Some(img_id) {
+                                v.image("avatar", ui.Size { w: 48.0, h: 48.0 }, img_id)
+                            } else {
+                                v.text("mono", mono, if is_active { monogram_active_st } else { monogram_idle_st })
+                            }
+                        }
+                        if sp.highlight_count > 0 {
+                            v.col("badge_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                                v.row("badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: badge_pill_st }) { mut v =>
+                                    v.text("cnt", format_unread(sp.highlight_count), badge_txt_st)
+                                }
+                            }
+                        }
+                    }
+                    v.spacer("r_pad", .Fixed { pt: 12.0 }, .Fixed { pt: 4.0 })
+                }
+            }
+
+            // `+` New Space squircle button
+            v.row("new_space_slot", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 48.0 }, align: .Center }) { mut v =>
+                v.spacer("l_pad", .Fixed { pt: 12.0 }, .Fixed { pt: 4.0 })
+                v.col("new_space_btn", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: add_sq_st }) { mut v =>
+                    v.on_click(.OpenCreateSpace)
+                    v.text("plus", "+", add_txt_st)
+                }
+                v.spacer("r_pad", .Fixed { pt: 12.0 }, .Fixed { pt: 4.0 })
+            }
+        }
+    }
+}

@@ -1,0 +1,60 @@
+namespace plasma.crypto
+
+pub fn write_varint(mut out: Vec<u8>, value: u64) {
+    let x = value
+    while x >= 128 {
+        out.push(x.to_u8() | 128)
+        x >>= 7
+    }
+    out.push(x.to_u8())
+}
+
+pub fn read_varint(data: [u8], mut at: u64) -> u64 fails { OlmError } {
+    let result: u64 = 0
+    for i in 0..10 {
+        if at >= data.len() { fail .InvalidLength }
+        let byte = data[at]
+        at += 1
+        if i == 9 && byte > 1 { fail .InvalidEncoding }
+        result |= (byte & 127).to_u64() << (7 * i)
+        if byte < 128 { return result }
+    }
+    fail .InvalidEncoding
+}
+
+pub fn write_bytes_field(mut out: Vec<u8>, number: u32, data: [u8])
+    requires number > 0 && number <= 0x1fffffff {
+    write_varint(mut out, (number.to_u64() << 3) | 2)
+    write_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+pub fn write_varint_field(mut out: Vec<u8>, number: u32, value: u64)
+    requires number > 0 && number <= 0x1fffffff {
+    write_varint(mut out, number.to_u64() << 3)
+    write_varint(mut out, value)
+}
+
+@derive(Copy)
+pub enum Field {
+    Varint { number: u32, value: u64 }
+    Bytes { number: u32, data: [u8] }
+}
+
+pub fn next_field(data: [u8], mut at: u64) -> Option<Field> from { data } fails { OlmError } {
+    if at == data.len() { return .None }
+    let tag = read_varint(data, mut at)?
+    if tag < 8 || tag > 0xffffffff { fail .InvalidEncoding }
+    let number = (tag >> 3).to_u32()
+    let value = read_varint(data, mut at)?
+    match tag & 7 {
+        0 => .Some(Field.Varint { number, value }),
+        2 => {
+            if value > data.len() - at { fail .InvalidLength }
+            let start = at
+            at += value
+            .Some(Field.Bytes { number, data: data[start..at] })
+        },
+        _ => fail .InvalidEncoding,
+    }
+}

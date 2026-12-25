@@ -1,0 +1,196 @@
+namespace plasma.ui
+
+/// Effective power level of `member` in `room`, honoring `room.power_levels` overrides first.
+pub fn effective_member_level(room: plasma.model.RoomSummary, member: plasma.model.RoomMember) -> i64 {
+    match room.power_levels.users.get_cloned(member.user_id) {
+        .Some(lv) => lv
+        .None => member.power_level
+    }
+}
+
+/// Short 3-letter badge tag for elevated/muted role tiers.
+pub fn short_role_tag(tier: plasma.model.RoleTier) -> str {
+    match tier {
+        .Owner => "OWN"
+        .Admin => "ADM"
+        .Moderator => "MOD"
+        .Trusted => "TRU"
+        .Member => ""
+        .Muted => "MUT"
+    }
+}
+
+priv const ROLE_ORDER: [plasma.model.RoleTier; 6] = [
+    .Owner, .Admin, .Moderator, .Trusted, .Member, .Muted,
+]
+
+/// Draws the 240pt collapsible Right Member List grouped by `RoleTier`.
+pub fn draw_members(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let drawer_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+    })
+    let header_st = v.style(ui.Style {
+        pad: ui.Insets.xy(14.0, 10.0),
+    })
+    let hdr_txt_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(11.5, ui.FACE_BOLD),
+    })
+    let cnt_pill_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(8.0, 2.0),
+    })
+    let cnt_txt_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.aligned(10.5, ui.FACE_MONO, .Center),
+        text_align: .Some(.Center),
+    })
+    let div_st = v.style(ui.Style {
+        bg: .Some(p.border),
+    })
+    let member_row_st = v.style(ui.Style {
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: 8.0,
+        pad: ui.Insets.xy(8.0, 5.0),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_REGULAR),
+    })
+
+    let room_opt = active_room_index(s)
+    let members: Vec<plasma.model.RoomMember> = match s.selected_room_id {
+        .Some(rid) => match s.snapshot.members_by_room.get_cloned(rid) {
+            .Some(list) => list
+            .None => []
+        }
+        .None => []
+    }
+
+    let joined_count: u64 = 0
+    for m in members {
+        if m.membership is .Join | .Invite {
+            joined_count += 1
+        }
+    }
+
+    v.col("members_drawer", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fill, style: drawer_st }) { mut v =>
+        v.row("members_header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, style: header_st }) { mut v =>
+            v.text("title", "MEMBERS", hdr_txt_st)
+            v.space()
+            let cnt_str: str = ""
+            std.text.push_u64(mut cnt_str, joined_count)
+            v.row("cnt_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: cnt_pill_st }) { mut v =>
+                v.text("cnt", cnt_str, cnt_txt_st)
+            }
+        }
+
+        v.rect("members_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        v.scroll("members_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(12.0, 10.0), gap: 12.0 }) { mut v =>
+            for t_ix in 0..6u64 {
+                let tier = ROLE_ORDER[t_ix]
+                let tier_indices: Vec<u64> = []
+                for m_ix in 0..members.len() {
+                    let m = members[m_ix]
+                    if !(m.membership is .Join | .Invite) { continue }
+                    let lv = match room_opt {
+                        .Some(rix) => effective_member_level(s.snapshot.rooms[rix], m)
+                        .None => m.power_level
+                    }
+                    if plasma.model.RoleTier.from_level(lv) == tier {
+                        tier_indices.push(m_ix)
+                    }
+                }
+
+                if tier_indices.len() > 0 {
+                    let t_col = role_color(p, tier)
+                    let sec_hdr_st = v.style(ui.Style {
+                        color: .Some(t_col),
+                        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+                    })
+                    let name_st = v.style(ui.Style {
+                        color: .Some(t_col),
+                        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+                    })
+                    let tag = short_role_tag(tier)
+                    let tag_pill_st = v.style(ui.Style {
+                        bg: .Some(t_col.with_alpha(0.16)),
+                        corners: .Capsule,
+                        radius: 999.0,
+                        pad: ui.Insets.xy(5.0, 1.0),
+                    })
+                    let tag_txt_st = v.style(ui.Style {
+                        color: .Some(t_col),
+                        font: ui.Font.aligned(9.0, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+
+                    let hdr_label = tier.section_label()
+                    hdr_label.push(" — ")
+                    std.text.push_u64(mut hdr_label, tier_indices.len())
+
+                    v.col_at("tier_sec", t_ix, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                        v.text("sec_hdr", hdr_label, sec_hdr_st)
+
+                        for k in 0..tier_indices.len() {
+                            let m = members[tier_indices[k]]
+                            let av_st = v.style(ui.Style {
+                                bg: .Some(user_color(p, m.user_id)),
+                                radius: 9.0,
+                                squircle: true,
+                            })
+                            let av_txt_st = v.style(ui.Style {
+                                color: .Some(p.on_accent),
+                                font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center),
+                                text_align: .Some(.Center),
+                            })
+                            let dot_st = v.style(ui.Style {
+                                bg: .Some(presence_color(p, m.presence)),
+                                border_w: 1.5,
+                                border: .Some(p.sidebar_bg),
+                                corners: .Circle,
+                                radius: 4.5,
+                            })
+                            let sub_line = if !m.status_msg.is_empty() {
+                                ellipsize(m.status_msg, 26)
+                            } else {
+                                ellipsize(m.user_id, 24)
+                            }
+
+                            v.row_at("mem_row", k, ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, align: .Center, gap: 8.0, style: member_row_st }) { mut v =>
+                                v.on_click(.OpenMemberCard { user_id: m.user_id.clone() })
+                                v.stack("av_wrap", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+                                    v.col("av", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: av_st }) { mut v =>
+                                        if lookup_image(s, m.avatar_mxc) is .Some(img_id) {
+                                            v.image("img", ui.Size { w: 30.0, h: 30.0 }, img_id)
+                                        } else {
+                                            v.text("ini", initials_of(m.display_name), av_txt_st)
+                                        }
+                                    }
+                                    v.col("dot_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                                        v.rect("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_st })
+                                    }
+                                }
+                                v.col("meta", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                                    v.row("top", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                                        v.text("name", ellipsize(m.display_name, 12), name_st)
+                                        if !tag.is_empty() {
+                                            v.row("role_tag", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: tag_pill_st }) { mut v =>
+                                                v.text("t", tag, tag_txt_st)
+                                            }
+                                        }
+                                    }
+                                    v.text("sub", sub_line, sub_st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

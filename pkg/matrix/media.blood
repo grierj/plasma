@@ -1,0 +1,28 @@
+namespace plasma.matrix
+
+pub fn upload_media(mut c: MatrixClient, content_type: str, filename: str, data: Vec<u8>) -> str needs { http.Client } fails { Error } {
+    let body = http.ClientBody.Bytes { data: data.clone() }
+    let bytes = request_bytes(mut c, .Post, "/_matrix/media/v3/upload", "filename=${component(filename)}",
+        .Some(body), .Some(content_type.clone()))?
+    response_field(json_text(bytes)?, "content_uri")?
+}
+
+priv fn fetch_media(mut c: MatrixClient, mxc_uri: str, action: str, query: str) -> Vec<u8> needs { http.Client } fails { Error } {
+    let uri = plasma.model.MxcUri.parse(mxc_uri) catch {
+        e => fail Error.InvalidUrl { message: "Invalid MXC URI: $e" }
+    }
+    let path = "$action/${component(uri.server())}/${component(uri.media_id())}"
+    request_bytes(mut c, .Get, "/_matrix/client/v1/media/$path", query, .None, .None) catch {
+        Error.Api { status, errcode, .. } if status == 404 || errcode == "M_UNRECOGNIZED" =>
+            request_bytes(mut c, .Get, "/_matrix/media/v3/$path", query, .None, .None)?
+        _ => ?
+    }
+}
+
+pub fn download_media(mut c: MatrixClient, mxc_uri: str) -> Vec<u8> needs { http.Client } fails { Error } {
+    fetch_media(mut c, mxc_uri, "download", "")?
+}
+
+pub fn download_thumbnail(mut c: MatrixClient, mxc_uri: str, width: u32, height: u32, method: str) -> Vec<u8> needs { http.Client } fails { Error } {
+    fetch_media(mut c, mxc_uri, "thumbnail", "width=$width&height=$height&method=${component(method)}")?
+}

@@ -1,0 +1,68 @@
+namespace plasma.matrix
+
+priv fn sync_room(room: MockRoom, user: str, since: u64, membership_kind: str) -> Option<str> {
+    let .Some(member) = room.state.get_view(state_id("m.room.member", user)) else { return .None }
+    if membership_kind == "invite" {
+        if member.seq <= since { return .None }
+        return .Some("{\"invite_state\":{\"events\":${state_json(room, 0, false)}}}")
+    }
+    let joined = membership_kind == "join"
+    if !joined && member.seq <= since { return .None }
+    let state_since: u64 = if joined && member.seq > since { 0 } else { since }
+    let state = state_json(room, state_since, false)
+    let timeline: Vec<str> = []
+    let ephemeral: Vec<str> = []
+    let read = room.receipts.get_cloned(user) ?? 0
+    let unread: u64 = 0
+    let start = room.timeline.len()
+    for e in room.timeline {
+        if !joined && e.seq > member.seq { continue }
+        if e.seq > read && e.sender != user && (e.kind == "m.room.message" || e.kind == "m.room.encrypted") {
+            unread += 1
+        }
+        if e.seq > since { timeline.push(event_json(e)) }
+    }
+    start -= timeline.len()
+    if joined {
+        for entry in room.ephemeral {
+            let (seq, json) = entry
+            if seq > since { ephemeral.push(json.clone()) }
+        }
+    }
+    if since > 0 && state == "[]" && timeline.is_empty() && ephemeral.is_empty() { return .None }
+    let out = "{\"state\":{\"events\":$state},\"timeline\":{\"events\":${list_json(timeline)},\"limited\":false,\"prev_batch\":\"$start\"}"
+    out.push(",\"ephemeral\":{\"events\":${list_json(ephemeral)}}")
+    out.push(",\"unread_notifications\":{\"notification_count\":$unread,\"highlight_count\":0}}")
+    .Some(out)
+}
+
+priv fn mock_sync(mut s: MockState, user: str, device: str, query: str) -> str {
+    let since = std.num.parse_u64(std.url.query_param(query, "since") ?? "0") ?? 0
+    let join: Vec<str> = []
+    let invite: Vec<str> = []
+    let leave: Vec<str> = []
+    for room in s.rooms.values_view() {
+        let .Some(kind) = room.members.get_cloned(user) else { continue }
+        let .Some(data) = sync_room(room, user, since, kind) else { continue }
+        let field = pair_json(room.id, data)
+        if kind == "join" { join.push(field) }
+        else if kind == "invite" { invite.push(field) }
+        else { leave.push(field) }
+    }
+    let changed: Vec<str> = []
+    s.changed.for_each { uid, seq =>
+        if seq > since { changed.push(uid.clone()) }
+    }
+    let counts = "{}"
+    let inbox = "[]"
+    let _ = s.devices.modify(device) { mut d =>
+        counts = counts_json(d)
+        inbox = list_json(d.inbox)
+        d.inbox.clear()
+    }
+    let out = "{\"next_batch\":\"${s.seq}\",\"rooms\":{\"join\":${fields_json(join)},\"invite\":${fields_json(invite)},\"leave\":${fields_json(leave)}}"
+    out.push(",\"to_device\":{\"events\":$inbox},\"account_data\":{\"events\":[]}")
+    out.push(",\"device_lists\":{\"changed\":${std.json.encode(changed)},\"left\":[]}")
+    out.push(",\"device_one_time_keys_count\":$counts}")
+    out
+}

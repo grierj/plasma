@@ -1,0 +1,104 @@
+namespace plasma.client
+
+pub enum EngineCmd {
+    Login { homeserver: str, username: str, password: str }
+    RestoreSession
+    Logout
+    SyncNow
+    SendMessage { room_id: str, body: str, reply_to: Option<str> }
+    EditMessage { room_id: str, event_id: str, new_body: str }
+    ToggleReaction { room_id: str, event_id: str, key: str, reacted_by_me: bool, my_event_id: Option<str> }
+    RedactMessage { room_id: str, event_id: str }
+    CreateRoom { name: str, topic: str, parent_space_id: Option<str>, is_encrypted: bool, is_public: bool }
+    CreateSpace { name: str, topic: str }
+    JoinRoom { room_id_or_alias: str }
+    LeaveRoom { room_id: str }
+    InviteMember { room_id: str, user_id: str }
+    KickMember { room_id: str, user_id: str }
+    BanMember { room_id: str, user_id: str }
+    UpdatePowerLevels { room_id: str, power_levels: plasma.model.PowerLevels }
+    LoadOlder { room_id: str }
+    StartVerification { user_id: str, device_id: str }
+    ConfirmSas
+    CancelSas
+    FetchMedia { mxc_uri: str }
+    Shutdown
+}
+
+pub enum EngineEvent {
+    Snapshot(plasma.model.UiSnapshot)
+    LoginFailed { message: str }
+    Error { message: str }
+    MediaReady { mxc_uri: str, data: Vec<u8> }
+    LoggedOut
+    Stopped
+}
+
+priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> EngineEvent needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    match cmd {
+        .Login { homeserver, username, password } => { let _ = e.login_password(homeserver, username, password, "Plasma")? }
+        .RestoreSession => { if !e.restore_session()? { return .LoggedOut } }
+        .Logout => {
+            e.logout()?
+            return .LoggedOut
+        }
+        .SyncNow => e.sync_once(timeout)?
+        .SendMessage { room_id, body, reply_to } => { let _ = e.send_message(room_id, body, reply_to)? }
+        .EditMessage { room_id, event_id, new_body } => { let _ = e.edit_message(room_id, event_id, new_body)? }
+        .ToggleReaction { room_id, event_id, key, reacted_by_me, my_event_id } => {
+            e.toggle_reaction(room_id, event_id, key, reacted_by_me, my_event_id)?
+        }
+        .RedactMessage { room_id, event_id } => e.redact_message(room_id, event_id, "")?
+        .CreateRoom { name, topic, parent_space_id, is_encrypted, is_public } => {
+            let _ = e.create_room(name, topic, parent_space_id, is_encrypted, is_public)?
+        }
+        .CreateSpace { name, topic } => { let _ = e.create_space(name, topic)? }
+        .JoinRoom { room_id_or_alias } => { let _ = e.join_room(room_id_or_alias)? }
+        .LeaveRoom { room_id } => e.leave_room(room_id)?
+        .InviteMember { room_id, user_id } => e.invite_user(room_id, user_id)?
+        .KickMember { room_id, user_id } => e.kick_user(room_id, user_id, "")?
+        .BanMember { room_id, user_id } => e.ban_user(room_id, user_id, "")?
+        .UpdatePowerLevels { room_id, power_levels } => e.update_power_levels(room_id, power_levels)?
+        .LoadOlder { room_id } => e.load_older_messages(room_id, 50)?
+        .StartVerification { user_id, device_id } => e.start_sas_verification(user_id, device_id)?
+        .ConfirmSas => e.confirm_sas()?
+        .CancelSas => e.cancel_sas()?
+        .FetchMedia { mxc_uri } => return .MediaReady { mxc_uri: mxc_uri.clone(), data: e.fetch_media(mxc_uri)? }
+        .Shutdown => return .Stopped
+    }
+    .Snapshot(e.snapshot()?)
+}
+
+pub fn run_worker(db_path: str, default_homeserver: str, cmd_rx: std.sync.Channel<EngineCmd>,
+    evt_tx: std.sync.Sink<EngineEvent>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    defer { let _ = evt_tx.send(.Stopped) }
+    let e = PlasmaEngine.open(db_path, default_homeserver) catch {
+        err => {
+            let _ = evt_tx.send(.Error { message: std.text.show(err) })
+            return
+        }
+    }
+    defer PlasmaEngine.close(move e)
+    let delay: u64 = 250000000
+    while true {
+        let timeout: u64 = 0
+        let cmd: EngineCmd = match cmd_rx.recv_timeout(delay) {
+            .Err(.Closed) => return
+            .Err(.Timeout) => {
+                if e.e2ee.is_none() { continue }
+                timeout = 1000
+                .SyncNow
+            }
+            .Ok(command) => command
+        }
+        if cmd is .Shutdown { return }
+        let event = dispatch(mut e, cmd, timeout) catch {
+            err => {
+                if cmd is .Login { EngineEvent.LoginFailed { message: std.text.show(err) } }
+                else { EngineEvent.Error { message: std.text.show(err) } }
+            }
+        }
+        delay = if event is .Error { .. } { std.num.min(delay * 2, 8000000000) } else { 250000000 }
+        if evt_tx.send(event).is_err() { return }
+    }
+}

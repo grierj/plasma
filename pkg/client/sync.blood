@@ -1,0 +1,150 @@
+namespace plasma.client
+
+priv fn lookup_room(mut store: plasma.store.PlasmaStore, id: str) -> Option<plasma.model.RoomSummary> needs { std.sys.Fs } fails { Error } {
+    let rooms = store.load_rooms() catch { err => fail Error.Store { err } }
+    for room in rooms {
+        if room.room_id == id { return .Some(room.clone()) }
+    }
+    .None
+}
+
+priv fn summary(mut store: plasma.store.PlasmaStore, id: str) -> plasma.model.RoomSummary needs { std.sys.Fs } fails { Error } {
+    lookup_room(mut store, id)? ?? plasma.model.RoomSummary { room_id: id.clone(), name: id.clone() }
+}
+
+priv fn membership(mut store: plasma.store.PlasmaStore, room: str, user: str,
+    status: plasma.model.Membership, name: str, avatar: Option<str>) needs { std.sys.Fs } fails { Error } {
+    if status == .Leave || status == .Ban { invalidate_outbound_session(mut store, room)? }
+    store.upsert_member(room, plasma.model.RoomMember {
+        user_id: user.clone(), display_name: if name.is_empty() { user.clone() } else { name.clone() },
+        avatar_mxc: avatar.clone(), membership: status
+    }) catch { err => fail Error.Store { err } }
+}
+
+priv fn apply_state(mut store: plasma.store.PlasmaStore, mut room: plasma.model.RoomSummary,
+    ev: plasma.matrix.RawMatrixEvent) needs { std.sys.Fs } fails { Error } {
+    let .Some(key) = ev.state_key else { return }
+    let doc = document(ev.content_json)?
+    let n = doc.root()
+    match ev.event_type {
+        "m.room.create" => { if value(n, "type") == "m.space" { room.kind = .Space } }
+        "m.room.name" => room.name = value(n, "name")
+        "m.room.topic" => room.topic = value(n, "topic")
+        "m.room.avatar" => room.avatar_mxc = field(n, "url")
+        "m.room.canonical_alias" => room.canonical_alias = field(n, "alias")
+        "m.room.encryption" => room.is_encrypted = true
+        "m.room.power_levels" => {
+            if (try plasma.model.PowerLevels.from_json(ev.content_json)) is .Ok(pl) { room.power_levels = pl }
+        }
+        "m.room.member" => {
+            let status: plasma.model.Membership = match value(n, "membership") {
+                "join" => .Join
+                "invite" => .Invite
+                "ban" => .Ban
+                _ => .Leave
+            }
+            membership(mut store, room.room_id, key, status, value(n, "displayname"), field(n, "avatar_url"))?
+        }
+        "m.space.child" => {
+            let suggested = if n.get("suggested") is .Some(flag) { flag.as_bool() ?? false } else { false }
+            if n.get("via").is_some() {
+                store.upsert_space_child(plasma.store.SpaceChildRow {
+                    space_id: room.room_id.clone(), child_id: key.clone(), sort_order: value(n, "order"), suggested
+                }) catch { err => fail Error.Store { err } }
+            }
+        }
+        "m.space.parent" => { if n.get("via").is_some() { room.parent_space_id = .Some(key.clone()) } }
+        _ => {}
+    }
+}
+
+priv fn append_remote(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, room: str, ev: plasma.matrix.RawMatrixEvent) needs { std.sys.Fs } fails { Error } {
+    if ev.event_id.is_empty() { return }
+    let plain: Option<str> = .None
+    if ev.event_type == "m.room.encrypted" {
+        let doc = document(ev.content_json)?
+        plain = decrypt_content(mgr, mut store, room, ev.sender, ev.event_id, doc.root())?
+    }
+    store.append_event(room, ev.event_id, ev.sender, ev.event_type, ev.origin_server_ts, ev.raw_json, plain) catch { err => fail Error.Store { err } }
+    let local = store.get_meta("echo:${ev.event_id}") catch { err => fail Error.Store { err } }
+    if local.is_some() { store.set_meta("echo:${ev.event_id}", "${ev.origin_server_ts}") catch { err => fail Error.Store { err } } }
+}
+
+priv fn apply_join(mut e: PlasmaEngine, mgr: E2eeManager, update: plasma.matrix.JoinedRoomSync) needs { std.sys.Fs } fails { Error } {
+    let room = summary(mut e.store, update.room_id)?
+    for ev in update.state_events { apply_state(mut e.store, mut room, ev)? }
+    for ev in update.timeline_events {
+        if ev.state_key.is_some() {
+            apply_state(mut e.store, mut room, ev)?
+        } else {
+            append_remote(mgr, mut e.store, update.room_id, ev)?
+        }
+        room.last_activity_ts = std.num.max(room.last_activity_ts, ev.origin_server_ts)
+    }
+    for ev in update.ephemeral_events {
+        if ev.event_type != "m.typing" { continue }
+        let c = std.json.Cursor.new(std.bytes.of_str(ev.content_json))
+        let .Ok(users) = try c.field("user_ids") else { continue }
+        let ids = users.decode<Vec<str>>() ?? []
+        let names: Vec<str> = []
+        for id in ids { if id != mgr.user_id { names.push(id.clone()) } }
+        e.typing_by_room.insert(update.room_id.clone(), names)
+    }
+    room.unread_count = update.notification_count
+    room.highlight_count = update.highlight_count
+    if room.prev_batch_token.is_none() || update.timeline_limited { room.prev_batch_token = update.prev_batch.clone() }
+    e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+}
+
+priv fn forget_room(mut e: PlasmaEngine, id: str) needs { std.sys.Fs } fails { Error } {
+    invalidate_outbound_session(mut e.store, id)?
+    e.store.delete_room(id) catch { err => fail Error.Store { err } }
+    let _ = e.typing_by_room.remove(id)
+}
+
+pub fn PlasmaEngine.sync_once(mut e: PlasmaEngine, timeout_ms: u64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
+    defer { e.e2ee = .Some(move mgr) }
+    let params = plasma.matrix.SyncParams { since: e.sync_token.clone(), timeout_ms }
+    let response = plasma.matrix.sync(mut e.mc, params) catch {
+        err => {
+            let n = if e.connection is .Reconnecting { attempt, .. } { attempt + 1 } else { 1u64 }
+            e.connection = .Reconnecting { attempt: n, error: std.text.show(err) }
+            fail Error.Matrix { err }
+        }
+    }
+    query_and_store_devices(mut mgr, mut e.mc, mut e.store, response.device_lists_changed)?
+    for user in response.device_lists_left { e.store.set_meta("active:$user", "[]") catch { err => fail Error.Store { err } } }
+    let received = process_to_device(mut mgr, mut e.mc, mut e.store, response.to_device, now_ms())?
+    replenish_otks_if_needed(mut mgr, mut e.mc, mut e.store, response.otks_count)?
+    for invite in response.invited {
+        let room = summary(mut e.store, invite.room_id)?
+        for ev in invite.invite_state { apply_state(mut e.store, mut room, ev)? }
+        e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+    }
+    for joined in response.joined { apply_join(mut e, mgr, joined)? }
+    for left in response.left { forget_room(mut e, left.room_id)? }
+    if received {
+        let rooms = e.store.load_rooms() catch { err => fail Error.Store { err } }
+        for room in rooms { retry_undecrypted_events(mut mgr, mut e.store, room.room_id)? }
+    }
+    e.store.set_sync_token(response.next_batch) catch { err => fail Error.Store { err } }
+    e.sync_token = .Some(response.next_batch.clone())
+    e.connection = .Synced
+}
+
+pub fn PlasmaEngine.load_older_messages(mut e: PlasmaEngine, room_id: str, limit: u64) needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let room = summary(mut e.store, room_id)?
+    let .Some(token) = room.prev_batch_token.clone() else { return }
+    let page = plasma.matrix.get_messages(mut e.mc, room_id, token, true, limit) catch { err => fail Error.Matrix { err } }
+    for offset in 0..page.chunk.len() {
+        let index = page.chunk.len() - 1 - offset
+        append_remote(mgr, mut e.store, room_id, page.chunk[index])?
+    }
+    let window = e.store.get_meta("window:$room_id") catch { err => fail Error.Store { err } }
+    let size = std.num.parse_u64(window ?? "200") ?? 200
+    e.store.set_meta("window:$room_id", "${size + page.chunk.len()}") catch { err => fail Error.Store { err } }
+    room.prev_batch_token = page.end.clone()
+    e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+}

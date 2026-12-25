@@ -1,0 +1,90 @@
+namespace plasma.matrix
+
+pub fn discover_homeserver(domain_or_user_id: str) -> str needs { http.Client } fails { Error } {
+    let domain = domain_or_user_id.trim()
+    if domain.starts_with("@") {
+        let id = plasma.model.UserId.parse(domain) catch {
+            e => fail Error.DiscoveryFailed { message: "Invalid Matrix user ID: $e" }
+        }
+        domain = id.server()
+    }
+    let fallback = "https://$domain"
+    if domain.contains("/") || !valid_base(fallback, false) {
+        fail Error.DiscoveryFailed { message: "Invalid Matrix server name" }
+    }
+    let c = MatrixClient.new(fallback)
+    let raw = get_json(c, "/.well-known/matrix/client") ?? "{}"
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes)
+    let home = cursor.field("m.homeserver") catch { std.json.Bad { .. } => return fallback }
+    let base = home.str_or("base_url", "") ?? ""
+    if valid_base(base, false) { base_url(base) } else { fallback }
+}
+
+pub fn versions(c: MatrixClient) -> Vec<str> needs { http.Client } fails { Error } {
+    let doc = document(get_json(c, "/_matrix/client/versions")?)?
+    strings(doc.root(), "versions")
+}
+
+pub fn login_flows(c: MatrixClient) -> Vec<str> needs { http.Client } fails { Error } {
+    let doc = document(get_json(c, "/_matrix/client/v3/login")?)?
+    let out: Vec<str> = []
+    if doc.root().get("flows") is .Some(flows) {
+        let it = flows.elems()
+        while it.next(flows) is .Some(flow) { out.push(required_string(flow, "type")?) }
+    }
+    out
+}
+
+priv fn login(mut c: MatrixClient, body: str) -> plasma.model.SessionInfo needs { http.Client } fails { Error } {
+    let doc = document(post_json(mut c, "/_matrix/client/v3/login", body)?)?
+    let n = doc.root()
+    let session = plasma.model.SessionInfo {
+        homeserver: c.homeserver.clone(),
+        user_id: required_string(n, "user_id")?,
+        device_id: required_string(n, "device_id")?,
+        access_token: required_string(n, "access_token")?
+    }
+    c.user_id = .Some(session.user_id.clone())
+    c.device_id = .Some(session.device_id.clone())
+    c.access_token = .Some(session.access_token.clone())
+    session
+}
+
+pub fn login_password(mut c: MatrixClient, username: str, password: str, device_display_name: str) -> plasma.model.SessionInfo needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "m.login.password")
+    w.key("identifier")
+    w.begin_object()
+    w.field_str("type", "m.id.user")
+    w.field_str("user", username)
+    w.end_object()
+    w.field_str("password", password)
+    w.field_str("initial_device_display_name", device_display_name)
+    w.end_object()
+    login(mut c, w.finish())?
+}
+
+pub fn login_token(mut c: MatrixClient, token: str, device_display_name: str) -> plasma.model.SessionInfo needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "m.login.token")
+    w.field_str("token", token)
+    w.field_str("initial_device_display_name", device_display_name)
+    w.end_object()
+    login(mut c, w.finish())?
+}
+
+pub fn whoami(c: MatrixClient) -> (str, Option<str>) needs { http.Client } fails { Error } {
+    if c.access_token.is_none() { fail Error.AuthRequired {} }
+    let doc = document(get_json(c, "/_matrix/client/v3/account/whoami")?)?
+    (required_string(doc.root(), "user_id")?, string_field(doc.root(), "device_id"))
+}
+
+pub fn logout(mut c: MatrixClient) needs { http.Client } fails { Error } {
+    let _ = post_json(mut c, "/_matrix/client/v3/logout", "{}")?
+    c.access_token = .None
+    c.user_id = .None
+    c.device_id = .None
+}

@@ -1,0 +1,113 @@
+namespace plasma.client
+
+pub linear struct PlasmaEngine {
+    pub store: plasma.store.PlasmaStore
+    pub mc: plasma.matrix.MatrixClient
+    pub e2ee: Option<E2eeManager> = .None
+    pub sync_token: Option<str> = .None
+    pub connection: plasma.model.ConnectionStatus = .Disconnected
+    pub typing_by_room: Map<str, Vec<str>> = Map.new()
+}
+
+priv fn loopback(home: str) -> bool {
+    let .Ok(url) = try std.url.parse(home) else { return false }
+    url.scheme == "http" && (url.host == "127.0.0.1" || url.host == "localhost")
+}
+
+priv fn client(home: str) -> plasma.matrix.MatrixClient {
+    let mc = plasma.matrix.MatrixClient.new(home)
+    mc.allow_insecure_local = loopback(home)
+    mc
+}
+
+pub fn PlasmaEngine.open(db_path: str, homeserver: str) -> PlasmaEngine needs { std.sys.Fs } fails { Error } {
+    let store = plasma.store.PlasmaStore.open(db_path) catch { err => fail Error.Store { err } }
+    PlasmaEngine { store: move store, mc: client(homeserver) }
+}
+
+pub fn PlasmaEngine.close(move e: PlasmaEngine) needs { std.sys.Fs } {
+    let PlasmaEngine { store, mc, e2ee, sync_token, connection, typing_by_room } = move e
+    plasma.store.PlasmaStore.close(move store)
+}
+
+priv fn activate(mut e: PlasmaEngine, session: plasma.model.SessionInfo) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let mc = plasma.matrix.MatrixClient.from_session(session)
+    mc.allow_insecure_local = loopback(session.homeserver)
+    let mgr = E2eeManager.open(mut e.store, session.user_id, session.device_id)?
+    ensure_keys_uploaded(mut mgr, mut mc, mut e.store, 50)?
+    e.sync_token = e.store.get_sync_token() catch { err => fail Error.Store { err } }
+    e.mc = mc
+    e.e2ee = .Some(mgr)
+    e.connection = .Syncing
+}
+
+pub fn PlasmaEngine.login_password(mut e: PlasmaEngine, homeserver: str, username: str, password: str,
+    device_name: str) -> plasma.model.SessionInfo needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let mc = client(homeserver)
+    let session = plasma.matrix.login_password(mut mc, username, password, device_name) catch { err => fail Error.Matrix { err } }
+    let owner = e.store.get_meta("store_user") catch { err => fail Error.Store { err } }
+    if owner is .Some(user) {
+        if session.user_id != user {
+            plasma.matrix.logout(mut mc) catch { err => fail Error.Matrix { err } }
+            fail Error.InvalidState { message: "Use a separate database for each account" }
+        }
+    }
+    e.store.set_meta("store_user", session.user_id) catch { err => fail Error.Store { err } }
+    e.store.delete_meta("sync_token") catch { err => fail Error.Store { err } }
+    e.store.save_session(session) catch { err => fail Error.Store { err } }
+    activate(mut e, session)?
+    session
+}
+
+pub fn PlasmaEngine.restore_session(mut e: PlasmaEngine) -> bool needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let saved = e.store.load_session() catch { err => fail Error.Store { err } }
+    let .Some(session) = saved else { return false }
+    activate(mut e, session)?
+    true
+}
+
+pub fn PlasmaEngine.logout(mut e: PlasmaEngine) needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_some() { plasma.matrix.logout(mut e.mc) catch { err => fail Error.Matrix { err } } }
+    e.store.clear_session() catch { err => fail Error.Store { err } }
+    e.e2ee = .None
+    e.sync_token = .None
+    e.connection = .Disconnected
+    e.typing_by_room = Map.new()
+}
+
+pub fn PlasmaEngine.snapshot(mut e: PlasmaEngine) -> plasma.model.UiSnapshot needs { std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { return plasma.model.UiSnapshot { connection: e.connection.clone() } }
+    let session = e.store.load_session() catch { err => fail Error.Store { err } }
+    project_snapshot(mut e.store, session, e.connection, own_fingerprint(mgr), e.typing_by_room, mgr.sas_state)?
+}
+
+pub fn PlasmaEngine.fetch_media(mut e: PlasmaEngine, mxc_uri: str) -> Vec<u8>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let cached = e.store.get_media(mxc_uri) catch { err => fail Error.Store { err } }
+    if cached is .Some(media) { return media.data.clone() }
+    let data = plasma.matrix.download_media(mut e.mc, mxc_uri) catch { err => fail Error.Matrix { err } }
+    e.store.put_media(plasma.store.StoredMedia {
+        mxc_uri: mxc_uri.clone(), data: data.clone(), content_type: "application/octet-stream", fetched_ts: now_ms()
+    }) catch { err => fail Error.Store { err } }
+    data
+}
+
+pub fn PlasmaEngine.start_sas_verification(mut e: PlasmaEngine, user_id: str, device_id: str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
+    defer { e.e2ee = .Some(move mgr) }
+    let txn = std.enc.hex_str(random_bytes(16)?)
+    sas_begin(mut mgr, mut e.mc, mut e.store, user_id, device_id, txn, true, now_ms())?
+}
+
+pub fn PlasmaEngine.confirm_sas(mut e: PlasmaEngine) needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
+    defer { e.e2ee = .Some(move mgr) }
+    sas_confirm(mut mgr, mut e.mc, mut e.store)?
+}
+
+pub fn PlasmaEngine.cancel_sas(mut e: PlasmaEngine) needs { http.Client } fails { Error } {
+    let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
+    defer { e.e2ee = .Some(move mgr) }
+    sas_cancel(mut mgr, mut e.mc, "Cancelled by user", true)?
+}

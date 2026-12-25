@@ -1,0 +1,174 @@
+namespace plasma.matrix
+
+priv fn event_json(e: MockEvent) -> str {
+    let fields = "{\"type\":${quote(e.kind)},\"event_id\":${quote(e.id)},\"sender\":${quote(e.sender)}"
+    fields.push(",\"origin_server_ts\":${e.seq},\"content\":${e.content}")
+    if e.key is .Some(key) { fields.push(",\"state_key\":${quote(key)}") }
+    if e.redacts is .Some(id) { fields.push(",\"redacts\":${quote(id)}") }
+    fields.push("}")
+    fields
+}
+
+priv fn event_id(seq: u64) -> str { "$$mock$seq" }
+
+priv fn state_id(kind: str, key: str) -> str { "${kind.len()}:$kind$key" }
+
+priv fn put_state(mut room: MockRoom, user: str, seq: u64, kind: str, key: str, content: str) {
+    room.state.insert(state_id(kind, key), MockEvent {
+        seq, id: event_id(seq), kind: kind.clone(), sender: user.clone(),
+        key: .Some(key.clone()), content: content.clone()
+    })
+}
+
+priv fn membership(mut room: MockRoom, seq: u64, actor: str, user: str, value: str) {
+    room.members.insert(user.clone(), value.clone())
+    put_state(mut room, actor, seq, "m.room.member", user, string_object("membership", value))
+}
+
+priv fn mock_create(mut s: MockState, user: str, n: std.json.DocNode) -> (u16, str, Vec<u8>) {
+    s.seq += 1
+    let id = "!room${s.seq}:${s.server}"
+    let room = MockRoom { id: id.clone() }
+    if string_field(n, "room_alias_name") is .Some(alias) {
+        let full = "#$alias:${s.server}"
+        if s.aliases.contains(full) { return problem(400, "M_ROOM_IN_USE", "Alias already in use") }
+        s.aliases.insert(full, id.clone())
+    }
+    let creation = if n.get("creation_content") is .Some(obj) { raw_node(obj) } else { "{}" }
+    put_state(mut room, user, s.seq, "m.room.create", "", creation)
+    s.seq += 1
+    membership(mut room, s.seq, user, user, "join")
+    let pl = plasma.model.PowerLevels.default()
+    pl.set_user_level(user, 100)
+    s.seq += 1
+    put_state(mut room, user, s.seq, "m.room.power_levels", "", pl.to_json())
+    for field in ["name", "topic"] {
+        if string_field(n, field) is .Some(value) {
+            s.seq += 1
+            put_state(mut room, user, s.seq, "m.room.$field", "", string_object(field, value))
+        }
+    }
+    if n.get("initial_state") is .Some(initial) {
+        let it = initial.elems()
+        while it.next(initial) is .Some(e) {
+            let .Some(kind) = string_field(e, "type") else { continue }
+            let .Some(content) = e.get("content") else { continue }
+            s.seq += 1
+            put_state(mut room, user, s.seq, kind, string_field(e, "state_key") ?? "", raw_node(content))
+        }
+    }
+    for invitee in strings(n, "invite") {
+        if invitee == user { continue }
+        s.seq += 1
+        membership(mut room, s.seq, user, invitee, "invite")
+    }
+    s.rooms.insert(id.clone(), room)
+    reply(200, string_object("room_id", id))
+}
+
+priv fn state_json(room: MockRoom, since: u64, members_only: bool) -> str {
+    let events: Vec<str> = []
+    for e in room.state.values_view() {
+        if e.seq > since && (!members_only || e.kind == "m.room.member") { events.push(event_json(e)) }
+    }
+    list_json(events)
+}
+
+priv fn page_json(room: MockRoom, query: str) -> str {
+    let backward = (std.url.query_param(query, "dir") ?? "b") == "b"
+    let limit = std.num.parse_u64(std.url.query_param(query, "limit") ?? "10") ?? 10
+    let size = room.timeline.len()
+    let default_start: u64 = if backward { size } else { 0 }
+    let start = std.num.min(std.num.parse_u64(std.url.query_param(query, "from") ?? "") ?? default_start, size)
+    let pos = start
+    let entries: Vec<str> = []
+    while entries.len() < limit {
+        if backward {
+            if pos == 0 { break }
+            pos -= 1
+            entries.push(event_json(room.timeline[pos]))
+        } else {
+            if pos >= size { break }
+            entries.push(event_json(room.timeline[pos]))
+            pos += 1
+        }
+    }
+    let fields: Vec<str> = ["\"start\":\"$start\"", "\"chunk\":${list_json(entries)}"]
+    if (backward && pos > 0) || (!backward && pos < size) { fields.push("\"end\":\"$pos\"") }
+    fields_json(fields)
+}
+
+priv fn room_problem(status: u16, code: str, message: str) -> (u16, str) {
+    (status, "{\"errcode\":${quote(code)},\"error\":${quote(message)}}")
+}
+
+priv fn room_request(mut room: MockRoom, user: str, method: http.Method, p: Vec<str>, query: str,
+    n: std.json.DocNode, seq: u64) -> (u16, str) {
+    let member = room.members.get_cloned(user) ?? ""
+    if p[3] == "join" {
+        if method != .Post || member == "ban" { return room_problem(403, "M_FORBIDDEN", "Cannot join") }
+        membership(mut room, seq, user, user, "join")
+        return (200, string_object("room_id", room.id))
+    }
+    if member != "join" { return room_problem(403, "M_FORBIDDEN", "Not joined") }
+    let action = p[5].clone()
+    if method == .Get {
+        if action == "messages" { return (200, page_json(room, query)) }
+        if action == "members" { return (200, "{\"chunk\":${state_json(room, 0, true)}}") }
+        if action == "state" {
+            if p.len() == 6 { return (200, state_json(room, 0, false)) }
+            let key = p.get_cloned(7) ?? ""
+            if room.state.get_view(state_id(p[6], key)) is .Some(e) { return (200, e.content.clone()) }
+            return room_problem(404, "M_NOT_FOUND", "Missing state")
+        }
+    }
+    if method == .Post {
+        if action == "leave" {
+            membership(mut room, seq, user, user, "leave")
+            return (200, "{}")
+        }
+        if action == "invite" || action == "kick" || action == "ban" {
+            let .Some(target) = string_field(n, "user_id") else { return room_problem(400, "M_BAD_JSON", "Missing user") }
+            let next = if action == "kick" { "leave" } else { action.clone() }
+            membership(mut room, seq, user, target, next)
+            return (200, "{}")
+        }
+        if action == "receipt" && p.len() == 8 && p[6] == "m.read" {
+            let receipt = "{${quote(p[7])}:{\"m.read\":{${quote(user)}:{\"ts\":$seq}}}}"
+            room.ephemeral.push((seq, "{\"type\":\"m.receipt\",\"content\":$receipt}"))
+            for e in room.timeline {
+                if e.id == p[7] { room.receipts.insert(user.clone(), e.seq) }
+            }
+            return (200, "{}")
+        }
+    }
+    if method == .Put && p.len() >= 7 {
+        if action == "typing" {
+            if p[6] != user { return room_problem(403, "M_FORBIDDEN", "Wrong user") }
+            let typing = if n.get("typing") is .Some(v) { v.as_bool() ?? false } else { false }
+            if typing { let _ = room.typing.insert(user.clone()) } else { let _ = room.typing.remove(user) }
+            let users = std.json.encode(room.typing.items())
+            room.ephemeral.push((seq, "{\"type\":\"m.typing\",\"content\":{\"user_ids\":$users}}"))
+            return (200, "{}")
+        }
+        if action == "state" {
+            put_state(mut room, user, seq, p[6], p.get_cloned(7) ?? "", raw_node(n))
+            return (200, string_object("event_id", event_id(seq)))
+        }
+        if (action == "send" || action == "redact") && p.len() == 8 {
+            let event = MockEvent {
+                seq, id: event_id(seq), kind: p[6].clone(), sender: user.clone(), key: .None, content: raw_node(n)
+            }
+            if action == "redact" {
+                event.kind = "m.room.redaction"
+                event.redacts = .Some(p[6].clone())
+                for original in mut room.timeline {
+                    if original.id == p[6] { original.content = "{}" }
+                }
+            }
+            room.timeline.push(event)
+            return (200, string_object("event_id", event_id(seq)))
+        }
+    }
+    room_problem(404, "M_UNRECOGNIZED", "Unknown room endpoint")
+}

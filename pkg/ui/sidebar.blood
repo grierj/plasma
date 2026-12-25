@@ -1,0 +1,391 @@
+namespace plasma.ui
+
+priv fn collect_space_categories(rooms: [plasma.model.RoomSummary], space_id: str) -> Vec<str> {
+    let cats: Vec<str> = []
+    for r in rooms {
+        if r.kind is .Channel && r.parent_space_id is .Some(ps) && ps == space_id {
+            let cat = if r.category_name.is_empty() { "CHANNELS" } else { r.category_name.clone() }
+            if !cats.contains(cat) {
+                cats.push(move cat)
+            }
+        }
+    }
+    cats
+}
+
+priv fn dm_peer_presence(s: PlasmaUiState, room_id: str) -> plasma.model.Presence {
+    let me = current_user_id(s)
+    if s.snapshot.members_by_room.get_view(room_id) is .Some(members) {
+        for i in 0..members.len() {
+            if members[i].user_id != me {
+                return members[i].presence
+            }
+        }
+    }
+    .Online
+}
+
+priv fn connection_badge_text(status: plasma.model.ConnectionStatus, demo: bool) -> str {
+    if demo { return "Demo · Synced" }
+    match status {
+        .Synced => "Synced"
+        .Syncing => "Syncing…"
+        .Connecting => "Connecting…"
+        .Disconnected => "Offline"
+        .Reconnecting { attempt, .. } => "Retry #${attempt}"
+    }
+}
+
+/// Draws the 248pt Channel & DM Sidebar with Space header, Quick Switcher pill, categories, and pinned Profile Bar.
+pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let sb_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+    })
+    let header_st = v.style(ui.Style {
+        pad: ui.Insets.xy(14.0, 8.0),
+    })
+    let header_title_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(14.5, ui.FACE_BOLD),
+    })
+    let header_topic_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+    })
+    let add_chan_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_primary, 7.0, 8.0, 4.0, 14.0, ui.FACE_BOLD)
+    })
+    let div_st = v.style(ui.Style {
+        bg: .Some(p.border),
+    })
+    let search_wrap_st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    let search_pill_st = v.style(ui.Style {
+        bg: .Some(p.rail_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let search_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+    let search_kbd_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_MONO),
+    })
+    let cat_row_st = v.style(ui.Style {
+        hover_bg: .Some(p.hover_bg),
+        radius: 5.0,
+        pad: ui.Insets.xy(6.0, 3.0),
+    })
+    let cat_txt_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+    })
+    let row_idle_st = v.style(ui.Style {
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let row_active_st = v.style(ui.Style {
+        bg: .Some(p.active_bg),
+        hover_bg: .Some(p.active_bg),
+        pressed_bg: .Some(p.pressed_bg),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let sigil_idle_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD),
+    })
+    let sigil_active_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.sized(13.5, ui.FACE_BOLD),
+    })
+    let chan_read_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+    })
+    let chan_bold_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(13.0, ui.FACE_BOLD),
+    })
+    let coral_badge_st = v.style(ui.Style {
+        bg: .Some(p.coral),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(6.0, 1.5),
+    })
+    let coral_badge_txt = v.style(ui.Style {
+        color: .Some(p.on_accent),
+        font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let unread_badge_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(6.0, 1.5),
+    })
+    let unread_badge_txt = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+
+    let (space_title, space_topic) = match active_space_index(s) {
+        .Some(ix) => (s.snapshot.spaces[ix].name.clone(), s.snapshot.spaces[ix].topic.clone())
+        .None => ("Direct Messages", "Private end-to-end encrypted chats")
+    }
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 248.0 }, h: .Fill, style: sb_st }) { mut v =>
+        // Space / Home Header (54pt)
+        v.row("sb_header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 8.0, style: header_st }) { mut v =>
+            v.col("sb_titles", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                v.text("title", ellipsize(space_title, 22), header_title_st)
+                if !space_topic.is_empty() {
+                    v.text("topic", ellipsize(space_topic, 34), header_topic_st)
+                }
+            }
+            v.button_box("new_channel_btn", "+", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, add_chan_btn_st, .OpenCreateRoom)
+        }
+
+        v.rect("sb_div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        // Search / Quick Switcher Pill
+        v.col("search_wrap", ui.Box { w: .Fill, style: search_wrap_st }) { mut v =>
+            v.row("quick_switcher_btn", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, style: search_pill_st }) { mut v =>
+                v.on_click(.OpenQuickSwitcher)
+                v.text("lbl", "Search or jump…", search_lbl_st)
+                v.space()
+                v.text("kbd", "Ctrl+K", search_kbd_st)
+            }
+        }
+
+        // Scrollable Channels & DMs
+        v.scroll("channels_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(12.0, 4.0), gap: 12.0 }) { mut v =>
+            if s.selected_space_id is .Some(sid) {
+                let categories = collect_space_categories(s.snapshot.rooms, sid)
+                for c_ix in 0..categories.len() {
+                    let cat_name = categories[c_ix]
+                    let is_collapsed = s.collapsed_categories.contains(cat_name)
+                    let cat_label = ellipsize(cat_name, 20)
+
+                    v.col_at("cat_block", c_ix, ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.row("cat_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, gap: 5.0, style: cat_row_st }) { mut v =>
+                            v.on_click(.ToggleCategory { category: cat_name.clone() })
+                            v.canvas_static("chev", ui.Size { w: 9.0, h: 9.0 }) { mut c =>
+                                paint_chevron_icon(p.text_muted, 9.0, is_collapsed, mut c)
+                            }
+                            v.text("cat_lbl", cat_label, cat_txt_st)
+                        }
+
+                        if !is_collapsed {
+                            for r_ix in 0..s.snapshot.rooms.len() {
+                                let r = s.snapshot.rooms[r_ix]
+                                let r_cat = if r.category_name.is_empty() { "CHANNELS" } else { r.category_name }
+                                if r.kind is .Channel && r.parent_space_id is .Some(ps) && ps == sid && r_cat == cat_name {
+                                    let selected = match s.selected_room_id {
+                                        .Some(sel_id) => sel_id == r.room_id
+                                        .None => false
+                                    }
+                                    let has_unread = r.unread_count > 0 || r.highlight_count > 0
+                                    let r_st = if selected { row_active_st } else { row_idle_st }
+
+                                    v.row_at("chan_row", r_ix, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 6.0, style: r_st }) { mut v =>
+                                        v.on_click(.SelectRoom { room_id: r.room_id.clone() })
+                                        v.text("sigil", "#", if selected { sigil_active_st } else { sigil_idle_st })
+                                        v.text("name", ellipsize(r.name, 14), if selected || has_unread { chan_bold_st } else { chan_read_st })
+                                        if r.is_encrypted {
+                                            v.canvas_static("enc", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+                                                paint_lock_icon(p.emerald, 10.0, mut c)
+                                            }
+                                        }
+                                        v.space()
+                                        if r.highlight_count > 0 {
+                                            v.row("hl_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: coral_badge_st }) { mut v =>
+                                                v.text("n", format_unread(r.highlight_count), coral_badge_txt)
+                                            }
+                                        } else if r.unread_count > 0 {
+                                            v.row("un_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: unread_badge_st }) { mut v =>
+                                                v.text("n", format_unread(r.unread_count), unread_badge_txt)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Direct Messages Section
+            let dm_cat_key = "DIRECT MESSAGES"
+            let dm_collapsed = s.collapsed_categories.contains(dm_cat_key)
+            v.col("dm_section", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.row("dm_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, gap: 5.0, style: cat_row_st }) { mut v =>
+                    v.on_click(.ToggleCategory { category: dm_cat_key })
+                    v.canvas_static("chev", ui.Size { w: 9.0, h: 9.0 }) { mut c =>
+                        paint_chevron_icon(p.text_muted, 9.0, dm_collapsed, mut c)
+                    }
+                    v.text("lbl", "DIRECT MESSAGES", cat_txt_st)
+                }
+
+                if !dm_collapsed {
+                    for r_ix in 0..s.snapshot.rooms.len() {
+                        let r = s.snapshot.rooms[r_ix]
+                        if r.kind is .DirectMessage {
+                            let selected = match s.selected_room_id {
+                                .Some(sel_id) => sel_id == r.room_id
+                                .None => false
+                            }
+                            let has_unread = r.unread_count > 0 || r.highlight_count > 0
+                            let r_st = if selected { row_active_st } else { row_idle_st }
+                            let av_bg = user_color(p, r.room_id)
+                            let av_st = v.style(ui.Style {
+                                bg: .Some(av_bg),
+                                radius: 7.0,
+                                squircle: true,
+                            })
+                            let av_txt_st = v.style(ui.Style {
+                                color: .Some(p.on_accent),
+                                font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+                                text_align: .Some(.Center),
+                            })
+                            let pres = dm_peer_presence(s, r.room_id)
+                            let dot_st = v.style(ui.Style {
+                                bg: .Some(presence_color(p, pres)),
+                                corners: .Circle,
+                                radius: 4.0,
+                            })
+
+                            v.row_at("dm_row", r_ix, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, style: r_st }) { mut v =>
+                                v.on_click(.SelectRoom { room_id: r.room_id.clone() })
+                                v.col("av", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: av_st }) { mut v =>
+                                    if lookup_image(s, r.avatar_mxc) is .Some(img_id) {
+                                        v.image("img", ui.Size { w: 22.0, h: 22.0 }, img_id)
+                                    } else {
+                                        v.text("ini", initials_of(r.name), av_txt_st)
+                                    }
+                                }
+                                v.rect("pres_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+                                v.text("name", ellipsize(r.name, 13), if selected || has_unread { chan_bold_st } else { chan_read_st })
+                                v.space()
+                                if r.highlight_count > 0 {
+                                    v.row("hl", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: coral_badge_st }) { mut v =>
+                                        v.text("n", format_unread(r.highlight_count), coral_badge_txt)
+                                    }
+                                } else if r.unread_count > 0 {
+                                    v.row("un", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: unread_badge_st }) { mut v =>
+                                        v.text("n", format_unread(r.unread_count), unread_badge_txt)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        v.rect("sb_div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        // Pinned User Profile Bar (58pt)
+        draw_profile_bar(s, p, mut v)
+    }
+}
+
+priv fn draw_profile_bar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let me_id = current_user_id(s)
+    let me_name = current_display_name(s)
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.rail_bg),
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let av_st = v.style(ui.Style {
+        bg: .Some(user_color(p, me_id)),
+        radius: 10.0,
+        squircle: true,
+    })
+    let av_txt_st = v.style(ui.Style {
+        color: .Some(p.on_accent),
+        font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let online_dot_st = v.style(ui.Style {
+        bg: .Some(p.emerald),
+        border_w: 1.5,
+        border: .Some(p.rail_bg),
+        corners: .Circle,
+        radius: 5.0,
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.0, ui.FACE_REGULAR),
+    })
+    let sas_active = s.snapshot.sas is .Some(sas) && sas.stage is .ShowingSas
+    let shield_btn_st = v.style(pill_button_style(
+        if sas_active { p.amber_tint } else { p.emerald_tint },
+        p.hover_bg,
+        if sas_active { p.amber } else { p.emerald },
+        7.0, 7.0, 4.0, 10.5, ui.FACE_BOLD
+    ))
+
+    let avatar_mxc: Option<str> = if s.snapshot.session is .Some(sess) {
+        sess.avatar_mxc.clone()
+    } else {
+        .None
+    }
+
+    v.row("profile_bar", ui.Box { w: .Fill, h: .Fixed { pt: 58.0 }, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+        v.stack("me_avatar_wrap", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 } }) { mut v =>
+            v.col("me_avatar", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: av_st }) { mut v =>
+                if lookup_image(s, avatar_mxc) is .Some(img_id) {
+                    v.image("img", ui.Size { w: 34.0, h: 34.0 }, img_id)
+                } else {
+                    v.text("ini", initials_of(me_name), av_txt_st)
+                }
+            }
+            v.col("dot_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                v.rect("online_dot", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: online_dot_st })
+            }
+        }
+
+        v.col("me_meta", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+            v.text("me_name", ellipsize(me_name, 10), name_st)
+            let conn_str = connection_badge_text(s.snapshot.connection, s.demo_mode)
+            v.text("me_sub", ellipsize(conn_str, 13), sub_st)
+        }
+
+        v.button_box("profile_e2ee_btn", "E2E", .Hug, .Fixed { pt: 26.0 }, shield_btn_st, .OpenSecurity)
+        let icon_sq_st = v.style(ui.Style {
+            bg: .Some(p.elevated_bg),
+            hover_bg: .Some(p.hover_bg),
+            pressed_bg: .Some(p.active_bg),
+            radius: 7.0,
+        })
+        v.col("profile_theme_btn", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: icon_sq_st }) { mut v =>
+            v.on_click(.ToggleTheme)
+            v.canvas_static("ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                paint_theme_icon(p.text_secondary, 14.0, p.mode, mut c)
+            }
+        }
+        v.col("profile_settings_btn", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: icon_sq_st }) { mut v =>
+            v.on_click(.OpenSettings)
+            v.canvas_static("ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                paint_gear_icon(p.text_secondary, 14.0, mut c)
+            }
+        }
+    }
+}

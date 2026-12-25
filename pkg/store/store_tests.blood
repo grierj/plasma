@@ -1,0 +1,161 @@
+namespace plasma.store
+
+test "WAL reopen preserves metadata, session, rooms, children and members" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_store_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("cache.db")?
+        {
+            let s = PlasmaStore.open(path)?
+            defer PlasmaStore.close(move s)
+            assert s.load_session()?.is_none()
+            s.save_session(plasma.model.SessionInfo {
+                homeserver: "https://example.org", user_id: "@a:x", device_id: "D",
+                access_token: "t'oken", display_name: "A", avatar_mxc: .Some("mxc://x/a")
+            })?
+            s.set_sync_token("next")?
+            s.set_meta("k'", "old")?
+            s.set_meta("k'", "new")?
+            let levels = plasma.model.PowerLevels.default()
+            levels.set_user_level("@a:x", 75)
+            levels.invite = 15
+            s.upsert_room(plasma.model.RoomSummary {
+                room_id: "!r:x", name: "A's room", canonical_alias: .Some("#a:x"),
+                kind: .DirectMessage, is_encrypted: true, unread_count: 7, highlight_count: 2,
+                prev_batch_token: .Some("prev"), power_levels: levels, last_activity_ts: 43
+            })?
+            s.upsert_space_child(SpaceChildRow {
+                space_id: "!s:x", child_id: "!r:x", sort_order: "01", suggested: true
+            })?
+            s.upsert_member("!r:x", plasma.model.RoomMember {
+                user_id: "@a:x", display_name: "A", membership: .Invite, power_level: -10
+            })?
+        }
+        let s = PlasmaStore.open(path)?
+        defer PlasmaStore.close(move s)
+        let session = s.load_session()?
+        assert session.is_some()
+        if session is .Some(r) {
+            assert r.user_id == "@a:x" && r.access_token == "t'oken"
+            assert r.avatar_mxc == .Some("mxc://x/a")
+        }
+        assert s.get_sync_token()? == .Some("next")
+        assert s.get_meta("k'")? == .Some("new")
+        s.delete_meta("k'")?
+        assert s.get_meta("k'")?.is_none()
+        let rooms = s.load_rooms()?
+        assert rooms.len() == 1
+        assert rooms[0].kind == .DirectMessage && rooms[0].is_encrypted
+        assert rooms[0].unread_count == 7 && rooms[0].highlight_count == 2
+        assert rooms[0].name == "A's room" && rooms[0].avatar_mxc.is_none()
+        assert rooms[0].prev_batch_token == .Some("prev")
+        assert rooms[0].power_levels.user_level("@a:x") == 75
+        assert rooms[0].power_levels.invite == 15
+        assert rooms[0].power_levels.event_level("m.room.encryption", true) == 100
+        assert s.load_all_space_children()?.len() == 1
+        let children = s.load_space_children("!s:x")?
+        assert children[0].child_id == "!r:x" && children[0].suggested
+        let members = s.load_members("!r:x")?
+        assert members[0].membership == .Invite && members[0].power_level == -10
+        s.delete_room("!r:x")?
+        assert s.load_rooms()?.is_empty()
+        s.clear_session()?
+        assert s.load_session()?.is_none() && s.get_sync_token()?.is_none()
+    }
+}
+
+test "event replay preserves sequence, exclusive pages and decrypted payloads" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_store_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("events.db")?
+        {
+            let s = PlasmaStore.open(path)?
+            defer PlasmaStore.close(move s)
+            s.append_event("r", r"$a", "a", "m.room.message", 50, "first", .None)?
+            s.append_event("r", r"$b", "a", "m.room.encrypted", 20, "second", .None)?
+            s.append_event("other", r"$x", "a", "m.room.encrypted", 30, "other", .None)?
+            s.append_event("r", r"$c", "a", "m.room.encrypted", 10, "third", .Some("clear"))?
+            s.append_event("r", r"$d", "a", "m.room.message", 40, "fourth", .None)?
+            s.append_event("r", r"$a", "a", "m.room.message", 99, "duplicate", .None)?
+            let pending = s.load_undecrypted_events("r")?
+            assert pending.len() == 1 && pending[0].event_id == r"$b"
+            s.update_event_decrypted(r"$b", "decoded")?
+        }
+        let s = PlasmaStore.open(path)?
+        defer PlasmaStore.close(move s)
+        assert s.load_undecrypted_events("r")?.is_empty()
+        assert s.load_recent_events("r", 0)?.is_empty()
+        assert s.load_recent_events("r", 20)?.len() == 4
+        let page = s.load_recent_events("r", 2)?
+        assert page.len() == 2 && page[0].event_id == r"$c" && page[1].event_id == r"$d"
+        let earlier = s.load_events_before("r", page[0].seq, 2)?
+        assert earlier.len() == 2 && earlier[0].raw_json == "first"
+        assert earlier[1].decrypted_json == .Some("decoded")
+        assert earlier[0].seq < earlier[1].seq && earlier[1].seq < page[0].seq
+        assert s.load_events_before("r", earlier[0].seq, 2)?.is_empty()
+    }
+}
+
+test "crypto state, device trust and binary media survive reopen" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_store_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("crypto.db")?
+        {
+            let s = PlasmaStore.open(path)?
+            defer PlasmaStore.close(move s)
+            s.save_crypto_account("account", "ff00")?
+            s.upsert_device_key(plasma.model.DeviceInfo {
+                user_id: "u", device_id: "d", display_name: "Laptop",
+                curve25519_key: "curve", ed25519_key: "ed"
+            }, "{}")?
+            s.set_device_verified("u", "d", true)?
+            s.save_olm_session(StoredOlmSession {
+                sender_key: "curve", session_id: "olm", pickle: "o", last_used_ts: 123
+            })?
+            s.save_inbound_group_session(StoredInboundGroupSession {
+                room_id: "r", sender_key: "curve", session_id: "i", pickle: "in"
+            })?
+            s.save_outbound_group_session(StoredOutboundGroupSession {
+                room_id: "r", session_id: "g", pickle: "out", created_ts: 10,
+                message_count: 8, shared_devices_json: "[]"
+            })?
+            s.put_media(StoredMedia {
+                mxc_uri: "mxc://x/y", content_type: "image/png", data: [0,255,128,0], fetched_ts: 12
+            })?
+        }
+        let s = PlasmaStore.open(path)?
+        defer PlasmaStore.close(move s)
+        let account = s.load_crypto_account()?
+        assert account.is_some()
+        if account is .Some(pair) {
+            let (pickle, key) = pair
+            assert pickle == "account" && key == "ff00"
+        }
+        assert s.load_all_device_keys()?.len() == 1
+        let devices = s.load_device_keys("u")?
+        assert devices[0].verified && !devices[0].blacklisted
+        assert devices[0].curve25519_key == "curve" && devices[0].ed25519_key == "ed"
+        let sessions = s.load_olm_sessions("curve")?
+        assert sessions[0].pickle == "o" && sessions[0].last_used_ts == 123
+        assert s.load_all_inbound_group_sessions()?.len() == 1
+        assert s.load_inbound_group_session("r", "wrong", "i")?.is_none()
+        let inbound = s.load_inbound_group_session("r", "curve", "i")?
+        assert inbound.is_some()
+        if inbound is .Some(i) { assert i.pickle == "in" }
+        let outbound = s.load_outbound_group_session("r")?
+        assert outbound.is_some()
+        if outbound is .Some(o) {
+            assert o.pickle == "out" && o.message_count == 8 && o.shared_devices_json == "[]"
+        }
+        s.delete_outbound_group_session("r")?
+        assert s.load_outbound_group_session("r")?.is_none()
+        let media = s.get_media("mxc://x/y")?
+        assert media.is_some()
+        if media is .Some(m) {
+            let expected: Vec<u8> = [0,255,128,0]
+            assert m.data == expected && m.content_type == "image/png" && m.fetched_ts == 12
+        }
+    }
+}

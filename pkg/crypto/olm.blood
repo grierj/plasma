@@ -1,0 +1,503 @@
+namespace plasma.crypto
+
+pub struct OlmMessage { pub msg_type: u8, pub body: str }
+
+@derive(Copy)
+priv struct FallbackKey { id: u32, secret: [u8; 32] }
+
+pub struct OlmAccount {
+    priv identity: [u8; 32]
+    priv seed: [u8; 32]
+    priv one_time: Map<str, [u8; 32]>
+    priv last_id: u32
+    priv published: u32
+    priv fallback: Option<FallbackKey>
+}
+
+pub fn OlmAccount.new(rng_64: [u8; 64]) -> OlmAccount {
+    OlmAccount {
+        identity: fixed32(rng_64[..32]), seed: fixed32(rng_64[32..]),
+        one_time: Map.new(), last_id: 0, published: 0, fallback: .None,
+    }
+}
+
+priv fn curve_public(secret: [u8; 32]) -> str { b64(std.crypto.x25519_public(secret)) }
+
+pub fn OlmAccount.identity_curve25519_b64(acct: OlmAccount) -> str { curve_public(acct.identity) }
+
+pub fn OlmAccount.identity_ed25519_b64(acct: OlmAccount) -> str {
+    b64(std.crypto.ed25519_public(acct.seed))
+}
+
+pub fn OlmAccount.identity_keys_json(acct: OlmAccount) -> str {
+    let obj = std.json.object()
+    obj.push("curve25519", .Str(acct.identity_curve25519_b64()))
+    obj.push("ed25519", .Str(acct.identity_ed25519_b64()))
+    obj.finish().encode()
+}
+
+pub fn OlmAccount.sign(acct: OlmAccount, msg: [u8]) -> str {
+    b64(std.crypto.ed25519_sign_bytes(acct.seed, msg))
+}
+
+priv fn key_id(id: u32) -> str {
+    let bytes: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut bytes, 0, id)
+    b64(bytes)
+}
+
+// IDs are stored in the same base64 form exposed by one_time_keys_json.
+priv fn id_number(id: str) -> u32 {
+    let bytes: [u8; 4] = [0; 4]
+    let n = std.enc.base64_decode_into(id, .StandardNoPad, mut bytes) ?? 0
+    assert n == 4
+    std.bytes.load_u32_be(bytes, 0)
+}
+
+pub fn OlmAccount.generate_one_time_keys(mut acct: OlmAccount, count: u64, rng_bytes: [u8]) fails { OlmError } {
+    if count > rng_bytes.len() / 32 { fail .InvalidLength }
+    if count > std.u32.MAX - acct.last_id { fail .IndexOverflow }
+    for i in 0..count {
+        acct.last_id += 1
+        acct.one_time.insert(key_id(acct.last_id), fixed32(rng_bytes[i * 32..i * 32 + 32]))
+    }
+}
+
+pub fn OlmAccount.generate_fallback_key(mut acct: OlmAccount, secret: [u8; 32]) fails { OlmError } {
+    if acct.last_id == std.u32.MAX { fail .IndexOverflow }
+    acct.last_id += 1
+    acct.fallback = .Some(FallbackKey { id: acct.last_id, secret })
+}
+
+priv fn key_json(move keys: std.json.ObjectBuilder) -> str {
+    let obj = std.json.object()
+    obj.push("curve25519", keys.finish())
+    obj.finish().encode()
+}
+
+pub fn OlmAccount.fallback_key_json(acct: OlmAccount) -> str {
+    let obj = std.json.object()
+    if acct.fallback is .Some(key) && key.id > acct.published {
+        obj.push(key_id(key.id), .Str(curve_public(key.secret)))
+    }
+    key_json(move obj)
+}
+
+pub fn OlmAccount.one_time_keys_json(acct: OlmAccount) -> str {
+    let obj = std.json.object()
+    acct.one_time.for_each { id, secret =>
+        if id_number(id) > acct.published { obj.push(id, .Str(curve_public(secret))) }
+    }
+    key_json(move obj)
+}
+
+pub fn OlmAccount.mark_keys_as_published(mut acct: OlmAccount) { acct.published = acct.last_id }
+
+pub fn OlmAccount.unpublished_otk_count(acct: OlmAccount) -> u64 {
+    let count: u64 = 0
+    for id in acct.one_time.keys_view() {
+        if id_number(id) > acct.published { count += 1 }
+    }
+    count
+}
+
+priv fn lookup_otk(acct: OlmAccount, public: [u8; 32]) -> Option<str> {
+    let keys = acct.one_time.keys_view()
+    let secrets = acct.one_time.values_view()
+    for i in 0..keys.len() {
+        if std.crypto.ct_eq(std.crypto.x25519_public(secrets[i]), public) {
+            return .Some(keys[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn OlmAccount.remove_one_time_key(mut acct: OlmAccount, pub_key: [u8; 32]) -> bool {
+    let .Some(id) = lookup_otk(acct, pub_key) else { return false }
+    acct.one_time.remove(id).is_some()
+}
+
+priv const ACCOUNT_STATE: str = "plasma.olm.account.v1"
+
+pub fn OlmAccount.pickle(acct: OlmAccount, key: [u8]) -> str {
+    let out = Vec.with_capacity<u8>(113 + 36 * acct.one_time.len())
+    out.push_bytes(acct.identity)
+    out.push_bytes(acct.seed)
+    out.push_u32_be(acct.last_id)
+    out.push_u32_be(acct.published)
+    write_flag(mut out, acct.fallback.is_some())
+    if acct.fallback is .Some(fallback) {
+        out.push_u32_be(fallback.id)
+        out.push_bytes(fallback.secret)
+    }
+    out.push_u32_be(acct.one_time.len().to_u32())
+    acct.one_time.for_each { id, secret =>
+        out.push_u32_be(id_number(id))
+        out.push_bytes(secret)
+    }
+    seal_state(key, ACCOUNT_STATE, move out)
+}
+
+pub fn OlmAccount.unpickle(key: [u8], b64: str) -> OlmAccount fails { OlmError } {
+    let data = open_state(key, ACCOUNT_STATE, b64)?
+    defer data.zeroize()
+    let r = std.bytes.Reader.new(data)
+    let identity = read_key(mut r)?
+    let seed = read_key(mut r)?
+    let last_id = read_index(mut r)?
+    let published = read_index(mut r)?
+    let fallback: Option<FallbackKey> = if read_flag(mut r)? {
+        let id = read_index(mut r)?
+        .Some(FallbackKey { id, secret: read_key(mut r)? })
+    } else { .None }
+    let n = read_index(mut r)?
+    let one_time: Map<str, [u8; 32]> = Map.new()
+    for _ in 0..n {
+        let id = read_index(mut r)?
+        one_time.insert(key_id(id), read_key(mut r)?)
+    }
+    if !r.is_empty() || published > last_id || n != one_time.len() { fail .InvalidPickle }
+    OlmAccount { identity, seed, last_id, published, one_time, fallback }
+}
+
+priv struct SessionKeys {
+    identity: [u8; 32]
+    base: [u8; 32]
+    one_time: [u8; 32]
+}
+
+priv struct Chain {
+    ratchet: [u8; 32]
+    key: [u8; 32]
+    index: u32
+}
+
+pub struct OlmSession {
+    priv keys: SessionKeys
+    priv root: [u8; 32]
+    // The sender stores the private ratchet key. Receivers store public keys.
+    priv sender: Option<Chain>
+    priv receivers: Vec<Chain>
+    priv skipped: Vec<Chain>
+    priv received: bool
+}
+
+priv fn root_chain(salt: [u8], input: [u8], info: str, ratchet: [u8; 32]) -> ([u8; 32], Chain) {
+    let keys: [u8; 64] = [0; 64]
+    defer std.mem.volatile_zero(mut keys)
+    hkdf(salt, input, info, mut keys)
+    (fixed32(keys[..32]), Chain { ratchet, key: fixed32(keys[32..]), index: 0 })
+}
+
+priv fn initial_chain(a: [u8; 32], b: [u8; 32], c: [u8; 32], ratchet: [u8; 32]) -> ([u8; 32], Chain) {
+    let secret = Vec.with_capacity<u8>(96)
+    defer secret.zeroize()
+    secret.push_bytes(a)
+    secret.push_bytes(b)
+    secret.push_bytes(c)
+    root_chain("", secret, "OLM_ROOT", ratchet)
+}
+
+pub fn OlmSession.create_outbound(acct: OlmAccount, their_identity_b64: str, their_otk_b64: str,
+    base_secret: [u8; 32], ratchet_secret: [u8; 32]) -> OlmSession fails { OlmError } {
+    let peer = decode_key(their_identity_b64)?
+    let one_time = decode_key(their_otk_b64)?
+    let keys = SessionKeys {
+        identity: std.crypto.x25519_public(acct.identity),
+        base: std.crypto.x25519_public(base_secret),
+        one_time,
+    }
+    let (root, sender) = initial_chain(shared(acct.identity, one_time)?, shared(base_secret, peer)?,
+        shared(base_secret, one_time)?, ratchet_secret)
+    OlmSession { keys, root, sender: .Some(sender), receivers: [], skipped: [], received: false }
+}
+
+pub fn OlmSession.session_id(s: OlmSession) -> str {
+    let data = Vec.with_capacity<u8>(96)
+    data.push_bytes(s.keys.identity)
+    data.push_bytes(s.keys.base)
+    data.push_bytes(s.keys.one_time)
+    b64(std.crypto.sha256(data))
+}
+
+pub fn OlmSession.has_received_message(s: OlmSession) -> bool { s.received }
+
+priv fn wrap_prekey(keys: SessionKeys, inner: [u8]) -> str {
+    let out = Vec.with_capacity<u8>(110 + inner.len())
+    out.push(3)
+    write_bytes_field(mut out, 1, keys.one_time)
+    write_bytes_field(mut out, 2, keys.base)
+    write_bytes_field(mut out, 3, keys.identity)
+    // Field 4 contains the complete authenticated normal message.
+    write_bytes_field(mut out, 4, inner)
+    b64(out)
+}
+
+priv struct PreKey { keys: SessionKeys, inner: [u8] }
+
+priv fn decode_prekey(data: [u8]) -> PreKey from { data } fails { OlmError } {
+    if data.len() < 2 || data[0] != 3 { fail .InvalidMessage }
+    let at: u64 = 1
+    let one_time: Option<[u8; 32]> = .None
+    let base: Option<[u8; 32]> = .None
+    let identity: Option<[u8; 32]> = .None
+    let inner: Option<[u8]> = .None
+    while next_field(data, mut at)? is .Some(field) {
+        let .Bytes { number, data: bytes } = field else { fail .InvalidMessage }
+        if number != 4 && bytes.len() != 32 { fail .InvalidLength }
+        match number {
+            1 if one_time.is_none() => one_time = .Some(fixed32(bytes)),
+            2 if base.is_none() => base = .Some(fixed32(bytes)),
+            3 if identity.is_none() => identity = .Some(fixed32(bytes)),
+            4 if inner.is_none() => inner = .Some(bytes),
+            _ => fail .InvalidMessage,
+        }
+    }
+    let .Some(otk) = one_time else { fail .InvalidMessage }
+    let .Some(base_key) = base else { fail .InvalidMessage }
+    let .Some(id) = identity else { fail .InvalidMessage }
+    let .Some(body) = inner else { fail .InvalidMessage }
+    PreKey { keys: SessionKeys { identity: id, base: base_key, one_time: otk }, inner: body }
+}
+
+priv fn same_keys(a: SessionKeys, b: SessionKeys) -> bool {
+    std.crypto.ct_eq(a.identity, b.identity) && std.crypto.ct_eq(a.base, b.base) && std.crypto.ct_eq(a.one_time, b.one_time)
+}
+
+pub fn OlmSession.matches_inbound(s: OlmSession, their_identity_b64: str, prekey_body_b64: str) -> bool {
+    if b64(s.keys.identity) != their_identity_b64 { return false }
+    let .Ok(data) = try unb64(prekey_body_b64) else { return false }
+    let .Ok(pre) = try decode_prekey(data) else { return false }
+    same_keys(s.keys, pre.keys)
+}
+
+priv struct Normal {
+    ratchet: [u8; 32]
+    index: u32
+    ciphertext: [u8]
+    raw: [u8]
+}
+
+priv fn decode_normal(data: [u8]) -> Normal from { data } fails { OlmError } {
+    if data.len() <= 9 || data[0] != 3 { fail .InvalidMessage }
+    let at: u64 = 1
+    let ratchet: Option<[u8; 32]> = .None
+    let index: Option<u32> = .None
+    let cipher: Option<[u8]> = .None
+    while next_field(data[..data.len() - 8], mut at)? is .Some(field) {
+        match field {
+            .Bytes { number: 1, data: bytes } if bytes.len() == 32 && ratchet.is_none() => ratchet = .Some(fixed32(bytes)),
+            .Varint { number: 2, value } if value < std.u32.MAX && index.is_none() => index = .Some(value.to_u32()),
+            .Bytes { number: 4, data: bytes } if cipher.is_none() => cipher = .Some(bytes),
+            _ => fail .InvalidMessage,
+        }
+    }
+    let .Some(public) = ratchet else { fail .InvalidMessage }
+    let .Some(counter) = index else { fail .InvalidMessage }
+    let .Some(body) = cipher else { fail .InvalidMessage }
+    Normal { ratchet: public, index: counter, ciphertext: body, raw: data }
+}
+
+priv fn inbound_secret(acct: OlmAccount, public: [u8; 32]) -> ([u8; 32], Option<str>) fails { OlmError } {
+    if lookup_otk(acct, public) is .Some(id) {
+        let .Some(secret) = acct.one_time.get_cloned(id) else { fail .UnknownKey }
+        return (secret, .Some(id.clone()))
+    }
+    if acct.fallback is .Some(key) && std.crypto.ct_eq(std.crypto.x25519_public(key.secret), public) {
+        return (key.secret, .None)
+    }
+    fail .UnknownKey
+}
+
+pub fn OlmSession.create_inbound(mut acct: OlmAccount, their_identity_b64: str, prekey_body_b64: str)
+    -> (OlmSession, Vec<u8>) fails { OlmError } {
+    let data = unb64(prekey_body_b64)?
+    let pre = decode_prekey(data)?
+    let keys = pre.keys.clone()
+    if !std.crypto.ct_eq(decode_key(their_identity_b64)?, keys.identity) { fail .InvalidKey }
+    let msg = decode_normal(pre.inner)?
+    let (secret, id) = inbound_secret(acct, keys.one_time)?
+    let (root, receiver) = initial_chain(shared(secret, keys.identity)?, shared(acct.identity, keys.base)?,
+        shared(secret, keys.base)?, msg.ratchet)
+    let receivers: Vec<Chain> = []
+    receivers.push(receiver)
+    let session = OlmSession { keys, root, sender: .None, receivers, skipped: [], received: false }
+    let plaintext = receive_normal(mut session, msg)?
+    if id is .Some(used) { let _ = acct.one_time.remove(used) }
+    (session, plaintext)
+}
+
+priv fn next_chain(mut chain: Chain) {
+    chain.key = std.crypto.hmac_sha256(chain.key, b"\x02")
+    chain.index += 1
+}
+
+priv fn message_key(chain: Chain) -> [u8; 32] { std.crypto.hmac_sha256(chain.key, b"\x01") }
+
+/// Supply a fresh random next_ratchet_secret for each send. Only a chain
+/// change consumes it. Include sender and recipient identities in plaintext.
+pub fn OlmSession.encrypt(mut s: OlmSession, plaintext: [u8], next_ratchet_secret: [u8; 32]) -> OlmMessage fails { OlmError } {
+    let chain = match s.sender {
+        .Some(existing) => existing.clone(),
+        .None => {
+            if s.receivers.is_empty() { fail .UnknownKey }
+            let peer = s.receivers[s.receivers.len() - 1].ratchet
+            let dh = shared(next_ratchet_secret, peer)?
+            let (root, fresh) = root_chain(s.root, dh, "OLM_RATCHET", next_ratchet_secret)
+            s.root = root
+            fresh
+        },
+    }
+    if chain.index == std.u32.MAX { fail .IndexOverflow }
+    let (aes, mac, iv) = message_keys(message_key(chain), "OLM_KEYS")
+    let cipher = aes256_cbc_encrypt(aes, iv, plaintext)
+    let out = Vec.with_capacity<u8>(55 + cipher.len())
+    out.push(3)
+    write_bytes_field(mut out, 1, std.crypto.x25519_public(chain.ratchet))
+    write_varint_field(mut out, 2, chain.index.to_u64())
+    write_bytes_field(mut out, 4, cipher)
+    append_mac(mut out, mac)
+    next_chain(mut chain)
+    s.sender = .Some(chain)
+    if s.received {
+        OlmMessage { msg_type: 1, body: b64(out) }
+    } else {
+        OlmMessage { msg_type: 0, body: wrap_prekey(s.keys, out) }
+    }
+}
+
+priv fn decrypt_normal(msg: Normal, key: [u8; 32]) -> Vec<u8> fails { OlmError } {
+    let (aes, mac, iv) = message_keys(key, "OLM_KEYS")
+    check_mac(msg.raw, mac)?
+    aes256_cbc_decrypt(aes, iv, msg.ciphertext)?
+}
+
+priv const SKIPPED_LIMIT: u64 = 40
+priv const RECEIVER_LIMIT: u64 = 5
+priv const MAX_GAP: u32 = 2000
+
+priv fn receive_normal(mut s: OlmSession, msg: Normal) -> Vec<u8> fails { OlmError } {
+    for i in 0..s.skipped.len() {
+        let cached: view Chain = s.skipped[i]
+        if cached.index == msg.index && std.crypto.ct_eq(cached.ratchet, msg.ratchet) {
+            let plain = decrypt_normal(msg, cached.key)?
+            let _ = s.skipped.remove(i) catch { NotFound { .. } => fail .UnknownKey }
+            return plain
+        }
+    }
+
+    let slot = s.receivers.len()
+    for i in 0..s.receivers.len() {
+        if std.crypto.ct_eq(s.receivers[i].ratchet, msg.ratchet) {
+            slot = i
+            break
+        }
+    }
+    let root = s.root
+    let chain = if slot < s.receivers.len() {
+        s.receivers[slot].clone()
+    } else {
+        let .Some(sender) = s.sender else { fail .UnknownKey }
+        let dh = shared(sender.ratchet, msg.ratchet)?
+        let (updated, fresh) = root_chain(root, dh, "OLM_RATCHET", msg.ratchet)
+        root = updated
+        fresh
+    }
+    if msg.index < chain.index || msg.index - chain.index > MAX_GAP { fail .UnknownIndex }
+
+    // Stage only the last 40 missing keys. Authentication must succeed
+    // before committing any root, chain or skipped-key state.
+    let pending: Vec<Chain> = []
+    while chain.index < msg.index {
+        if msg.index - chain.index <= SKIPPED_LIMIT {
+            pending.push(Chain { ratchet: chain.ratchet, key: message_key(chain), index: chain.index })
+        }
+        next_chain(mut chain)
+    }
+    let plain = decrypt_normal(msg, message_key(chain))?
+    next_chain(mut chain)
+    if slot < s.receivers.len() {
+        s.receivers[slot] = chain
+    } else {
+        if s.receivers.len() == RECEIVER_LIMIT {
+            let _ = s.receivers.remove(0) catch { NotFound { .. } => fail .UnknownKey }
+        }
+        s.receivers.push(chain)
+        s.root = root
+        s.sender = .None
+    }
+    if !pending.is_empty() {
+        let total = s.skipped.len() + pending.len()
+        if total > SKIPPED_LIMIT {
+            s.skipped = s.skipped.slice(total - SKIPPED_LIMIT, s.skipped.len())
+        }
+        s.skipped.append_move(move pending)
+    }
+    s.received = true
+    plain
+}
+
+pub fn OlmSession.decrypt(mut s: OlmSession, msg: OlmMessage) -> Vec<u8> fails { OlmError } {
+    let data = unb64(msg.body)?
+    match msg.msg_type {
+        0 => {
+            let pre = decode_prekey(data)?
+            if !same_keys(s.keys, pre.keys) { fail .InvalidKey }
+            receive_normal(mut s, decode_normal(pre.inner)?)?
+        },
+        1 => receive_normal(mut s, decode_normal(data)?)?,
+        _ => fail .InvalidMessage,
+    }
+}
+
+priv const SESSION_STATE: str = "plasma.olm.session.v1"
+
+priv fn write_chain(mut out: Vec<u8>, chain: Chain) {
+    out.push_bytes(chain.ratchet)
+    out.push_bytes(chain.key)
+    out.push_u32_be(chain.index)
+}
+
+priv fn read_chain(mut r: std.bytes.Reader) -> Chain fails { OlmError } {
+    let ratchet = read_key(mut r)?
+    let key = read_key(mut r)?
+    Chain { ratchet, key, index: read_index(mut r)? }
+}
+
+pub fn OlmSession.pickle(s: OlmSession, key: [u8]) -> str {
+    let out = Vec.with_capacity<u8>(206 + 68 * (s.receivers.len() + s.skipped.len()))
+    out.push_bytes(s.keys.identity)
+    out.push_bytes(s.keys.base)
+    out.push_bytes(s.keys.one_time)
+    out.push_bytes(s.root)
+    write_flag(mut out, s.received)
+    write_flag(mut out, s.sender.is_some())
+    if s.sender is .Some(sender) { write_chain(mut out, sender) }
+    out.push_u32_be(s.receivers.len().to_u32())
+    for chain in s.receivers { write_chain(mut out, chain) }
+    out.push_u32_be(s.skipped.len().to_u32())
+    for item in s.skipped { write_chain(mut out, item) }
+    seal_state(key, SESSION_STATE, move out)
+}
+
+pub fn OlmSession.unpickle(key: [u8], b64: str) -> OlmSession fails { OlmError } {
+    let data = open_state(key, SESSION_STATE, b64)?
+    defer data.zeroize()
+    let r = std.bytes.Reader.new(data)
+    let identity = read_key(mut r)?
+    let base = read_key(mut r)?
+    let keys = SessionKeys { identity, base, one_time: read_key(mut r)? }
+    let root = read_key(mut r)?
+    let received = read_flag(mut r)?
+    let sender: Option<Chain> = if read_flag(mut r)? { .Some(read_chain(mut r)?) } else { .None }
+    let count = read_index(mut r)?
+    if count > RECEIVER_LIMIT || (count == 0 && sender.is_none()) { fail .InvalidPickle }
+    let receivers: Vec<Chain> = []
+    for _ in 0..count { receivers.push(read_chain(mut r)?) }
+    let cached = read_index(mut r)?
+    if cached > SKIPPED_LIMIT { fail .InvalidPickle }
+    let skipped: Vec<Chain> = []
+    for _ in 0..cached { skipped.push(read_chain(mut r)?) }
+    if !r.is_empty() { fail .InvalidPickle }
+    OlmSession { keys, root, sender, receivers, skipped, received }
+}

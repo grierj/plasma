@@ -1,0 +1,201 @@
+namespace plasma.crypto
+
+pub struct Aes256Key { priv expanded: [u8; 240] }
+
+// Eight parallel GF(2^8) lanes. SubBytes uses no secret-indexed tables.
+priv const LANES: u64 = 0x0101010101010101
+
+priv fn xtime8(x: u64) -> u64 {
+    ((x & (LANES * 127)) << 1) ^ (((x >> 7) & LANES) * 0x1b)
+}
+
+priv fn gf_mul8(x: u64, y: u64) -> u64 {
+    let a = x
+    let b = y
+    let p: u64 = 0
+    for _ in 0..8 {
+        p ^= a & ((b & LANES) * 255)
+        a = xtime8(a)
+        b >>= 1
+    }
+    p
+}
+
+// x^254 gives the field inverse, mapping zero to zero.
+priv fn inverse8(x: u64) -> u64 {
+    let x2 = gf_mul8(x, x)
+    let x3 = gf_mul8(x2, x)
+    let x6 = gf_mul8(x3, x3)
+    let x12 = gf_mul8(x6, x6)
+    let x15 = gf_mul8(x12, x3)
+    let x30 = gf_mul8(x15, x15)
+    let x60 = gf_mul8(x30, x30)
+    let x120 = gf_mul8(x60, x60)
+    let x240 = gf_mul8(x120, x120)
+    gf_mul8(gf_mul8(x240, x12), x2)
+}
+
+@overflow(trap)
+priv fn rol8(x: u64, n: u64) -> u64 {
+    let mask = ((1 << n) - 1) * LANES
+    ((x << n) & ~mask) | ((x >> (8 - n)) & mask)
+}
+
+priv fn sub8(x: u64) -> u64 {
+    let y = inverse8(x)
+    y ^ rol8(y, 1) ^ rol8(y, 2) ^ rol8(y, 3) ^ rol8(y, 4) ^ (LANES * 0x63)
+}
+
+priv fn substitute(mut state: [u8; 16], inverse: bool) {
+    for i in 0..2 {
+        let x = std.bytes.load_u64_le(state, i * 8)
+        let y = if inverse {
+            inverse8(rol8(x, 1) ^ rol8(x, 3) ^ rol8(x, 6) ^ (LANES * 5))
+        } else { sub8(x) }
+        std.bytes.store_u64_le_slice(mut state, i * 8, y)
+    }
+}
+
+pub fn Aes256Key.new(key: [u8; 32]) -> Aes256Key {
+    let expanded: [u8; 240] = [0; 240]
+    let _ = std.slice.copy_bytes(mut expanded, key)
+    let rcon: u8 = 1
+    for i in 8..60 {
+        let at = i * 4
+        let word = std.bytes.load_u32_le(expanded, at - 4)
+        if i % 8 == 0 {
+            word = sub8(word.rotate_right(8).to_u64()).to_u32() ^ rcon.to_u32()
+            rcon <<= 1
+        } else if i % 8 == 4 {
+            word = sub8(word.to_u64()).to_u32()
+        }
+        word ^= std.bytes.load_u32_le(expanded, at - 32)
+        std.bytes.store_u32_le_slice(mut expanded, at, word)
+    }
+    Aes256Key { expanded }
+}
+
+pub fn Aes256Key.wipe(mut k: Aes256Key) {
+    std.mem.volatile_zero(mut k.expanded)
+}
+
+priv fn add_round_key(mut state: [u8; 16], k: Aes256Key, round: u64) {
+    for i in 0..16 { state[i] ^= k.expanded[round * 16 + i] }
+}
+
+priv fn shift_rows(mut state: [u8; 16], inverse: bool) {
+    let prev = state
+    let direction: u64 = if inverse { 12 } else { 4 }
+    for i in 0..16 { state[i] = prev[(i + direction * (i % 4)) % 16] }
+}
+
+priv fn xtime(x: u8) -> u8 { xtime8(x.to_u64()).to_u8() }
+
+priv fn mix_columns(mut state: [u8; 16], inverse: bool) {
+    for col in 0..4 {
+        let p = col * 4
+        if inverse {
+            let u = xtime(xtime(state[p] ^ state[p + 2]))
+            let v = xtime(xtime(state[p + 1] ^ state[p + 3]))
+            state[p] ^= u
+            state[p + 1] ^= v
+            state[p + 2] ^= u
+            state[p + 3] ^= v
+        }
+        let first = state[p]
+        let total = first ^ state[p + 1] ^ state[p + 2] ^ state[p + 3]
+        for i in p..p + 3 {
+            state[i] ^= total ^ xtime(state[i] ^ state[i + 1])
+        }
+        state[p + 3] ^= total ^ xtime(state[p + 3] ^ first)
+    }
+}
+
+pub fn Aes256Key.encrypt_block(k: Aes256Key, block: [u8; 16]) -> [u8; 16] {
+    let state = block
+    add_round_key(mut state, k, 0)
+    for round in 1..=14 {
+        substitute(mut state, false)
+        shift_rows(mut state, false)
+        if round != 14 { mix_columns(mut state, false) }
+        add_round_key(mut state, k, round)
+    }
+    state
+}
+
+pub fn Aes256Key.decrypt_block(k: Aes256Key, block: [u8; 16]) -> [u8; 16] {
+    let state = block
+    add_round_key(mut state, k, 14)
+    for i in 1..=14 {
+        shift_rows(mut state, true)
+        substitute(mut state, true)
+        add_round_key(mut state, k, 14 - i)
+        if i != 14 { mix_columns(mut state, true) }
+    }
+    state
+}
+
+pub fn aes256_cbc_encrypt(key: [u8; 32], iv: [u8; 16], plain: [u8]) -> Vec<u8> {
+    let k = Aes256Key.new(key)
+    defer k.wipe()
+    let pad = 16 - plain.len() % 16
+    let out = Vec.with_capacity<u8>(plain.len() + pad)
+    let chain = iv
+    for i in 0..=plain.len() / 16 {
+        for j in 0..16 {
+            let at = i * 16 + j
+            chain[j] ^= if at < plain.len() { plain[at] } else { pad.to_u8() }
+        }
+        chain = k.encrypt_block(chain)
+        out.push_bytes(chain)
+    }
+    out
+}
+
+pub fn aes256_cbc_decrypt(key: [u8; 32], iv: [u8; 16], cipher: [u8]) -> Vec<u8> fails { OlmError } {
+    let n = cipher.len()
+    if n == 0 || n % 16 != 0 { fail .InvalidLength }
+    let k = Aes256Key.new(key)
+    defer k.wipe()
+    let out = Vec.with_capacity<u8>(n)
+    let chain = iv
+    for i in 0..n / 16 {
+        let block = fixed16(cipher[i * 16..i * 16 + 16])
+        let plain = k.decrypt_block(block)
+        for j in 0..16 { out.push(plain[j] ^ chain[j]) }
+        chain = block
+    }
+    // Scan all 16 bytes. The carry bit selects bytes covered by the padding.
+    let pad = out[n - 1].to_u16()
+    let bad = ((pad + 255) >> 8) ^ 1
+    bad |= (pad + 239) >> 8
+    for i in 0..16 {
+        let mask = ((pad + 255 - i.to_u16()) >> 8) * 255
+        bad |= mask & (out[n - i - 1].to_u16() ^ pad)
+    }
+    if bad != 0 {
+        out.zeroize()
+        fail .InvalidPadding
+    }
+    out.truncate(n - pad.to_u64())
+    out
+}
+
+pub fn aes256_ctr_xor(key: [u8; 32], iv: [u8; 16], data: [u8]) -> Vec<u8> {
+    let k = Aes256Key.new(key)
+    defer k.wipe()
+    let counter = iv
+    let out = Vec.with_capacity<u8>(data.len())
+    while out.len() < data.len() {
+        let stream = k.encrypt_block(counter)
+        for j in 0..std.num.min(16, data.len() - out.len()) {
+            let byte = data[out.len()] ^ stream[j]
+            out.push(byte)
+        }
+        for i in 0..16 {
+            counter[15 - i] = counter[15 - i].wrapping_add(1)
+            if counter[15 - i] != 0 { break }
+        }
+    }
+    out
+}

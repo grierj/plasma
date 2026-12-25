@@ -1,0 +1,156 @@
+namespace plasma.client
+
+priv fn device_map(user: str, device: str, content: str) -> str {
+    "{${q(user)}:{${q(device)}:$content}}"
+}
+
+priv fn send_device(mut mc: plasma.matrix.MatrixClient, kind: str, messages: str)
+    needs { http.Client } fails { Error } {
+    let txn = plasma.matrix.next_txn_id(mut mc)
+    plasma.matrix.send_to_device(mut mc, kind, txn, messages) catch { err => fail Error.Matrix { err } }
+}
+
+priv fn session_for(mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore,
+    dev: plasma.model.DeviceInfo) -> plasma.crypto.OlmSession needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let sessions = store.load_olm_sessions(dev.curve25519_key) catch { err => fail Error.Store { err } }
+    for row in sessions {
+        if (try plasma.crypto.OlmSession.unpickle(mgr.pickle_key, row.pickle)) is .Ok(s) { return s }
+    }
+    let request = device_map(dev.user_id, dev.device_id, q("signed_curve25519"))
+    let raw = plasma.matrix.claim_keys(mut mc, request) catch { err => fail Error.Matrix { err } }
+    let doc = document(raw)?
+    let .Some(users) = doc.root().get("one_time_keys") else { fail crypto_error(.UnknownKey) }
+    let .Some(devices) = users.get(dev.user_id) else { fail crypto_error(.UnknownKey) }
+    let .Some(keys) = devices.get(dev.device_id) else { fail crypto_error(.UnknownKey) }
+    let it = keys.fields()
+    while it.next(keys) is .Some(f) {
+        if !f.key_str().starts_with("signed_curve25519:") { continue }
+        if !verify_device_key_sig(f.value, dev.user_id, dev.device_id, dev.ed25519_key) { fail crypto_error(.InvalidSignature) }
+        let otk = value(f.value, "key")
+        let base = secret()?
+        let ratchet = secret()?
+        return plasma.crypto.OlmSession.create_outbound(mgr.account, dev.curve25519_key, otk, base, ratchet) catch { err => fail crypto_error(err) }
+    }
+    fail crypto_error(.UnknownKey)
+}
+
+priv fn save_olm(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, sender: str,
+    session: plasma.crypto.OlmSession, ts: i64) needs { std.sys.Fs } fails { Error } {
+    store.save_olm_session(plasma.store.StoredOlmSession {
+        sender_key: sender.clone(), session_id: session.session_id(), pickle: session.pickle(mgr.pickle_key), last_used_ts: ts
+    }) catch { err => fail Error.Store { err } }
+}
+
+priv fn share_group(mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore,
+    dev: plasma.model.DeviceInfo, group: plasma.crypto.OutboundGroupSession, room_id: str, ts: i64) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let session = session_for(mgr, mut mc, mut store, dev)?
+    let payload = "{\"type\":\"m.room_key\",\"content\":{\"algorithm\":\"$MEGOLM\",\"room_id\":${q(room_id)}"
+    payload.push(",\"session_id\":${q(group.session_id())},\"session_key\":${q(group.session_key())}}")
+    payload.push(",\"sender\":${q(mgr.user_id)},\"sender_device\":${q(mgr.device_id)},\"recipient\":${q(dev.user_id)}")
+    payload.push(",\"recipient_keys\":{\"ed25519\":${q(dev.ed25519_key)}},\"keys\":{\"ed25519\":${q(mgr.account.identity_ed25519_b64())}}}")
+    let next = secret()?
+    let encrypted = session.encrypt(payload, next) catch { err => fail crypto_error(err) }
+    let content = "{\"algorithm\":\"$OLM\",\"sender_key\":${q(mgr.account.identity_curve25519_b64())},\"ciphertext\":{"
+    content.push("${q(dev.curve25519_key)}:{\"type\":${encrypted.msg_type},\"body\":${q(encrypted.body)}}}}")
+    // Commit the advanced ratchet before sending, even if delivery later times out.
+    save_olm(mgr, mut store, dev.curve25519_key, session, ts)?
+    send_device(mut mc, "m.room.encrypted", device_map(dev.user_id, dev.device_id, content))?
+}
+
+priv fn recipient_id(dev: plasma.model.DeviceInfo) -> str {
+    "${q(dev.user_id)}${q(dev.device_id)}${q(dev.curve25519_key)}"
+}
+
+priv fn recipients(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore,
+    members: [str], shared: Vec<str>) -> Vec<plasma.model.DeviceInfo> needs { http.Client, std.sys.Fs } fails { Error } {
+    let query: Vec<str> = []
+    for user in members {
+        let known = user == mgr.user_id && !shared.is_empty()
+        for dev in store.load_device_keys(user) catch { err => fail Error.Store { err } } {
+            if shared.contains(recipient_id(dev)) { known = true }
+        }
+        if !known && !query.contains(user) { query.push(user.clone()) }
+    }
+    query_and_store_devices(mut mgr, mut mc, mut store, query)?
+    let out: Vec<plasma.model.DeviceInfo> = []
+    for user in members {
+        let raw = store.get_meta("active:$user") catch { err => fail Error.Store { err } }
+        let ids = std.json.decode<Vec<str>>(raw ?? "[]") ?? []
+        for dev in store.load_device_keys(user) catch { err => fail Error.Store { err } } {
+            if dev.blacklisted || !ids.contains(dev.device_id) { continue }
+            if user == mgr.user_id && dev.device_id == mgr.device_id { continue }
+            out.push(dev.clone())
+        }
+    }
+    out
+}
+
+priv fn new_group() -> plasma.crypto.OutboundGroupSession needs { std.sys.Random } fails { Error } {
+    let seed: [u8; 128] = [0; 128]
+    let _ = std.slice.copy_bytes(mut seed, random_bytes(128)?)
+    plasma.crypto.OutboundGroupSession.new(seed, secret()?)
+}
+
+priv fn save_inbound(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, room: str, sender: str,
+    group: plasma.crypto.InboundGroupSession) needs { std.sys.Fs } fails { Error } {
+    store.save_inbound_group_session(plasma.store.StoredInboundGroupSession {
+        room_id: room.clone(), sender_key: sender.clone(), session_id: group.session_id(), pickle: group.pickle(mgr.pickle_key)
+    }) catch { err => fail Error.Store { err } }
+}
+
+priv fn room_payload(room_id: str, event_type: str, content_json: str) -> str {
+    "{\"type\":${q(event_type)},\"content\":$content_json,\"room_id\":${q(room_id)}}"
+}
+
+pub fn encrypt_room_event(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore,
+    room_id: str, event_type: str, content_json: str, member_user_ids: [str], now_ms: i64) -> (str, str, str, str) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let saved = store.load_outbound_group_session(room_id) catch { err => fail Error.Store { err } }
+    let shared: Vec<str> = []
+    let created = now_ms
+    let previous: Option<plasma.crypto.OutboundGroupSession> = .None
+    if saved is .Some(row) {
+        if row.message_count < 100 && now_ms >= row.created_ts && now_ms - row.created_ts <= 604800000 {
+            if (try std.json.decode<Vec<str>>(row.shared_devices_json)) is .Ok(ids) {
+                previous = (try plasma.crypto.OutboundGroupSession.unpickle(mgr.pickle_key, row.pickle)).ok()
+                shared = ids
+                created = row.created_ts
+            }
+        }
+    }
+    let devices = recipients(mut mgr, mut mc, mut store, member_user_ids, shared)?
+    let desired: Vec<str> = []
+    for dev in devices { desired.push(recipient_id(dev)) }
+    for id in shared {
+        if !desired.contains(id) { previous = .None }
+    }
+    let sender = mgr.account.identity_curve25519_b64()
+    let group = match previous {
+        .Some(existing) => existing
+        .None => {
+            created = now_ms
+            shared.clear()
+            let fresh = new_group()?
+            let inbound = plasma.crypto.InboundGroupSession.from_session_key(fresh.session_key()) catch { err => fail crypto_error(err) }
+            store.set_meta("owner:$sender:${fresh.session_id()}", mgr.user_id) catch { err => fail Error.Store { err } }
+            save_inbound(mgr, mut store, room_id, sender, inbound)?
+            fresh
+        }
+    }
+    // If a share fails after delivery, discard the incomplete recipient list.
+    if shared.len() < desired.len() { invalidate_outbound_session(mut store, room_id)? }
+    for dev in devices {
+        if shared.contains(recipient_id(dev)) { continue }
+        share_group(mgr, mut mc, mut store, dev, group, room_id, now_ms)?
+        shared.push(recipient_id(dev))
+    }
+    let cipher = group.encrypt(room_payload(room_id, event_type, content_json)) catch { err => fail crypto_error(err) }
+    store.save_outbound_group_session(plasma.store.StoredOutboundGroupSession {
+        room_id: room_id.clone(), session_id: group.session_id(), pickle: group.pickle(mgr.pickle_key),
+        created_ts: created, message_count: group.message_index().to_u64(), shared_devices_json: std.json.encode(shared)
+    }) catch { err => fail Error.Store { err } }
+    (sender, cipher, group.session_id(), mgr.device_id.clone())
+}
+
+pub fn invalidate_outbound_session(mut store: plasma.store.PlasmaStore, room_id: str) needs { std.sys.Fs } fails { Error } {
+    store.delete_outbound_group_session(room_id) catch { err => fail Error.Store { err } }
+}

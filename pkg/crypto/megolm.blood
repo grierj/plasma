@@ -1,0 +1,192 @@
+namespace plasma.crypto
+
+pub struct MegolmRatchet {
+    priv state: [u8; 128]
+    priv counter: u32
+}
+
+pub fn MegolmRatchet.new(ratchet_bytes: [u8; 128], counter: u32) -> MegolmRatchet {
+    MegolmRatchet { state: ratchet_bytes, counter }
+}
+
+pub fn MegolmRatchet.message_index(r: MegolmRatchet) -> u32 { r.counter }
+
+pub fn MegolmRatchet.derive_keys(r: MegolmRatchet) -> ([u8; 32], [u8; 32], [u8; 16]) {
+    message_keys(r.state, "MEGOLM_KEYS")
+}
+
+pub fn MegolmRatchet.advance(mut r: MegolmRatchet) fails { OlmError } {
+    if r.counter == std.u32.MAX { fail .IndexOverflow }
+    let next = r.counter + 1
+    r.advance_to(next)?
+}
+
+// Advance most significant digit first. On the last step of each digit,
+// reseed all less significant parts from the same pre-step part.
+pub fn MegolmRatchet.advance_to(mut r: MegolmRatchet, target: u32) fails { OlmError } {
+    if target < r.counter { fail .UnknownIndex }
+    for part in 0..4 {
+        let shift = (3 - part).to_u32() * 8
+        let steps = ((target >> shift) & 255) - ((r.counter >> shift) & 255)
+        if steps == 0 { continue }
+        let start = part * 32
+        let source = fixed32(r.state[start..start + 32])
+        let label: [u8; 1] = [part.to_u8()]
+        for _ in 1..steps {
+            source = std.crypto.hmac_sha256(source, label)
+        }
+        for dest in part..4 {
+            label[0] = dest.to_u8()
+            let value = std.crypto.hmac_sha256(source, label)
+            for i in 0..32 { r.state[dest * 32 + i] = value[i] }
+        }
+        r.counter = (target >> shift) << shift
+    }
+}
+
+pub struct OutboundGroupSession {
+    priv ratchet: MegolmRatchet
+    priv seed: [u8; 32]
+}
+
+pub fn OutboundGroupSession.new(ratchet_bytes: [u8; 128], signing_seed: [u8; 32]) -> OutboundGroupSession {
+    OutboundGroupSession { ratchet: MegolmRatchet.new(ratchet_bytes, 0), seed: signing_seed }
+}
+
+pub fn OutboundGroupSession.session_id(s: OutboundGroupSession) -> str {
+    b64(std.crypto.ed25519_public(s.seed))
+}
+
+pub fn OutboundGroupSession.message_index(s: OutboundGroupSession) -> u32 { s.ratchet.message_index() }
+
+priv fn group_key(version_byte: u8, r: MegolmRatchet, public: [u8; 32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(229)
+    out.push(version_byte)
+    out.push_u32_be(r.counter)
+    out.push_bytes(r.state)
+    out.push_bytes(public)
+    out
+}
+
+pub fn OutboundGroupSession.session_key(s: OutboundGroupSession) -> str {
+    let data = group_key(2, s.ratchet, std.crypto.ed25519_public(s.seed))
+    defer data.zeroize()
+    append_signature(mut data, s.seed)
+    b64(data)
+}
+
+pub fn OutboundGroupSession.encrypt(mut s: OutboundGroupSession, plaintext: [u8]) -> str fails { OlmError } {
+    let (aes, mac, iv) = s.ratchet.derive_keys()
+    let ciphertext = aes256_cbc_encrypt(aes, iv, plaintext)
+    let out = Vec.with_capacity<u8>(85 + ciphertext.len())
+    out.push(3)
+    write_varint_field(mut out, 1, s.message_index().to_u64())
+    write_bytes_field(mut out, 2, ciphertext)
+    append_mac(mut out, mac)
+    append_signature(mut out, s.seed)
+    s.ratchet.advance()?
+    b64(out)
+}
+
+priv const GROUP_OUT: str = "plasma.megolm.out.v1"
+priv const GROUP_IN: str = "plasma.megolm.in.v1"
+
+pub fn OutboundGroupSession.pickle(s: OutboundGroupSession, key: [u8]) -> str {
+    seal_state(key, GROUP_OUT, group_key(1, s.ratchet, s.seed))
+}
+
+priv fn group_ratchet(data: [u8]) -> MegolmRatchet requires data.len() >= 133 {
+    let state: [u8; 128] = [0; 128]
+    let _ = std.slice.copy_bytes(mut state, data[5..133])
+    MegolmRatchet.new(state, std.bytes.load_u32_be(data, 1))
+}
+
+pub fn OutboundGroupSession.unpickle(key: [u8], b64: str) -> OutboundGroupSession fails { OlmError } {
+    let data = open_state(key, GROUP_OUT, b64)?
+    defer data.zeroize()
+    if data.len() != 165 || data[0] != 1 { fail .InvalidPickle }
+    OutboundGroupSession { ratchet: group_ratchet(data), seed: fixed32(data[133..]) }
+}
+
+pub struct InboundGroupSession {
+    priv earliest: MegolmRatchet
+    priv current: MegolmRatchet
+    priv public: [u8; 32]
+}
+
+priv fn inbound_group(data: [u8], signed: bool) -> InboundGroupSession fails { OlmError } {
+    if signed {
+        if data.len() != 229 || data[0] != 2 { fail .InvalidEncoding }
+    } else if data.len() != 165 || data[0] != 1 {
+        fail .InvalidEncoding
+    }
+    let public = fixed32(data[133..165])
+    if signed { check_signature(data, public)? }
+    let r = group_ratchet(data)
+    InboundGroupSession { earliest: r.clone(), current: r, public }
+}
+
+pub fn InboundGroupSession.from_session_key(b64: str) -> InboundGroupSession fails { OlmError } {
+    let data = unb64(b64)?
+    defer data.zeroize()
+    inbound_group(data, true)?
+}
+
+pub fn InboundGroupSession.from_export_key(b64: str) -> InboundGroupSession fails { OlmError } {
+    let data = unb64(b64)?
+    defer data.zeroize()
+    inbound_group(data, false)?
+}
+
+pub fn InboundGroupSession.session_id(s: InboundGroupSession) -> str { b64(s.public) }
+
+pub fn InboundGroupSession.first_known_index(s: InboundGroupSession) -> u32 { s.earliest.message_index() }
+
+priv fn ratchet_at(s: InboundGroupSession, index: u32) -> MegolmRatchet fails { OlmError } {
+    let r = if index >= s.current.message_index() { s.current.clone() } else { s.earliest.clone() }
+    r.advance_to(index)?
+    r
+}
+
+pub fn InboundGroupSession.export_at(s: InboundGroupSession, index: u32) -> str fails { OlmError } {
+    let data = group_key(1, ratchet_at(s, index)?, s.public)
+    defer data.zeroize()
+    b64(data)
+}
+
+pub struct DecryptedGroupMessage { pub plaintext: Vec<u8>, pub message_index: u32 }
+
+pub fn InboundGroupSession.decrypt(mut s: InboundGroupSession, ciphertext_b64: str) -> DecryptedGroupMessage fails { OlmError } {
+    let data = unb64(ciphertext_b64)?
+    if data.len() <= 73 || data[0] != 3 { fail .InvalidMessage }
+    check_signature(data, s.public)?
+    let end = data.len() - 72
+    let at: u64 = 1
+    let index: Option<u32> = .None
+    let cipher: Option<[u8]> = .None
+    while next_field(data[..end], mut at)? is .Some(field) {
+        match field {
+            .Varint { number: 1, value } if value <= std.u32.MAX && index.is_none() => index = .Some(value.to_u32()),
+            .Bytes { number: 2, data: bytes } if cipher.is_none() => cipher = .Some(bytes),
+            _ => fail .InvalidMessage,
+        }
+    }
+    let .Some(message_index) = index else { fail .InvalidMessage }
+    let .Some(body) = cipher else { fail .InvalidMessage }
+    let r = ratchet_at(s, message_index)?
+    let (aes, mac, iv) = r.derive_keys()
+    check_mac(data[..end + 8], mac)?
+    let plaintext = aes256_cbc_decrypt(aes, iv, body)?
+    if message_index > s.current.message_index() { s.current = r }
+    DecryptedGroupMessage { plaintext, message_index }
+}
+
+pub fn InboundGroupSession.pickle(s: InboundGroupSession, key: [u8]) -> str {
+    seal_state(key, GROUP_IN, group_key(1, s.earliest, s.public))
+}
+
+pub fn InboundGroupSession.unpickle(key: [u8], b64: str) -> InboundGroupSession fails { OlmError } {
+    let data = open_state(key, GROUP_IN, b64)?
+    defer data.zeroize()
+    inbound_group(data, false)?
+}

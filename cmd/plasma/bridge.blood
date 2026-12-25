@@ -1,0 +1,118 @@
+namespace plasma
+
+pub struct PendingMedia {
+    pub mxc_uri: str
+    pub data: Vec<u8>
+}
+
+pub fn resolve_data_dir(override_dir: Option<str>) -> str needs { std.sys.Env } {
+    if override_dir is .Some(d) {
+        if !d.trim().is_empty() { return d.trim() }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() {
+            return std.path.join(xdg.trim(), "plasma")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            return std.path.join(std.path.join(home.trim(), ".local/share"), "plasma")
+        }
+    }
+    ".plasma-data"
+}
+
+pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.EngineCmd> {
+    match move act {
+        .Login { homeserver, username, password } =>
+            .Some(.Login { homeserver, username, password })
+        .Logout => .Some(.Logout)
+        .SendMessage { room_id, body, reply_to_event_id } =>
+            .Some(.SendMessage { room_id, body, reply_to: reply_to_event_id })
+        .EditMessage { room_id, event_id, new_body } =>
+            .Some(.EditMessage { room_id, event_id, new_body })
+        .ToggleReaction { room_id, event_id, key, reacted_by_me, my_event_id } =>
+            .Some(.ToggleReaction { room_id, event_id, key, reacted_by_me, my_event_id })
+        .RedactMessage { room_id, event_id } =>
+            .Some(.RedactMessage { room_id, event_id })
+        .CreateRoom { name, topic, parent_space_id, is_encrypted, is_public } =>
+            .Some(.CreateRoom { name, topic, parent_space_id, is_encrypted, is_public })
+        .CreateSpace { name, topic } =>
+            .Some(.CreateSpace { name, topic })
+        .LoadOlder { room_id } => .Some(.LoadOlder { room_id })
+        .UpdatePowerLevels { room_id, power_levels } =>
+            .Some(.UpdatePowerLevels { room_id, power_levels })
+        .KickMember { room_id, user_id } => .Some(.KickMember { room_id, user_id })
+        .BanMember { room_id, user_id } => .Some(.BanMember { room_id, user_id })
+        .InviteMember { room_id, user_id } => .Some(.InviteMember { room_id, user_id })
+        .StartVerification { user_id, device_id } =>
+            .Some(.StartVerification { user_id, device_id })
+        .ConfirmSas => .Some(.ConfirmSas)
+        .CancelSas => .Some(.CancelSas)
+        .FetchMedia { mxc_uri } => .Some(.FetchMedia { mxc_uri })
+        .SelectRoom { .. } | .SendTyping { .. } => .None
+    }
+}
+
+pub fn apply_engine_event(
+    mut s: plasma.ui.PlasmaUiState,
+    move ev: plasma.client.EngineEvent,
+    mut pending_media: Vec<PendingMedia>,
+) -> bool {
+    match move ev {
+        .Snapshot(snap) => {
+            let has_session = snap.session.is_some()
+            if has_session {
+                s.logged_in = true
+                s.login_busy = false
+                s.login_error = .None
+            }
+            s.apply_snapshot(move snap)
+            true
+        }
+        .LoginFailed { message } => {
+            s.login_busy = false
+            s.login_error = .Some(message)
+            true
+        }
+        .Error { message } => {
+            s.login_busy = false
+            s.toast_text = .Some(message)
+            true
+        }
+        .MediaReady { mxc_uri, data } => {
+            pending_media.push(PendingMedia { mxc_uri, data })
+            true
+        }
+        .LoggedOut => {
+            let mode = s.mode
+            let hs = s.login_homeserver.value.clone()
+            let fresh = plasma.ui.PlasmaUiState.new_login(hs)
+            fresh.mode = mode
+            s = move fresh
+            true
+        }
+        .Stopped => false
+    }
+}
+
+pub fn upload_pending_media(
+    mut s: plasma.ui.PlasmaUiState,
+    mut sh: ui.Window,
+    mut pending_media: Vec<PendingMedia>,
+) -> bool needs { ui.WindowHost } {
+    let uploaded_any = false
+    while (try pending_media.pop()).ok() is .Some(item) {
+        let decoded = try image.decode(item.data.view_of(), image.Caps.default())
+        if move decoded is .Ok(img) {
+            if img.w > 0 && img.h > 0 {
+                let id = sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+                if !id.is_none() {
+                    s.set_image(item.mxc_uri, id)
+                    uploaded_any = true
+                }
+            }
+        }
+    }
+    uploaded_any
+}

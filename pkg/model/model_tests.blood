@@ -1,0 +1,80 @@
+namespace plasma.model
+
+test "UserId parse and parts" {
+    let u = UserId.parse("@alice:matrix.org")?
+    assert u.localpart() == "alice"
+    assert u.server() == "matrix.org"
+    assert (try UserId.parse("alice:matrix.org")).is_err()
+    assert (try UserId.parse("@:matrix.org")).is_err()
+    assert (try UserId.parse("@alice:")).is_err()
+    assert (try UserId.parse("@bad user:matrix.org")).is_err()
+}
+
+test "RoomId, EventId, RoomAlias, DeviceId parse" {
+    let r = RoomId.parse("!abc123:example.org")?
+    assert r.server() == "example.org"
+    assert (try RoomId.parse("#room:example.org")).is_err()
+
+    let e = EventId.parse(r"$evt_99")?
+    assert e.as_str() == r"$evt_99"
+    assert (try EventId.parse("$")).is_err()
+
+    let a = RoomAlias.parse("#plasma:matrix.org")?
+    assert a.localpart() == "plasma"
+    assert a.server() == "matrix.org"
+
+    let d = DeviceId.new("DEV01")?
+    assert d.as_str() == "DEV01"
+    assert (try DeviceId.new("")).is_err()
+}
+
+test "MxcUri parse and download URLs" {
+    let m = MxcUri.parse("mxc://matrix.org/AbC123")?
+    assert m.server() == "matrix.org"
+    assert m.media_id() == "AbC123"
+    assert m.download_url("https://hs.example/", true) == "https://hs.example/_matrix/client/v1/media/download/matrix.org/AbC123"
+    assert m.download_url("https://hs.example", false) == "https://hs.example/_matrix/media/v3/download/matrix.org/AbC123"
+    assert m.thumbnail_url("https://hs.example", 64, 64, "crop", true) == "https://hs.example/_matrix/client/v1/media/thumbnail/matrix.org/AbC123?width=64&height=64&method=crop"
+    assert (try MxcUri.parse("https://matrix.org/a")).is_err()
+    assert (try MxcUri.parse("mxc://matrix.org/a/b")).is_err()
+}
+
+test "PowerLevels roles, permissions, and JSON roundtrip" {
+    let pl = PowerLevels.default()
+    pl.set_user_level("@owner:x", 100)
+    pl.set_user_level("@mod:x", 50)
+    pl.set_user_level("@muted:x", -10)
+    pl.events.insert("m.room.name", 75)
+
+    assert pl.role_of("@owner:x") == .Owner
+    assert pl.role_of("@mod:x") == .Moderator
+    assert pl.role_of("@random:x") == .Member
+    assert pl.role_of("@muted:x") == .Muted
+
+    assert pl.can_edit_power_levels("@owner:x")
+    assert !pl.can_edit_power_levels("@mod:x")
+    assert pl.can_kick("@mod:x")
+    assert !pl.can_kick("@random:x")
+    assert pl.can_send_message("@random:x")
+    assert !pl.can_send_message("@muted:x")
+    assert !pl.can_change_state("@mod:x", "m.room.name")
+    assert pl.can_change_state("@owner:x", "m.room.name")
+
+    let encoded = pl.to_json()
+    let decoded = PowerLevels.from_json(encoded)?
+    assert decoded.user_level("@owner:x") == 100
+    assert decoded.user_level("@mod:x") == 50
+    assert decoded.user_level("@muted:x") == -10
+    assert decoded.event_level("m.room.name", true) == 75
+}
+
+test "demo workspace invariants" {
+    let snap = build_demo_workspace()
+    assert snap.spaces.len() == 3
+    assert snap.rooms.len() >= 8
+    assert snap.session.is_some()
+    for r in snap.rooms {
+        assert snap.messages_by_room.contains(r.room_id)
+        assert snap.members_by_room.contains(r.room_id)
+    }
+}
