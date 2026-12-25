@@ -68,6 +68,142 @@ test "PowerLevels roles, permissions, and JSON roundtrip" {
     assert decoded.event_level("m.room.name", true) == 75
 }
 
+test "PowerLevels Room v12 creators, effective_level, and to_json_wire" {
+    let pl = PowerLevels.default()
+    pl.room_version = "12"
+    pl.creators = ["@creator:plasma.chat"]
+    pl.set_user_level("@creator:plasma.chat", 100)
+    pl.set_user_level("@mod:plasma.chat", 50)
+
+    assert pl.is_creator("@creator:plasma.chat")
+    assert !pl.is_creator("@mod:plasma.chat")
+    assert pl.effective_level("@creator:plasma.chat") == 100
+    assert pl.effective_level("@mod:plasma.chat") == 50
+    assert pl.effective_level("@guest:plasma.chat") == 0
+
+    // Creator omitted from users map still has effective_level 100 and full owner permissions
+    let pl_omitted = PowerLevels.default()
+    pl_omitted.room_version = "12"
+    pl_omitted.creators = ["@founder:plasma.chat"]
+    assert pl_omitted.user_level("@founder:plasma.chat") == 0
+    assert pl_omitted.effective_level("@founder:plasma.chat") == 100
+    assert pl_omitted.role_of("@founder:plasma.chat") == .Owner
+    assert pl_omitted.can_edit_power_levels("@founder:plasma.chat")
+    assert pl_omitted.can_ban("@founder:plasma.chat")
+    assert pl_omitted.can_redact("@founder:plasma.chat")
+
+    // MSC4289: to_json_wire strips creators from users in room_version "12"
+    let wire_v12 = pl.to_json_wire()
+    let parsed_v12 = PowerLevels.from_json(wire_v12)?
+    assert !parsed_v12.users.contains("@creator:plasma.chat")
+    assert parsed_v12.user_level("@mod:plasma.chat") == 50
+
+    // Room v11 retains creators in users map on the wire
+    let pl_v11 = pl.clone()
+    pl_v11.room_version = "11"
+    let wire_v11 = pl_v11.to_json_wire()
+    let parsed_v11 = PowerLevels.from_json(wire_v11)?
+    assert parsed_v11.users.contains("@creator:plasma.chat")
+    assert parsed_v11.user_level("@creator:plasma.chat") == 100
+}
+
+test "CustomRole encode/decode roundtrip" {
+    let roles = default_custom_roles()
+    assert roles.len() >= 5
+    let encoded = encode_custom_roles(roles)
+    let decoded = decode_custom_roles(encoded)?
+    assert decoded.len() == roles.len()
+    for i in 0..roles.len() {
+        assert decoded[i] == roles[i]
+    }
+
+    // Bare JSON array also decodes cleanly
+    let bare = decode_custom_roles(r#"[{"id":"vip","name":"VIP","color_rgb":16755200,"power_level":35,"badge":"★","hoist":true,"description":"VIP role"}]"#)?
+    assert bare.len() == 1
+    assert bare[0].id == "vip"
+    assert bare[0].power_level == 35
+    assert bare[0].color_rgb == 16755200
+
+    // Invalid JSON fails with std.json.Bad
+    assert (try decode_custom_roles("{not valid json")).is_err()
+    assert (try decode_custom_roles("42")).is_err()
+}
+
+test "compute_space_role_diff detects power level and role overrides" {
+    let tpl_pl = PowerLevels.default()
+    tpl_pl.ban = 75
+    tpl_pl.events.insert("m.room.topic", 50)
+    let tpl_roles = default_custom_roles()
+    let template = SpaceRoleTemplate {
+        id: "tpl_hq",
+        name: "HQ Standard",
+        roles: tpl_roles.clone(),
+        power_levels: tpl_pl.clone(),
+    }
+
+    let matching_room = RoomSummary {
+        room_id: "!match:plasma.chat",
+        name: "matching",
+        power_levels: tpl_pl.clone(),
+        custom_roles: tpl_roles.clone(),
+    }
+
+    let diverged_pl = PowerLevels.default()
+    diverged_pl.ban = 50
+    diverged_pl.events.insert("m.room.custom", 25)
+    let diverged_roles: Vec<CustomRole> = [
+        CustomRole { id: "owner", name: "Founder", color_rgb: 0xffffff, power_level: 100 },
+        CustomRole { id: "extra", name: "Extra", color_rgb: 0x123456, power_level: 10 },
+    ]
+    let diverged_room = RoomSummary {
+        room_id: "!div:plasma.chat",
+        name: "diverged",
+        power_levels: diverged_pl,
+        custom_roles: diverged_roles,
+    }
+
+    let diffs = compute_space_role_diff(template, [matching_room, diverged_room])
+    assert diffs.len() == 1
+    assert diffs[0].room_id == "!div:plasma.chat"
+    assert diffs[0].room_name == "diverged"
+    assert diffs[0].changes.len() >= 4
+}
+
+test "parse_slash_command handles all commands and edge cases" {
+    assert parse_slash_command("hello world").is_none()
+    assert parse_slash_command("/").is_none()
+    assert parse_slash_command("/unknown foo").is_none()
+    assert parse_slash_command("/me").is_none()
+    assert parse_slash_command("/invite").is_none()
+    assert parse_slash_command("/kick").is_none()
+    assert parse_slash_command("/ban").is_none()
+    assert parse_slash_command("/nick").is_none()
+    assert parse_slash_command("/join").is_none()
+    assert parse_slash_command("/verify").is_none()
+    assert parse_slash_command("/pin").is_none()
+    assert parse_slash_command("/search").is_none()
+
+    assert parse_slash_command("/me waves hello") == .Some(.Me { text: "waves hello" })
+    assert parse_slash_command("/ME   waves") == .Some(.Me { text: "waves" })
+    assert parse_slash_command("/topic Welcome aboard") == .Some(.Topic { topic: "Welcome aboard" })
+    assert parse_slash_command("/topic") == .Some(.Topic { topic: "" })
+    assert parse_slash_command("/invite @bob:matrix.org") == .Some(.Invite { user_id: "@bob:matrix.org" })
+    assert parse_slash_command("/kick @bad:x spamming links") == .Some(.Kick { user_id: "@bad:x", reason: "spamming links" })
+    assert parse_slash_command("/kick @bad:x") == .Some(.Kick { user_id: "@bad:x", reason: "" })
+    assert parse_slash_command("/ban @troll:x repeated abuse") == .Some(.Ban { user_id: "@troll:x", reason: "repeated abuse" })
+    assert parse_slash_command("/nick Grier Dev") == .Some(.Nick { name: "Grier Dev" })
+    assert parse_slash_command("/join #plasma:plasma.chat") == .Some(.Join { target: "#plasma:plasma.chat" })
+    assert parse_slash_command("/leave") == .Some(.Leave)
+    assert parse_slash_command("/part") == .Some(.Leave)
+    assert parse_slash_command("/verify @aria:matrix.org") == .Some(.Verify { user_id: "@aria:matrix.org" })
+    assert parse_slash_command(r"/pin $ev_hq_1") == .Some(.Pin { event_id: r"$ev_hq_1" })
+    assert parse_slash_command("/search megolm ratchet") == .Some(.Search { query: "megolm ratchet" })
+    assert parse_slash_command("/shrug") == .Some(.Shrug { text: "" })
+    assert parse_slash_command("/shrug idk") == .Some(.Shrug { text: "idk" })
+    assert parse_slash_command("/plain /me literal") == .Some(.Plain { text: "/me literal" })
+    assert parse_slash_command("//me literal") == .Some(.Plain { text: "/me literal" })
+}
+
 test "demo workspace invariants" {
     let snap = build_demo_workspace()
     assert snap.spaces.len() == 3
@@ -77,4 +213,55 @@ test "demo workspace invariants" {
         assert snap.messages_by_room.contains(r.room_id)
         assert snap.members_by_room.contains(r.room_id)
     }
+
+    // Phase 1-4 enriched demo workspace invariants
+    assert snap.cross_signing.initialized
+    assert snap.cross_signing.backup_enabled
+    assert snap.cross_signing.backed_up_count > 0
+    assert !snap.directory_rooms.is_empty()
+    assert snap.keyring_active
+    assert snap.sync_mode == "sliding"
+
+    // Active call matches channel active_call_count
+    let .Some(call) = snap.active_call else {
+        assert false
+        return
+    }
+    assert call.active
+    assert call.participants.len() == 3
+
+    // Verify #general demo room carries roles, pins, knocks, v12 creator, call count, threads, audit, receipts, and link preview
+    let found_general = false
+    for r in snap.rooms {
+        if r.room_id == "!hq_general:plasma.chat" {
+            found_general = true
+            assert !r.custom_roles.is_empty()
+            assert r.pinned_event_ids.len() == 2
+            assert !r.pending_knocks.is_empty()
+            assert r.room_version == "12"
+            assert r.power_levels.is_creator("@grier:plasma.chat")
+            assert r.power_levels.effective_level("@grier:plasma.chat") == 100
+            assert r.active_call_count == call.participants.len()
+        }
+    }
+    assert found_general
+
+    assert snap.threads_by_room.contains("!hq_general:plasma.chat")
+    assert snap.audit_by_room.contains("!hq_general:plasma.chat")
+
+    let general_msgs = snap.messages_by_room.get("!hq_general:plasma.chat")?
+    let pinned_count: u64 = 0
+    let thread_replies: u64 = 0
+    let has_receipt = false
+    let has_preview = false
+    for m in general_msgs {
+        if m.pinned { pinned_count += 1 }
+        if m.thread_root_id.is_some() { thread_replies += 1 }
+        if !m.read_by.is_empty() { has_receipt = true }
+        if m.link_preview.is_some() { has_preview = true }
+    }
+    assert pinned_count == 2
+    assert thread_replies == 2
+    assert has_receipt
+    assert has_preview
 }

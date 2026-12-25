@@ -1,0 +1,57 @@
+namespace plasma.matrix
+
+pub struct BackupVersionInfo {
+    pub version: str
+    pub algorithm: str
+    pub auth_data_json: str
+    pub count: u64 = 0
+    pub etag: str = ""
+}
+
+pub fn create_key_backup_version(mut c: MatrixClient, algorithm: str, auth_data_json: str) -> str needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("algorithm", algorithm)
+    object_field(mut w, "auth_data", auth_data_json)?
+    w.end_object()
+    response_field(post_json(mut c, "/_matrix/client/v3/room_keys/version", w.finish())?, "version")?
+}
+
+pub fn get_key_backup_version(c: MatrixClient, version: Option<str>) -> Option<BackupVersionInfo> needs { http.Client } fails { Error } {
+    let path = match version {
+        .Some(v) => "/_matrix/client/v3/room_keys/version/${component(v)}"
+        .None => "/_matrix/client/v3/room_keys/version"
+    }
+    let raw = get_json(c, path) catch {
+        Error.Api { status, errcode, .. } if status == 404 || errcode == "M_NOT_FOUND" => return .None
+        _ => ?
+    }
+    let doc = document(raw)?
+    let n = doc.root()
+    let auth_data = if n.get("auth_data") is .Some(ad) { raw_node(ad) } else { "{}" }
+    .Some(BackupVersionInfo {
+        version: required_string(n, "version")?,
+        algorithm: required_string(n, "algorithm")?,
+        auth_data_json: auth_data,
+        count: number_field(n, "count"),
+        etag: string_field(n, "etag") ?? ""
+    })
+}
+
+pub fn put_backup_keys(mut c: MatrixClient, version: str, rooms_json: str) -> (u64, str) needs { http.Client } fails { Error } {
+    let doc = document(rooms_json)?
+    let body = if doc.root().get("rooms").is_some() {
+        rooms_json.clone()
+    } else {
+        wrap_json("rooms", rooms_json)?
+    }
+    let raw = request_json(mut c, .Put, "/_matrix/client/v3/room_keys/keys",
+        "version=${component(version)}", .Some(body))?
+    let res = document(raw)?
+    let n = res.root()
+    (number_field(n, "count"), string_field(n, "etag") ?? "")
+}
+
+pub fn get_backup_keys(c: MatrixClient, version: str) -> str needs { http.Client } fails { Error } {
+    get_json(c, "/_matrix/client/v3/room_keys/keys", "version=${component(version)}")?
+}

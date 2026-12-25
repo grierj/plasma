@@ -88,6 +88,8 @@ pub struct PowerLevels {
     pub users: Map<str, i64> = Map.new()
     pub events: Map<str, i64> = Map.new()
     pub notifications_room: i64 = 50
+    pub creators: Vec<str> = []
+    pub room_version: str = "11"
 }
 
 pub fn PowerLevels.default() -> PowerLevels {
@@ -103,6 +105,13 @@ pub fn PowerLevels.default() -> PowerLevels {
     PowerLevels { events }
 }
 
+pub fn PowerLevels.is_creator(pl: PowerLevels, user_id: str) -> bool {
+    for c in pl.creators {
+        if c == user_id { return true }
+    }
+    false
+}
+
 pub fn PowerLevels.user_level(pl: PowerLevels, user_id: str) -> i64 {
     match pl.users.get_cloned(user_id) {
         .Some(lv) => lv
@@ -110,8 +119,13 @@ pub fn PowerLevels.user_level(pl: PowerLevels, user_id: str) -> i64 {
     }
 }
 
+pub fn PowerLevels.effective_level(pl: PowerLevels, user_id: str) -> i64 {
+    if pl.is_creator(user_id) { return 100 }
+    pl.user_level(user_id)
+}
+
 pub fn PowerLevels.role_of(pl: PowerLevels, user_id: str) -> RoleTier {
-    RoleTier.from_level(pl.user_level(user_id))
+    RoleTier.from_level(pl.effective_level(user_id))
 }
 
 pub fn PowerLevels.set_user_level(mut pl: PowerLevels, user_id: str, level: i64) {
@@ -126,7 +140,7 @@ pub fn PowerLevels.event_level(pl: PowerLevels, event_type: str, is_state: bool)
 }
 
 pub fn PowerLevels.can_send(pl: PowerLevels, user_id: str, event_type: str) -> bool {
-    pl.user_level(user_id) >= pl.event_level(event_type, false)
+    pl.effective_level(user_id) >= pl.event_level(event_type, false)
 }
 
 pub fn PowerLevels.can_send_message(pl: PowerLevels, user_id: str) -> bool {
@@ -134,23 +148,23 @@ pub fn PowerLevels.can_send_message(pl: PowerLevels, user_id: str) -> bool {
 }
 
 pub fn PowerLevels.can_redact(pl: PowerLevels, user_id: str) -> bool {
-    pl.user_level(user_id) >= pl.redact
+    pl.effective_level(user_id) >= pl.redact
 }
 
 pub fn PowerLevels.can_kick(pl: PowerLevels, user_id: str) -> bool {
-    pl.user_level(user_id) >= pl.kick
+    pl.effective_level(user_id) >= pl.kick
 }
 
 pub fn PowerLevels.can_ban(pl: PowerLevels, user_id: str) -> bool {
-    pl.user_level(user_id) >= pl.ban
+    pl.effective_level(user_id) >= pl.ban
 }
 
 pub fn PowerLevels.can_invite(pl: PowerLevels, user_id: str) -> bool {
-    pl.user_level(user_id) >= pl.invite
+    pl.effective_level(user_id) >= pl.invite
 }
 
 pub fn PowerLevels.can_change_state(pl: PowerLevels, user_id: str, event_type: str) -> bool {
-    pl.user_level(user_id) >= pl.event_level(event_type, true)
+    pl.effective_level(user_id) >= pl.event_level(event_type, true)
 }
 
 pub fn PowerLevels.can_edit_power_levels(pl: PowerLevels, user_id: str) -> bool {
@@ -158,10 +172,10 @@ pub fn PowerLevels.can_edit_power_levels(pl: PowerLevels, user_id: str) -> bool 
 }
 
 pub fn PowerLevels.can_notify_room(pl: PowerLevels, user_id: str) -> bool {
-    pl.user_level(user_id) >= pl.notifications_room
+    pl.effective_level(user_id) >= pl.notifications_room
 }
 
-pub fn PowerLevels.to_json(pl: PowerLevels) -> str {
+priv fn encode_power_levels_json(pl: PowerLevels, strip_creators: bool) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str(r#"{"ban":"#)
     out.push_i64(pl.ban)
@@ -189,16 +203,26 @@ pub fn PowerLevels.to_json(pl: PowerLevels) -> str {
     out.push_str(r#","users":{"#)
     let first_u = true
     pl.users.for_each { k, v =>
-        if !first_u { out.push_str(",") }
-        first_u = false
-        std.json.push_str_with(mut out, k, std.json.PutStrOptions {})
-        out.push_str(":")
-        out.push_i64(v)
+        if !(strip_creators && pl.is_creator(k)) {
+            if !first_u { out.push_str(",") }
+            first_u = false
+            std.json.push_str_with(mut out, k, std.json.PutStrOptions {})
+            out.push_str(":")
+            out.push_i64(v)
+        }
     }
     out.push_str(r#"},"users_default":"#)
     out.push_i64(pl.users_default)
     out.push_str("}")
     out.to_str() ?? "{}"
+}
+
+pub fn PowerLevels.to_json(pl: PowerLevels) -> str {
+    encode_power_levels_json(pl, false)
+}
+
+pub fn PowerLevels.to_json_wire(pl: PowerLevels) -> str {
+    encode_power_levels_json(pl, pl.room_version == "12")
 }
 
 priv fn read_i64_map(c: std.json.Cursor, mut out: Map<str, i64>) fails { std.json.Bad } {

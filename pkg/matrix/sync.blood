@@ -50,6 +50,50 @@ pub struct SyncResponse {
     pub device_lists_changed: Vec<str>
     pub device_lists_left: Vec<str>
     pub otks_count: Map<str, u64>
+    pub presence_events: Vec<RawMatrixEvent> = []
+    pub knocked: Vec<InvitedRoomSync> = []
+}
+
+pub struct ReceiptEvent {
+    pub event_id: str
+    pub receipt_type: str
+    pub user_id: str
+    pub ts: i64 = 0
+    pub thread_id: Option<str> = .None
+}
+
+pub fn parse_read_receipts(ev: RawMatrixEvent) -> Vec<ReceiptEvent> {
+    let out: Vec<ReceiptEvent> = []
+    if ev.event_type != "m.receipt" { return out }
+    let doc = std.json.Doc.parse(ev.content_json) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    let ev_it = root.fields()
+    while ev_it.next(root) is .Some(ev_entry) {
+        let eid = ev_entry.key_str()
+        let types_node = ev_entry.value
+        if !types_node.is_object() { continue }
+        let type_it = types_node.fields()
+        while type_it.next(types_node) is .Some(type_entry) {
+            let rtype = type_entry.key_str()
+            let users_node = type_entry.value
+            if !users_node.is_object() { continue }
+            let user_it = users_node.fields()
+            while user_it.next(users_node) is .Some(user_entry) {
+                let uid = user_entry.key_str()
+                let meta = user_entry.value
+                let ts: i64 = if meta.get("ts") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                out.push(ReceiptEvent {
+                    event_id: eid.clone(),
+                    receipt_type: rtype.clone(),
+                    user_id: uid,
+                    ts,
+                    thread_id: string_field(meta, "thread_id")
+                })
+            }
+        }
+    }
+    out
 }
 
 priv fn parse_event(n: std.json.DocNode) -> RawMatrixEvent fails { Error } {
@@ -124,7 +168,9 @@ pub fn parse_sync_response(raw_json: str) -> SyncResponse fails { Error } {
         account_data: event_section(n, "account_data")?,
         to_device: event_section(n, "to_device")?,
         device_lists_changed: [], device_lists_left: [],
-        otks_count: key_counts(n, "device_one_time_keys_count")
+        otks_count: key_counts(n, "device_one_time_keys_count"),
+        presence_events: event_section(n, "presence")?,
+        knocked: []
     }
     if n.get("device_lists") is .Some(lists) {
         out.device_lists_changed = strings(lists, "changed")
@@ -151,6 +197,14 @@ pub fn parse_sync_response(raw_json: str) -> SyncResponse fails { Error } {
                 out.left.push(LeftRoomSync {
                     room_id: f.key_str(), state_events: event_section(f.value, "state")?,
                     timeline_events: event_section(f.value, "timeline")?
+                })
+            }
+        }
+        if rooms.get("knock") is .Some(knocked) {
+            let it = knocked.fields()
+            while it.next(knocked) is .Some(f) {
+                out.knocked.push(InvitedRoomSync {
+                    room_id: f.key_str(), invite_state: event_section(f.value, "knock_state")?
                 })
             }
         }

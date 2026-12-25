@@ -1,0 +1,242 @@
+namespace plasma.model
+
+@derive(Eq, Show)
+pub struct CustomRole {
+    pub id: str
+    pub name: str
+    pub color_rgb: u32 = 0x6c72ff
+    pub power_level: i64 = 0
+    pub badge: str = ""
+    pub hoist: bool = true
+    pub description: str = ""
+}
+
+pub fn default_custom_roles() -> Vec<CustomRole> {
+    [
+        CustomRole {
+            id: "owner",
+            name: "Owner",
+            color_rgb: 0xf5a623,
+            power_level: 100,
+            badge: "★",
+            hoist: true,
+            description: "Full control over room settings, roles, and moderation",
+        },
+        CustomRole {
+            id: "admin",
+            name: "Admin",
+            color_rgb: 0xe05d44,
+            power_level: 75,
+            badge: "◆",
+            hoist: true,
+            description: "Manage channels, permissions, bans, and server settings",
+        },
+        CustomRole {
+            id: "moderator",
+            name: "Moderator",
+            color_rgb: 0x6c72ff,
+            power_level: 50,
+            badge: "🛡",
+            hoist: true,
+            description: "Kick, ban, redact messages, and edit room state",
+        },
+        CustomRole {
+            id: "trusted",
+            name: "Trusted",
+            color_rgb: 0x2dc770,
+            power_level: 25,
+            badge: "✓",
+            hoist: true,
+            description: "Verified regular member with elevated voice",
+        },
+        CustomRole {
+            id: "member",
+            name: "Member",
+            color_rgb: 0x9aa4b8,
+            power_level: 0,
+            badge: "",
+            hoist: false,
+            description: "Send messages, react, and invite others",
+        },
+        CustomRole {
+            id: "muted",
+            name: "Muted",
+            color_rgb: 0x6b7280,
+            power_level: -10,
+            badge: "🔇",
+            hoist: false,
+            description: "Read-only access without posting privileges",
+        },
+    ]
+}
+
+pub fn encode_custom_roles(roles: [CustomRole]) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_array("roles") { mut w =>
+            for r in roles {
+                w.object { mut w =>
+                    w.field_str("id", r.id)
+                    w.field_str("name", r.name)
+                    w.field_u64("color_rgb", r.color_rgb.to_u64())
+                    w.field_i64("power_level", r.power_level)
+                    w.field_str("badge", r.badge)
+                    w.field_bool("hoist", r.hoist)
+                    w.field_str("description", r.description)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn decode_custom_role_elem(c: std.json.Cursor) -> CustomRole fails { std.json.Bad } {
+    let id = c.field("id")?.as_str()?
+    let name = c.field("name")?.as_str()?
+    let color_u64 = c.u64_or("color_rgb", 0x6c72ff)?
+    let color_rgb: u32 = if color_u64 > 0xffffffff { 0xffffff } else { color_u64.to_u32() }
+    let power_level = c.i64_or("power_level", 0)?
+    let badge = c.str_or("badge", "")?
+    let hoist = c.bool_or("hoist", true)?
+    let description = c.str_or("description", "")?
+    CustomRole {
+        id,
+        name,
+        color_rgb,
+        power_level,
+        badge,
+        hoist,
+        description,
+    }
+}
+
+priv fn decode_roles_array(arr: std.json.Cursor) -> Vec<CustomRole> fails { std.json.Bad } {
+    let cur = arr
+    let out: Vec<CustomRole> = []
+    while cur.next_elem()? is .Some(elem) {
+        out.push(decode_custom_role_elem(elem)?)
+    }
+    out
+}
+
+pub fn decode_custom_roles(raw_json: str) -> Vec<CustomRole> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes)
+    match c.kind()? {
+        .Object => {
+            if c.opt_field("roles")? is .Some(arr) {
+                decode_roles_array(arr)?
+            } else {
+                []
+            }
+        }
+        .Array => decode_roles_array(c)?
+        _ => {
+            let _ = c.field("roles")?
+            []
+        }
+    }
+}
+
+pub struct SpaceRoleTemplate {
+    pub id: str
+    pub name: str
+    pub roles: Vec<CustomRole> = []
+    pub power_levels: PowerLevels = PowerLevels.default()
+}
+
+@derive(Eq, Show)
+pub struct ChannelOverrideDiff {
+    pub room_id: str
+    pub room_name: str
+    pub changes: Vec<str> = []
+}
+
+priv fn find_role_by_id(roles: [CustomRole], id: str) -> Option<u64> {
+    for i in 0..roles.len() {
+        if roles[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn diff_i64_field(mut changes: Vec<str>, field: str, current: i64, desired: i64) {
+    if current != desired {
+        changes.push("${field}: ${current} -> ${desired}")
+    }
+}
+
+pub fn compute_space_role_diff(template: SpaceRoleTemplate, rooms: [RoomSummary]) -> Vec<ChannelOverrideDiff> {
+    let diffs: Vec<ChannelOverrideDiff> = []
+    let tpl_pl = template.power_levels
+    for room in rooms {
+        let changes: Vec<str> = []
+        let cur_pl = room.power_levels
+
+        diff_i64_field(mut changes, "users_default", cur_pl.users_default, tpl_pl.users_default)
+        diff_i64_field(mut changes, "events_default", cur_pl.events_default, tpl_pl.events_default)
+        diff_i64_field(mut changes, "state_default", cur_pl.state_default, tpl_pl.state_default)
+        diff_i64_field(mut changes, "ban", cur_pl.ban, tpl_pl.ban)
+        diff_i64_field(mut changes, "kick", cur_pl.kick, tpl_pl.kick)
+        diff_i64_field(mut changes, "invite", cur_pl.invite, tpl_pl.invite)
+        diff_i64_field(mut changes, "redact", cur_pl.redact, tpl_pl.redact)
+        diff_i64_field(mut changes, "notifications.room", cur_pl.notifications_room, tpl_pl.notifications_room)
+
+        tpl_pl.events.for_each { ev, tpl_lv =>
+            match cur_pl.events.get_cloned(ev) {
+                .Some(cur_lv) => {
+                    if cur_lv != tpl_lv {
+                        changes.push("event ${ev}: ${cur_lv} -> ${tpl_lv}")
+                    }
+                }
+                .None => {
+                    changes.push("event ${ev}: unset -> ${tpl_lv}")
+                }
+            }
+        }
+
+        cur_pl.events.for_each { ev, cur_lv =>
+            if !tpl_pl.events.contains(ev) {
+                changes.push("event ${ev}: ${cur_lv} -> removed")
+            }
+        }
+
+        for tr in template.roles {
+            match find_role_by_id(room.custom_roles, tr.id) {
+                .Some(idx) => {
+                    if room.custom_roles[idx] != tr {
+                        changes.push("role ${tr.id}: update (${room.custom_roles[idx].name} PL ${room.custom_roles[idx].power_level} -> ${tr.name} PL ${tr.power_level})")
+                    }
+                }
+                .None => {
+                    changes.push("role ${tr.id}: add (${tr.name}, PL ${tr.power_level})")
+                }
+            }
+        }
+
+        for rr in room.custom_roles {
+            if find_role_by_id(template.roles, rr.id).is_none() {
+                changes.push("role ${rr.id}: remove (${rr.name})")
+            }
+        }
+
+        if !changes.is_empty() {
+            diffs.push(ChannelOverrideDiff {
+                room_id: room.room_id.clone(),
+                room_name: room.name.clone(),
+                changes,
+            })
+        }
+    }
+    diffs
+}
+
+@derive(Eq, Show)
+pub struct AuditLogEntry {
+    pub event_id: str
+    pub room_id: str
+    pub actor: str
+    pub action: str
+    pub target: str
+    pub detail: str = ""
+    pub ts: i64 = 0
+}

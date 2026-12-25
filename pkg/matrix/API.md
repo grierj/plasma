@@ -65,8 +65,15 @@ pub fn request_json(mut c: MatrixClient, method: http.Method, path: str, query: 
 ### Discovery and sessions
 
 ```blood
+pub struct ServerCapabilities {
+    pub versions: Vec<str> = []
+    pub unstable_features: Map<str, bool> = Map.new()
+    pub supports_sliding_sync: bool = false
+    pub supports_cross_signing: bool = false
+}
 pub fn discover_homeserver(domain_or_user_id: str) -> str needs { http.Client } fails { Error }
 pub fn versions(c: MatrixClient) -> Vec<str> needs { http.Client } fails { Error }
+pub fn server_capabilities(c: MatrixClient) -> ServerCapabilities needs { http.Client } fails { Error }
 pub fn login_flows(c: MatrixClient) -> Vec<str> needs { http.Client } fails { Error }
 pub fn login_password(mut c: MatrixClient, username: str, password: str, device_display_name: str) -> plasma.model.SessionInfo needs { http.Client } fails { Error }
 pub fn login_token(mut c: MatrixClient, token: str, device_display_name: str) -> plasma.model.SessionInfo needs { http.Client } fails { Error }
@@ -122,9 +129,26 @@ pub struct SyncResponse {
     pub device_lists_changed: Vec<str>
     pub device_lists_left: Vec<str>
     pub otks_count: Map<str, u64>
+    pub presence_events: Vec<RawMatrixEvent> = []
+    pub knocked: Vec<InvitedRoomSync> = []
 }
+pub struct ReceiptEvent {
+    pub event_id: str
+    pub receipt_type: str
+    pub user_id: str
+    pub ts: i64 = 0
+    pub thread_id: Option<str> = .None
+}
+pub struct SlidingSyncParams {
+    pub pos: Option<str> = .None
+    pub timeout_ms: u64 = 1000
+    pub timeline_limit: u64 = 20
+}
+pub fn parse_read_receipts(ev: RawMatrixEvent) -> Vec<ReceiptEvent>
 pub fn parse_sync_response(raw_json: str) -> SyncResponse fails { Error }
 pub fn sync(mut c: MatrixClient, params: SyncParams) -> SyncResponse needs { http.Client } fails { Error }
+pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error }
+pub fn sliding_sync(mut c: MatrixClient, params: SlidingSyncParams) -> SyncResponse needs { http.Client } fails { Error }
 ```
 
 ### Rooms, spaces and profiles
@@ -139,6 +163,16 @@ pub fn send_edit(mut c: MatrixClient, room_id: str, original_event_id: str, new_
 pub fn send_reaction(mut c: MatrixClient, room_id: str, event_id: str, key: str) -> str needs { http.Client } fails { Error }
 pub fn send_encrypted(mut c: MatrixClient, room_id: str, algorithm: str, sender_key: str, ciphertext: str,
     session_id: str, device_id: str) -> str needs { http.Client } fails { Error }
+pub struct EncryptedEventPayload {
+    pub algorithm: str
+    pub sender_key: str
+    pub ciphertext: str
+    pub session_id: str
+    pub device_id: str
+    pub relates_to_json: Option<str> = .None
+}
+pub fn send_encrypted_with_relates(mut c: MatrixClient, room_id: str,
+    payload: EncryptedEventPayload) -> str needs { http.Client } fails { Error }
 pub fn redact_event(mut c: MatrixClient, room_id: str, event_id: str, reason: str) -> str needs { http.Client } fails { Error }
 pub struct MessagesPage {
     pub start: str
@@ -176,6 +210,113 @@ pub struct UserProfile {
     pub avatar_url: Option<str>
 }
 pub fn get_profile(mut c: MatrixClient, user_id: str) -> UserProfile needs { http.Client } fails { Error }
+pub struct SearchResultItem {
+    pub rank: f64 = 0.0
+    pub room_id: str = ""
+    pub event: RawMatrixEvent
+}
+pub struct SearchResponse {
+    pub count: u64 = 0
+    pub next_batch: Option<str> = .None
+    pub results: Vec<SearchResultItem> = []
+}
+pub struct PublicRoomInfo {
+    pub room_id: str
+    pub name: Option<str> = .None
+    pub topic: Option<str> = .None
+    pub canonical_alias: Option<str> = .None
+    pub avatar_url: Option<str> = .None
+    pub num_joined_members: u64 = 0
+    pub join_rule: str = "public"
+    pub world_readable: bool = false
+    pub guest_can_join: bool = false
+}
+pub struct LinkPreviewInfo {
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub image_url: Option<str> = .None
+    pub site_name: Option<str> = .None
+    pub image_width: u64 = 0
+    pub image_height: u64 = 0
+}
+pub fn set_pinned_events(mut c: MatrixClient, room_id: str, event_ids: [str]) -> str needs { http.Client } fails { Error }
+pub fn get_relations(mut c: MatrixClient, room_id: str, event_id: str, rel_type: Option<str>,
+    from_token: str, limit: u64) -> MessagesPage needs { http.Client } fails { Error }
+pub fn get_threads(mut c: MatrixClient, room_id: str, from_token: str, limit: u64) -> MessagesPage needs { http.Client } fails { Error }
+pub fn search_events(mut c: MatrixClient, query: str, room_ids: [str], limit: u64) -> SearchResponse needs { http.Client } fails { Error }
+pub fn knock_room(mut c: MatrixClient, room_id_or_alias: str, reason: str) -> str needs { http.Client } fails { Error }
+pub fn get_public_rooms(mut c: MatrixClient, search_term: str, limit: u64) -> Vec<PublicRoomInfo> needs { http.Client } fails { Error }
+pub fn get_space_hierarchy(mut c: MatrixClient, space_id: str, limit: u64) -> str needs { http.Client } fails { Error }
+pub fn set_room_alias(mut c: MatrixClient, alias: str, room_id: str) needs { http.Client } fails { Error }
+pub fn resolve_room_alias(c: MatrixClient, alias: str) -> (str, Vec<str>) needs { http.Client } fails { Error }
+pub fn set_join_rule(mut c: MatrixClient, room_id: str, join_rule: str) needs { http.Client } fails { Error }
+pub fn set_display_name(mut c: MatrixClient, user_id: str, display_name: str) needs { http.Client } fails { Error }
+pub fn set_avatar_url(mut c: MatrixClient, user_id: str, mxc_url: str) needs { http.Client } fails { Error }
+pub fn set_presence(mut c: MatrixClient, user_id: str, presence: str, status_msg: str) needs { http.Client } fails { Error }
+pub fn get_presence(c: MatrixClient, user_id: str) -> (str, str) needs { http.Client } fails { Error }
+pub fn get_push_rules(c: MatrixClient) -> str needs { http.Client } fails { Error }
+pub fn set_room_push_level(mut c: MatrixClient, room_id: str, level: str) needs { http.Client } fails { Error }
+pub fn fetch_url_preview(c: MatrixClient, url: str) -> LinkPreviewInfo needs { http.Client } fails { Error }
+```
+
+### Cross-signing, key backup and account data
+
+```blood
+pub struct CrossSigningUpload {
+    pub master_json: str
+    pub self_signing_json: str
+    pub user_signing_json: str
+    pub user_id: Option<str> = .None
+    pub password: Option<str> = .None
+}
+pub struct KeyQueryResponse {
+    pub device_keys_json: str = "{}"
+    pub master_keys_json: str = "{}"
+    pub self_signing_keys_json: str = "{}"
+    pub user_signing_keys_json: str = "{}"
+    pub raw_json: str = "{}"
+}
+pub fn upload_cross_signing_keys(mut c: MatrixClient, req: CrossSigningUpload) needs { http.Client } fails { Error }
+pub fn upload_key_signatures(mut c: MatrixClient, signatures_map_json: str) -> str needs { http.Client } fails { Error }
+pub fn query_keys_full(mut c: MatrixClient, user_ids: [str]) -> KeyQueryResponse needs { http.Client } fails { Error }
+pub struct BackupVersionInfo {
+    pub version: str
+    pub algorithm: str
+    pub auth_data_json: str
+    pub count: u64 = 0
+    pub etag: str = ""
+}
+pub fn create_key_backup_version(mut c: MatrixClient, algorithm: str, auth_data_json: str) -> str needs { http.Client } fails { Error }
+pub fn get_key_backup_version(c: MatrixClient, version: Option<str>) -> Option<BackupVersionInfo> needs { http.Client } fails { Error }
+pub fn put_backup_keys(mut c: MatrixClient, version: str, rooms_json: str) -> (u64, str) needs { http.Client } fails { Error }
+pub fn get_backup_keys(c: MatrixClient, version: str) -> str needs { http.Client } fails { Error }
+pub fn set_account_data(mut c: MatrixClient, event_type: str, content_json: str) needs { http.Client } fails { Error }
+pub fn get_account_data(c: MatrixClient, event_type: str) -> Option<str> needs { http.Client } fails { Error }
+pub fn set_room_account_data(mut c: MatrixClient, room_id: str, event_type: str, content_json: str) needs { http.Client } fails { Error }
+pub fn get_room_account_data(c: MatrixClient, room_id: str, event_type: str) -> Option<str> needs { http.Client } fails { Error }
+```
+
+### VoIP and MatrixRTC
+
+```blood
+pub struct TurnServerInfo {
+    pub username: str = ""
+    pub password: str = ""
+    pub uris: Vec<str> = []
+    pub ttl: u64 = 0
+}
+pub struct CallMemberParams {
+    pub room_id: str
+    pub user_id: str
+    pub device_id: str
+    pub call_id: str
+    pub focus_url: str
+    pub expires_ms: u64 = 3600000
+    pub active: bool = true
+}
+pub fn get_turn_server(c: MatrixClient) -> TurnServerInfo needs { http.Client } fails { Error }
+pub fn discover_rtc_foci(c: MatrixClient) -> Vec<str> needs { http.Client } fails { Error }
+pub fn send_call_member_state(mut c: MatrixClient, params: CallMemberParams) -> str needs { http.Client } fails { Error }
 ```
 
 ### Device keys and messaging

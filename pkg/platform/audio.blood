@@ -1,0 +1,85 @@
+namespace plasma.platform
+
+@derive(Eq, Show)
+pub struct AudioDevice {
+    pub name: str
+    pub description: str
+    pub is_input: bool = false
+}
+
+priv const PACTL_TIMEOUT_NS: u64 = 3_000_000_000
+
+priv fn format_pactl_description(cols: Vec<str>, fallback: str) -> str {
+    if cols.len() <= 2 {
+        return fallback.clone()
+    }
+    let driver = cols[2].trim()
+    let spec = if cols.len() >= 4 { cols[3].trim() } else { "" }
+    let state = if cols.len() >= 5 { cols[4].trim() } else { "" }
+    if driver.is_empty() && spec.is_empty() && state.is_empty() {
+        return fallback.clone()
+    }
+    if !driver.is_empty() && !spec.is_empty() && !state.is_empty() {
+        return "$driver ($spec, $state)"
+    }
+    if !driver.is_empty() && !spec.is_empty() {
+        return "$driver ($spec)"
+    }
+    if !driver.is_empty() {
+        return driver
+    }
+    if !spec.is_empty() {
+        return spec
+    }
+    state
+}
+
+pub fn parse_pactl_short(output: str, is_input: bool) -> Vec<AudioDevice> {
+    let devices: Vec<AudioDevice> = []
+    let lines = output.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let cols = trimmed.split("\t")
+        if cols.len() < 2 {
+            continue
+        }
+        let name = cols[1].trim()
+        if name.is_empty() {
+            continue
+        }
+        let desc = format_pactl_description(cols, name)
+        devices.push(AudioDevice {
+            name: name
+            description: desc
+            is_input: is_input
+        })
+    }
+    devices
+}
+
+priv fn query_pactl_short(kind: str, is_input: bool) -> Vec<AudioDevice> needs { std.sys.Process } {
+    let cmd = std.sys.command("pactl")
+    std.sys.arg(mut cmd, "list")
+    std.sys.arg(mut cmd, "short")
+    std.sys.arg(mut cmd, kind)
+    std.sys.timeout(mut cmd, PACTL_TIMEOUT_NS)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+    if out.timed_out || !exit_is_zero(out.status) {
+        return []
+    }
+    parse_pactl_short(out.stdout, is_input)
+}
+
+pub fn list_audio_devices() -> Vec<AudioDevice> needs { std.sys.Process } {
+    let devices = query_pactl_short("sinks", false)
+    let sources = query_pactl_short("sources", true)
+    std.Vec.append_move(mut devices, move sources)
+    devices
+}

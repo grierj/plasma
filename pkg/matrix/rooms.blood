@@ -94,6 +94,31 @@ pub fn send_encrypted(mut c: MatrixClient, room_id: str, algorithm: str, sender_
     send_event(mut c, room_id, "m.room.encrypted", w.finish())?
 }
 
+pub struct EncryptedEventPayload {
+    pub algorithm: str
+    pub sender_key: str
+    pub ciphertext: str
+    pub session_id: str
+    pub device_id: str
+    pub relates_to_json: Option<str> = .None
+}
+
+pub fn send_encrypted_with_relates(mut c: MatrixClient, room_id: str,
+    payload: EncryptedEventPayload) -> str needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("algorithm", payload.algorithm)
+    w.field_str("sender_key", payload.sender_key)
+    w.field_str("ciphertext", payload.ciphertext)
+    w.field_str("session_id", payload.session_id)
+    w.field_str("device_id", payload.device_id)
+    if payload.relates_to_json is .Some(rel) {
+        object_field(mut w, "m.relates_to", rel)?
+    }
+    w.end_object()
+    send_event(mut c, room_id, "m.room.encrypted", w.finish())?
+}
+
 pub fn redact_event(mut c: MatrixClient, room_id: str, event_id: str, reason: str) -> str needs { http.Client } fails { Error } {
     let action = "redact/${component(event_id)}/${next_txn_id(mut c)}"
     put_event(mut c, room_path(room_id, action), string_object("reason", reason))?
@@ -148,7 +173,9 @@ pub fn create_room(mut c: MatrixClient, req: CreateRoomRequest) -> str needs { h
     w.field_str("visibility", if req.is_public { "public" } else { "private" })
     w.field_bool("is_direct", req.is_direct)
     w.field("invite", req.invite)
-    w.field_opt("room_alias_name", req.room_alias_name)
+    if req.room_alias_name is .Some(alias) {
+        if !alias.is_empty() { w.field_str("room_alias_name", alias) }
+    }
     if req.is_space {
         w.key("creation_content")
         w.begin_object()
@@ -213,7 +240,7 @@ pub fn set_space_child(mut c: MatrixClient, space_id: str, child_id: str, via: V
     let w = std.json.Writer.new()
     w.begin_object()
     w.field("via", via)
-    w.field_str("order", order)
+    if !order.is_empty() { w.field_str("order", order) }
     w.field_bool("suggested", suggested)
     w.end_object()
     let _ = send_state_event(mut c, space_id, "m.space.child", child_id, w.finish())?

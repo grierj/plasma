@@ -1,0 +1,414 @@
+namespace plasma.matrix
+
+priv struct MockBackupVersion {
+    version: str
+    algorithm: str
+    auth_data: str
+    etag: u64 = 0
+    rooms: Map<str, str> = Map.new()
+}
+
+priv fn mock_profile(mut s: MockState, method: http.Method, user: str, p: Vec<str>,
+    n: std.json.DocNode) -> (u16, str, Vec<u8>) {
+    let target = p[4].clone()
+    let id = plasma.model.UserId.parse(target) catch {
+        e => return problem(400, "M_INVALID_PARAM", "Invalid user: $e")
+    }
+    if method == .Get && p.len() == 5 {
+        let (disp, av) = s.profiles.get_cloned(target) ?? (.Some(id.localpart()), .None)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        if disp is .Some(d) { w.field_str("displayname", d) }
+        if av is .Some(a) { w.field_str("avatar_url", a) }
+        w.end_object()
+        return reply(200, w.finish())
+    }
+    if method == .Put && p.len() == 6 {
+        if target != user { return problem(403, "M_FORBIDDEN", "Cannot edit other user profile") }
+        let (disp, av) = s.profiles.get_cloned(target) ?? (.Some(id.localpart()), .None)
+        if p[5] == "displayname" {
+            let next_disp = string_field(n, "displayname")
+            s.profiles.insert(target, (next_disp, av))
+            return reply(200, "{}")
+        }
+        if p[5] == "avatar_url" {
+            let next_av = string_field(n, "avatar_url")
+            s.profiles.insert(target, (disp, next_av))
+            return reply(200, "{}")
+        }
+    }
+    problem(404, "M_UNRECOGNIZED", "Unsupported profile endpoint")
+}
+
+priv fn mock_presence(mut s: MockState, method: http.Method, user: str, p: Vec<str>,
+    n: std.json.DocNode) -> (u16, str, Vec<u8>) {
+    if p.len() != 6 || p[5] != "status" { return problem(404, "M_UNRECOGNIZED", "Unsupported presence endpoint") }
+    let target = p[4].clone()
+    if method == .Get {
+        let (pres, msg, _) = s.presence.get_cloned(target) ?? ("offline", "", 0)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("presence", pres)
+        if !msg.is_empty() { w.field_str("status_msg", msg) }
+        w.end_object()
+        return reply(200, w.finish())
+    }
+    if method == .Put {
+        if target != user { return problem(403, "M_FORBIDDEN", "Cannot set other user presence") }
+        let pres = string_field(n, "presence") ?? "online"
+        let msg = string_field(n, "status_msg") ?? ""
+        s.seq += 1
+        s.presence.insert(target, (pres, msg, s.seq))
+        return reply(200, "{}")
+    }
+    problem(404, "M_UNRECOGNIZED", "Unsupported presence method")
+}
+
+priv fn mock_directory_room(mut s: MockState, method: http.Method, p: Vec<str>,
+    n: std.json.DocNode) -> (u16, str, Vec<u8>) {
+    if p.len() != 6 || p[4] != "room" { return problem(404, "M_UNRECOGNIZED", "Unsupported directory endpoint") }
+    let alias = p[5].clone()
+    if method == .Put {
+        let .Some(rid) = string_field(n, "room_id") else {
+            return problem(400, "M_BAD_JSON", "Missing room_id")
+        }
+        s.aliases.insert(alias, rid)
+        return reply(200, "{}")
+    }
+    if method == .Get {
+        let .Some(rid) = s.aliases.get_view(alias) else {
+            return problem(404, "M_NOT_FOUND", "Unknown alias")
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("room_id", rid)
+        w.key("servers")
+        w.begin_array()
+        w.str(s.server)
+        w.end_array()
+        w.end_object()
+        return reply(200, w.finish())
+    }
+    problem(404, "M_UNRECOGNIZED", "Unsupported directory method")
+}
+
+priv fn room_state_str(room: MockRoom, kind: str, field: str) -> Option<str> {
+    let .Some(e) = room.state.get_view(state_id(kind, "")) else { return .None }
+    let doc = std.json.Doc.parse(e.content) catch { std.json.Bad { .. } => return .None }
+    string_field(doc.root(), field)
+}
+
+priv fn mock_public_rooms(s: MockState, n: std.json.DocNode) -> (u16, str, Vec<u8>) {
+    let term = if n.get("filter") is .Some(flt) {
+        string_field(flt, "generic_search_term") ?? ""
+    } else {
+        ""
+    }
+    let limit = number_field(n, "limit")
+    let items: Vec<str> = []
+    for room in s.rooms.values_view() {
+        if !s.public_rooms.contains(room.id) { continue }
+        let name = room_state_str(room, "m.room.name", "name")
+        let topic = room_state_str(room, "m.room.topic", "topic")
+        if !term.is_empty() {
+            let nmatch = if name is .Some(nv) { nv.contains(term) } else { false }
+            let tmatch = if topic is .Some(tv) { tv.contains(term) } else { false }
+            if !nmatch && !tmatch && !room.id.contains(term) { continue }
+        }
+        let joined: u64 = 0
+        for status in room.members.values_view() {
+            if status == "join" { joined += 1 }
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("room_id", room.id)
+        if name is .Some(nv) { w.field_str("name", nv) }
+        if topic is .Some(tv) { w.field_str("topic", tv) }
+        w.field_u64("num_joined_members", joined)
+        w.field_str("join_rule", room_state_str(room, "m.room.join_rules", "join_rule") ?? "public")
+        w.field_bool("world_readable", false)
+        w.field_bool("guest_can_join", true)
+        w.end_object()
+        items.push(w.finish())
+        if limit > 0 && items.len() >= limit { break }
+    }
+    reply(200, "{\"chunk\":${list_json(items)}}")
+}
+
+priv fn mock_search(s: MockState, user: str, n: std.json.DocNode) -> (u16, str, Vec<u8>) {
+    let term = ""
+    let filter_rooms: Vec<str> = []
+    let limit: u64 = 0
+    if n.get("search_categories") is .Some(cats) {
+        if cats.get("room_events") is .Some(re) {
+            term = string_field(re, "search_term") ?? ""
+            if re.get("filter") is .Some(flt) {
+                filter_rooms = strings(flt, "rooms")
+                limit = number_field(flt, "limit")
+            }
+        }
+    }
+    let matches: Vec<str> = []
+    for room in s.rooms.values_view() {
+        if (room.members.get_cloned(user) ?? "") != "join" { continue }
+        if !filter_rooms.is_empty() && !filter_rooms.contains(room.id) { continue }
+        for e in room.timeline {
+            if e.kind != "m.room.message" { continue }
+            let doc = std.json.Doc.parse(e.content) catch { std.json.Bad { .. } => continue }
+            let body = string_field(doc.root(), "body") ?? ""
+            if !term.is_empty() && !body.contains(term) { continue }
+            let ev_json = "{\"type\":${quote(e.kind)},\"event_id\":${quote(e.id)},\"room_id\":${quote(room.id)},\"sender\":${quote(e.sender)},\"origin_server_ts\":${e.seq},\"content\":${e.content}}"
+            matches.push("{\"rank\":1.0,\"result\":$ev_json}")
+            if limit > 0 && matches.len() >= limit { break }
+        }
+        if limit > 0 && matches.len() >= limit { break }
+    }
+    let count = matches.len()
+    reply(200, "{\"search_categories\":{\"room_events\":{\"count\":$count,\"results\":${list_json(matches)}}}}")
+}
+
+priv fn mock_push_rules(mut s: MockState, method: http.Method, user: str, p: Vec<str>,
+    n: std.json.DocNode) -> (u16, str, Vec<u8>) {
+    if method == .Get {
+        let overrides: Vec<str> = []
+        let rooms: Vec<str> = []
+        if s.push_rules.get_view(user) is .Some(rules) {
+            rules.for_each { key, val =>
+                if key.starts_with("override/") { overrides.push(val.clone()) }
+                else if key.starts_with("room/") { rooms.push(val.clone()) }
+            }
+        }
+        return reply(200, "{\"global\":{\"override\":${list_json(overrides)},\"room\":${list_json(rooms)}}}")
+    }
+    if p.len() >= 7 && p[4] == "global" {
+        let key = "${p[5]}/${p[6]}"
+        let user_rules = s.push_rules.remove(user) ?? Map.new()
+        if method == .Put {
+            let entry = "{\"rule_id\":${quote(p[6])},\"default\":false,\"enabled\":true,\"rule\":${raw_node(n)}}"
+            user_rules.insert(key, entry)
+            s.push_rules.insert(user.clone(), user_rules)
+            return reply(200, "{}")
+        }
+        if method == .Delete {
+            let existed = user_rules.remove(key).is_some()
+            s.push_rules.insert(user.clone(), user_rules)
+            if existed { return reply(200, "{}") }
+            return problem(404, "M_NOT_FOUND", "Push rule not found")
+        }
+    }
+    problem(404, "M_UNRECOGNIZED", "Unsupported pushrules endpoint")
+}
+
+priv fn mock_account_data(mut s: MockState, method: http.Method, user: str, p: Vec<str>,
+    n: std.json.DocNode) -> (u16, str, Vec<u8>) {
+    if p.len() < 7 || p[4] != user {
+        return problem(403, "M_FORBIDDEN", "Cannot access another user's account data")
+    }
+    if p.len() == 7 && p[5] == "account_data" {
+        let etype = p[6].clone()
+        if method == .Put {
+            let table = s.account_data.remove(user) ?? Map.new()
+            table.insert(etype, raw_node(n))
+            s.account_data.insert(user.clone(), table)
+            s.seq += 1
+            return reply(200, "{}")
+        }
+        if method == .Get {
+            if s.account_data.get_view(user) is .Some(table) {
+                if table.get_cloned(etype) is .Some(val) { return reply(200, val) }
+            }
+            return problem(404, "M_NOT_FOUND", "Account data not found")
+        }
+    }
+    if p.len() == 9 && p[5] == "rooms" && p[7] == "account_data" {
+        let map_key = "$user\n${p[6]}"
+        let etype = p[8].clone()
+        if method == .Put {
+            let table = s.room_account_data.remove(map_key) ?? Map.new()
+            table.insert(etype, raw_node(n))
+            s.room_account_data.insert(map_key, table)
+            s.seq += 1
+            return reply(200, "{}")
+        }
+        if method == .Get {
+            if s.room_account_data.get_view(map_key) is .Some(table) {
+                if table.get_cloned(etype) is .Some(val) { return reply(200, val) }
+            }
+            return problem(404, "M_NOT_FOUND", "Room account data not found")
+        }
+    }
+    problem(404, "M_UNRECOGNIZED", "Unsupported account_data endpoint")
+}
+
+priv fn mock_room_keys(mut s: MockState, method: http.Method, user: str, p: Vec<str>, query: str,
+    n: std.json.DocNode) -> (u16, str, Vec<u8>) {
+    if p.len() >= 5 && p[4] == "version" {
+        if method == .Post && p.len() == 5 {
+            let .Some(alg) = string_field(n, "algorithm") else {
+                return problem(400, "M_BAD_JSON", "Missing algorithm")
+            }
+            let auth_data = if n.get("auth_data") is .Some(ad) { raw_node(ad) } else { "{}" }
+            let list = s.backups.remove(user) ?? []
+            let ver = "${list.len() + 1}"
+            list.push(MockBackupVersion { version: ver.clone(), algorithm: alg, auth_data })
+            s.backups.insert(user.clone(), list)
+            return reply(200, string_object("version", ver))
+        }
+        if method == .Get {
+            let .Some(list) = s.backups.get_view(user) else {
+                return problem(404, "M_NOT_FOUND", "No backup version")
+            }
+            if list.is_empty() { return problem(404, "M_NOT_FOUND", "No backup version") }
+            let target_ver = if p.len() == 6 { p[5].clone() } else { list[list.len() - 1].version.clone() }
+            for b in list.view_of() {
+                if b.version == target_ver {
+                    let count = b.rooms.len()
+                    let out = "{\"version\":${quote(b.version)},\"algorithm\":${quote(b.algorithm)},\"auth_data\":${b.auth_data},\"count\":$count,\"etag\":\"${b.etag}\"}"
+                    return reply(200, out)
+                }
+            }
+            return problem(404, "M_NOT_FOUND", "Unknown backup version")
+        }
+    }
+    if p.len() == 5 && p[4] == "keys" {
+        let ver = std.url.query_param(query, "version") ?? ""
+        if ver.is_empty() { return problem(400, "M_INVALID_PARAM", "Missing version") }
+        let list = s.backups.remove(user) ?? []
+        let found = false
+        let resp: (u16, str, Vec<u8>) = problem(404, "M_NOT_FOUND", "Unknown backup version")
+        for i in 0..list.len() {
+            if list[i].version != ver { continue }
+            found = true
+            if method == .Put {
+                if n.get("rooms") is .Some(rooms) {
+                    let it = rooms.fields()
+                    while it.next(rooms) is .Some(f) {
+                        list[i].rooms.insert(f.key_str(), raw_node(f.value))
+                    }
+                }
+                list[i].etag += 1
+                resp = reply(200, "{\"count\":${list[i].rooms.len()},\"etag\":\"${list[i].etag}\"}")
+            } else if method == .Get {
+                let entries: Vec<str> = []
+                list[i].rooms.for_each { rid, rjson => entries.push(pair_json(rid, rjson)) }
+                resp = reply(200, "{\"rooms\":${fields_json(entries)}}")
+            }
+            break
+        }
+        s.backups.insert(user.clone(), list)
+        if found { return resp }
+        return problem(404, "M_NOT_FOUND", "Unknown backup version")
+    }
+    problem(404, "M_UNRECOGNIZED", "Unsupported room_keys endpoint")
+}
+
+priv fn mock_v1_rooms(s: MockState, user: str, p: Vec<str>, query: str) -> (u16, str, Vec<u8>) {
+    if p.len() < 6 { return problem(404, "M_UNRECOGNIZED", "Unsupported v1 rooms endpoint") }
+    let rid = p[4].clone()
+    let .Some(room) = s.rooms.get_view(rid) else { return problem(404, "M_NOT_FOUND", "Unknown room") }
+    let is_joined = match room.members.get_view(user) {
+        .Some(st) => st == "join"
+        .None => false
+    }
+    if !is_joined { return problem(403, "M_FORBIDDEN", "Not joined") }
+    let action = p[5].clone()
+    let limit = std.num.parse_u64(std.url.query_param(query, "limit") ?? "50") ?? 50
+    let from = std.num.parse_u64(std.url.query_param(query, "from") ?? "0") ?? 0
+    if action == "relations" && p.len() >= 7 {
+        let target_id = p[6].clone()
+        let want_rel = p.get_view(7)
+        let matched: Vec<str> = []
+        for e in room.timeline {
+            let doc = std.json.Doc.parse(e.content) catch { std.json.Bad { .. } => continue }
+            let .Some(rel) = doc.root().get("m.relates_to") else { continue }
+            let ev_id = string_field(rel, "event_id") ?? ""
+            if ev_id != target_id { continue }
+            if want_rel is .Some(rt) {
+                if (string_field(rel, "rel_type") ?? "") != rt { continue }
+            }
+            matched.push(event_json(e))
+        }
+        let page: Vec<str> = []
+        let idx = from
+        while idx < matched.len() && page.len() < limit {
+            page.push(matched[idx].clone())
+            idx += 1
+        }
+        let fields: Vec<str> = ["\"chunk\":${list_json(page)}", "\"prev_batch\":\"$from\""]
+        if idx < matched.len() { fields.push("\"next_batch\":\"$idx\"") }
+        return reply(200, fields_json(fields))
+    }
+    if action == "threads" {
+        let roots: Set<str> = Set.new()
+        for e in room.timeline {
+            let doc = std.json.Doc.parse(e.content) catch { std.json.Bad { .. } => continue }
+            let .Some(rel) = doc.root().get("m.relates_to") else { continue }
+            if string_field(rel, "rel_type") == .Some("m.thread") {
+                if string_field(rel, "event_id") is .Some(root_id) { let _ = roots.insert(root_id) }
+            }
+        }
+        let matched: Vec<str> = []
+        for e in room.timeline {
+            if roots.contains(e.id) { matched.push(event_json(e)) }
+        }
+        let page: Vec<str> = []
+        let idx = from
+        while idx < matched.len() && page.len() < limit {
+            page.push(matched[idx].clone())
+            idx += 1
+        }
+        let fields: Vec<str> = ["\"chunk\":${list_json(page)}"]
+        if idx < matched.len() { fields.push("\"next_batch\":\"$idx\"") }
+        return reply(200, fields_json(fields))
+    }
+    if action == "hierarchy" {
+        let rooms_out: Vec<str> = []
+        let child_ids: Vec<str> = []
+        for e in room.state.values_view() {
+            if e.kind == "m.space.child" {
+                if e.key is .Some(cid) { child_ids.push(cid.clone()) }
+            }
+        }
+        let root_name = room_state_str(room, "m.room.name", "name") ?? ""
+        rooms_out.push("{\"room_id\":${quote(room.id)},\"name\":${quote(root_name)},\"room_type\":\"m.space\",\"children_state\":[]}")
+        for cid in child_ids {
+            if limit > 0 && rooms_out.len() >= limit { break }
+            if s.rooms.get_view(cid) is .Some(child) {
+                let cname = room_state_str(child, "m.room.name", "name") ?? ""
+                rooms_out.push("{\"room_id\":${quote(child.id)},\"name\":${quote(cname)},\"children_state\":[]}")
+            }
+        }
+        return reply(200, "{\"rooms\":${list_json(rooms_out)}}")
+    }
+    problem(404, "M_UNRECOGNIZED", "Unsupported v1 rooms action")
+}
+
+priv fn mock_preview_url(query: str) -> (u16, str, Vec<u8>) {
+    let url = std.url.query_param(query, "url") ?? ""
+    if url.is_empty() { return problem(400, "M_MISSING_PARAM", "Missing url") }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("og:title", "Preview for $url")
+    w.field_str("og:description", "Mock link preview")
+    w.field_str("og:image", "mxc://matrix.test/preview")
+    w.field_str("og:site_name", "MockSite")
+    w.field_u64("og:image:width", 640)
+    w.field_u64("og:image:height", 360)
+    w.end_object()
+    reply(200, w.finish())
+}
+
+priv fn mock_turn_server(s: MockState) -> (u16, str, Vec<u8>) {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("username", "turn-user")
+    w.field_str("password", "turn-pass")
+    w.key("uris")
+    w.begin_array()
+    w.str("turn:turn.${s.server}:3478?transport=udp")
+    w.str("turns:turn.${s.server}:5349?transport=tcp")
+    w.end_array()
+    w.field_u64("ttl", 86400)
+    w.end_object()
+    reply(200, w.finish())
+}

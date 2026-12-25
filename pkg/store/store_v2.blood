@@ -1,0 +1,266 @@
+namespace plasma.store
+
+priv fn write_v2(mut s: PlasmaStore, sql: str, params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { Error } {
+    let _ = query<i64>(mut s, sql, params, { _ => .Err(Error.Sql { message: "unexpected row from write" }) })?
+}
+
+@derive(Eq, Show)
+pub struct StoredCrossSigningKey {
+    pub user_id: str
+    pub usage: str
+    pub pubkey: str
+    pub raw_json: str
+    pub verified: bool
+}
+
+priv fn read_cross_signing_key(st: bsqlite.Statement) -> StoredCrossSigningKey fails { Error } {
+    StoredCrossSigningKey {
+        user_id: string(st, 0)?,
+        usage: string(st, 1)?,
+        pubkey: string(st, 2)?,
+        raw_json: string(st, 3)?,
+        verified: integer(st, 4)? != 0,
+    }
+}
+
+pub fn PlasmaStore.upsert_cross_signing_key(mut s: PlasmaStore, row: StoredCrossSigningKey) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO cross_signing_keys(user_id, usage, pubkey, raw_json, verified) VALUES (?,?,?,?,?)",
+        [
+            text(row.user_id),
+            text(row.usage),
+            text(row.pubkey),
+            text(row.raw_json),
+            bsqlite.OwnedVal.bool(row.verified),
+        ],
+    )?
+}
+
+pub fn PlasmaStore.load_cross_signing_keys(mut s: PlasmaStore, user_id: str) -> Vec<StoredCrossSigningKey> needs { std.sys.Fs } fails { Error } {
+    query<StoredCrossSigningKey>(
+        mut s,
+        "SELECT user_id, usage, pubkey, raw_json, verified FROM cross_signing_keys WHERE user_id=? ORDER BY usage",
+        [text(user_id)],
+        { st => try read_cross_signing_key(st) },
+    )?
+}
+
+pub fn PlasmaStore.load_all_cross_signing_keys(mut s: PlasmaStore) -> Vec<StoredCrossSigningKey> needs { std.sys.Fs } fails { Error } {
+    query<StoredCrossSigningKey>(
+        mut s,
+        "SELECT user_id, usage, pubkey, raw_json, verified FROM cross_signing_keys ORDER BY user_id, usage",
+        [],
+        { st => try read_cross_signing_key(st) },
+    )?
+}
+
+pub fn PlasmaStore.set_cross_signing_verified(mut s: PlasmaStore, user_id: str, usage: str, verified: bool) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "UPDATE cross_signing_keys SET verified=? WHERE user_id=? AND usage=?",
+        [bsqlite.OwnedVal.bool(verified), text(user_id), text(usage)],
+    )?
+}
+
+pub fn PlasmaStore.set_account_data(mut s: PlasmaStore, scope_room_id: str, event_type: str, content_json: str) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO account_data(scope_room_id, event_type, content_json) VALUES (?,?,?)",
+        [text(scope_room_id), text(event_type), text(content_json)],
+    )?
+}
+
+pub fn PlasmaStore.get_account_data(mut s: PlasmaStore, scope_room_id: str, event_type: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query<str>(
+        mut s,
+        "SELECT content_json FROM account_data WHERE scope_room_id=? AND event_type=?",
+        [text(scope_room_id), text(event_type)],
+        { st => try read_value(st) },
+    )?
+    rows.get_cloned(0)
+}
+
+priv fn read_receipt(st: bsqlite.Statement) -> plasma.model.ReadReceipt fails { Error } {
+    plasma.model.ReadReceipt {
+        user_id: string(st, 0)?,
+        event_id: string(st, 1)?,
+        ts: integer(st, 2)?,
+    }
+}
+
+pub fn PlasmaStore.upsert_read_receipt(mut s: PlasmaStore, room_id: str, receipt: plasma.model.ReadReceipt) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO read_receipts(room_id, user_id, event_id, ts) VALUES (?,?,?,?)",
+        [text(room_id), text(receipt.user_id), text(receipt.event_id), .Int(receipt.ts)],
+    )?
+}
+
+pub fn PlasmaStore.load_read_receipts(mut s: PlasmaStore, room_id: str) -> Vec<plasma.model.ReadReceipt> needs { std.sys.Fs } fails { Error } {
+    query<plasma.model.ReadReceipt>(
+        mut s,
+        "SELECT user_id, event_id, ts FROM read_receipts WHERE room_id=? ORDER BY ts DESC, user_id",
+        [text(room_id)],
+        { st => try read_receipt(st) },
+    )?
+}
+
+pub fn PlasmaStore.save_custom_roles(mut s: PlasmaStore, room_id: str, roles: [plasma.model.CustomRole]) needs { std.sys.Fs } fails { Error } {
+    let encoded = plasma.model.encode_custom_roles(roles)
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO custom_roles(room_id, roles_json) VALUES (?,?)",
+        [text(room_id), text(encoded)],
+    )?
+}
+
+pub fn PlasmaStore.load_custom_roles(mut s: PlasmaStore, room_id: str) -> Vec<plasma.model.CustomRole> needs { std.sys.Fs } fails { Error } {
+    let rows = query<str>(
+        mut s,
+        "SELECT roles_json FROM custom_roles WHERE room_id=?",
+        [text(room_id)],
+        { st => try read_value(st) },
+    )?
+    let .Some(raw) = rows.get_cloned(0) else { return [] }
+    plasma.model.decode_custom_roles(raw) catch {
+        std.json.Bad { .. } => fail Error.Corrupt { message: "invalid custom roles" }
+    }
+}
+
+priv fn read_role_template(st: bsqlite.Statement) -> (str, str, str) fails { Error } {
+    (string(st, 0)?, string(st, 1)?, string(st, 2)?)
+}
+
+pub fn PlasmaStore.save_role_template(mut s: PlasmaStore, template_id: str, name: str, template_json: str) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO role_templates(template_id, name, template_json) VALUES (?,?,?)",
+        [text(template_id), text(name), text(template_json)],
+    )?
+}
+
+pub fn PlasmaStore.load_role_templates(mut s: PlasmaStore) -> Vec<(str, str, str)> needs { std.sys.Fs } fails { Error } {
+    query<(str, str, str)>(
+        mut s,
+        "SELECT template_id, name, template_json FROM role_templates ORDER BY name, template_id",
+        [],
+        { st => try read_role_template(st) },
+    )?
+}
+
+priv fn read_audit_entry(st: bsqlite.Statement) -> plasma.model.AuditLogEntry fails { Error } {
+    plasma.model.AuditLogEntry {
+        event_id: string(st, 0)?,
+        room_id: string(st, 1)?,
+        actor: string(st, 2)?,
+        action: string(st, 3)?,
+        target: string(st, 4)?,
+        detail: string(st, 5)?,
+        ts: integer(st, 6)?,
+    }
+}
+
+pub fn PlasmaStore.append_audit_entry(mut s: PlasmaStore, entry: plasma.model.AuditLogEntry) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO audit_log(event_id, room_id, actor, action, target, detail, ts) VALUES (?,?,?,?,?,?,?)",
+        [
+            text(entry.event_id),
+            text(entry.room_id),
+            text(entry.actor),
+            text(entry.action),
+            text(entry.target),
+            text(entry.detail),
+            .Int(entry.ts),
+        ],
+    )?
+}
+
+pub fn PlasmaStore.load_audit_entries(mut s: PlasmaStore, room_id: str, limit: u64) -> Vec<plasma.model.AuditLogEntry> needs { std.sys.Fs } fails { Error } {
+    query<plasma.model.AuditLogEntry>(
+        mut s,
+        "SELECT event_id, room_id, actor, action, target, detail, ts FROM audit_log WHERE room_id=? ORDER BY ts DESC, event_id DESC LIMIT ?",
+        [text(room_id), bind_count(limit)?],
+        { st => try read_audit_entry(st) },
+    )?
+}
+
+@derive(Eq, Show)
+pub struct SearchIndexRow {
+    pub event_id: str
+    pub room_id: str
+    pub sender: str
+    pub body: str
+    pub ts: i64
+}
+
+priv fn read_search_index_row(st: bsqlite.Statement) -> SearchIndexRow fails { Error } {
+    SearchIndexRow {
+        event_id: string(st, 0)?,
+        room_id: string(st, 1)?,
+        sender: string(st, 2)?,
+        body: string(st, 3)?,
+        ts: integer(st, 4)?,
+    }
+}
+
+pub fn PlasmaStore.index_event_text(mut s: PlasmaStore, row: SearchIndexRow) needs { std.sys.Fs } fails { Error } {
+    let lower_body = std.text.lower(row.body)
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO room_search_index(event_id, room_id, sender, body, body_lower, ts) VALUES (?,?,?,?,?,?)",
+        [
+            text(row.event_id),
+            text(row.room_id),
+            text(row.sender),
+            text(row.body),
+            text(lower_body),
+            .Int(row.ts),
+        ],
+    )?
+}
+
+priv fn like_pattern(query_lower: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(query_lower.len() + 2)
+    out.push_byte('%')
+    for i in 0..query_lower.len() {
+        let b = query_lower.byte(i)
+        if b == '!' || b == '%' || b == '_' {
+            out.push_byte('!')
+        }
+        out.push_byte(b)
+    }
+    out.push_byte('%')
+    out.into_str() ?? "%${query_lower}%"
+}
+
+priv fn run_search_query(mut s: PlasmaStore, pat: str, room_filter: Option<str>, limit: u64) -> Vec<SearchIndexRow> needs { std.sys.Fs } fails { Error } {
+    match room_filter {
+        .Some(room_id) => {
+            query<SearchIndexRow>(
+                mut s,
+                "SELECT event_id, room_id, sender, body, ts FROM room_search_index WHERE room_id=? AND body_lower LIKE ? ESCAPE '!' ORDER BY ts DESC, event_id DESC LIMIT ?",
+                [text(room_id), text(pat), bind_count(limit)?],
+                { st => try read_search_index_row(st) },
+            )?
+        }
+        .None => {
+            query<SearchIndexRow>(
+                mut s,
+                "SELECT event_id, room_id, sender, body, ts FROM room_search_index WHERE body_lower LIKE ? ESCAPE '!' ORDER BY ts DESC, event_id DESC LIMIT ?",
+                [text(pat), bind_count(limit)?],
+                { st => try read_search_index_row(st) },
+            )?
+        }
+    }
+}
+
+pub fn PlasmaStore.search_local_events(mut s: PlasmaStore, query: str, room_filter: Option<str>, limit: u64) -> Vec<SearchIndexRow> needs { std.sys.Fs } fails { Error } {
+    let trimmed = query.trim()
+    if trimmed.is_empty() || limit == 0 {
+        return []
+    }
+    let pat = like_pattern(std.text.lower(trimmed))
+    run_search_query(mut s, pat, room_filter, limit)?
+}

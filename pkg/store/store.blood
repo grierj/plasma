@@ -172,6 +172,141 @@ pub fn PlasmaStore.load_crypto_account(mut s: PlasmaStore) -> Option<(str, str)>
     .Some((r.pickle, r.pickle_key_hex))
 }
 
+priv const CRYPTO_ACCOUNT_AAD: str = "plasma.store.crypto_account.pickle_key"
+
+@derive(std.Json)
+priv struct SealedAccountRecord {
+    pub pickle: str
+    pub sealed_key: str
+}
+
+@derive(std.Json)
+priv struct SealedSecretRecord {
+    pub sealed: str
+}
+
+@derive(std.Json)
+priv struct PlainSecretRecord {
+    pub raw_b64: str
+}
+
+pub fn PlasmaStore.save_crypto_account_sealed(
+    mut s: PlasmaStore,
+    pickle: str,
+    pickle_key_hex: str,
+    master_key: Option<[u8; 32]>,
+    nonce: [u8; 12],
+) needs { std.sys.Fs } fails { Error } {
+    match master_key {
+        .Some(mk) => {
+            let key_bytes = std.bytes.of_str(pickle_key_hex)
+            let sealed = plasma.crypto.seal_local_secret(mk, CRYPTO_ACCOUNT_AAD, key_bytes, nonce)
+            let r = SealedAccountRecord { pickle: pickle.clone(), sealed_key: sealed }
+            s.set_meta("crypto_account", std.json.encode(r))?
+        }
+        .None => {
+            s.save_crypto_account(pickle, pickle_key_hex)?
+        }
+    }
+}
+
+priv fn parse_crypto_account_sealed(raw: str, master_key: Option<[u8; 32]>) -> (str, str) fails { Error } {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes)
+    let pickle_cur = c.field("pickle") catch {
+        std.json.Bad { .. } => fail Error.Corrupt { message: "invalid crypto account" }
+    }
+    let pickle = pickle_cur.as_str() catch {
+        std.json.Bad { .. } => fail Error.Corrupt { message: "invalid crypto account" }
+    }
+    let sealed_opt = c.opt_str("sealed_key") catch {
+        std.json.Bad { .. } => fail Error.Corrupt { message: "invalid crypto account" }
+    }
+    if sealed_opt is .Some(sealed_key) {
+        let .Some(mk) = master_key else {
+            fail Error.Corrupt { message: "sealed crypto account requires master key" }
+        }
+        let plain = plasma.crypto.open_local_secret(mk, CRYPTO_ACCOUNT_AAD, sealed_key) catch {
+            _ => fail Error.Corrupt { message: "failed to unseal crypto account key" }
+        }
+        let key_hex = std.bytes.to_str(plain) catch {
+            std.Malformed { .. } => fail Error.Corrupt { message: "invalid utf-8 in unsealed crypto account key" }
+        }
+        return (pickle, key_hex)
+    }
+    let plain_opt = c.opt_str("pickle_key_hex") catch {
+        std.json.Bad { .. } => fail Error.Corrupt { message: "invalid crypto account" }
+    }
+    let .Some(key_hex) = plain_opt else {
+        fail Error.Corrupt { message: "invalid crypto account" }
+    }
+    (pickle, key_hex)
+}
+
+pub fn PlasmaStore.load_crypto_account_sealed(
+    mut s: PlasmaStore,
+    master_key: Option<[u8; 32]>,
+) -> Option<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let .Some(raw) = s.get_meta("crypto_account")? else { return .None }
+    .Some(parse_crypto_account_sealed(raw, master_key)?)
+}
+
+priv fn secret_meta_key(name: str) -> str { "secret:${name}" }
+
+priv fn secret_aad(name: str) -> str { "plasma.store.secret.${name}" }
+
+pub fn PlasmaStore.save_secret_sealed(
+    mut s: PlasmaStore,
+    name: str,
+    secret_bytes: [u8],
+    master_key: Option<[u8; 32]>,
+    nonce: [u8; 12],
+) needs { std.sys.Fs } fails { Error } {
+    let encoded = match master_key {
+        .Some(mk) => {
+            let sealed = plasma.crypto.seal_local_secret(mk, secret_aad(name), secret_bytes, nonce)
+            std.json.encode(SealedSecretRecord { sealed })
+        }
+        .None => {
+            let raw_b64 = std.enc.base64_str(secret_bytes, .StandardNoPad)
+            std.json.encode(PlainSecretRecord { raw_b64 })
+        }
+    }
+    s.set_meta(secret_meta_key(name), encoded)?
+}
+
+pub fn PlasmaStore.load_secret_sealed(
+    mut s: PlasmaStore,
+    name: str,
+    master_key: Option<[u8; 32]>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let .Some(raw) = s.get_meta(secret_meta_key(name))? else { return .None }
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes)
+    let sealed_opt = c.opt_str("sealed") catch {
+        std.json.Bad { .. } => fail Error.Corrupt { message: "invalid secret record" }
+    }
+    if sealed_opt is .Some(sealed) {
+        let .Some(mk) = master_key else {
+            fail Error.Corrupt { message: "sealed secret requires master key" }
+        }
+        let plain = plasma.crypto.open_local_secret(mk, secret_aad(name), sealed) catch {
+            _ => fail Error.Corrupt { message: "failed to unseal secret" }
+        }
+        return .Some(plain)
+    }
+    let raw_opt = c.opt_str("raw_b64") catch {
+        std.json.Bad { .. } => fail Error.Corrupt { message: "invalid secret record" }
+    }
+    let .Some(raw_b64) = raw_opt else {
+        fail Error.Corrupt { message: "invalid secret record" }
+    }
+    let decoded = std.enc.base64_decode_vec(raw_b64, .StandardNoPad) catch {
+        std.Malformed { .. } => fail Error.Corrupt { message: "invalid secret encoding" }
+    }
+    .Some(decoded)
+}
+
 priv fn count(st: bsqlite.Statement, i: u32) -> u64 fails { Error } {
     let n = integer(st, i)?
     if n < 0 { fail Error.Corrupt { message: "negative count" } }

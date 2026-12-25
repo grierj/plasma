@@ -1,0 +1,270 @@
+namespace plasma.crypto
+
+priv const CROSS_SIGNING_STATE: str = "plasma.cross_signing.key.v1"
+
+pub struct CrossSigningKeyPair {
+    priv seed: [u8; 32]
+}
+
+pub fn CrossSigningKeyPair.from_seed(seed: [u8; 32]) -> CrossSigningKeyPair {
+    CrossSigningKeyPair { seed }
+}
+
+pub fn CrossSigningKeyPair.generate(seed: [u8; 32]) -> CrossSigningKeyPair {
+    CrossSigningKeyPair.from_seed(seed)
+}
+
+pub fn CrossSigningKeyPair.public_bytes(k: CrossSigningKeyPair) -> [u8; 32] {
+    std.crypto.ed25519_public(k.seed)
+}
+
+pub fn CrossSigningKeyPair.public_b64(k: CrossSigningKeyPair) -> str {
+    b64(k.public_bytes())
+}
+
+pub fn CrossSigningKeyPair.seed_bytes(k: CrossSigningKeyPair) -> [u8; 32] {
+    k.seed
+}
+
+pub fn CrossSigningKeyPair.sign_bytes(k: CrossSigningKeyPair, msg: [u8]) -> [u8; 64] {
+    std.crypto.ed25519_sign_bytes(k.seed, msg)
+}
+
+pub fn CrossSigningKeyPair.sign_b64(k: CrossSigningKeyPair, msg: [u8]) -> str {
+    b64(k.sign_bytes(msg))
+}
+
+pub fn CrossSigningKeyPair.sign_json(k: CrossSigningKeyPair, json_str: str, entity_id: str) -> str fails { OlmError } {
+    let key_id = "ed25519:${k.public_b64()}"
+    sign_json(json_str, entity_id, key_id, k.seed)?
+}
+
+pub fn CrossSigningKeyPair.pickle(k: CrossSigningKeyPair, key: [u8]) -> str {
+    let state = Vec.with_capacity<u8>(33)
+    state.push(1)
+    state.push_bytes(k.seed)
+    seal_state(key, CROSS_SIGNING_STATE, move state)
+}
+
+pub fn CrossSigningKeyPair.unpickle(key: [u8], b64_str: str) -> CrossSigningKeyPair fails { OlmError } {
+    let data = open_state(key, CROSS_SIGNING_STATE, b64_str)?
+    defer data.zeroize()
+    if data.len() != 33 || data[0] != 1 { fail .InvalidPickle }
+    CrossSigningKeyPair.from_seed(fixed32(data[1..]))
+}
+
+pub fn CrossSigningKeyPair.wipe(mut k: CrossSigningKeyPair) {
+    std.mem.volatile_zero(mut k.seed)
+}
+
+pub struct CrossSigningKeys {
+    pub master: CrossSigningKeyPair
+    pub self_signing: CrossSigningKeyPair
+    pub user_signing: CrossSigningKeyPair
+}
+
+pub fn CrossSigningKeys.generate(rng_96: [u8; 96]) -> CrossSigningKeys {
+    CrossSigningKeys {
+        master: CrossSigningKeyPair.from_seed(fixed32(rng_96[..32])),
+        self_signing: CrossSigningKeyPair.from_seed(fixed32(rng_96[32..64])),
+        user_signing: CrossSigningKeyPair.from_seed(fixed32(rng_96[64..])),
+    }
+}
+
+pub fn CrossSigningKeys.wipe(mut keys: CrossSigningKeys) {
+    keys.master.wipe()
+    keys.self_signing.wipe()
+    keys.user_signing.wipe()
+}
+
+@derive(std.Json)
+priv struct CrossSigningKeyPayload {
+    keys: Map<str, str>
+    usage: Vec<str>
+    user_id: str
+}
+
+@derive(std.Json)
+priv struct SignedCrossSigningKeyPayload {
+    keys: Map<str, str>
+    signatures: Map<str, Map<str, str>>
+    usage: Vec<str>
+    user_id: str
+}
+
+priv fn build_cross_signing_key_json(k: CrossSigningKeyPair, user_id: str, usage: str) -> str {
+    let pub_b64 = k.public_b64()
+    let keys = Map.new<str, str>()
+    keys.insert("ed25519:$pub_b64", pub_b64)
+    std.json.encode(CrossSigningKeyPayload {
+        keys,
+        usage: [usage.clone()],
+        user_id: user_id.clone(),
+    })
+}
+
+priv fn build_signed_cross_signing_key_json(
+    k: CrossSigningKeyPair,
+    signer: CrossSigningKeyPair,
+    user_id: str,
+    usage: str,
+) -> str {
+    let unsigned_json = build_cross_signing_key_json(k, user_id, usage)
+    let sig_b64 = signer.sign_b64(unsigned_json)
+    let pub_b64 = k.public_b64()
+    let keys = Map.new<str, str>()
+    keys.insert("ed25519:$pub_b64", pub_b64)
+    let entity_sigs = Map.new<str, str>()
+    entity_sigs.insert("ed25519:${signer.public_b64()}", sig_b64)
+    let signatures = Map.new<str, Map<str, str>>()
+    signatures.insert(user_id.clone(), entity_sigs)
+    std.json.encode(SignedCrossSigningKeyPayload {
+        keys,
+        signatures,
+        usage: [usage.clone()],
+        user_id: user_id.clone(),
+    })
+}
+
+pub fn CrossSigningKeys.master_key_json(keys: CrossSigningKeys, user_id: str) -> str {
+    build_cross_signing_key_json(keys.master, user_id, "master")
+}
+
+pub fn CrossSigningKeys.self_signing_key_json(keys: CrossSigningKeys, user_id: str) -> str {
+    build_signed_cross_signing_key_json(keys.self_signing, keys.master, user_id, "self_signing")
+}
+
+pub fn CrossSigningKeys.user_signing_key_json(keys: CrossSigningKeys, user_id: str) -> str {
+    build_signed_cross_signing_key_json(keys.user_signing, keys.master, user_id, "user_signing")
+}
+
+pub fn CrossSigningKeys.upload_json(keys: CrossSigningKeys, user_id: str) -> str {
+    let out = r#"{"master_key":"#
+    out.push(keys.master_key_json(user_id))
+    out.push(r#","self_signing_key":"#)
+    out.push(keys.self_signing_key_json(user_id))
+    out.push(r#","user_signing_key":"#)
+    out.push(keys.user_signing_key_json(user_id))
+    out.push("}")
+    out
+}
+
+pub fn sign_device_json(ssk: CrossSigningKeyPair, user_id: str, device_json: str) -> str fails { OlmError } {
+    ssk.sign_json(device_json, user_id)?
+}
+
+pub fn sign_peer_master_key(usk: CrossSigningKeyPair, own_user_id: str, peer_master_json: str) -> str fails { OlmError } {
+    usk.sign_json(peer_master_json, own_user_id)?
+}
+
+priv fn parse_cross_signing_key(json_str: str, expected_user: str, expected_usage: str) -> (str, [u8; 32]) fails { OlmError } {
+    let v = parse_json(json_str)?
+    let .Some(uid_val) = v.get_view("user_id") else { fail .InvalidMessage }
+    if uid_val.as_str_view() != .Some(expected_user) { fail .InvalidMessage }
+    let .Some(usage_val) = v.get_view("usage") else { fail .InvalidMessage }
+    let .List { items } = usage_val else { fail .InvalidMessage }
+    let has_usage = false
+    for i in 0..items.len() {
+        let .Some(u) = items.get(i).as_str_view() else { fail .InvalidMessage }
+        if u == expected_usage { has_usage = true }
+    }
+    if !has_usage { fail .InvalidMessage }
+    let .Some(keys_val) = v.get_view("keys") else { fail .InvalidKey }
+    let .Object { keys, values } = keys_val else { fail .InvalidKey }
+    let found_b64 = ""
+    let found = false
+    for i in 0..keys.len() {
+        let k: view str = keys.get(i)
+        if !k.starts_with("ed25519:") { continue }
+        if found { fail .InvalidKey }
+        let .Some(val_str) = values.get(i).as_str() else { fail .InvalidKey }
+        let suffix: view str = k[8..]
+        if suffix != val_str { fail .InvalidKey }
+        found_b64 = val_str
+        found = true
+    }
+    if !found { fail .InvalidKey }
+    let pub_bytes = decode_key(found_b64)?
+    (found_b64, pub_bytes)
+}
+
+priv fn parse_device_ed25519(device_json: str, expected_user: str, expected_device: str) -> [u8; 32] fails { OlmError } {
+    let v = parse_json(device_json)?
+    let .Some(uid_val) = v.get_view("user_id") else { fail .InvalidMessage }
+    if uid_val.as_str_view() != .Some(expected_user) { fail .InvalidMessage }
+    let .Some(did_val) = v.get_view("device_id") else { fail .InvalidMessage }
+    if did_val.as_str_view() != .Some(expected_device) { fail .InvalidMessage }
+    let .Some(keys_val) = v.get_view("keys") else { fail .InvalidKey }
+    let key_id = "ed25519:$expected_device"
+    let .Some(ed_val) = keys_val.get_view(key_id) else { fail .InvalidKey }
+    let .Some(ed_b64) = ed_val.as_str_view() else { fail .InvalidKey }
+    decode_key(ed_b64)?
+}
+
+priv fn verify_self_signed_device_inner(
+    master_pub: [u8; 32],
+    ssk_json: str,
+    device_json: str,
+    user_id: str,
+    device_id: str,
+) -> bool fails { OlmError } {
+    let (ssk_b64, ssk_pub) = parse_cross_signing_key(ssk_json, user_id, "self_signing")?
+    let master_key_id = "ed25519:${b64(master_pub)}"
+    if !verify_json(ssk_json, user_id, master_key_id, master_pub) { return false }
+    let device_ed_pub = parse_device_ed25519(device_json, user_id, device_id)?
+    let device_key_id = "ed25519:$device_id"
+    if !verify_json(device_json, user_id, device_key_id, device_ed_pub) { return false }
+    let ssk_key_id = "ed25519:$ssk_b64"
+    verify_json(device_json, user_id, ssk_key_id, ssk_pub)
+}
+
+pub fn verify_self_signed_device(
+    master_pub: [u8; 32],
+    ssk_json: str,
+    device_json: str,
+    user_id: str,
+    device_id: str,
+) -> bool {
+    verify_self_signed_device_inner(master_pub, ssk_json, device_json, user_id, device_id) ?? false
+}
+
+priv fn verify_user_device_inner(
+    own_master_pub: [u8; 32],
+    own_usk_json: str,
+    peer_master_json: str,
+    peer_ssk_json: str,
+    peer_device_json: str,
+    own_user_id: str,
+    peer_user_id: str,
+    peer_device_id: str,
+) -> bool fails { OlmError } {
+    let (usk_b64, usk_pub) = parse_cross_signing_key(own_usk_json, own_user_id, "user_signing")?
+    let own_master_id = "ed25519:${b64(own_master_pub)}"
+    if !verify_json(own_usk_json, own_user_id, own_master_id, own_master_pub) { return false }
+    let (_, peer_master_pub) = parse_cross_signing_key(peer_master_json, peer_user_id, "master")?
+    let usk_key_id = "ed25519:$usk_b64"
+    if !verify_json(peer_master_json, own_user_id, usk_key_id, usk_pub) { return false }
+    verify_self_signed_device(peer_master_pub, peer_ssk_json, peer_device_json, peer_user_id, peer_device_id)
+}
+
+pub fn verify_user_device_via_cross_signing(
+    own_master_pub: [u8; 32],
+    own_usk_json: str,
+    peer_master_json: str,
+    peer_ssk_json: str,
+    peer_device_json: str,
+    own_user_id: str,
+    peer_user_id: str,
+    peer_device_id: str,
+) -> bool {
+    verify_user_device_inner(
+        own_master_pub,
+        own_usk_json,
+        peer_master_json,
+        peer_ssk_json,
+        peer_device_json,
+        own_user_id,
+        peer_user_id,
+        peer_device_id,
+    ) ?? false
+}

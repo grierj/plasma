@@ -1,0 +1,80 @@
+namespace plasma.platform
+
+pub struct DiagnosticsInput {
+    pub app_version: str
+    pub data_dir: str
+    pub keyring_backend: str
+    pub sync_mode: str
+    pub room_count: u64 = 0
+    pub device_count: u64 = 0
+    pub cross_signing_ready: bool = false
+    pub backup_enabled: bool = false
+}
+
+priv fn redact_home_prefix(path: str) -> str {
+    let clean = sanitize_single_line(path)
+    if clean.is_empty() {
+        return "(unset)"
+    }
+    if clean == "/root" {
+        return "~"
+    }
+    if clean.starts_with("/root/") {
+        let tail: view str = clean[5..]
+        return "~$tail"
+    }
+    let prefix_len: u64 = if clean.starts_with("/home/") {
+        6
+    } else if clean.starts_with("/Users/") {
+        7
+    } else {
+        0
+    }
+    if prefix_len == 0 {
+        return clean
+    }
+    let slash_idx = try {
+        clean.find_from("/", prefix_len)?
+    } catch {
+        NotFound => {
+            if clean.len() > prefix_len {
+                return "~"
+            }
+            return clean
+        }
+    }
+    if slash_idx <= prefix_len {
+        return clean
+    }
+    let tail: view str = clean[slash_idx..]
+    "~$tail"
+}
+
+priv fn bool_label(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+pub fn collect_diagnostics(info: DiagnosticsInput) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Plasma Diagnostics (telemetry-free)\n")
+    out.push_str("app_version: ")
+    out.push_str(sanitize_single_line(info.app_version))
+    out.push_str("\nplatform_version: ")
+    out.push_str(version())
+    out.push_str("\ndata_dir: ")
+    out.push_str(redact_home_prefix(info.data_dir))
+    out.push_str("\nkeyring_backend: ")
+    out.push_str(sanitize_single_line(info.keyring_backend))
+    out.push_str("\nsync_mode: ")
+    out.push_str(sanitize_single_line(info.sync_mode))
+    out.push_str("\nroom_count: ")
+    out.push_u64(info.room_count)
+    out.push_str("\ndevice_count: ")
+    out.push_u64(info.device_count)
+    out.push_str("\ncross_signing_ready: ")
+    out.push_str(bool_label(info.cross_signing_ready))
+    out.push_str("\nbackup_enabled: ")
+    out.push_str(bool_label(info.backup_enabled))
+    out.push_str("\n")
+    out.into_str_lossy()
+}

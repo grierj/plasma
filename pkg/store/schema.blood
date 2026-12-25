@@ -7,7 +7,7 @@ pub enum Error {
     Corrupt { message: str }
 }
 
-pub const SCHEMA_VERSION: i64 = 1
+pub const SCHEMA_VERSION: i64 = 2
 
 priv const MIGRATION_1: str = """
 BEGIN IMMEDIATE;
@@ -58,6 +58,50 @@ PRAGMA user_version = 1;
 COMMIT;
 """
 
+priv const MIGRATION_2: str = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS cross_signing_keys(
+    user_id TEXT NOT NULL, usage TEXT NOT NULL, pubkey TEXT NOT NULL,
+    raw_json TEXT NOT NULL, verified INTEGER NOT NULL,
+    PRIMARY KEY (user_id, usage)
+);
+CREATE TABLE IF NOT EXISTS account_data(
+    scope_room_id TEXT NOT NULL, event_type TEXT NOT NULL, content_json TEXT NOT NULL,
+    PRIMARY KEY (scope_room_id, event_type)
+);
+CREATE TABLE IF NOT EXISTS read_receipts(
+    room_id TEXT NOT NULL, user_id TEXT NOT NULL, event_id TEXT NOT NULL, ts INTEGER NOT NULL,
+    PRIMARY KEY (room_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS custom_roles(
+    room_id TEXT PRIMARY KEY, roles_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS role_templates(
+    template_id TEXT PRIMARY KEY, name TEXT NOT NULL, template_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit_log(
+    event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, actor TEXT NOT NULL,
+    action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL, ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_room_ts ON audit_log(room_id, ts);
+CREATE TABLE IF NOT EXISTS room_search_index(
+    event_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, sender TEXT NOT NULL,
+    body TEXT NOT NULL, body_lower TEXT NOT NULL, ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_search_room_ts ON room_search_index(room_id, ts);
+PRAGMA user_version = 2;
+COMMIT;
+"""
+
+priv fn exec_migration(mut s: PlasmaStore, sql: str) needs { std.sys.Fs } fails { Error } {
+    let _ = s.db.exec(sql) catch {
+        e => {
+            let _ = s.db.exec("ROLLBACK") catch { rollback => fail sql_error(rollback) }
+            fail sql_error(e)
+        }
+    }
+}
+
 priv fn migrate(mut s: PlasmaStore) needs { std.sys.Fs } fails { Error } {
     let _ = s.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;") catch {
         e => fail sql_error(e)
@@ -67,12 +111,10 @@ priv fn migrate(mut s: PlasmaStore) needs { std.sys.Fs } fails { Error } {
         fail Error.Corrupt { message: "unsupported schema version" }
     }
     if versions[0] == 0 {
-        let _ = s.db.exec(MIGRATION_1) catch {
-            e => {
-                let _ = s.db.exec("ROLLBACK") catch { rollback => fail sql_error(rollback) }
-                fail sql_error(e)
-            }
-        }
+        exec_migration(mut s, MIGRATION_1)?
+    }
+    if versions[0] < 2 {
+        exec_migration(mut s, MIGRATION_2)?
     }
 }
 

@@ -1,0 +1,321 @@
+namespace plasma.platform
+
+test "version returns semantic version string" {
+    assert version() == "0.1.0"
+}
+
+test "parse_hex_key accepts valid lowercase, uppercase, and whitespace-padded 64-char hex" {
+    let lower = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let parsed_lower = parse_hex_key(lower)
+    match parsed_lower {
+        .Some(bytes) => {
+            assert bytes[0] == 0x00u8
+            assert bytes[1] == 0x01u8
+            assert bytes[15] == 0x0fu8
+            assert bytes[31] == 0x1fu8
+        }
+        .None => std.r#test.fail_msg("expected valid lowercase hex key")
+    }
+
+    let upper = "  FFFEFDFC00112233445566778899AABBCCDDEEFF0123456789ABCDEF00000001\n"
+    let parsed_upper = parse_hex_key(upper)
+    match parsed_upper {
+        .Some(bytes) => {
+            assert bytes[0] == 0xffu8
+            assert bytes[1] == 0xfeu8
+            assert bytes[31] == 0x01u8
+        }
+        .None => std.r#test.fail_msg("expected valid uppercase hex key")
+    }
+}
+
+test "parse_hex_key rejects short, long, empty, and non-hex inputs" {
+    assert parse_hex_key("").is_none()
+    assert parse_hex_key("deadbeef").is_none()
+    assert parse_hex_key("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00").is_none()
+    assert parse_hex_key("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_none()
+}
+
+test "load_or_create_master_key uses PLASMA_KEYRING_KEY_HEX when valid" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        std.sys.Env.Test.set("PLASMA_KEYRING_KEY_HEX", hex)
+        let res = load_or_create_master_key("alice")
+        assert res.backend == "env"
+        match res.key {
+            .Some(bytes) => {
+                assert bytes[0] == 0x01u8
+                assert bytes[7] == 0xefu8
+                assert bytes[31] == 0xefu8
+            }
+            .None => std.r#test.fail_msg("expected key from env")
+        }
+    }
+}
+
+test "load_or_create_master_key falls back gracefully when env is unset or invalid" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let res = load_or_create_master_key("bob")
+        assert res.backend == "none"
+        assert res.key.is_none()
+
+        std.sys.Env.Test.set("PLASMA_KEYRING_KEY_HEX", "not-valid-hex")
+        let res_invalid = load_or_create_master_key("")
+        assert res_invalid.backend == "none"
+        assert res_invalid.key.is_none()
+    }
+}
+
+test "should_notify obeys PushLevel policy" {
+    assert !should_notify(.Muted, false)
+    assert !should_notify(.Muted, true)
+    assert !should_notify(.MentionsOnly, false)
+    assert should_notify(.MentionsOnly, true)
+    assert should_notify(.All, false)
+    assert should_notify(.All, true)
+}
+
+test "format_notification builds clean single-line title and truncated body" {
+    let req = NotificationRequest {
+        room_name: "General\nChat"
+        sender_name: "Alice\tSmith"
+        body: "Hello\r\n  world\t\tfrom   Plasma!"
+    }
+    let (title, body) = format_notification(req)
+    assert title == "Alice Smith (General Chat)"
+    assert body == "Hello world from Plasma!"
+    assert !title.contains("\n")
+    assert !body.contains("\n")
+
+    let dm_req = NotificationRequest {
+        room_name: "Bob"
+        sender_name: "Bob"
+        body: "Ping"
+    }
+    let (dm_title, dm_body) = format_notification(dm_req)
+    assert dm_title == "Bob"
+    assert dm_body == "Ping"
+
+    let (empty_title, _) = format_notification(NotificationRequest {
+        room_name: ""
+        sender_name: ""
+        body: "hi"
+    })
+    assert empty_title == "Plasma"
+
+    let (room_only_title, _) = format_notification(NotificationRequest {
+        room_name: "Announcements"
+        sender_name: ""
+        body: "hi"
+    })
+    assert room_only_title == "Announcements"
+
+    let long_body_buf = std.bytes.Bytes.new()
+    for _ in 0u64..40 {
+        long_body_buf.push_str("abcdefghij")
+    }
+    let long_req = NotificationRequest {
+        room_name: "Engineering"
+        sender_name: "Carol"
+        body: long_body_buf.into_str_lossy()
+    }
+    let (_, trunc_body) = format_notification(long_req)
+    assert trunc_body.len() <= 180
+    assert trunc_body.ends_with("...")
+
+    let utf8_buf = std.bytes.Bytes.new()
+    for _ in 0u64..60 {
+        utf8_buf.push_str("héllo🚀")
+    }
+    let (_, utf8_trunc) = format_notification(NotificationRequest {
+        room_name: "Unicode"
+        sender_name: "Ada"
+        body: utf8_buf.into_str_lossy()
+    })
+    assert utf8_trunc.len() <= 180
+    assert utf8_trunc.ends_with("...")
+}
+
+test "send_notification respects PushLevel and does not crash under test process layer" {
+    provide { std.sys.Process.Test } {
+        let muted = NotificationRequest {
+            room_name: "Quiet"
+            sender_name: "Dan"
+            body: "Shh"
+            push_level: .Muted
+            is_mention: true
+        }
+        assert !send_notification(muted)
+
+        let allowed = NotificationRequest {
+            room_name: "Alerts"
+            sender_name: "Ops"
+            body: "Deploy finished"
+            push_level: .MentionsOnly
+            is_mention: true
+        }
+        assert send_notification(allowed)
+    }
+}
+
+test "desktop_entry_text emits valid Freedesktop desktop file" {
+    let entry = desktop_entry_text("/usr/local/bin/plasma")
+    assert entry.starts_with("[Desktop Entry]\n")
+    assert entry.contains("Type=Application\n")
+    assert entry.contains("Name=Plasma\n")
+    assert entry.contains("Comment=Modern Matrix client in Blood\n")
+    assert entry.contains("Exec=/usr/local/bin/plasma\n")
+    assert entry.contains("Categories=Network;InstantMessaging;Chat;\n")
+    assert entry.contains("StartupWMClass=plasma\n")
+
+    let spaced = desktop_entry_text("/opt/my apps/plasma")
+    assert spaced.contains("Exec=\"/opt/my apps/plasma\"\n")
+}
+
+test "install_desktop_entry writes XDG data and optional autostart entries inside TempDir" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_platform_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let data_home = td.join("data")?
+        let config_home = td.join("config")?
+
+        let patch = std.sys.EnvPatch.new()
+            .set("XDG_DATA_HOME", data_home)?
+            .set("XDG_CONFIG_HOME", config_home)?
+
+        provide { std.sys.Env.Overlay(move patch) } {
+            let paths_no_auto = install_desktop_entry("/usr/bin/plasma", false)?
+            assert paths_no_auto.len() == 1
+            let expected_app = std.path.join(std.path.join(data_home, "applications"), "plasma.desktop")
+            assert paths_no_auto[0] == expected_app
+            assert std.sys.Fs.exists(expected_app)?
+            let text = std.sys.Fs.read_text(expected_app)?
+            assert text == desktop_entry_text("/usr/bin/plasma")
+
+            let paths_with_auto = install_desktop_entry("/usr/bin/plasma", true)?
+            assert paths_with_auto.len() == 2
+            let expected_auto = std.path.join(std.path.join(config_home, "autostart"), "plasma.desktop")
+            assert paths_with_auto[0] == expected_app
+            assert paths_with_auto[1] == expected_auto
+            assert std.sys.Fs.exists(expected_auto)?
+            let auto_text = std.sys.Fs.read_text(expected_auto)?
+            assert auto_text == desktop_entry_text("/usr/bin/plasma")
+        }
+    }
+}
+
+test "install_desktop_entry falls back to HOME when XDG vars are unset" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_home_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let fake_home = td.join("home")?
+
+        let patch = std.sys.EnvPatch.new()
+            .unset("XDG_DATA_HOME")
+            .unset("XDG_CONFIG_HOME")
+            .set("HOME", fake_home)?
+
+        provide { std.sys.Env.Overlay(move patch) } {
+            let paths = install_desktop_entry("/usr/bin/plasma", true)?
+            assert paths.len() == 2
+            let want_app = std.path.join(std.path.join(fake_home, ".local/share/applications"), "plasma.desktop")
+            let want_auto = std.path.join(std.path.join(fake_home, ".config/autostart"), "plasma.desktop")
+            assert paths[0] == want_app
+            assert paths[1] == want_auto
+            assert std.sys.Fs.exists(want_app)?
+            assert std.sys.Fs.exists(want_auto)?
+        }
+    }
+}
+
+test "open_external rejects invalid targets and accepts valid targets" {
+    provide { std.sys.Process.Test } {
+        assert !open_external("")
+        assert !open_external("   ")
+        assert !open_external("--help")
+        assert !open_external("https://example.org\nfoo")
+        assert open_external("https://matrix.org")
+    }
+}
+
+test "parse_pactl_short parses sinks and sources and ignores blank or malformed rows" {
+    let sample = "42\talsa_output.pci.analog-stereo\tPipeWire\ts32le 2ch 48000Hz\tRUNNING\n\n43\tbluez_output.headphones\tmodule-bluez5\ts16le 2ch 44100Hz\tIDLE\n44\tsimple_sink\n45\tdriver_only\tPipeWire\nbad_line_without_tab\n"
+    let sinks = parse_pactl_short(sample, false)
+    assert sinks.len() == 4
+    assert sinks[0].name == "alsa_output.pci.analog-stereo"
+    assert sinks[0].description == "PipeWire (s32le 2ch 48000Hz, RUNNING)"
+    assert !sinks[0].is_input
+    assert sinks[1].name == "bluez_output.headphones"
+    assert sinks[1].description == "module-bluez5 (s16le 2ch 44100Hz, IDLE)"
+    assert !sinks[1].is_input
+    assert sinks[2].name == "simple_sink"
+    assert sinks[2].description == "simple_sink"
+    assert sinks[3].name == "driver_only"
+    assert sinks[3].description == "PipeWire"
+
+    let source_sample = "55\talsa_input.usb-mic\tPipeWire\ts16le 1ch 48000Hz\tSUSPENDED\r\n"
+    let sources = parse_pactl_short(source_sample, true)
+    assert sources.len() == 1
+    assert sources[0].name == "alsa_input.usb-mic"
+    assert sources[0].description == "PipeWire (s16le 1ch 48000Hz, SUSPENDED)"
+    assert sources[0].is_input
+}
+
+test "list_audio_devices returns empty gracefully under test process layer" {
+    provide { std.sys.Process.Test } {
+        let devices = list_audio_devices()
+        assert devices.is_empty()
+    }
+}
+
+test "collect_diagnostics formats fields cleanly and redacts home directory" {
+    let report = collect_diagnostics(DiagnosticsInput {
+        app_version: "0.9.1"
+        data_dir: "/home/alice/.local/share/plasma"
+        keyring_backend: "secret-tool"
+        sync_mode: "live"
+        room_count: 14
+        device_count: 3
+        cross_signing_ready: true
+        backup_enabled: false
+    })
+    assert report.contains("app_version: 0.9.1\n")
+    assert report.contains("platform_version: 0.1.0\n")
+    assert report.contains("data_dir: ~/.local/share/plasma\n")
+    assert !report.contains("/home/alice")
+    assert !report.contains("alice")
+    assert report.contains("keyring_backend: secret-tool\n")
+    assert report.contains("sync_mode: live\n")
+    assert report.contains("room_count: 14\n")
+    assert report.contains("device_count: 3\n")
+    assert report.contains("cross_signing_ready: true\n")
+    assert report.contains("backup_enabled: false\n")
+    assert !report.contains("access_token")
+    assert !report.contains("PLASMA_KEYRING_KEY_HEX")
+
+    let mac_report = collect_diagnostics(DiagnosticsInput {
+        app_version: "0.9.1"
+        data_dir: "/Users/bob/Library/Application Support/Plasma"
+        keyring_backend: "none"
+        sync_mode: "offline"
+    })
+    assert mac_report.contains("data_dir: ~/Library/Application Support/Plasma\n")
+    assert !mac_report.contains("bob")
+
+    let root_report = collect_diagnostics(DiagnosticsInput {
+        app_version: "0.9.1"
+        data_dir: "/root/.local/share/plasma"
+        keyring_backend: "none"
+        sync_mode: "offline"
+    })
+    assert root_report.contains("data_dir: ~/.local/share/plasma\n")
+    assert !root_report.contains("/root")
+
+    let non_home_report = collect_diagnostics(DiagnosticsInput {
+        app_version: "0.9.1"
+        data_dir: "/var/lib/plasma"
+        keyring_backend: "env"
+        sync_mode: "live"
+    })
+    assert non_home_report.contains("data_dir: /var/lib/plasma\n")
+}

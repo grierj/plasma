@@ -4,11 +4,13 @@ Blood 0.0.22, package version 0.1.0. The package requires no host capabilities o
 
 ## Integration notes
 
-- Supply independent cryptographically random keys, seeds and ratchet secrets. Never reuse a key and counter pair for CTR encryption. The attachment IV consists of an eight-byte nonce followed by eight zero bytes. Secret storage clears the high bit of byte eight.
+- Supply independent cryptographically random keys, seeds and ratchet secrets. Never reuse a key and counter pair for CTR encryption, or a `(master_key, nonce)` pair for `seal_local_secret`. `encrypt_attachment` forces the low 64 bits of the IV (`iv[8..16]`) to zero per Matrix v2 media encryption, while `decrypt_attachment` verifies the SHA-256 hash before decrypting with the supplied 16-byte IV. Secret storage clears the high bit of byte eight.
 - Authenticate the expected peer identity before creating an Olm session. Bind sender and recipient identities in the encrypted payload. A PreKey message wraps a normal message with its own eight-byte MAC, as defined by the [Olm specification](https://spec.matrix.org/latest/olm-megolm/olm/#pre-key-messages). Successful inbound creation consumes the matching one-time key. Fallback keys remain usable. Each session keeps up to five receive chains and 40 skipped message keys and rejects a gap over 2,000 messages.
 - Verify the origin of a [Megolm](https://spec.matrix.org/latest/olm-megolm/megolm/) session key. Export keys are unsigned. Callers must detect replays using the authenticated message index and event identity. Rotate before the 32-bit counter is exhausted.
-- Store pickles under a high-entropy key. The versioned, type-specific format is local to Plasma and incompatible with libolm pickles. Encryption is deterministic, so repeated snapshots of identical state are identifiable. Persist updated state atomically and prevent rollback.
-- The requested UTF-16 key ordering differs from the [Matrix appendix](https://spec.matrix.org/latest/appendices/#canonical-json) for comparisons between supplementary characters and U+E000 through U+FFFF. Such signatures can differ across clients.
+- Store pickles under a high-entropy key. The versioned, type-specific format is local to Plasma and incompatible with libolm pickles. Encryption is deterministic, so repeated snapshots of identical state are identifiable. Use `seal_local_secret` / `open_local_secret` (AES-256-GCM with domain-separated AAD and fresh 12-byte nonces) to protect pickle keys and SSSS secrets at rest. Persist updated state atomically and prevent rollback.
+- Canonical JSON orders object keys strictly by Unicode code point (UTF-8 lexicographical byte order), matching the [Matrix Canonical JSON appendix](https://spec.matrix.org/latest/appendices/#canonical-json) (for example, `U+E000 < U+1F600`).
+- Cross-signing trust verification (`verify_self_signed_device` and `verify_user_device_via_cross_signing`) checks `user_id`, `usage`, `keys`, device self-signatures, and every Ed25519 signature hop along the chain (`master -> SSK -> device`, or `own_master -> own_USK -> peer_master -> peer_SSK -> peer_device`).
+- Megolm key backup implements `m.megolm_backup.v1.curve25519-aes-sha2` (X25519 -> HKDF-SHA256 with empty salt/info -> 80 bytes split into AES-256 key, HMAC-SHA256 key, and 16-byte IV -> AES-256-CBC PKCS#7 + 8-byte truncated HMAC-SHA256 over raw ciphertext), with constant-time MAC verification, low-order Curve25519 rejection, and secret buffer zeroization.
 - SAS helpers take the protocol-specific info string from the caller. Use the [Matrix client-server specification](https://spec.matrix.org/latest/client-server-api/#short-authentication-string-sas-verification) to construct that string. Compare received commitments and MACs with `std.crypto.ct_eq`.
 
 ## Public declarations
@@ -28,6 +30,24 @@ pub fn aes256_cbc_encrypt(key: [u8; 32], iv: [u8; 16], plain: [u8]) -> Vec<u8>
 pub fn aes256_ctr_xor(key: [u8; 32], iv: [u8; 16], data: [u8]) -> Vec<u8>
 ```
 
+### backup.blood
+
+```blood
+pub struct BackupKey
+pub fn BackupKey.from_recovery_key(encoded: str) -> BackupKey fails { OlmError }
+pub fn BackupKey.new(secret: [u8; 32]) -> BackupKey
+pub fn BackupKey.public_key_b64(k: BackupKey) -> str
+pub fn BackupKey.public_key_bytes(k: BackupKey) -> [u8; 32]
+pub fn BackupKey.secret_bytes(k: BackupKey) -> [u8; 32]
+pub fn BackupKey.to_recovery_key(k: BackupKey) -> str
+pub fn BackupKey.wipe(mut k: BackupKey)
+impl Eq for plasma.crypto.EncryptedBackupSession
+impl std.Json for plasma.crypto.EncryptedBackupSession
+pub struct EncryptedBackupSession { pub ephemeral: str, pub ciphertext: str, pub mac: str }
+pub fn decrypt_backup_session(backup_key: BackupKey, data: EncryptedBackupSession) -> str fails { OlmError }
+pub fn encrypt_backup_session(backup_pub: [u8; 32], ephemeral_secret: [u8; 32], session_json: str) -> EncryptedBackupSession fails { OlmError }
+```
+
 ### canonical_json.blood
 
 ```blood
@@ -36,6 +56,45 @@ pub fn canonicalize_for_signing(v: std.json.Value) -> str fails { OlmError }
 pub fn canonicalize_str(json: str) -> str fails { OlmError }
 pub fn sign_json(json_str: str, entity_id: str, key_id: str, ed25519_seed: [u8; 32]) -> str fails { OlmError }
 pub fn verify_json(json_str: str, entity_id: str, key_id: str, ed25519_pub: [u8; 32]) -> bool
+```
+
+### cross_signing.blood
+
+```blood
+pub struct CrossSigningKeyPair
+pub fn CrossSigningKeyPair.from_seed(seed: [u8; 32]) -> CrossSigningKeyPair
+pub fn CrossSigningKeyPair.generate(seed: [u8; 32]) -> CrossSigningKeyPair
+pub fn CrossSigningKeyPair.pickle(k: CrossSigningKeyPair, key: [u8]) -> str
+pub fn CrossSigningKeyPair.public_b64(k: CrossSigningKeyPair) -> str
+pub fn CrossSigningKeyPair.public_bytes(k: CrossSigningKeyPair) -> [u8; 32]
+pub fn CrossSigningKeyPair.seed_bytes(k: CrossSigningKeyPair) -> [u8; 32]
+pub fn CrossSigningKeyPair.sign_b64(k: CrossSigningKeyPair, msg: [u8]) -> str
+pub fn CrossSigningKeyPair.sign_bytes(k: CrossSigningKeyPair, msg: [u8]) -> [u8; 64]
+pub fn CrossSigningKeyPair.sign_json(k: CrossSigningKeyPair, json_str: str, entity_id: str) -> str fails { OlmError }
+pub fn CrossSigningKeyPair.unpickle(key: [u8], b64_str: str) -> CrossSigningKeyPair fails { OlmError }
+pub fn CrossSigningKeyPair.wipe(mut k: CrossSigningKeyPair)
+pub struct CrossSigningKeys {
+    pub master: CrossSigningKeyPair
+    pub self_signing: CrossSigningKeyPair
+    pub user_signing: CrossSigningKeyPair
+}
+pub fn CrossSigningKeys.generate(rng_96: [u8; 96]) -> CrossSigningKeys
+pub fn CrossSigningKeys.master_key_json(keys: CrossSigningKeys, user_id: str) -> str
+pub fn CrossSigningKeys.self_signing_key_json(keys: CrossSigningKeys, user_id: str) -> str
+pub fn CrossSigningKeys.upload_json(keys: CrossSigningKeys, user_id: str) -> str
+pub fn CrossSigningKeys.user_signing_key_json(keys: CrossSigningKeys, user_id: str) -> str
+pub fn CrossSigningKeys.wipe(mut keys: CrossSigningKeys)
+pub fn sign_device_json(ssk: CrossSigningKeyPair, user_id: str, device_json: str) -> str fails { OlmError }
+pub fn sign_peer_master_key(usk: CrossSigningKeyPair, own_user_id: str, peer_master_json: str) -> str fails { OlmError }
+pub fn verify_self_signed_device(master_pub: [u8; 32], ssk_json: str, device_json: str, user_id: str, device_id: str) -> bool
+pub fn verify_user_device_via_cross_signing(own_master_pub: [u8; 32], own_usk_json: str, peer_master_json: str, peer_ssk_json: str, peer_device_json: str, own_user_id: str, peer_user_id: str, peer_device_id: str) -> bool
+```
+
+### envelope.blood
+
+```blood
+pub fn open_local_secret(master_key: [u8; 32], aad: str, encoded: str) -> Vec<u8> fails { OlmError }
+pub fn seal_local_secret(master_key: [u8; 32], aad: str, plaintext: [u8], nonce: [u8; 12]) -> str
 ```
 
 ### lib.blood
@@ -163,10 +222,12 @@ pub struct EncryptedAttachment {
 }
 impl std.Json for plasma.crypto.SsssSecret
 pub struct SsssSecret { pub iv: str, pub ciphertext: str, pub mac: str }
+pub fn decode_encrypted_file_json(raw_json: str) -> (str, str, str, str) fails { OlmError }
 pub fn decode_recovery_key(encoded: str) -> [u8; 32] fails { OlmError }
 pub fn decrypt_attachment(ciphertext: [u8], key_b64url: str, iv_b64: str, sha256_b64: str) -> Vec<u8> fails { OlmError }
 pub fn decrypt_secret(key: [u8; 32], secret_name: str, secret: SsssSecret) -> Vec<u8> fails { OlmError }
 pub fn derive_key_from_passphrase(passphrase: str, salt: str, iterations: u32) -> [u8; 32] fails { OlmError }
+pub fn encode_encrypted_file_json(mxc_url: str, att: EncryptedAttachment) -> str
 pub fn encode_recovery_key(key: [u8; 32]) -> str
 pub fn encrypt_attachment(plain: [u8], key: [u8; 32], iv: [u8; 16]) -> EncryptedAttachment
 pub fn encrypt_secret(key: [u8; 32], secret_name: str, plaintext: [u8], iv: [u8; 16]) -> SsssSecret

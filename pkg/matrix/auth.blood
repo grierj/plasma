@@ -26,6 +26,44 @@ pub fn versions(c: MatrixClient) -> Vec<str> needs { http.Client } fails { Error
     strings(doc.root(), "versions")
 }
 
+pub struct ServerCapabilities {
+    pub versions: Vec<str> = []
+    pub unstable_features: Map<str, bool> = Map.new()
+    pub supports_sliding_sync: bool = false
+    pub supports_cross_signing: bool = false
+}
+
+priv fn has_v1_version(vers: [str]) -> bool {
+    for v in vers {
+        if v.starts_with("v1.") { return true }
+    }
+    false
+}
+
+pub fn server_capabilities(c: MatrixClient) -> ServerCapabilities needs { http.Client } fails { Error } {
+    let doc = document(get_json(c, "/_matrix/client/versions")?)?
+    let n = doc.root()
+    let vers = strings(n, "versions")
+    let unstable: Map<str, bool> = Map.new()
+    if n.get("unstable_features") is .Some(obj) {
+        let it = obj.fields()
+        while it.next(obj) is .Some(f) {
+            if f.value.as_bool() is .Some(flag) { unstable.insert(f.key_str(), flag) }
+        }
+    }
+    let sliding = unstable.get_cloned("org.matrix.simplified_msc3575") ?? false
+    let cross = match unstable.get_cloned("org.matrix.e2e_cross_signing") {
+        .Some(flag) => flag
+        .None => has_v1_version(vers)
+    }
+    ServerCapabilities {
+        versions: vers,
+        unstable_features: unstable,
+        supports_sliding_sync: sliding,
+        supports_cross_signing: cross
+    }
+}
+
 pub fn login_flows(c: MatrixClient) -> Vec<str> needs { http.Client } fails { Error } {
     let doc = document(get_json(c, "/_matrix/client/v3/login")?)?
     let out: Vec<str> = []

@@ -1,0 +1,230 @@
+namespace plasma.model
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DeviceTrust {
+    VerifiedCrossSigned
+    VerifiedLocal
+    Unverified
+    Blacklisted
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PushLevel {
+    All
+    MentionsOnly
+    Muted
+}
+
+pub struct CrossSigningStatus {
+    pub initialized: bool = false
+    pub master_pub: str = ""
+    pub self_signed_device: bool = false
+    pub backup_enabled: bool = false
+    pub backup_version: str = ""
+    pub backed_up_count: u64 = 0
+    pub recovery_key_display: str = ""
+}
+
+pub struct ThreadSummary {
+    pub root_event_id: str
+    pub room_id: str
+    pub root_sender_name: str
+    pub root_preview: str
+    pub reply_count: u64 = 0
+    pub latest_ts: i64 = 0
+    pub latest_preview: str = ""
+    pub participated: bool = false
+}
+
+pub struct PinnedEventRef {
+    pub event_id: str
+    pub sender_name: str
+    pub preview: str
+    pub ts: i64 = 0
+}
+
+pub struct SearchHit {
+    pub room_id: str
+    pub room_name: str
+    pub event_id: str
+    pub sender_name: str
+    pub snippet: str
+    pub ts: i64 = 0
+}
+
+pub struct LinkPreview {
+    pub url: str
+    pub title: str = ""
+    pub description: str = ""
+    pub site_name: str = ""
+}
+
+pub struct PublicRoomEntry {
+    pub room_id: str
+    pub name: str
+    pub canonical_alias: Option<str> = .None
+    pub topic: str = ""
+    pub num_joined_members: u64 = 0
+    pub join_rule: str = "public"
+    pub world_readable: bool = false
+}
+
+pub struct KnockRequest {
+    pub user_id: str
+    pub display_name: str = ""
+    pub reason: str = ""
+    pub ts: i64 = 0
+}
+
+pub struct VoiceParticipant {
+    pub user_id: str
+    pub display_name: str
+    pub device_id: str = ""
+    pub muted: bool = false
+    pub deafened: bool = false
+    pub video_enabled: bool = false
+}
+
+pub struct CallSessionState {
+    pub room_id: str
+    pub room_name: str
+    pub call_id: str = ""
+    pub active: bool = false
+    pub muted: bool = false
+    pub deafened: bool = false
+    pub video_enabled: bool = false
+    pub focus_url: str = ""
+    pub participants: Vec<VoiceParticipant> = []
+}
+
+pub struct ReadReceipt {
+    pub user_id: str
+    pub display_name: str = ""
+    pub event_id: str
+    pub ts: i64 = 0
+}
+
+@derive(Eq, Show)
+pub enum SlashCommand {
+    Me { text: str }
+    Topic { topic: str }
+    Invite { user_id: str }
+    Kick { user_id: str, reason: str }
+    Ban { user_id: str, reason: str }
+    Nick { name: str }
+    Join { target: str }
+    Leave
+    Verify { user_id: str }
+    Pin { event_id: str }
+    Search { query: str }
+    Shrug { text: str }
+    Plain { text: str }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn split_first_token(s: str) -> (str, str) {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && is_ascii_ws(s.byte(start)) {
+        start += 1
+    }
+    if start >= n {
+        return ("", "")
+    }
+    let end = start
+    while end < n && !is_ascii_ws(s.byte(end)) {
+        end += 1
+    }
+    let head: str = {
+        let v: view str = s[start..end]
+        v.to_owned()
+    }
+    let rest_start = end
+    while rest_start < n && is_ascii_ws(s.byte(rest_start)) {
+        rest_start += 1
+    }
+    if rest_start >= n {
+        return (head, "")
+    }
+    let tail: str = {
+        let v: view str = s[rest_start..]
+        v.to_owned()
+    }
+    (head, tail)
+}
+
+pub fn parse_slash_command(text: str) -> Option<SlashCommand> {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("/") || trimmed.len() < 2 {
+        return .None
+    }
+    if trimmed.starts_with("//") {
+        let v: view str = trimmed[1..]
+        return .Some(.Plain { text: v.to_owned() })
+    }
+    let after_slash: str = {
+        let v: view str = trimmed[1..]
+        v.to_owned()
+    }
+    let (cmd_raw, rest) = split_first_token(after_slash)
+    if cmd_raw.is_empty() {
+        return .None
+    }
+    let cmd = to_lower_ascii(cmd_raw)
+    match cmd {
+        "me" => {
+            if rest.is_empty() { .None } else { .Some(.Me { text: rest }) }
+        }
+        "topic" => .Some(.Topic { topic: rest })
+        "invite" => {
+            let (user_id, _) = split_first_token(rest)
+            if user_id.is_empty() { .None } else { .Some(.Invite { user_id }) }
+        }
+        "kick" => {
+            let (user_id, reason) = split_first_token(rest)
+            if user_id.is_empty() { .None } else { .Some(.Kick { user_id, reason }) }
+        }
+        "ban" => {
+            let (user_id, reason) = split_first_token(rest)
+            if user_id.is_empty() { .None } else { .Some(.Ban { user_id, reason }) }
+        }
+        "nick" => {
+            if rest.is_empty() { .None } else { .Some(.Nick { name: rest }) }
+        }
+        "join" => {
+            let (target, _) = split_first_token(rest)
+            if target.is_empty() { .None } else { .Some(.Join { target }) }
+        }
+        "leave" | "part" => .Some(.Leave)
+        "verify" => {
+            let (user_id, _) = split_first_token(rest)
+            if user_id.is_empty() { .None } else { .Some(.Verify { user_id }) }
+        }
+        "pin" => {
+            let (event_id, _) = split_first_token(rest)
+            if event_id.is_empty() { .None } else { .Some(.Pin { event_id }) }
+        }
+        "search" => {
+            if rest.is_empty() { .None } else { .Some(.Search { query: rest }) }
+        }
+        "shrug" => .Some(.Shrug { text: rest })
+        "plain" => .Some(.Plain { text: rest })
+        _ => .None
+    }
+}

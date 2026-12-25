@@ -1,0 +1,73 @@
+namespace plasma.platform
+
+pub struct NotificationRequest {
+    pub room_name: str
+    pub sender_name: str
+    pub body: str
+    pub push_level: plasma.model.PushLevel = .All
+    pub is_mention: bool = false
+}
+
+priv const MAX_NOTIFICATION_TITLE_BYTES: u64 = 96
+priv const MAX_NOTIFICATION_BODY_BYTES: u64 = 180
+priv const NOTIFY_SEND_TIMEOUT_NS: u64 = 3_000_000_000
+
+pub fn should_notify(level: plasma.model.PushLevel, is_mention: bool) -> bool {
+    match level {
+        .Muted => false
+        .MentionsOnly => is_mention
+        .All => true
+    }
+}
+
+priv fn truncate_with_ellipsis(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    if max_bytes <= 3 {
+        let cut = text.floor_char_boundary(max_bytes)
+        let prefix: view str = text[0..cut]
+        return prefix.to_owned()
+    }
+    let cut = text.floor_char_boundary(max_bytes - 3)
+    let prefix: view str = text[0..cut]
+    let trimmed = prefix.trim()
+    "$trimmed..."
+}
+
+pub fn format_notification(req: NotificationRequest) -> (str, str) {
+    let sender = sanitize_single_line(req.sender_name)
+    let room = sanitize_single_line(req.room_name)
+    let raw_title = if sender.is_empty() && room.is_empty() {
+        "Plasma"
+    } else if sender.is_empty() {
+        room
+    } else if room.is_empty() || room == sender {
+        sender
+    } else {
+        "$sender ($room)"
+    }
+    let title = truncate_with_ellipsis(raw_title, MAX_NOTIFICATION_TITLE_BYTES)
+    let clean_body = sanitize_single_line(req.body)
+    let body = truncate_with_ellipsis(clean_body, MAX_NOTIFICATION_BODY_BYTES)
+    (title, body)
+}
+
+pub fn send_notification(req: NotificationRequest) -> bool needs { std.sys.Process } {
+    if !should_notify(req.push_level, req.is_mention) {
+        return false
+    }
+    let (title, body) = format_notification(req)
+    let cmd = std.sys.command("notify-send")
+    std.sys.arg(mut cmd, "--app-name=Plasma")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, title)
+    std.sys.arg(mut cmd, body)
+    std.sys.timeout(mut cmd, NOTIFY_SEND_TIMEOUT_NS)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    !out.timed_out && exit_is_zero(out.status)
+}

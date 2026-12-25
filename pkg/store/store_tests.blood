@@ -159,3 +159,318 @@ test "crypto state, device trust and binary media survive reopen" {
         }
     }
 }
+
+test "v1 to v2 live migration preserves v1 data and initializes v2 tables" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_store_mig_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("migrate_v1_v2.db")?
+        {
+            let db = bsqlite.Database.open_rw(path) catch {
+                e => fail Error.Open { message: std.text.show(e) }
+            }
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(MIGRATION_1) catch { e => fail sql_error(e) }
+            let _ = db.exec("INSERT INTO kv_meta(key, value) VALUES ('sync_token', 'tok_v1'), ('v1_keep', 'still_here');") catch {
+                e => fail sql_error(e)
+            }
+            let pl = plasma.model.PowerLevels.default().to_json()
+            let _ = db.exec("INSERT INTO rooms(room_id, name, canonical_alias, topic, avatar_mxc, kind, parent_space_id, category_name, is_encrypted, unread_count, highlight_count, prev_batch, last_activity_ts, last_message_preview, power_levels_json) VALUES ('!v1:x', 'Legacy Room', NULL, 'old topic', NULL, 0, NULL, 'CHANNELS', 1, 3, 1, NULL, 1000, 'hi', '${pl}');") catch {
+                e => fail sql_error(e)
+            }
+        }
+        {
+            let s = PlasmaStore.open(path)?
+            defer PlasmaStore.close(move s)
+            let versions = query<i64>(mut s, "PRAGMA user_version", [], { st => try read_version(st) })?
+            assert versions.len() == 1 && versions[0] == SCHEMA_VERSION && versions[0] == 2
+            assert s.get_sync_token()? == .Some("tok_v1")
+            assert s.get_meta("v1_keep")? == .Some("still_here")
+            let rooms = s.load_rooms()?
+            assert rooms.len() == 1 && rooms[0].room_id == "!v1:x" && rooms[0].name == "Legacy Room"
+            assert rooms[0].is_encrypted && rooms[0].unread_count == 3
+
+            s.set_account_data("", "m.direct", "{\"@b:x\":[\"!v1:x\"]}")?
+            s.upsert_cross_signing_key(StoredCrossSigningKey {
+                user_id: "@a:x", usage: "master", pubkey: "pub1", raw_json: "{}", verified: true
+            })?
+            s.upsert_read_receipt("!v1:x", plasma.model.ReadReceipt {
+                user_id: "@a:x", event_id: r"$ev1", ts: 1001
+            })?
+            s.save_custom_roles("!v1:x", plasma.model.default_custom_roles())?
+            s.save_role_template("tpl1", "Default", "{\"roles\":[]}")?
+            s.append_audit_entry(plasma.model.AuditLogEntry {
+                event_id: r"$aud1", room_id: "!v1:x", actor: "@a:x", action: "kick", target: "@c:x", detail: "spam", ts: 1002
+            })?
+            s.index_event_text(SearchIndexRow {
+                event_id: r"$ev1", room_id: "!v1:x", sender: "@a:x", body: "Migrated message", ts: 1001
+            })?
+        }
+        let s = PlasmaStore.open(path)?
+        defer PlasmaStore.close(move s)
+        assert s.get_sync_token()? == .Some("tok_v1")
+        assert s.get_account_data("", "m.direct")? == .Some("{\"@b:x\":[\"!v1:x\"]}")
+        assert s.load_cross_signing_keys("@a:x")?.len() == 1
+        assert s.load_read_receipts("!v1:x")?.len() == 1
+        assert s.load_custom_roles("!v1:x")?.len() == 6
+        assert s.load_role_templates()?.len() == 1
+        assert s.load_audit_entries("!v1:x", 10)?.len() == 1
+        assert s.search_local_events("migrated", .Some("!v1:x"), 10)?.len() == 1
+    }
+}
+
+test "sealed crypto account and sealed secrets enforce key protection and legacy compatibility" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_store_seal_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("sealed.db")?
+        let mk1: [u8; 32] = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ]
+        let mk2: [u8; 32] = [
+            32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+            16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+        ]
+        let n1: [u8; 12] = [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
+        let n2: [u8; 12] = [4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6]
+        let n3: [u8; 12] = [7, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9]
+
+        {
+            let s = PlasmaStore.open(path)?
+            defer PlasmaStore.close(move s)
+
+            assert s.load_crypto_account_sealed(.Some(mk1))?.is_none()
+            // Legacy v1 plaintext compatibility
+            s.save_crypto_account("legacy_pickle", "deadbeef0102")?
+            let leg_none = s.load_crypto_account_sealed(.None)?
+            assert leg_none == .Some(("legacy_pickle", "deadbeef0102"))
+            let leg_some = s.load_crypto_account_sealed(.Some(mk1))?
+            assert leg_some == .Some(("legacy_pickle", "deadbeef0102"))
+
+            // Upgrade to sealed envelope
+            s.save_crypto_account_sealed("sealed_pickle", "cafebabe9988", .Some(mk1), n1)?
+            let raw_meta = s.get_meta("crypto_account")?
+            assert raw_meta.is_some()
+            if raw_meta is .Some(raw) {
+                assert raw.contains("sealed_key")
+                assert !raw.contains("cafebabe9988")
+                assert !raw.contains("pickle_key_hex")
+            }
+
+            // Sealed arbitrary binary secret
+            assert s.load_secret_sealed("ssss_master", .Some(mk1))?.is_none()
+            let sec: Vec<u8> = [0, 42, 128, 255, 7, 0]
+            s.save_secret_sealed("ssss_master", sec, .Some(mk1), n2)?
+
+            // Unsealed secret fallback
+            let plain_sec: Vec<u8> = [9, 0, 254, 13]
+            s.save_secret_sealed("plain_fallback", plain_sec, .None, n3)?
+        }
+
+        let s = PlasmaStore.open(path)?
+        defer PlasmaStore.close(move s)
+
+        // Correct master key unseals crypto account
+        assert s.load_crypto_account_sealed(.Some(mk1))? == .Some(("sealed_pickle", "cafebabe9988"))
+
+        // Wrong master key rejected
+        let wrong_acc = try s.load_crypto_account_sealed(.Some(mk2))
+        assert wrong_acc is .Err(Error.Corrupt { .. })
+
+        // Missing master key rejected
+        let missing_acc = try s.load_crypto_account_sealed(.None)
+        assert missing_acc is .Err(Error.Corrupt { .. })
+
+        // None master key on save delegates to plaintext
+        s.save_crypto_account_sealed("plain_pickle", "001122", .None, n3)?
+        assert s.load_crypto_account()? == .Some(("plain_pickle", "001122"))
+        assert s.load_crypto_account_sealed(.None)? == .Some(("plain_pickle", "001122"))
+
+        // Sealed secret checks
+        let expected_sec: Vec<u8> = [0, 42, 128, 255, 7, 0]
+        assert s.load_secret_sealed("ssss_master", .Some(mk1))? == .Some(expected_sec)
+        let wrong_sec = try s.load_secret_sealed("ssss_master", .Some(mk2))
+        assert wrong_sec is .Err(Error.Corrupt { .. })
+        let missing_sec = try s.load_secret_sealed("ssss_master", .None)
+        assert missing_sec is .Err(Error.Corrupt { .. })
+
+        // Name-bound AAD rejects ciphertext transplant to a different secret name
+        let raw_ssss = s.get_meta("secret:ssss_master")?
+        if raw_ssss is .Some(raw_val) {
+            s.set_meta("secret:transplanted", raw_val)?
+        }
+        let transplanted = try s.load_secret_sealed("transplanted", .Some(mk1))
+        assert transplanted is .Err(Error.Corrupt { .. })
+
+        // Unsealed fallback secret loads with or without master key
+        let expected_plain: Vec<u8> = [9, 0, 254, 13]
+        assert s.load_secret_sealed("plain_fallback", .None)? == .Some(expected_plain.clone())
+        assert s.load_secret_sealed("plain_fallback", .Some(mk1))? == .Some(expected_plain)
+    }
+}
+
+test "cross-signing keys, account data, read receipts, roles, templates and audit log persist" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_store_v2_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("v2.db")?
+        let custom_roles: Vec<plasma.model.CustomRole> = [
+            plasma.model.CustomRole {
+                id: "founder", name: "Founder", color_rgb: 0xffaa00, power_level: 100,
+                badge: "★", hoist: true, description: "Top role"
+            },
+            plasma.model.CustomRole {
+                id: "muted", name: "Muted", color_rgb: 0x555555, power_level: -5,
+                badge: "", hoist: false, description: "Cannot speak"
+            },
+        ]
+
+        {
+            let s = PlasmaStore.open(path)?
+            defer PlasmaStore.close(move s)
+
+            // Cross-signing keys
+            s.upsert_cross_signing_key(StoredCrossSigningKey {
+                user_id: "@alice:x", usage: "self_signing", pubkey: "ssk_pub", raw_json: "{\"k\":2}", verified: false
+            })?
+            s.upsert_cross_signing_key(StoredCrossSigningKey {
+                user_id: "@alice:x", usage: "master", pubkey: "msk_pub", raw_json: "{\"k\":1}", verified: false
+            })?
+            s.upsert_cross_signing_key(StoredCrossSigningKey {
+                user_id: "@bob:x", usage: "master", pubkey: "bob_msk", raw_json: "{\"k\":3}", verified: true
+            })?
+            s.set_cross_signing_verified("@alice:x", "master", true)?
+
+            // Account data (global vs room-scoped)
+            assert s.get_account_data("", "m.direct")?.is_none()
+            s.set_account_data("", "m.push_rules", "{\"global\":1}")?
+            s.set_account_data("", "m.push_rules", "{\"global\":2}")?
+            s.set_account_data("!r1:x", "m.push_rules", "{\"room\":1}")?
+
+            // Read receipts
+            s.upsert_read_receipt("!r1:x", plasma.model.ReadReceipt {
+                user_id: "@alice:x", event_id: r"$e1", ts: 100
+            })?
+            s.upsert_read_receipt("!r1:x", plasma.model.ReadReceipt {
+                user_id: "@bob:x", event_id: r"$e2", ts: 200
+            })?
+            s.upsert_read_receipt("!r1:x", plasma.model.ReadReceipt {
+                user_id: "@alice:x", event_id: r"$e3", ts: 300
+            })?
+            s.upsert_read_receipt("!r2:x", plasma.model.ReadReceipt {
+                user_id: "@carol:x", event_id: r"$e9", ts: 500
+            })?
+
+            // Custom roles & templates
+            assert s.load_custom_roles("!r1:x")?.is_empty()
+            s.save_custom_roles("!r1:x", custom_roles)?
+            s.save_role_template("tpl_b", "Zeta", "{\"z\":1}")?
+            s.save_role_template("tpl_a", "Alpha", "{\"a\":1}")?
+
+            // Audit log
+            s.append_audit_entry(plasma.model.AuditLogEntry {
+                event_id: r"$a1", room_id: "!r1:x", actor: "@alice:x", action: "invite", target: "@bob:x", detail: "welcome", ts: 10
+            })?
+            s.append_audit_entry(plasma.model.AuditLogEntry {
+                event_id: r"$a2", room_id: "!r1:x", actor: "@alice:x", action: "kick", target: "@eve:x", detail: "noise", ts: 30
+            })?
+            s.append_audit_entry(plasma.model.AuditLogEntry {
+                event_id: r"$a3", room_id: "!r1:x", actor: "@bob:x", action: "ban", target: "@mallory:x", detail: "abuse", ts: 20
+            })?
+            s.append_audit_entry(plasma.model.AuditLogEntry {
+                event_id: r"$a4", room_id: "!r2:x", actor: "@carol:x", action: "topic", target: "!r2:x", detail: "new", ts: 99
+            })?
+        }
+
+        let s = PlasmaStore.open(path)?
+        defer PlasmaStore.close(move s)
+
+        let alice_keys = s.load_cross_signing_keys("@alice:x")?
+        assert alice_keys.len() == 2
+        assert alice_keys[0].usage == "master" && alice_keys[0].verified && alice_keys[0].pubkey == "msk_pub"
+        assert alice_keys[1].usage == "self_signing" && !alice_keys[1].verified
+        assert s.load_all_cross_signing_keys()?.len() == 3
+
+        assert s.get_account_data("", "m.push_rules")? == .Some("{\"global\":2}")
+        assert s.get_account_data("!r1:x", "m.push_rules")? == .Some("{\"room\":1}")
+        assert s.get_account_data("!r2:x", "m.push_rules")?.is_none()
+
+        let receipts = s.load_read_receipts("!r1:x")?
+        assert receipts.len() == 2
+        assert receipts[0].user_id == "@alice:x" && receipts[0].event_id == r"$e3" && receipts[0].ts == 300
+        assert receipts[1].user_id == "@bob:x" && receipts[1].event_id == r"$e2" && receipts[1].ts == 200
+
+        let loaded_roles = s.load_custom_roles("!r1:x")?
+        assert loaded_roles == custom_roles
+        assert s.load_custom_roles("!missing:x")?.is_empty()
+
+        let templates = s.load_role_templates()?
+        assert templates.len() == 2
+        assert templates[0] == ("tpl_a", "Alpha", "{\"a\":1}")
+        assert templates[1] == ("tpl_b", "Zeta", "{\"z\":1}")
+
+        assert s.load_audit_entries("!r1:x", 0)?.is_empty()
+        let top2 = s.load_audit_entries("!r1:x", 2)?
+        assert top2.len() == 2
+        assert top2[0].event_id == r"$a2" && top2[0].ts == 30
+        assert top2[1].event_id == r"$a3" && top2[1].ts == 20
+        assert s.load_audit_entries("!r1:x", 10)?.len() == 3
+        assert s.load_audit_entries("!r2:x", 10)?.len() == 1
+    }
+}
+
+test "local search index supports case-insensitive, escaped wildcard and room-filtered search" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_store_search_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("search.db")?
+
+        {
+            let s = PlasmaStore.open(path)?
+            defer PlasmaStore.close(move s)
+
+            s.index_event_text(SearchIndexRow {
+                event_id: r"$m1", room_id: "!r1:x", sender: "@alice:x", body: "Hello World from E2EE", ts: 100
+            })?
+            s.index_event_text(SearchIndexRow {
+                event_id: r"$m2", room_id: "!r2:x", sender: "@bob:x", body: "HELLO again in room two", ts: 200
+            })?
+            s.index_event_text(SearchIndexRow {
+                event_id: r"$m3", room_id: "!r1:x", sender: "@alice:x", body: "Deploy is 100% ready_now! check", ts: 300
+            })?
+            s.index_event_text(SearchIndexRow {
+                event_id: r"$m4", room_id: "!r1:x", sender: "@bob:x", body: "Deploy is 1000 readyXnow check", ts: 400
+            })?
+        }
+
+        let s = PlasmaStore.open(path)?
+        defer PlasmaStore.close(move s)
+
+        // Empty / whitespace / zero limit
+        assert s.search_local_events("", .None, 10)?.is_empty()
+        assert s.search_local_events("   ", .None, 10)?.is_empty()
+        assert s.search_local_events("hello", .None, 0)?.is_empty()
+
+        // Case-insensitive match across all rooms, ordered ts DESC
+        let all_hello = s.search_local_events("hElLo", .None, 10)?
+        assert all_hello.len() == 2
+        assert all_hello[0].event_id == r"$m2" && all_hello[0].ts == 200
+        assert all_hello[1].event_id == r"$m1" && all_hello[1].ts == 100
+
+        // Limit respected
+        let limited = s.search_local_events("hello", .None, 1)?
+        assert limited.len() == 1 && limited[0].event_id == r"$m2"
+
+        // Room filter restricts matches
+        let r1_hello = s.search_local_events("HELLO", .Some("!r1:x"), 10)?
+        assert r1_hello.len() == 1 && r1_hello[0].event_id == r"$m1"
+        assert s.search_local_events("HELLO", .Some("!r3:x"), 10)?.is_empty()
+
+        // SQL LIKE wildcards (%, _, !) are escaped and matched literally
+        let pct = s.search_local_events("100%", .None, 10)?
+        assert pct.len() == 1 && pct[0].event_id == r"$m3"
+        let under = s.search_local_events("ready_now!", .None, 10)?
+        assert under.len() == 1 && under[0].event_id == r"$m3"
+    }
+}

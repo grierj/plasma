@@ -1,15 +1,12 @@
 namespace plasma.crypto
 
-// UTF-8 is ordered by scalar value. For UTF-16 ordering the supplementary
-// planes sort before U+E000..FFFF, at the position of the surrogate range.
-priv fn utf16_order(a: str, b: str) -> Ordering {
+// Matrix Canonical JSON orders object keys lexicographically by Unicode code
+// point, which matches UTF-8 lexicographical byte order for valid UTF-8.
+priv fn code_point_order(a: str, b: str) -> Ordering {
     for i in 0..std.num.min(a.len(), b.len()) {
         let x = a.byte(i)
         let y = b.byte(i)
-        if x == y { continue }
-        if x >= 0xf0 && y >= 0xee && y < 0xf0 { return .Less }
-        if y >= 0xf0 && x >= 0xee && x < 0xf0 { return .Greater }
-        return x.cmp(y)
+        if x != y { return x.cmp(y) }
     }
     a.len().cmp(b.len())
 }
@@ -38,7 +35,7 @@ priv fn emit_json(mut out: std.bytes.Bytes, v: std.json.Value, signing: bool) fa
         .Object { keys, values } => {
             let order = Vec.with_capacity<u64>(keys.len())
             for i in 0..keys.len() { order.push(i) }
-            order.sort_by { a, b => utf16_order(keys.get(a), keys.get(b)) }
+            order.sort_by { a, b => code_point_order(keys.get(a), keys.get(b)) }
             out.push_byte('{')
             let first = true
             for j in 0..order.len() {

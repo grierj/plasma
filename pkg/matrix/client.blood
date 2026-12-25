@@ -67,8 +67,8 @@ priv fn valid_base(home: str, allow_local: bool) -> bool {
     url.scheme == "https" || (url.scheme == "http" && allow_local && local)
 }
 
-priv fn execute(c: MatrixClient, method: http.Method, path: str, query: str, body: Option<http.ClientBody>,
-    content_type: Option<str>, timeout: http.ClientTimeout) -> Vec<u8> needs { http.Client } fails { Error } {
+priv fn execute_raw(c: MatrixClient, method: http.Method, path: str, query: str, body: Option<http.ClientBody>,
+    content_type: Option<str>, timeout: http.ClientTimeout) -> (u16, Vec<u8>) needs { http.Client } fails { Error } {
     if !valid_base(c.homeserver, c.allow_insecure_local) {
         fail Error.InvalidUrl { message: "Expected HTTPS or explicitly enabled loopback HTTP" }
     }
@@ -88,10 +88,16 @@ priv fn execute(c: MatrixClient, method: http.Method, path: str, query: str, bod
     let res = http.Client.execute(req) catch {
         e => fail Error.Http { message: e.describe() }
     }
-    if res.status >= 400 {
-        fail parse_api_error(res.status, std.text.from_utf8(res.body) ?? "")
+    (res.status, res.body)
+}
+
+priv fn execute(c: MatrixClient, method: http.Method, path: str, query: str, body: Option<http.ClientBody>,
+    content_type: Option<str>, timeout: http.ClientTimeout) -> Vec<u8> needs { http.Client } fails { Error } {
+    let (status, data) = execute_raw(c, method, path, query, body, content_type, timeout)?
+    if status >= 400 {
+        fail parse_api_error(status, std.text.from_utf8(data) ?? "")
     }
-    res.body
+    data
 }
 
 pub fn request_bytes(mut c: MatrixClient, method: http.Method, path: str, query: str,

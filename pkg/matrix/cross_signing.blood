@@ -1,0 +1,82 @@
+namespace plasma.matrix
+
+pub struct CrossSigningUpload {
+    pub master_json: str
+    pub self_signing_json: str
+    pub user_signing_json: str
+    pub user_id: Option<str> = .None
+    pub password: Option<str> = .None
+}
+
+pub struct KeyQueryResponse {
+    pub device_keys_json: str = "{}"
+    pub master_keys_json: str = "{}"
+    pub self_signing_keys_json: str = "{}"
+    pub user_signing_keys_json: str = "{}"
+    pub raw_json: str = "{}"
+}
+
+priv fn cross_signing_body(req: CrossSigningUpload, uia_session: Option<str>) -> str fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !req.master_json.is_empty() { object_field(mut w, "master_key", req.master_json)? }
+    if !req.self_signing_json.is_empty() { object_field(mut w, "self_signing_key", req.self_signing_json)? }
+    if !req.user_signing_json.is_empty() { object_field(mut w, "user_signing_key", req.user_signing_json)? }
+    if uia_session is .Some(session) {
+        if req.user_id is .Some(uid) {
+            if req.password is .Some(pw) {
+                w.key("auth")
+                w.begin_object()
+                w.field_str("type", "m.login.password")
+                w.key("identifier")
+                w.begin_object()
+                w.field_str("type", "m.id.user")
+                w.field_str("user", uid)
+                w.end_object()
+                w.field_str("password", pw)
+                w.field_str("session", session)
+                w.end_object()
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn upload_cross_signing_keys(mut c: MatrixClient, req: CrossSigningUpload) needs { http.Client } fails { Error } {
+    let path = "/_matrix/client/v3/keys/device_signing/upload"
+    let first_body = cross_signing_body(req, .None)?
+    let (status, bytes) = execute_raw(c, .Post, path, "",
+        .Some(http.ClientBody.Json { data: first_body }), .Some("application/json"),
+        http.ClientTimeout.default())?
+    if status < 400 { return }
+    let raw_err = std.text.from_utf8(bytes) ?? ""
+    if status == 401 && req.user_id.is_some() && req.password.is_some() {
+        let maybe_doc = try std.json.Doc.parse(raw_err)
+        if maybe_doc is .Ok(doc) {
+            if string_field(doc.root(), "session") is .Some(session) {
+                let retry_body = cross_signing_body(req, .Some(session))?
+                let _ = post_json(mut c, path, retry_body)?
+                return
+            }
+        }
+    }
+    fail parse_api_error(status, raw_err)
+}
+
+pub fn upload_key_signatures(mut c: MatrixClient, signatures_map_json: str) -> str needs { http.Client } fails { Error } {
+    post_json(mut c, "/_matrix/client/v3/keys/signatures/upload", signatures_map_json)?
+}
+
+pub fn query_keys_full(mut c: MatrixClient, user_ids: [str]) -> KeyQueryResponse needs { http.Client } fails { Error } {
+    let raw = query_keys(mut c, user_ids)?
+    let doc = document(raw)?
+    let n = doc.root()
+    KeyQueryResponse {
+        device_keys_json: if n.get("device_keys") is .Some(v) { raw_node(v) } else { "{}" },
+        master_keys_json: if n.get("master_keys") is .Some(v) { raw_node(v) } else { "{}" },
+        self_signing_keys_json: if n.get("self_signing_keys") is .Some(v) { raw_node(v) } else { "{}" },
+        user_signing_keys_json: if n.get("user_signing_keys") is .Some(v) { raw_node(v) } else { "{}" },
+        raw_json: raw
+    }
+}

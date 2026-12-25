@@ -29,7 +29,7 @@ test "SP 800-38A AES-256 CBC and CTR" {
 test "canonical JSON and Ed25519 multi-signing" {
     assert canonicalize_str(r#"{"b":"Two", "a": "One"}"#)? == r#"{"a":"One","b":"Two"}"#
     assert canonicalize_str(r#"[null,true, false, -9007199254740991,"\u0008\u000c\n\r\t\u001a\/\\\""]"#)? == r#"[null,true,false,-9007199254740991,"\b\f\n\r\t\u001a/\\\""]"#
-    assert canonicalize_str(r#"{"\ue000":1,"😀":2}"#)? == r#"{"😀":2,"":1}"#
+    assert canonicalize_str(r#"{"\ue000":1,"😀":2}"#)? == r#"{"":1,"😀":2}"#
     assert (try canonicalize_str("1.2")).is_err()
     let seed: [u8; 32] = [3; 32]
     let pubkey = std.crypto.ed25519_public(seed)
@@ -294,4 +294,328 @@ test "canonical JSON nested objects and malformed numbers" {
     assert (try canonicalize_str(r#"{"a":1,"\u0061":2}"#)).is_err()
     assert !verify_json("{}", "alice", "x", [0; 32])
     assert !verify_json("not JSON", "alice", "x", [0; 32])
+}
+
+test "canonical JSON Unicode code-point order" {
+    // U+E000 (UTF-8 ee 80 80) must sort before U+1F600 (UTF-8 f0 9f 98 80).
+    assert canonicalize_str(r#"{"😀":2,"\ue000":1}"#)? == r#"{"":1,"😀":2}"#
+    assert canonicalize_str(r#"{"\ue000":1,"😀":2}"#)? == r#"{"":1,"😀":2}"#
+    // U+FFFF (UTF-8 ef bf bf) must sort before U+10000 (UTF-8 f0 90 80 80).
+    assert canonicalize_str(r#"{"𐀀":2,"\uffff":1}"#)? == r#"{"￿":1,"𐀀":2}"#
+    // Full range: ASCII < 2-byte < 3-byte CJK < 3-byte PUA < 4-byte supplementary.
+    assert canonicalize_str(r#"{"😀":5,"z":1,"\ue000":4,"中":3,"é":2}"#)? == r#"{"z":1,"é":2,"中":3,"":4,"😀":5}"#
+    let seed: [u8; 32] = [7; 32]
+    let pubkey = std.crypto.ed25519_public(seed)
+    let signed = sign_json(r#"{"😀":2,"\ue000":1}"#, "@alice:example.org", "ed25519:DEV", seed)?
+    assert verify_json(signed, "@alice:example.org", "ed25519:DEV", pubkey)
+}
+
+priv fn make_test_device_json(user_id: str, device_id: str, curve_seed: [u8; 32], ed_seed: [u8; 32]) -> str fails { OlmError } {
+    let curve_b64 = b64(std.crypto.x25519_public(curve_seed))
+    let ed_b64 = b64(std.crypto.ed25519_public(ed_seed))
+    let keys_obj = std.json.object()
+    keys_obj.push("curve25519:$device_id", .Str(curve_b64))
+    keys_obj.push("ed25519:$device_id", .Str(ed_b64))
+    let dev_obj = std.json.object()
+    dev_obj.push("user_id", .Str(user_id.clone()))
+    dev_obj.push("device_id", .Str(device_id.clone()))
+    dev_obj.push("keys", keys_obj.finish())
+    let raw = canonicalize(dev_obj.finish())?
+    sign_json(raw, user_id, "ed25519:$device_id", ed_seed)?
+}
+
+test "cross-signing keypair lifecycle, signing, and pickle" {
+    let seed: [u8; 32] = [19; 32]
+    let kp = CrossSigningKeyPair.generate(seed)
+    assert std.crypto.ct_eq(kp.seed_bytes(), seed)
+    assert std.crypto.ct_eq(kp.public_bytes(), std.crypto.ed25519_public(seed))
+    assert kp.public_b64() == b64(std.crypto.ed25519_public(seed))
+    let sig = kp.sign_bytes("cross-signing message")
+    assert std.crypto.ed25519_verify_bytes(kp.public_bytes(), "cross-signing message", sig) is .Valid
+    assert kp.sign_b64("cross-signing message") == b64(sig)
+    let signed = kp.sign_json(r#"{"k":1}"#, "@alice:example.org")?
+    assert verify_json(signed, "@alice:example.org", "ed25519:${kp.public_b64()}", kp.public_bytes())
+    let pickled = kp.pickle("storage-key")
+    let restored = CrossSigningKeyPair.unpickle("storage-key", pickled)?
+    assert std.crypto.ct_eq(restored.seed_bytes(), seed)
+    assert restored.public_b64() == kp.public_b64()
+    assert (try CrossSigningKeyPair.unpickle("wrong-key", pickled)).is_err()
+    let tampered = unb64(pickled)?
+    tampered[0] ^= 1
+    assert (try CrossSigningKeyPair.unpickle("storage-key", b64(tampered))).is_err()
+    let acct = OlmAccount.new([5; 64])
+    assert (try CrossSigningKeyPair.unpickle("storage-key", acct.pickle("storage-key"))).is_err()
+    kp.wipe()
+    let zeros: [u8; 32] = [0; 32]
+    assert std.crypto.ct_eq(kp.seed_bytes(), zeros)
+}
+
+test "cross-signing upload JSON and self-signed device trust chain" {
+    let rng: [u8; 96] = [0; 96]
+    for i in 0..96 { rng[i] = (i + 1).to_u8() }
+    let alice = CrossSigningKeys.generate(rng)
+    let user = "@alice:example.org"
+    let master_json = alice.master_key_json(user)
+    let ssk_json = alice.self_signing_key_json(user)
+    let usk_json = alice.user_signing_key_json(user)
+    let upload = alice.upload_json(user)
+    let up_val = std.json.Value.parse(upload)?
+    assert up_val.get("master_key")?.get("user_id")?.as_str() == .Some(user.clone())
+    assert up_val.get("self_signing_key")?.get("usage")?.at(0)?.as_str() == .Some("self_signing")
+    assert up_val.get("user_signing_key")?.get("usage")?.at(0)?.as_str() == .Some("user_signing")
+    assert canonicalize_str(master_json)? == master_json
+    assert canonicalize_str(ssk_json)? == ssk_json
+    assert canonicalize_str(usk_json)? == usk_json
+    let master_pub = alice.master.public_bytes()
+    assert verify_json(ssk_json, user, "ed25519:${alice.master.public_b64()}", master_pub)
+    assert verify_json(usk_json, user, "ed25519:${alice.master.public_b64()}", master_pub)
+
+    let device_json = make_test_device_json(user, "ALICE_DEV1", [41; 32], [42; 32])?
+    assert !verify_self_signed_device(master_pub, ssk_json, device_json, user, "ALICE_DEV1")
+    let signed_device = sign_device_json(alice.self_signing, user, device_json)?
+    assert verify_self_signed_device(master_pub, ssk_json, signed_device, user, "ALICE_DEV1")
+
+    // Reject wrong master, wrong user/device, wrong SSK usage, tampered device, and missing device self-signature.
+    assert !verify_self_signed_device(alice.self_signing.public_bytes(), ssk_json, signed_device, user, "ALICE_DEV1")
+    assert !verify_self_signed_device(master_pub, ssk_json, signed_device, "@mallory:example.org", "ALICE_DEV1")
+    assert !verify_self_signed_device(master_pub, ssk_json, signed_device, user, "OTHER_DEV")
+    assert !verify_self_signed_device(master_pub, usk_json, signed_device, user, "ALICE_DEV1")
+    assert !verify_self_signed_device(master_pub, ssk_json, signed_device.replace("ALICE_DEV1", "ALICE_DEV2"), user, "ALICE_DEV2")
+    let unsigned_dev = r#"{"device_id":"NO_SELF","keys":{"ed25519:NO_SELF":""#
+    unsigned_dev.push(b64(std.crypto.ed25519_public([42; 32])))
+    unsigned_dev.push(r#""},"user_id":"@alice:example.org"}"#)
+    let ssk_only_dev = sign_device_json(alice.self_signing, user, unsigned_dev)?
+    assert !verify_self_signed_device(master_pub, ssk_json, ssk_only_dev, user, "NO_SELF")
+    alice.wipe()
+    let zeros: [u8; 32] = [0; 32]
+    assert std.crypto.ct_eq(alice.master.seed_bytes(), zeros)
+}
+
+test "cross-signing peer user verification chain and tamper rejection" {
+    let alice_rng: [u8; 96] = [10; 96]
+    let bob_rng: [u8; 96] = [20; 96]
+    for i in 0..96 {
+        alice_rng[i] = (i + 10).to_u8()
+        bob_rng[i] = (i + 120).to_u8()
+    }
+    let alice = CrossSigningKeys.generate(alice_rng)
+    let bob = CrossSigningKeys.generate(bob_rng)
+    let alice_id = "@alice:example.org"
+    let bob_id = "@bob:example.org"
+    let bob_dev_id = "BOB_PHONE"
+
+    let alice_master_pub = alice.master.public_bytes()
+    let alice_usk_json = alice.user_signing_key_json(alice_id)
+    let bob_master_unsigned = bob.master_key_json(bob_id)
+    let bob_master_signed = sign_peer_master_key(alice.user_signing, alice_id, bob_master_unsigned)?
+    let bob_ssk_json = bob.self_signing_key_json(bob_id)
+    let bob_dev_self = make_test_device_json(bob_id, bob_dev_id, [71; 32], [72; 32])?
+    let bob_dev_signed = sign_device_json(bob.self_signing, bob_id, bob_dev_self)?
+
+    assert verify_user_device_via_cross_signing(
+        alice_master_pub,
+        alice_usk_json,
+        bob_master_signed,
+        bob_ssk_json,
+        bob_dev_signed,
+        alice_id,
+        bob_id,
+        bob_dev_id,
+    )
+
+    // Reject broken links at every hop in the chain.
+    assert !verify_user_device_via_cross_signing(
+        bob.master.public_bytes(),
+        alice_usk_json,
+        bob_master_signed,
+        bob_ssk_json,
+        bob_dev_signed,
+        alice_id,
+        bob_id,
+        bob_dev_id,
+    )
+    assert !verify_user_device_via_cross_signing(
+        alice_master_pub,
+        alice.self_signing_key_json(alice_id),
+        bob_master_signed,
+        bob_ssk_json,
+        bob_dev_signed,
+        alice_id,
+        bob_id,
+        bob_dev_id,
+    )
+    assert !verify_user_device_via_cross_signing(
+        alice_master_pub,
+        alice_usk_json,
+        bob_master_unsigned,
+        bob_ssk_json,
+        bob_dev_signed,
+        alice_id,
+        bob_id,
+        bob_dev_id,
+    )
+    assert !verify_user_device_via_cross_signing(
+        alice_master_pub,
+        alice_usk_json,
+        bob_master_signed,
+        alice.self_signing_key_json(alice_id),
+        bob_dev_signed,
+        alice_id,
+        bob_id,
+        bob_dev_id,
+    )
+    assert !verify_user_device_via_cross_signing(
+        alice_master_pub,
+        alice_usk_json,
+        bob_master_signed,
+        bob_ssk_json,
+        bob_dev_self,
+        alice_id,
+        bob_id,
+        bob_dev_id,
+    )
+    assert !verify_user_device_via_cross_signing(
+        alice_master_pub,
+        alice_usk_json,
+        bob_master_signed,
+        bob_ssk_json,
+        bob_dev_signed,
+        bob_id,
+        alice_id,
+        bob_dev_id,
+    )
+}
+
+// Reference vector cross-checked with Python cryptography (X25519 + HKDF-SHA256 + AES-256-CBC + HMAC-SHA256[:8]).
+test "Megolm key backup curve25519-aes-sha2 vector, recovery key, and tamper rejection" {
+    let backup_key = BackupKey.new([0x11; 32])
+    let ephemeral_secret: [u8; 32] = [0x22; 32]
+    let session_json = r#"{"algorithm":"m.megolm.v1.aes-sha2","session_key":"abc"}"#
+    assert backup_key.public_key_b64() == "e06Qm75//kTEZaIgA31gjuNYl9Me+XLwf3SJLLD3PxM"
+
+    let enc = encrypt_backup_session(backup_key.public_key_bytes(), ephemeral_secret, session_json)?
+    assert enc.ephemeral == "D6poTtKIZ7l/Smot7l34zpdOdrcBjj8iocTPJnhXDyA"
+    assert enc.ciphertext == "7g87OZk4Sqk0gNRYu05pRP3pSqF9G5aSQwz0qhqXHYpe48ZBzQXCD3qWK/QicUV1wYtv74+pNKKUskBW0iIKuw"
+    assert enc.mac == "3di005XUbNc"
+    assert decrypt_backup_session(backup_key, enc)? == session_json
+
+    // JSON serialization roundtrip.
+    let encoded_json = std.json.encode(enc)
+    let decoded_enc = std.json.decode<EncryptedBackupSession>(encoded_json)?
+    assert decoded_enc == enc
+    assert decrypt_backup_session(backup_key, decoded_enc)? == session_json
+
+    // Recovery key roundtrip.
+    let rec = backup_key.to_recovery_key()
+    let restored = BackupKey.from_recovery_key(rec)?
+    assert std.crypto.ct_eq(restored.secret_bytes(), backup_key.secret_bytes())
+    assert restored.public_key_b64() == backup_key.public_key_b64()
+    assert decrypt_backup_session(restored, enc)? == session_json
+    assert (try BackupKey.from_recovery_key("not a valid recovery key")).is_err()
+
+    // Tamper & key mismatch rejection.
+    let bad_mac_bytes = unb64(enc.mac)?
+    bad_mac_bytes[0] ^= 1
+    let bad_mac = EncryptedBackupSession { ephemeral: enc.ephemeral.clone(), ciphertext: enc.ciphertext.clone(), mac: b64(bad_mac_bytes) }
+    assert (try decrypt_backup_session(backup_key, bad_mac)).err() is .Some(.InvalidMac)
+
+    let short_mac = EncryptedBackupSession { ephemeral: enc.ephemeral.clone(), ciphertext: enc.ciphertext.clone(), mac: b64(bad_mac_bytes[..4]) }
+    assert (try decrypt_backup_session(backup_key, short_mac)).err() is .Some(.InvalidMac)
+
+    let bad_ct_bytes = unb64(enc.ciphertext)?
+    bad_ct_bytes[0] ^= 1
+    let bad_ct = EncryptedBackupSession { ephemeral: enc.ephemeral.clone(), ciphertext: b64(bad_ct_bytes), mac: enc.mac.clone() }
+    assert (try decrypt_backup_session(backup_key, bad_ct)).err() is .Some(.InvalidMac)
+
+    let wrong_key = BackupKey.new([0x33; 32])
+    assert (try decrypt_backup_session(wrong_key, enc)).err() is .Some(.InvalidMac)
+
+    // Low-order Curve25519 points rejected.
+    let zero_pub: [u8; 32] = [0; 32]
+    assert (try encrypt_backup_session(zero_pub, ephemeral_secret, session_json)).err() is .Some(.InvalidKey)
+    let low_order = EncryptedBackupSession { ephemeral: b64(zero_pub), ciphertext: enc.ciphertext.clone(), mac: enc.mac.clone() }
+    assert (try decrypt_backup_session(backup_key, low_order)).err() is .Some(.InvalidKey)
+
+    backup_key.wipe()
+    assert std.crypto.ct_eq(backup_key.secret_bytes(), zero_pub)
+}
+
+test "local secret AES-GCM envelope roundtrip and tamper rejection" {
+    let master_key: [u8; 32] = [0x5a; 32]
+    let nonce1: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let nonce2: [u8; 12] = [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+    let secret: [u8; 32] = [0xa5; 32]
+    let sealed1 = seal_local_secret(master_key, "pickle_key:@alice:example.org", secret, nonce1)
+    let sealed2 = seal_local_secret(master_key, "pickle_key:@alice:example.org", secret, nonce2)
+    assert sealed1 != sealed2
+    let opened = open_local_secret(master_key, "pickle_key:@alice:example.org", sealed1)?
+    assert std.crypto.ct_eq(opened, secret)
+
+    // Empty plaintext roundtrip.
+    let empty_sealed = seal_local_secret(master_key, "empty", "", nonce1)
+    assert open_local_secret(master_key, "empty", empty_sealed)?.len() == 0
+
+    // AAD mismatch, wrong key, tampered tag/ciphertext/nonce/version, truncation, invalid b64.
+    assert (try open_local_secret(master_key, "wrong_aad", sealed1)).err() is .Some(.InvalidMac)
+    let wrong_master: [u8; 32] = [0x5b; 32]
+    assert (try open_local_secret(wrong_master, "pickle_key:@alice:example.org", sealed1)).err() is .Some(.InvalidMac)
+
+    let raw = unb64(sealed1)?
+    let last = raw.len() - 1
+    raw[last] ^= 1
+    assert (try open_local_secret(master_key, "pickle_key:@alice:example.org", b64(raw))).err() is .Some(.InvalidMac)
+    raw[last] ^= 1
+    raw[13] ^= 1
+    assert (try open_local_secret(master_key, "pickle_key:@alice:example.org", b64(raw))).err() is .Some(.InvalidMac)
+    raw[13] ^= 1
+    raw[1] ^= 1
+    assert (try open_local_secret(master_key, "pickle_key:@alice:example.org", b64(raw))).err() is .Some(.InvalidMac)
+    raw[1] ^= 1
+    raw[0] = 2
+    assert (try open_local_secret(master_key, "pickle_key:@alice:example.org", b64(raw))).err() is .Some(.InvalidPickle)
+
+    assert (try open_local_secret(master_key, "pickle_key:@alice:example.org", b64(raw[..28]))).err() is .Some(.InvalidLength)
+    assert (try open_local_secret(master_key, "pickle_key:@alice:example.org", "!!!not-base64!!!")).err() is .Some(.InvalidEncoding)
+}
+
+test "attachment v2 IV zeroing and encrypted file JSON roundtrip" {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = (i + 7).to_u8() }
+    let dirty_iv: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let att = encrypt_attachment("hello matrix v2 attachment", key, dirty_iv)
+
+    // Verify low 64 bits of IV were zeroed.
+    let decoded_iv = unb64(att.iv_b64)?
+    assert decoded_iv.len() == 16
+    for i in 0..8 { assert decoded_iv[i] == (i + 1).to_u8() }
+    for i in 8..16 { assert decoded_iv[i] == 0 }
+
+    // Verify exact Matrix v2 EncryptedFile JSON structure.
+    let mxc = "mxc://example.org/FHyPlCeYUSFFxlgbQYZmoEoe"
+    let file_json = encode_encrypted_file_json(mxc, att)
+    let v = std.json.Value.parse(file_json)?
+    assert v.get("url")?.as_str() == .Some(mxc.clone())
+    assert v.get("v")?.as_str() == .Some("v2")
+    assert v.get("iv")?.as_str() == .Some(att.iv_b64.clone())
+    assert v.get("hashes")?.get("sha256")?.as_str() == .Some(att.sha256_b64.clone())
+    let jwk = v.get("key")?
+    assert jwk.get("kty")?.as_str() == .Some("oct")
+    assert jwk.get("alg")?.as_str() == .Some("A256CTR")
+    assert jwk.get("k")?.as_str() == .Some(att.key_b64url.clone())
+    assert jwk.get("ext")?.as_bool() == .Some(true)
+    assert jwk.get("key_ops")?.at(0)?.as_str() == .Some("encrypt")
+    assert jwk.get("key_ops")?.at(1)?.as_str() == .Some("decrypt")
+
+    // Decode and decrypt roundtrip.
+    let (got_url, got_key, got_iv, got_sha) = decode_encrypted_file_json(file_json)?
+    assert got_url == mxc && got_key == att.key_b64url && got_iv == att.iv_b64 && got_sha == att.sha256_b64
+    let plain = decrypt_attachment(att.ciphertext, got_key, got_iv, got_sha)?
+    assert std.crypto.ct_eq(plain, "hello matrix v2 attachment")
+
+    // Strict validation rejections.
+    assert (try decode_encrypted_file_json(file_json.replace("\"v2\"", "\"v1\""))).is_err()
+    assert (try decode_encrypted_file_json(file_json.replace("\"oct\"", "\"RSA\""))).is_err()
+    assert (try decode_encrypted_file_json(file_json.replace("\"A256CTR\"", "\"A128CTR\""))).is_err()
+    assert (try decode_encrypted_file_json(file_json.replace("true", "false"))).is_err()
+    assert (try decode_encrypted_file_json(file_json.replace(mxc, ""))).is_err()
 }

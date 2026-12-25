@@ -1,0 +1,353 @@
+namespace plasma.matrix
+
+test "create_room omits null room_alias_name and set_space_child omits empty order" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let c = MatrixClient.new("https://matrix.test")
+        c.access_token = .Some("tok")
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Post, .Exact { path: "/_matrix/client/v3/createRoom" }, 200,
+            r#"{"room_id":"!r1:matrix.test"}"#))
+        let _ = create_room(mut c, CreateRoomRequest { name: "NoAlias" })?
+        let _ = create_room(mut c, CreateRoomRequest { name: "WithAlias", room_alias_name: .Some("devs") })?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        let body0 = match reqs[0].body {
+            .Json { data } => data
+            _ => ""
+        }
+        let body1 = match reqs[1].body {
+            .Json { data } => data
+            _ => ""
+        }
+        assert !body0.contains("room_alias_name")
+        assert body1.contains("\"room_alias_name\":\"devs\"")
+    }
+
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let c = signed_in("alice")?
+        let space = create_room(mut c, CreateRoomRequest { name: "Org", is_space: true })?
+        let room = create_room(mut c, CreateRoomRequest { name: "Room" })?
+        set_space_child(mut c, space, room, ["matrix.test"], "", false)?
+        let st1 = find_event(get_room_state(mut c, space)?, "m.space.child")?
+        assert !st1.content_json.contains("\"order\"")
+        set_space_child(mut c, space, room, ["matrix.test"], "01", true)?
+        let st2 = find_event(get_room_state(mut c, space)?, "m.space.child")?
+        assert st2.content_json.contains("\"order\":\"01\"")
+    }
+}
+
+test "send_encrypted_with_relates hoists m.relates_to into outer content" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let c = signed_in("alice")?
+        let room = create_room(mut c, CreateRoomRequest { name: "Secret" })?
+        let rel = r#"{"rel_type":"m.thread","event_id":"$root"}"#
+        let ev1 = send_encrypted_with_relates(mut c, room, EncryptedEventPayload {
+            algorithm: "m.megolm.v1.aes-sha2",
+            sender_key: "sk1",
+            ciphertext: "ct1",
+            session_id: "sid1",
+            device_id: "DEV1",
+            relates_to_json: .Some(rel)
+        })?
+        let ev2 = send_encrypted_with_relates(mut c, room, EncryptedEventPayload {
+            algorithm: "m.megolm.v1.aes-sha2",
+            sender_key: "sk2",
+            ciphertext: "ct2",
+            session_id: "sid2",
+            device_id: "DEV1"
+        })?
+        let page = get_messages(mut c, room, "", false, 10)?
+        assert page.chunk.len() == 2
+        assert page.chunk[0].event_id == ev1
+        assert page.chunk[0].content_json.contains("\"m.relates_to\"")
+        assert page.chunk[0].content_json.contains(r"$root")
+        assert page.chunk[1].event_id == ev2
+        assert !page.chunk[1].content_json.contains("\"m.relates_to\"")
+    }
+}
+
+test "Pinned events, relations, threads, search and space hierarchy" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let c = signed_in("alice")?
+        let space = create_room(mut c, CreateRoomRequest { name: "Workspace", is_space: true })?
+        let room = create_room(mut c, CreateRoomRequest { name: "General", enable_encryption: false })?
+        set_space_child(mut c, space, room, ["matrix.test"], "a", true)?
+        let root = send_message(mut c, room, "Alpha topic", .None, "m.text", .None, .None)?
+        let reply1 = send_message(mut c, room, "Thread alpha reply", .None, "m.text", .None, .Some(root.clone()))?
+        let react = send_reaction(mut c, room, root, "🔥")?
+        let pin_ev = set_pinned_events(mut c, room, [root.clone(), reply1.clone()])?
+        assert !pin_ev.is_empty()
+        let pinned = find_event(get_room_state(mut c, room)?, "m.room.pinned_events")?
+        assert pinned.content_json.contains(root) && pinned.content_json.contains(reply1)
+        let all_rels = get_relations(mut c, room, root, .None, "", 10)?
+        assert all_rels.chunk.len() == 2
+        let ann_rels = get_relations(mut c, room, root, .Some("m.annotation"), "", 10)?
+        assert ann_rels.chunk.len() == 1
+        assert ann_rels.chunk[0].event_id == react
+        let threads = get_threads(mut c, room, "", 10)?
+        assert threads.chunk.len() == 1
+        assert threads.chunk[0].event_id == root
+        let found = search_events(mut c, "alpha", [room.clone()], 10)?
+        assert found.count == 1
+        assert found.results.len() == 1
+        assert found.results[0].event.event_id == reply1
+        assert found.results[0].room_id == room
+        let hier = get_space_hierarchy(mut c, space, 10)?
+        assert hier.contains(space) && hier.contains(room)
+    }
+}
+
+test "Public rooms, aliases, join rules, knock sync, profile, presence, push rules, preview and capabilities" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let a = signed_in("alice")?
+        let b = signed_in("bob")?
+        let caps = server_capabilities(a)?
+        assert caps.versions.contains("v1.11")
+        assert caps.supports_sliding_sync
+        assert caps.supports_cross_signing
+        let pub_room = create_room(mut a, CreateRoomRequest {
+            name: "Public Lounge", topic: "Open chat", is_public: true
+        })?
+        let priv_room = create_room(mut a, CreateRoomRequest { name: "Private Club", is_public: false })?
+        set_join_rule(mut a, priv_room, "knock")?
+        assert find_event(get_room_state(mut a, priv_room)?, "m.room.join_rules")?.content_json.contains("knock")
+        set_room_alias(mut a, "#lounge:matrix.test", pub_room)?
+        let (resolved, servers) = resolve_room_alias(b, "#lounge:matrix.test")?
+        assert resolved == pub_room
+        assert servers == ["matrix.test"]
+        let rooms = get_public_rooms(mut b, "Lounge", 10)?
+        assert rooms.len() == 1
+        assert rooms[0].room_id == pub_room
+        assert rooms[0].name == .Some("Public Lounge")
+        let knocked_id = knock_room(mut b, priv_room, "let me in")?
+        assert knocked_id == priv_room
+        let b_sync = sync(mut b, SyncParams {})?
+        assert b_sync.knocked.len() == 1
+        assert b_sync.knocked[0].room_id == priv_room
+        let uid = a.user_id.clone() ?? ""
+        set_display_name(mut a, uid, "Alice Wonder")?
+        set_avatar_url(mut a, uid, "mxc://matrix.test/avatar1")?
+        let prof = get_profile(mut b, uid)?
+        assert prof.display_name == .Some("Alice Wonder")
+        assert prof.avatar_url == .Some("mxc://matrix.test/avatar1")
+        set_presence(mut a, uid, "online", "Building Plasma")?
+        let (pres, status_msg) = get_presence(b, uid)?
+        assert pres == "online"
+        assert status_msg == "Building Plasma"
+        let p_sync = sync(mut b, SyncParams {})?
+        assert !p_sync.presence_events.is_empty()
+        assert p_sync.presence_events[0].sender == uid
+        set_room_push_level(mut a, pub_room, "mute")?
+        assert get_push_rules(a)?.contains(pub_room)
+        set_room_push_level(mut a, pub_room, "mentions")?
+        assert get_push_rules(a)?.contains(pub_room)
+        set_room_push_level(mut a, pub_room, "all")?
+        assert get_push_rules(a)?.contains("sound")
+        set_room_push_level(mut a, pub_room, "default")?
+        assert !get_push_rules(a)?.contains(pub_room)
+        let preview = fetch_url_preview(a, "https://example.org/post")?
+        assert preview.title == .Some("Preview for https://example.org/post")
+        assert preview.site_name == .Some("MockSite")
+        assert preview.image_width == 640
+        assert preview.image_height == 360
+    }
+}
+
+test "URL preview v3 fallback and server capabilities with explicit false flags" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let c = MatrixClient.new("https://matrix.test")
+        c.access_token = .Some("tok")
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/_matrix/client/v1/media/preview_url" }, 404, "{}"))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/_matrix/media/v3/preview_url" }, 200,
+            r#"{"og:title":"Legacy Title","og:description":"Fallback"}"#))
+        let preview = fetch_url_preview(c, "https://legacy.test")?
+        assert preview.title == .Some("Legacy Title")
+        assert preview.description == .Some("Fallback")
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/_matrix/client/versions" }, 200,
+            r#"{"versions":["r0.6.1"],"unstable_features":{"org.matrix.simplified_msc3575":false,"org.matrix.e2e_cross_signing":false}}"#))
+        let caps = server_capabilities(c)?
+        assert !caps.supports_sliding_sync
+        assert !caps.supports_cross_signing
+    }
+}
+
+test "parse_read_receipts extracts event receipts with timestamps and threads" {
+    let raw = r#"{"$ev1":{"m.read":{"@alice:matrix.test":{"ts":1001},"@bob:matrix.test":{"ts":1002,"thread_id":"$root"}}},"$ev2":{"m.read.private":{"@carol:matrix.test":{"ts":2000}}}}"#
+    let ev = RawMatrixEvent { event_type: "m.receipt", content_json: raw }
+    let receipts = parse_read_receipts(ev)
+    assert receipts.len() == 3
+    let saw_thread = false
+    for r in receipts {
+        if r.user_id == "@bob:matrix.test" {
+            assert r.event_id == r"$ev1"
+            assert r.receipt_type == "m.read"
+            assert r.ts == 1002
+            assert r.thread_id == .Some(r"$root")
+            saw_thread = true
+        }
+    }
+    assert saw_thread
+    let non_receipt = RawMatrixEvent { event_type: "m.typing", content_json: "{}" }
+    assert parse_read_receipts(non_receipt).is_empty()
+}
+
+test "Cross-signing upload with UIA retry, signatures upload and full key query" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let a = signed_in("alice")?
+        let b = signed_in("bob")?
+        let uid = a.user_id.clone() ?? ""
+        let mk = "{\"user_id\":\"$uid\",\"usage\":[\"master\"],\"keys\":{\"ed25519:MASTER\":\"mkpub\"}}"
+        let ssk = "{\"user_id\":\"$uid\",\"usage\":[\"self_signing\"],\"keys\":{\"ed25519:SSK\":\"sskpub\"}}"
+        let usk = "{\"user_id\":\"$uid\",\"usage\":[\"user_signing\"],\"keys\":{\"ed25519:USK\":\"uskpub\"}}"
+        let no_pw = try upload_cross_signing_keys(mut a, CrossSigningUpload {
+            master_json: mk.clone(), self_signing_json: ssk.clone(), user_signing_json: usk.clone()
+        })
+        assert no_pw is .Err(Error.Api { status: 401, .. })
+        let bad_pw = try upload_cross_signing_keys(mut a, CrossSigningUpload {
+            master_json: mk.clone(), self_signing_json: ssk.clone(), user_signing_json: usk.clone(),
+            user_id: .Some(uid.clone()), password: .Some("wrong")
+        })
+        assert bad_pw is .Err(Error.Api { status: 401, .. })
+        upload_cross_signing_keys(mut a, CrossSigningUpload {
+            master_json: mk, self_signing_json: ssk, user_signing_json: usk,
+            user_id: .Some(uid.clone()), password: .Some("secret")
+        })?
+        let sig_resp = upload_key_signatures(mut a, "{\"$uid\":{\"DEV1\":{\"signatures\":{}}}}")?
+        assert sig_resp.contains("failures")
+        let full = query_keys_full(mut b, [uid.clone()])?
+        assert full.master_keys_json.contains("mkpub")
+        assert full.self_signing_keys_json.contains("sskpub")
+        assert full.user_signing_keys_json.contains("uskpub")
+        assert full.raw_json.contains("master_keys")
+    }
+}
+
+test "Key backup version CRUD and encrypted room key storage" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let a = signed_in("alice")?
+        assert get_key_backup_version(a, .None)?.is_none()
+        let ver = create_key_backup_version(mut a, "m.megolm_backup.v1.curve25519-aes-sha2",
+            r#"{"public_key":"pub123"}"#)?
+        assert ver == "1"
+        let .Some(info) = get_key_backup_version(a, .None)? else { assert false }
+        assert info.version == "1"
+        assert info.algorithm == "m.megolm_backup.v1.curve25519-aes-sha2"
+        assert info.auth_data_json.contains("pub123")
+        assert info.count == 0
+        let rooms = r#"{"!r1:matrix.test":{"sessions":{"s1":{"first_message_index":0,"forwarded_count":0,"is_verified":true,"session_data":{"ciphertext":"abc"}}}}}"#
+        let (count, etag) = put_backup_keys(mut a, ver, rooms)?
+        assert count == 1
+        assert etag == "1"
+        let .Some(updated) = get_key_backup_version(a, .Some(ver.clone()))? else { assert false }
+        assert updated.count == 1
+        assert updated.etag == "1"
+        let fetched = get_backup_keys(a, ver)?
+        assert fetched.contains("!r1:matrix.test") && fetched.contains("ciphertext")
+    }
+}
+
+test "Global and per-room account data CRUD with 404 handling" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let a = signed_in("alice")?
+        let room = create_room(mut a, CreateRoomRequest { name: "Notes" })?
+        assert get_account_data(a, "m.direct")?.is_none()
+        assert get_room_account_data(a, room, "m.fully_read")?.is_none()
+        set_account_data(mut a, "m.direct", r#"{"@bob:matrix.test":["!r1:matrix.test"]}"#)?
+        set_room_account_data(mut a, room, "m.fully_read", r#"{"event_id":"$e1"}"#)?
+        let .Some(global) = get_account_data(a, "m.direct")? else { assert false }
+        assert global.contains("@bob:matrix.test")
+        let .Some(room_ad) = get_room_account_data(a, room, "m.fully_read")? else { assert false }
+        assert room_ad.contains(r"$e1")
+        let synced = sync(mut a, SyncParams {})?
+        assert find_event(synced.account_data, "m.direct")?.content_json.contains("@bob:matrix.test")
+    }
+}
+
+test "Simplified Sliding Sync initial, incremental, invites, to_device and extensions" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let a = signed_in("alice")?
+        let b = signed_in("bob")?
+        let room = create_room(mut a, CreateRoomRequest {
+            name: "Sliding", enable_encryption: false, invite: ["@bob:matrix.test"]
+        })?
+        set_account_data(mut a, "m.secret_storage.default_key", r#"{"key":"k1"}"#)?
+        let msg = send_message(mut a, room, "hello sliding", .None, "m.text", .None, .None)?
+        set_typing(mut a, room, true, 5000)?
+        send_read_receipt(mut a, room, msg)?
+        let first = sliding_sync(mut a, SlidingSyncParams { timeout_ms: 500, timeline_limit: 10 })?
+        assert !first.next_batch.is_empty()
+        assert first.joined.len() == 1
+        assert first.joined[0].room_id == room
+        assert first.joined[0].timeline_events.len() == 1
+        assert first.joined[0].timeline_events[0].event_id == msg
+        assert find_event(first.joined[0].ephemeral_events, "m.typing")?.content_json.contains("@alice:matrix.test")
+        assert find_event(first.joined[0].ephemeral_events, "m.receipt")?.content_json.contains(msg)
+        assert find_event(first.account_data, "m.secret_storage.default_key")?.content_json.contains("k1")
+        let bob_first = sliding_sync(mut b, SlidingSyncParams {})?
+        assert bob_first.invited.len() == 1
+        assert bob_first.invited[0].room_id == room
+        let msg2 = send_message(mut a, room, "second", .None, "m.text", .None, .None)?
+        let next = sliding_sync(mut a, SlidingSyncParams { pos: .Some(first.next_batch.clone()) })?
+        assert next.joined.len() == 1
+        assert next.joined[0].timeline_events.len() == 1
+        assert next.joined[0].timeline_events[0].event_id == msg2
+    }
+}
+
+test "RTC TURN server, foci discovery, and call member state join and leave" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let a = signed_in("alice")?
+        let room = create_room(mut a, CreateRoomRequest { name: "Call Room" })?
+        let turn = get_turn_server(a)?
+        assert turn.username == "turn-user"
+        assert turn.password == "turn-pass"
+        assert turn.uris.len() == 2
+        assert turn.ttl == 86400
+        let foci = discover_rtc_foci(a)?
+        assert foci == ["https://livekit.matrix.test"]
+        let uid = a.user_id.clone() ?? ""
+        let did = a.device_id.clone() ?? ""
+        let ev1 = send_call_member_state(mut a, CallMemberParams {
+            room_id: room.clone(),
+            user_id: uid.clone(),
+            device_id: did.clone(),
+            call_id: "call-1",
+            focus_url: foci[0].clone(),
+            expires_ms: 1800000,
+            active: true
+        })?
+        assert !ev1.is_empty()
+        let joined_ev = find_event(get_room_state(mut a, room)?, "org.matrix.msc3401.call.member")?
+        assert joined_ev.state_key == .Some("_${uid}_${did}")
+        assert joined_ev.content_json.contains("call-1")
+        assert joined_ev.content_json.contains("https://livekit.matrix.test")
+        let ev2 = send_call_member_state(mut a, CallMemberParams {
+            room_id: room.clone(),
+            user_id: uid,
+            device_id: did,
+            call_id: "call-1",
+            focus_url: "",
+            active: false
+        })?
+        assert !ev2.is_empty()
+        let left_ev = find_event(get_room_state(mut a, room)?, "org.matrix.msc3401.call.member")?
+        assert left_ev.content_json == "{}"
+    }
+}

@@ -1,0 +1,88 @@
+namespace plasma.crypto
+
+pub struct BackupKey {
+    priv secret: [u8; 32]
+}
+
+pub fn BackupKey.new(secret: [u8; 32]) -> BackupKey {
+    BackupKey { secret }
+}
+
+pub fn BackupKey.public_key_bytes(k: BackupKey) -> [u8; 32] {
+    std.crypto.x25519_public(k.secret)
+}
+
+pub fn BackupKey.public_key_b64(k: BackupKey) -> str {
+    b64(k.public_key_bytes())
+}
+
+pub fn BackupKey.to_recovery_key(k: BackupKey) -> str {
+    encode_recovery_key(k.secret)
+}
+
+pub fn BackupKey.from_recovery_key(encoded: str) -> BackupKey fails { OlmError } {
+    BackupKey.new(decode_recovery_key(encoded)?)
+}
+
+pub fn BackupKey.secret_bytes(k: BackupKey) -> [u8; 32] {
+    k.secret
+}
+
+pub fn BackupKey.wipe(mut k: BackupKey) {
+    std.mem.volatile_zero(mut k.secret)
+}
+
+@derive(std.Json, Eq)
+pub struct EncryptedBackupSession {
+    pub ephemeral: str
+    pub ciphertext: str
+    pub mac: str
+}
+
+/// Encrypts a Megolm session JSON payload under `m.megolm_backup.v1.curve25519-aes-sha2`.
+pub fn encrypt_backup_session(
+    backup_pub: [u8; 32],
+    ephemeral_secret: [u8; 32],
+    session_json: str,
+) -> EncryptedBackupSession fails { OlmError } {
+    let shared_secret = shared(ephemeral_secret, backup_pub)?
+    defer std.mem.volatile_zero(mut shared_secret)
+    let keys: [u8; 80] = [0; 80]
+    defer std.mem.volatile_zero(mut keys)
+    hkdf("", shared_secret, "", mut keys)
+    let aes_key = fixed32(keys[..32])
+    defer std.mem.volatile_zero(mut aes_key)
+    let hmac_key = fixed32(keys[32..64])
+    defer std.mem.volatile_zero(mut hmac_key)
+    let iv = fixed16(keys[64..])
+    let ciphertext = aes256_cbc_encrypt(aes_key, iv, session_json)
+    let mac = std.crypto.hmac_sha256(hmac_key, ciphertext)
+    EncryptedBackupSession {
+        ephemeral: b64(std.crypto.x25519_public(ephemeral_secret)),
+        ciphertext: b64(ciphertext),
+        mac: b64(mac[..8]),
+    }
+}
+
+/// Decrypts a Megolm session JSON payload encrypted under `m.megolm_backup.v1.curve25519-aes-sha2`.
+pub fn decrypt_backup_session(backup_key: BackupKey, data: EncryptedBackupSession) -> str fails { OlmError } {
+    let ephemeral_pub = decode_key(data.ephemeral)?
+    let ciphertext = unb64(data.ciphertext)?
+    let mac = unb64(data.mac)?
+    if mac.len() != 8 { fail .InvalidMac }
+    let shared_secret = shared(backup_key.secret, ephemeral_pub)?
+    defer std.mem.volatile_zero(mut shared_secret)
+    let keys: [u8; 80] = [0; 80]
+    defer std.mem.volatile_zero(mut keys)
+    hkdf("", shared_secret, "", mut keys)
+    let aes_key = fixed32(keys[..32])
+    defer std.mem.volatile_zero(mut aes_key)
+    let hmac_key = fixed32(keys[32..64])
+    defer std.mem.volatile_zero(mut hmac_key)
+    let expected_mac = std.crypto.hmac_sha256(hmac_key, ciphertext)
+    if !std.crypto.ct_eq(expected_mac[..8], mac) { fail .InvalidMac }
+    let iv = fixed16(keys[64..])
+    let plain = aes256_cbc_decrypt(aes_key, iv, ciphertext)?
+    defer plain.zeroize()
+    std.text.from_utf8_slice(plain) catch { std.Malformed { .. } => fail .InvalidEncoding }
+}

@@ -1,0 +1,274 @@
+namespace plasma.matrix
+
+pub struct SearchResultItem {
+    pub rank: f64 = 0.0
+    pub room_id: str = ""
+    pub event: RawMatrixEvent
+}
+
+pub struct SearchResponse {
+    pub count: u64 = 0
+    pub next_batch: Option<str> = .None
+    pub results: Vec<SearchResultItem> = []
+}
+
+pub struct PublicRoomInfo {
+    pub room_id: str
+    pub name: Option<str> = .None
+    pub topic: Option<str> = .None
+    pub canonical_alias: Option<str> = .None
+    pub avatar_url: Option<str> = .None
+    pub num_joined_members: u64 = 0
+    pub join_rule: str = "public"
+    pub world_readable: bool = false
+    pub guest_can_join: bool = false
+}
+
+pub struct LinkPreviewInfo {
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub image_url: Option<str> = .None
+    pub site_name: Option<str> = .None
+    pub image_width: u64 = 0
+    pub image_height: u64 = 0
+}
+
+pub fn set_pinned_events(mut c: MatrixClient, room_id: str, event_ids: [str]) -> str needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("pinned")
+    w.begin_array()
+    for id in event_ids { w.str(id) }
+    w.end_array()
+    w.end_object()
+    send_state_event(mut c, room_id, "m.room.pinned_events", "", w.finish())?
+}
+
+priv fn parse_paged_events(raw: str, fallback_start: str) -> MessagesPage fails { Error } {
+    let doc = document(raw)?
+    let n = doc.root()
+    let start = string_field(n, "prev_batch") ?? (string_field(n, "start") ?? fallback_start.clone())
+    let end: Option<str> = match string_field(n, "next_batch") {
+        .Some(tok) => .Some(tok)
+        .None => string_field(n, "end")
+    }
+    MessagesPage { start, end, chunk: chunk(n)? }
+}
+
+pub fn get_relations(mut c: MatrixClient, room_id: str, event_id: str, rel_type: Option<str>,
+    from_token: str, limit: u64) -> MessagesPage needs { http.Client } fails { Error } {
+    let path = "/_matrix/client/v1/rooms/${component(room_id)}/relations/${component(event_id)}"
+    if rel_type is .Some(rt) { path.push("/${component(rt)}") }
+    let query = "limit=$limit"
+    if !from_token.is_empty() { query.push("&from=${component(from_token)}") }
+    parse_paged_events(get_json(c, path, query)?, from_token)?
+}
+
+pub fn get_threads(mut c: MatrixClient, room_id: str, from_token: str, limit: u64) -> MessagesPage needs { http.Client } fails { Error } {
+    let path = "/_matrix/client/v1/rooms/${component(room_id)}/threads"
+    let query = "limit=$limit"
+    if !from_token.is_empty() { query.push("&from=${component(from_token)}") }
+    parse_paged_events(get_json(c, path, query)?, from_token)?
+}
+
+pub fn search_events(mut c: MatrixClient, query: str, room_ids: [str], limit: u64) -> SearchResponse needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("search_categories")
+    w.begin_object()
+    w.key("room_events")
+    w.begin_object()
+    w.field_str("search_term", query)
+    w.key("keys")
+    w.begin_array()
+    w.str("content.body")
+    w.end_array()
+    w.field_str("order_by", "recent")
+    w.key("filter")
+    w.begin_object()
+    if limit > 0 { w.field_u64("limit", limit) }
+    if room_ids.len() > 0 {
+        w.key("rooms")
+        w.begin_array()
+        for rid in room_ids { w.str(rid) }
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let doc = document(post_json(mut c, "/_matrix/client/v3/search", w.finish())?)?
+    let out = SearchResponse {}
+    let .Some(cats) = doc.root().get("search_categories") else { return out }
+    let .Some(re) = cats.get("room_events") else { return out }
+    out.count = number_field(re, "count")
+    out.next_batch = string_field(re, "next_batch")
+    if re.get("results") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(item) {
+            let .Some(ev_node) = item.get("result") else { continue }
+            let ev = parse_event(ev_node)?
+            let rank = if item.get("rank") is .Some(rv) { rv.as_f64() ?? 0.0 } else { 0.0 }
+            let rid = string_field(ev_node, "room_id") ?? ""
+            out.results.push(SearchResultItem { rank, room_id: rid, event: ev })
+        }
+    }
+    out
+}
+
+pub fn knock_room(mut c: MatrixClient, room_id_or_alias: str, reason: str) -> str needs { http.Client } fails { Error } {
+    let path = "/_matrix/client/v3/knock/${component(room_id_or_alias)}"
+    let body = if reason.is_empty() { "{}" } else { string_object("reason", reason) }
+    response_field(post_json(mut c, path, body)?, "room_id")?
+}
+
+priv fn bool_field(n: std.json.DocNode, key: str) -> bool {
+    let .Some(v) = n.get(key) else { return false }
+    v.as_bool() ?? false
+}
+
+pub fn get_public_rooms(mut c: MatrixClient, search_term: str, limit: u64) -> Vec<PublicRoomInfo> needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if limit > 0 { w.field_u64("limit", limit) }
+    if !search_term.is_empty() {
+        w.key("filter")
+        w.begin_object()
+        w.field_str("generic_search_term", search_term)
+        w.end_object()
+    }
+    w.end_object()
+    let doc = document(post_json(mut c, "/_matrix/client/v3/publicRooms", w.finish())?)?
+    let out: Vec<PublicRoomInfo> = []
+    if doc.root().get("chunk") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(item) {
+            out.push(PublicRoomInfo {
+                room_id: required_string(item, "room_id")?,
+                name: string_field(item, "name"),
+                topic: string_field(item, "topic"),
+                canonical_alias: string_field(item, "canonical_alias"),
+                avatar_url: string_field(item, "avatar_url"),
+                num_joined_members: number_field(item, "num_joined_members"),
+                join_rule: string_field(item, "join_rule") ?? "public",
+                world_readable: bool_field(item, "world_readable"),
+                guest_can_join: bool_field(item, "guest_can_join")
+            })
+        }
+    }
+    out
+}
+
+pub fn get_space_hierarchy(mut c: MatrixClient, space_id: str, limit: u64) -> str needs { http.Client } fails { Error } {
+    let path = "/_matrix/client/v1/rooms/${component(space_id)}/hierarchy"
+    let query = if limit > 0 { "limit=$limit" } else { "" }
+    get_json(c, path, query)?
+}
+
+pub fn set_room_alias(mut c: MatrixClient, alias: str, room_id: str) needs { http.Client } fails { Error } {
+    let path = "/_matrix/client/v3/directory/room/${component(alias)}"
+    let _ = request_json(mut c, .Put, path, "", .Some(string_object("room_id", room_id)))?
+}
+
+pub fn resolve_room_alias(c: MatrixClient, alias: str) -> (str, Vec<str>) needs { http.Client } fails { Error } {
+    let doc = document(get_json(c, "/_matrix/client/v3/directory/room/${component(alias)}")?)?
+    (required_string(doc.root(), "room_id")?, strings(doc.root(), "servers"))
+}
+
+pub fn set_join_rule(mut c: MatrixClient, room_id: str, join_rule: str) needs { http.Client } fails { Error } {
+    let _ = send_state_event(mut c, room_id, "m.room.join_rules", "", string_object("join_rule", join_rule))?
+}
+
+pub fn set_display_name(mut c: MatrixClient, user_id: str, display_name: str) needs { http.Client } fails { Error } {
+    let path = "/_matrix/client/v3/profile/${component(user_id)}/displayname"
+    let _ = request_json(mut c, .Put, path, "", .Some(string_object("displayname", display_name)))?
+}
+
+pub fn set_avatar_url(mut c: MatrixClient, user_id: str, mxc_url: str) needs { http.Client } fails { Error } {
+    let path = "/_matrix/client/v3/profile/${component(user_id)}/avatar_url"
+    let body = if mxc_url.is_empty() { "{}" } else { string_object("avatar_url", mxc_url) }
+    let _ = request_json(mut c, .Put, path, "", .Some(body))?
+}
+
+pub fn set_presence(mut c: MatrixClient, user_id: str, presence: str, status_msg: str) needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("presence", presence)
+    if !status_msg.is_empty() { w.field_str("status_msg", status_msg) }
+    w.end_object()
+    let path = "/_matrix/client/v3/presence/${component(user_id)}/status"
+    let _ = request_json(mut c, .Put, path, "", .Some(w.finish()))?
+}
+
+pub fn get_presence(c: MatrixClient, user_id: str) -> (str, str) needs { http.Client } fails { Error } {
+    let doc = document(get_json(c, "/_matrix/client/v3/presence/${component(user_id)}/status")?)?
+    let n = doc.root()
+    (string_field(n, "presence") ?? "offline", string_field(n, "status_msg") ?? "")
+}
+
+pub fn get_push_rules(c: MatrixClient) -> str needs { http.Client } fails { Error } {
+    get_json(c, "/_matrix/client/v3/pushrules/")?
+}
+
+priv fn delete_rule_if_present(c: MatrixClient, path: str) needs { http.Client } fails { Error } {
+    let (status, bytes) = execute_raw(c, .Delete, path, "", .None, .None, http.ClientTimeout.default())?
+    if status == 404 { return }
+    if status >= 400 {
+        let err = parse_api_error(status, std.text.from_utf8(bytes) ?? "")
+        if err is Error.Api { errcode: "M_NOT_FOUND", .. } { return }
+        fail err
+    }
+}
+
+pub fn set_room_push_level(mut c: MatrixClient, room_id: str, level: str) needs { http.Client } fails { Error } {
+    let enc = component(room_id)
+    let override_path = "/_matrix/client/v3/pushrules/global/override/$enc"
+    let room_rule_path = "/_matrix/client/v3/pushrules/global/room/$enc"
+    if level == "mute" || level == "none" || level == "off" {
+        delete_rule_if_present(c, room_rule_path)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("conditions")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("kind", "event_match")
+        w.field_str("key", "room_id")
+        w.field_str("pattern", room_id)
+        w.end_object()
+        w.end_array()
+        w.key("actions")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+        let _ = request_json(mut c, .Put, override_path, "", .Some(w.finish()))?
+    } else if level == "mentions" || level == "mentions_only" {
+        delete_rule_if_present(c, override_path)?
+        let _ = request_json(mut c, .Put, room_rule_path, "", .Some(r#"{"actions":[]}"#))?
+    } else if level == "default" {
+        delete_rule_if_present(c, override_path)?
+        delete_rule_if_present(c, room_rule_path)?
+    } else {
+        delete_rule_if_present(c, override_path)?
+        let body = r#"{"actions":["notify",{"set_tweak":"sound","value":"default"}]}"#
+        let _ = request_json(mut c, .Put, room_rule_path, "", .Some(body))?
+    }
+}
+
+pub fn fetch_url_preview(c: MatrixClient, url: str) -> LinkPreviewInfo needs { http.Client } fails { Error } {
+    let query = "url=${component(url)}"
+    let raw = get_json(c, "/_matrix/client/v1/media/preview_url", query) catch {
+        Error.Api { status, errcode, .. } if status == 404 || errcode == "M_UNRECOGNIZED" =>
+            get_json(c, "/_matrix/media/v3/preview_url", query)?
+        _ => ?
+    }
+    let doc = document(raw)?
+    let n = doc.root()
+    LinkPreviewInfo {
+        title: string_field(n, "og:title"),
+        description: string_field(n, "og:description"),
+        image_url: string_field(n, "og:image"),
+        site_name: string_field(n, "og:site_name"),
+        image_width: number_field(n, "og:image:width"),
+        image_height: number_field(n, "og:image:height")
+    }
+}

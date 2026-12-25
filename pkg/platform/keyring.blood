@@ -1,0 +1,115 @@
+namespace plasma.platform
+
+pub struct KeyringResult {
+    pub key: Option<[u8; 32]>
+    pub backend: str
+}
+
+priv const KEYRING_ENV_VAR: str = "PLASMA_KEYRING_KEY_HEX"
+priv const SECRET_TOOL_TIMEOUT_NS: u64 = 5_000_000_000
+
+pub fn parse_hex_key(hex: str) -> Option<[u8; 32]> {
+    let trimmed = hex.trim()
+    if trimmed.len() != 64 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 {
+        let hi = std.enc.hex_nibble(trimmed.byte(i * 2))
+        let lo = std.enc.hex_nibble(trimmed.byte(i * 2 + 1))
+        if hi is .Some(h) && lo is .Some(l) {
+            out[i] = (h << 4) | l
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+priv fn secret_tool_lookup(account: str) -> Option<[u8; 32]> needs { std.sys.Process } {
+    let cmd = std.sys.command("secret-tool")
+    std.sys.arg(mut cmd, "lookup")
+    std.sys.arg(mut cmd, "service")
+    std.sys.arg(mut cmd, "plasma")
+    std.sys.arg(mut cmd, "account")
+    std.sys.arg(mut cmd, account)
+    std.sys.timeout(mut cmd, SECRET_TOOL_TIMEOUT_NS)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if out.timed_out || !exit_is_zero(out.status) {
+        return .None
+    }
+    parse_hex_key(out.stdout)
+}
+
+priv fn secret_tool_store(account: str, hex_key: str) -> bool needs { std.sys.Process } {
+    std.sys.Process.ignore_sigpipe()
+    let cmd = std.sys.command("secret-tool")
+    std.sys.arg(mut cmd, "store")
+    std.sys.arg(mut cmd, "--label=Plasma Keyring")
+    std.sys.arg(mut cmd, "service")
+    std.sys.arg(mut cmd, "plasma")
+    std.sys.arg(mut cmd, "account")
+    std.sys.arg(mut cmd, account)
+    std.sys.timeout(mut cmd, SECRET_TOOL_TIMEOUT_NS)
+    try {
+        let child = std.sys.spawn_stdin(cmd)?
+        let payload = std.bytes.of_str(hex_key)
+        let write_ok = try {
+            child.write_all(payload.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !write_ok {
+            std.sys.PipeChild.abort(move child)
+            return false
+        }
+        let out = std.sys.PipeChild.close(move child)?
+        !out.timed_out && exit_is_zero(out.status)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn generate_master_key() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        std.os.Errno { .. } => return .None
+    }
+    if raw.len() != 32 {
+        return .None
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 {
+        key[i] = raw[i]
+    }
+    .Some(key)
+}
+
+pub fn load_or_create_master_key(profile: str) -> KeyringResult needs { std.sys.Env, std.sys.Process, std.sys.Random } {
+    if std.sys.Env.var(KEYRING_ENV_VAR) is .Some(raw_hex) {
+        if parse_hex_key(raw_hex) is .Some(bytes) {
+            return KeyringResult { key: .Some(bytes), backend: "env" }
+        }
+    }
+    let account = {
+        let trimmed = profile.trim()
+        if trimmed.is_empty() { "default" } else { trimmed }
+    }
+    if secret_tool_lookup(account) is .Some(existing) {
+        return KeyringResult { key: .Some(existing), backend: "secret-tool" }
+    }
+    let .Some(fresh) = generate_master_key() else {
+        return KeyringResult { key: .None, backend: "none" }
+    }
+    let hex_key = std.enc.hex_32(fresh)
+    if secret_tool_store(account, hex_key) {
+        return KeyringResult { key: .Some(fresh), backend: "secret-tool" }
+    }
+    KeyringResult { key: .None, backend: "none" }
+}

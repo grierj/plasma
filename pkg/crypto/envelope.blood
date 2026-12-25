@@ -1,0 +1,45 @@
+namespace plasma.crypto
+
+priv const ENVELOPE_VERSION: u8 = 1
+priv const ENVELOPE_DOMAIN: str = "plasma.envelope.v1:"
+priv const ENVELOPE_MIN_LEN: u64 = 1 + 12 + 16
+
+priv fn envelope_aad(aad: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(ENVELOPE_DOMAIN.len() + aad.len())
+    out.push_str(ENVELOPE_DOMAIN)
+    out.push_str(aad)
+    out
+}
+
+/// Authenticates and encrypts a local secret (such as a pickle key or SSSS secret)
+/// at rest using AES-256-GCM with a versioned, domain-separated envelope format.
+/// Never reuse `(master_key, nonce)`.
+pub fn seal_local_secret(master_key: [u8; 32], aad: str, plaintext: [u8], nonce: [u8; 12]) -> str {
+    let out = std.bytes.Bytes.with_capacity(ENVELOPE_MIN_LEN + plaintext.len())
+    out.push_byte(ENVELOPE_VERSION)
+    out.push_bytes(nonce)
+    let full_aad = envelope_aad(aad)
+    std.crypto.aes_gcm_seal(master_key, nonce, full_aad.view_of(), plaintext, mut out) catch {
+        std.crypto.AeadError.BadTag => { assert false },
+        std.crypto.AeadError.InvalidKeyLength => { assert false },
+        std.crypto.AeadError.InvalidNonceLength => { assert false },
+        std.crypto.AeadError.InputTooLong => { assert false },
+    }
+    b64(out.view_of())
+}
+
+/// Verifies and decrypts an envelope produced by `seal_local_secret`.
+pub fn open_local_secret(master_key: [u8; 32], aad: str, encoded: str) -> Vec<u8> fails { OlmError } {
+    let raw = unb64(encoded)?
+    if raw.len() < ENVELOPE_MIN_LEN { fail .InvalidLength }
+    if raw[0] != ENVELOPE_VERSION { fail .InvalidPickle }
+    let full_aad = envelope_aad(aad)
+    let plain = std.bytes.Bytes.with_capacity(raw.len() - ENVELOPE_MIN_LEN)
+    std.crypto.aes_gcm_open(master_key, raw[1..13], full_aad.view_of(), raw[13..], mut plain) catch {
+        std.crypto.AeadError.BadTag => fail .InvalidMac,
+        std.crypto.AeadError.InvalidKeyLength => fail .InvalidKey,
+        std.crypto.AeadError.InvalidNonceLength => fail .InvalidLength,
+        std.crypto.AeadError.InputTooLong => fail .InvalidLength,
+    }
+    plain.into_vec()
+}

@@ -1,0 +1,97 @@
+namespace plasma.platform
+
+priv const OPEN_EXTERNAL_TIMEOUT_NS: u64 = 5_000_000_000
+
+priv fn format_desktop_exec(exec_path: str) -> str {
+    let clean = sanitize_single_line(exec_path)
+    let needs_quote = clean.contains(" ") || clean.contains("\"") || clean.contains("\\")
+    if !needs_quote {
+        return clean
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0u64..clean.len() {
+        let b = clean.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+pub fn desktop_entry_text(exec_path: str) -> str {
+    let exec_field = format_desktop_exec(exec_path)
+    let out = std.bytes.Bytes.new()
+    out.push_str("[Desktop Entry]\n")
+    out.push_str("Type=Application\n")
+    out.push_str("Version=1.0\n")
+    out.push_str("Name=Plasma\n")
+    out.push_str("Comment=Modern Matrix client in Blood\n")
+    out.push_str("Exec=")
+    out.push_str(exec_field)
+    out.push_str("\n")
+    out.push_str("Icon=plasma\n")
+    out.push_str("Terminal=false\n")
+    out.push_str("Categories=Network;InstantMessaging;Chat;\n")
+    out.push_str("StartupWMClass=plasma\n")
+    out.into_str_lossy()
+}
+
+priv fn resolve_xdg_subdir(env_var: str, fallback_rel: str, subdir: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    if std.sys.Env.var_non_empty(env_var) is .Some(base) {
+        return std.path.join(base, subdir)
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let root = std.path.join(home, fallback_rel)
+        return std.path.join(root, subdir)
+    }
+    fail std.sys.io(.NotFound, "HOME")
+}
+
+pub fn install_desktop_entry(exec_path: str, autostart: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let content = desktop_entry_text(exec_path)
+    let apps_dir = resolve_xdg_subdir("XDG_DATA_HOME", ".local/share", "applications")?
+    std.sys.Fs.make_dir_all(apps_dir)?
+    let app_file = std.path.join(apps_dir, "plasma.desktop")
+    std.sys.write_text(app_file, content)?
+    let written: Vec<str> = [app_file]
+    if autostart {
+        let auto_dir = resolve_xdg_subdir("XDG_CONFIG_HOME", ".config", "autostart")?
+        std.sys.Fs.make_dir_all(auto_dir)?
+        let auto_file = std.path.join(auto_dir, "plasma.desktop")
+        std.sys.write_text(auto_file, content)?
+        written.push(auto_file)
+    }
+    written
+}
+
+priv fn is_valid_external_target(target: str) -> bool {
+    if target.is_empty() || target.starts_with("-") {
+        return false
+    }
+    for i in 0u64..target.len() {
+        let b = target.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn open_external(target: str) -> bool needs { std.sys.Process } {
+    let trimmed = target.trim()
+    if !is_valid_external_target(trimmed) {
+        return false
+    }
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, trimmed)
+    std.sys.timeout(mut cmd, OPEN_EXTERNAL_TIMEOUT_NS)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    !out.timed_out && exit_is_zero(out.status)
+}

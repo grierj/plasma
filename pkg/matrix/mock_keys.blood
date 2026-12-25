@@ -69,7 +69,63 @@ priv fn mock_keys(mut s: MockState, device: str, user: str, action: str, n: std.
         }
         if !devices.is_empty() || action == "query" { result.push(pair_json(uid, fields_json(devices))) }
     }
+    if action == "query" {
+        let masters: Vec<str> = []
+        let self_sigs: Vec<str> = []
+        let user_sigs: Vec<str> = []
+        let it2 = users.fields()
+        while it2.next(users) is .Some(f) {
+            let uid = f.key_str()
+            if s.master_keys.get_cloned(uid) is .Some(mk) { masters.push(pair_json(uid, mk)) }
+            if s.self_signing_keys.get_cloned(uid) is .Some(ssk) { self_sigs.push(pair_json(uid, ssk)) }
+            if s.user_signing_keys.get_cloned(uid) is .Some(usk) { user_sigs.push(pair_json(uid, usk)) }
+        }
+        let body = "{\"failures\":{},${pair_json(key, fields_json(result))}"
+        body.push(",\"master_keys\":${fields_json(masters)}")
+        body.push(",\"self_signing_keys\":${fields_json(self_sigs)}")
+        body.push(",\"user_signing_keys\":${fields_json(user_sigs)}}")
+        return reply(200, body)
+    }
     reply(200, "{\"failures\":{},${pair_json(key, fields_json(result))}}")
+}
+
+priv fn mock_cross_signing_upload(mut s: MockState, user: str, n: std.json.DocNode) -> (u16, str, Vec<u8>) {
+    let .Some(auth) = n.get("auth") else {
+        s.seq += 1
+        let session = "uia-${s.seq}"
+        s.uia_sessions.insert(session.clone(), user.clone())
+        return reply(401, "{\"flows\":[{\"stages\":[\"m.login.password\"]}],\"params\":{},\"session\":${quote(session)}}")
+    }
+    let session = string_field(auth, "session") ?? ""
+    let password = string_field(auth, "password") ?? ""
+    let expected_user = s.uia_sessions.get_cloned(session) ?? ""
+    if expected_user != user {
+        return problem(401, "M_FORBIDDEN", "Invalid UIA session")
+    }
+    if s.passwords.get_view(user) is .Some(saved) {
+        if saved != password { return problem(401, "M_FORBIDDEN", "Invalid password") }
+    }
+    let _ = s.uia_sessions.remove(session)
+    if n.get("master_key") is .Some(mk) { s.master_keys.insert(user.clone(), raw_node(mk)) }
+    if n.get("self_signing_key") is .Some(ssk) { s.self_signing_keys.insert(user.clone(), raw_node(ssk)) }
+    if n.get("user_signing_key") is .Some(usk) { s.user_signing_keys.insert(user.clone(), raw_node(usk)) }
+    s.seq += 1
+    s.changed.insert(user.clone(), s.seq)
+    reply(200, "{}")
+}
+
+priv fn mock_signatures_upload(mut s: MockState, n: std.json.DocNode) -> (u16, str, Vec<u8>) {
+    let it = n.fields()
+    while it.next(n) is .Some(user_entry) {
+        let uid = user_entry.key_str()
+        if user_entry.value.is_object() {
+            let kit = user_entry.value.fields()
+            while kit.next(user_entry.value) is .Some(key_entry) {
+                s.key_signatures.insert("$uid\n${key_entry.key_str()}", raw_node(key_entry.value))
+            }
+        }
+    }
+    reply(200, "{\"failures\":{}}")
 }
 
 priv fn deliver(mut s: MockState, sender: str, kind: str, n: std.json.DocNode) {

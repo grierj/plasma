@@ -36,9 +36,21 @@ priv struct MockState {
     devices: Map<str, MockDevice> = Map.new()
     changed: Map<str, u64> = Map.new()
     rooms: Map<str, MockRoom> = Map.new()
+    public_rooms: Set<str> = Set.new()
     aliases: Map<str, str> = Map.new()
     media: Map<str, (str, Vec<u8>)> = Map.new()
     transactions: Map<str, str> = Map.new()
+    profiles: Map<str, (Option<str>, Option<str>)> = Map.new()
+    presence: Map<str, (str, str, u64)> = Map.new()
+    account_data: Map<str, Map<str, str>> = Map.new()
+    room_account_data: Map<str, Map<str, str>> = Map.new()
+    push_rules: Map<str, Map<str, str>> = Map.new()
+    master_keys: Map<str, str> = Map.new()
+    self_signing_keys: Map<str, str> = Map.new()
+    user_signing_keys: Map<str, str> = Map.new()
+    key_signatures: Map<str, str> = Map.new()
+    uia_sessions: Map<str, str> = Map.new()
+    backups: Map<str, Vec<MockBackupVersion>> = Map.new()
 }
 
 pub struct MockHomeserver {
@@ -91,16 +103,22 @@ pub fn handle_request(hs: MockHomeserver, method: http.Method, target: str, auth
 priv fn route(mut s: MockState, method: http.Method, p: Vec<str>, query: str, auth: Option<str>,
     content_type: Option<str>, body: [u8]) -> (u16, str, Vec<u8>) {
     if p == [".well-known", "matrix", "client"] {
-        return reply(200, "{\"m.homeserver\":${string_object("base_url", "https://${s.server}")}}")
+        let foci = "[{\"type\":\"livekit\",\"livekit_service_url\":\"https://livekit.${s.server}\"}]"
+        return reply(200, "{\"m.homeserver\":${string_object("base_url", "https://${s.server}")},\"org.matrix.rtc.foci\":$foci}")
     }
     if p == ["_matrix", "client", "versions"] {
-        return reply(200, r#"{"versions":["v1.1","v1.11"]}"#)
+        return reply(200, r#"{"versions":["v1.1","v1.11"],"unstable_features":{"org.matrix.simplified_msc3575":true,"org.matrix.e2e_cross_signing":true}}"#)
     }
     let v3 = p.len() >= 4 && p[0] == "_matrix" && p[1] == "client" && p[2] == "v3"
+    let v1 = p.len() >= 4 && p[0] == "_matrix" && p[1] == "client" && p[2] == "v1"
+    let unstable = p.len() >= 5 && p[0] == "_matrix" && p[1] == "client" && p[2] == "unstable"
     let legacy = p.len() >= 4 && p[0] == "_matrix" && p[1] == "media" && p[2] == "v3"
-    let media = p.len() >= 5 && p[0] == "_matrix" && p[1] == "client" && p[2] == "v1" && p[3] == "media"
-    if legacy && method == .Get { return get_media(s, p, 3) }
-    if !v3 && !media && !legacy { return problem(404, "M_UNRECOGNIZED", "Unsupported endpoint") }
+    let media = v1 && p.len() >= 5 && p[3] == "media"
+    if legacy && method == .Get {
+        if p[3] == "preview_url" { return mock_preview_url(query) }
+        return get_media(s, p, 3)
+    }
+    if !v3 && !v1 && !unstable && !legacy { return problem(404, "M_UNRECOGNIZED", "Unsupported endpoint") }
     if v3 && p[3] == "login" {
         if method == .Get {
             return reply(200, r#"{"flows":[{"type":"m.login.password"},{"type":"m.login.token"}]}"#)
@@ -118,7 +136,11 @@ priv fn route(mut s: MockState, method: http.Method, p: Vec<str>, query: str, au
         return problem(401, "M_UNKNOWN_TOKEN", "Unknown device")
     }
     let user = identity.user.clone()
-    if media && method == .Get { return get_media(s, p, 4) }
+    if media && method == .Get {
+        if p[4] == "preview_url" { return mock_preview_url(query) }
+        return get_media(s, p, 4)
+    }
+    if v1 && p[3] == "rooms" && method == .Get { return mock_v1_rooms(s, user, p, query) }
     if legacy && p[3] == "upload" && method == .Post {
         s.seq += 1
         let id = "media${s.seq}"
@@ -126,6 +148,13 @@ priv fn route(mut s: MockState, method: http.Method, p: Vec<str>, query: str, au
         data.push_bytes(body)
         s.media.insert(id.clone(), (content_type.clone() ?? "application/octet-stream", data.into_vec()))
         return reply(200, string_object("content_uri", "mxc://${s.server}/$id"))
+    }
+    let json = if body.len() == 0 { "{}" } else { std.text.from_utf8_slice(body) ?? "" }
+    let doc = std.json.Doc.parse(json) catch { e => return problem(400, "M_BAD_JSON", e.format()) }
+    let n = doc.root()
+    if !n.is_object() { return problem(400, "M_BAD_JSON", "Expected an object") }
+    if unstable && p.len() == 5 && p[3] == "org.matrix.simplified_msc3575" && p[4] == "sync" && method == .Post {
+        return reply(200, mock_sliding_sync(mut s, user, device, query, n))
     }
     if !v3 { return problem(404, "M_UNRECOGNIZED", "Unsupported endpoint") }
     let action = p[3].clone()
@@ -139,17 +168,26 @@ priv fn route(mut s: MockState, method: http.Method, p: Vec<str>, query: str, au
         s.changed.insert(user, s.seq)
         return reply(200, "{}")
     }
-    if action == "profile" && p.len() == 5 && method == .Get {
-        let id = plasma.model.UserId.parse(p[4]) catch { e => return problem(400, "M_INVALID_PARAM", "Invalid user: $e") }
-        return reply(200, string_object("displayname", id.localpart()))
+    if action == "profile" && p.len() >= 5 { return mock_profile(mut s, method, user, p, n) }
+    if action == "presence" && p.len() >= 5 { return mock_presence(mut s, method, user, p, n) }
+    if action == "directory" && p.len() >= 5 { return mock_directory_room(mut s, method, p, n) }
+    if action == "publicRooms" && method == .Post { return mock_public_rooms(s, n) }
+    if action == "search" && method == .Post { return mock_search(s, user, n) }
+    if action == "pushrules" { return mock_push_rules(mut s, method, user, p, n) }
+    if action == "user" { return mock_account_data(mut s, method, user, p, n) }
+    if action == "room_keys" { return mock_room_keys(mut s, method, user, p, query, n) }
+    if action == "voip" && p.len() == 5 && p[4] == "turnServer" && method == .Get {
+        return mock_turn_server(s)
     }
     if action == "sync" && method == .Get { return reply(200, mock_sync(mut s, user, device, query)) }
-    let json = if body.len() == 0 { "{}" } else { std.text.from_utf8_slice(body) ?? "" }
-    let doc = std.json.Doc.parse(json) catch { e => return problem(400, "M_BAD_JSON", e.format()) }
-    let n = doc.root()
-    if !n.is_object() { return problem(400, "M_BAD_JSON", "Expected an object") }
-    if action == "keys" && p.len() == 5 && method == .Post {
-        return mock_keys(mut s, device, user, p[4], n)
+    if action == "keys" && method == .Post {
+        if p.len() == 5 { return mock_keys(mut s, device, user, p[4], n) }
+        if p.len() == 6 && p[4] == "device_signing" && p[5] == "upload" {
+            return mock_cross_signing_upload(mut s, user, n)
+        }
+        if p.len() == 6 && p[4] == "signatures" && p[5] == "upload" {
+            return mock_signatures_upload(mut s, n)
+        }
     }
     if action == "createRoom" && method == .Post { return mock_create(mut s, user, n) }
     let txn = "$device:${std.json.encode(p)}"
@@ -161,7 +199,7 @@ priv fn route(mut s: MockState, method: http.Method, p: Vec<str>, query: str, au
             return reply(200, "{}")
         }
     }
-    if (action == "join" && p.len() == 5) || (action == "rooms" && p.len() >= 6) {
+    if ((action == "join" || action == "knock") && p.len() == 5) || (action == "rooms" && p.len() >= 6) {
         let id = s.aliases.get_cloned(p[4]) ?? p[4].clone()
         let .Some(index) = s.rooms.index_of_opt(id) else { return problem(404, "M_NOT_FOUND", "Unknown room") }
         let rooms = s.rooms.values_view_mut()

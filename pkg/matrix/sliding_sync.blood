@@ -1,0 +1,165 @@
+namespace plasma.matrix
+
+pub struct SlidingSyncParams {
+    pub pos: Option<str> = .None
+    pub timeout_ms: u64 = 1000
+    pub timeline_limit: u64 = 20
+}
+
+priv fn write_required_state_pair(mut w: std.json.Writer, kind: str, state_key: str) {
+    w.begin_array()
+    w.str(kind)
+    w.str(state_key)
+    w.end_array()
+}
+
+priv fn sliding_sync_body(params: SlidingSyncParams) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("lists")
+    w.begin_object()
+    w.key("all")
+    w.begin_object()
+    w.key("ranges")
+    w.begin_array()
+    w.begin_array()
+    w.u64(0)
+    w.u64(199)
+    w.end_array()
+    w.end_array()
+    w.field_u64("timeline_limit", params.timeline_limit)
+    w.key("required_state")
+    w.begin_array()
+    write_required_state_pair(mut w, "m.room.name", "")
+    write_required_state_pair(mut w, "m.room.topic", "")
+    write_required_state_pair(mut w, "m.room.avatar", "")
+    write_required_state_pair(mut w, "m.room.encryption", "")
+    write_required_state_pair(mut w, "m.room.create", "")
+    write_required_state_pair(mut w, "m.room.power_levels", "")
+    write_required_state_pair(mut w, "m.room.member", r"$ME")
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.key("extensions")
+    w.begin_object()
+    for ext in ["to_device", "e2ee", "account_data", "typing", "receipts"] {
+        w.key(ext)
+        w.begin_object()
+        w.field_bool("enabled", true)
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn collect_room_ephemerals(ext: std.json.DocNode, section: str,
+    mut target: Map<str, Vec<RawMatrixEvent>>) fails { Error } {
+    let .Some(block) = ext.get(section) else { return }
+    let .Some(rooms) = block.get("rooms") else { return }
+    let it = rooms.fields()
+    while it.next(rooms) is .Some(f) {
+        let rid = f.key_str()
+        let ev = parse_event(f.value)?
+        let list = target.remove(rid) ?? []
+        list.push(ev)
+        target.insert(rid, list)
+    }
+}
+
+pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error } {
+    let doc = document(raw_json)?
+    let n = doc.root()
+    let out = SyncResponse {
+        next_batch: required_string(n, "pos")?,
+        joined: [], invited: [], left: [],
+        account_data: [], to_device: [],
+        device_lists_changed: [], device_lists_left: [],
+        otks_count: Map.new()
+    }
+    let ephemerals: Map<str, Vec<RawMatrixEvent>> = Map.new()
+    if n.get("extensions") is .Some(ext) {
+        if ext.get("to_device") is .Some(td) {
+            if td.get("events") is .Some(evs) { out.to_device = event_array(evs)? }
+        }
+        if ext.get("e2ee") is .Some(e2ee) {
+            if e2ee.get("device_lists") is .Some(lists) {
+                out.device_lists_changed = strings(lists, "changed")
+                out.device_lists_left = strings(lists, "left")
+            }
+            out.otks_count = key_counts(e2ee, "device_one_time_keys_count")
+        }
+        if ext.get("account_data") is .Some(ad) {
+            if ad.get("global") is .Some(global) { out.account_data = event_array(global)? }
+        }
+        collect_room_ephemerals(ext, "typing", mut ephemerals)?
+        collect_room_ephemerals(ext, "receipts", mut ephemerals)?
+    }
+    if n.get("rooms") is .Some(rooms) {
+        let it = rooms.fields()
+        while it.next(rooms) is .Some(f) {
+            let rid = f.key_str()
+            let r = f.value
+            if r.get("invite_state") is .Some(inv) {
+                if inv.is_array() {
+                    out.invited.push(InvitedRoomSync {
+                        room_id: rid,
+                        invite_state: event_array(inv)?
+                    })
+                    continue
+                }
+            }
+            let state_events: Vec<RawMatrixEvent> = if r.get("required_state") is .Some(st) {
+                event_array(st)?
+            } else {
+                []
+            }
+            let timeline_events: Vec<RawMatrixEvent> = if r.get("timeline") is .Some(tl) {
+                event_array(tl)?
+            } else {
+                []
+            }
+            let limited = if r.get("limited") is .Some(v) { v.as_bool() ?? false } else { false }
+            let room_eph = ephemerals.remove(rid) ?? []
+            out.joined.push(JoinedRoomSync {
+                room_id: rid,
+                state_events,
+                timeline_events,
+                timeline_limited: limited,
+                prev_batch: string_field(r, "prev_batch"),
+                ephemeral_events: room_eph,
+                notification_count: number_field(r, "notification_count"),
+                highlight_count: number_field(r, "highlight_count")
+            })
+        }
+    }
+    ephemerals.for_each { rid, evs =>
+        out.joined.push(JoinedRoomSync {
+            room_id: rid.clone(),
+            state_events: [],
+            timeline_events: [],
+            timeline_limited: false,
+            prev_batch: .None,
+            ephemeral_events: evs.clone(),
+            notification_count: 0,
+            highlight_count: 0
+        })
+    }
+    out
+}
+
+pub fn sliding_sync(mut c: MatrixClient, params: SlidingSyncParams) -> SyncResponse needs { http.Client } fails { Error } {
+    if params.timeout_ms > std.u64.MAX - 30000 {
+        fail Error.Http { message: "Sliding sync timeout exceeds the HTTP timeout range" }
+    }
+    let query = "timeout=${params.timeout_ms}"
+    if params.pos is .Some(pos) { query.push("&pos=${component(pos)}") }
+    let timeout = http.ClientTimeout {
+        headers_ms: params.timeout_ms + 15000, total_ms: params.timeout_ms + 30000,
+        idle_ms: params.timeout_ms + 15000
+    }
+    let body = http.ClientBody.Json { data: sliding_sync_body(params) }
+    let bytes = execute(c, .Post, "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync",
+        query, .Some(body), .Some("application/json"), timeout)?
+    parse_sliding_sync_response(json_text(bytes)?)?
+}

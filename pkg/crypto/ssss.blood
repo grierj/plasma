@@ -100,12 +100,14 @@ pub struct EncryptedAttachment {
 
 /// Matrix v2 media uses a fresh key and a random 64-bit nonce followed by eight zero bytes.
 pub fn encrypt_attachment(plain: [u8], key: [u8; 32], iv: [u8; 16]) -> EncryptedAttachment {
-    let ciphertext = aes256_ctr_xor(key, iv, plain)
+    let counter = iv
+    for i in 8..16 { counter[i] = 0 }
+    let ciphertext = aes256_ctr_xor(key, counter, plain)
     let sha256_b64 = b64(std.crypto.sha256(ciphertext))
     EncryptedAttachment {
         ciphertext,
         key_b64url: std.enc.base64_str(key, .UrlNoPad),
-        iv_b64: b64(iv),
+        iv_b64: b64(counter),
         sha256_b64,
     }
 }
@@ -119,4 +121,79 @@ pub fn decrypt_attachment(ciphertext: [u8], key_b64url: str, iv_b64: str, sha256
     let iv = unb64(iv_b64)?
     if key.len() != 32 || iv.len() != 16 { fail .InvalidLength }
     aes256_ctr_xor(fixed32(key), fixed16(iv), ciphertext)
+}
+
+@derive(std.Json)
+priv struct EncryptedFileJwk {
+    kty: str
+    key_ops: Vec<str>
+    alg: str
+    k: str
+    ext: bool
+}
+
+@derive(std.Json)
+priv struct EncryptedFileHashes {
+    sha256: str
+}
+
+@derive(std.Json)
+priv struct EncryptedFileObject {
+    url: str
+    v: str
+    key: EncryptedFileJwk
+    iv: str
+    hashes: EncryptedFileHashes
+}
+
+pub fn encode_encrypted_file_json(mxc_url: str, att: EncryptedAttachment) -> str {
+    let ops: Vec<str> = ["encrypt", "decrypt"]
+    let obj = EncryptedFileObject {
+        url: mxc_url.clone(),
+        v: "v2",
+        key: EncryptedFileJwk {
+            kty: "oct",
+            key_ops: ops,
+            alg: "A256CTR",
+            k: att.key_b64url.clone(),
+            ext: true,
+        },
+        iv: att.iv_b64.clone(),
+        hashes: EncryptedFileHashes { sha256: att.sha256_b64.clone() },
+    }
+    std.json.encode(obj)
+}
+
+pub fn decode_encrypted_file_json(raw_json: str) -> (str, str, str, str) fails { OlmError } {
+    let v = parse_json(raw_json)?
+    let .Some(ver_val) = v.get_view("v") else { fail .InvalidMessage }
+    if ver_val.as_str_view() != .Some("v2") { fail .InvalidMessage }
+    let .Some(url_val) = v.get_view("url") else { fail .InvalidMessage }
+    let .Some(url) = url_val.as_str() else { fail .InvalidMessage }
+    if url.is_empty() { fail .InvalidMessage }
+    let .Some(key_obj) = v.get_view("key") else { fail .InvalidKey }
+    let .Some(kty_val) = key_obj.get_view("kty") else { fail .InvalidKey }
+    if kty_val.as_str_view() != .Some("oct") { fail .InvalidKey }
+    let .Some(alg_val) = key_obj.get_view("alg") else { fail .InvalidKey }
+    if alg_val.as_str_view() != .Some("A256CTR") { fail .InvalidKey }
+    if key_obj.get_view("ext") is .Some(ext_val) {
+        if ext_val.as_bool() != .Some(true) { fail .InvalidKey }
+    }
+    let .Some(k_val) = key_obj.get_view("k") else { fail .InvalidKey }
+    let .Some(key_b64url) = k_val.as_str() else { fail .InvalidKey }
+    let raw_key = std.enc.base64_decode_vec(key_b64url, .UrlNoPad) catch {
+        std.Malformed { .. } => fail .InvalidEncoding
+    }
+    defer raw_key.zeroize()
+    if raw_key.len() != 32 { fail .InvalidLength }
+    let .Some(iv_val) = v.get_view("iv") else { fail .InvalidMessage }
+    let .Some(iv_b64) = iv_val.as_str() else { fail .InvalidMessage }
+    let raw_iv = unb64(iv_b64)?
+    if raw_iv.len() != 16 { fail .InvalidLength }
+    let .Some(hashes_obj) = v.get_view("hashes") else { fail .InvalidMessage }
+    let .Some(sha_val) = hashes_obj.get_view("sha256") else { fail .InvalidMessage }
+    let .Some(sha256_b64) = sha_val.as_str() else { fail .InvalidMessage }
+    let raw_sha = unb64(sha256_b64)?
+    if raw_sha.len() != 32 { fail .InvalidLength }
+    (url, key_b64url, iv_b64, sha256_b64)
 }

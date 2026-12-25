@@ -1,0 +1,83 @@
+namespace plasma.matrix
+
+pub struct TurnServerInfo {
+    pub username: str = ""
+    pub password: str = ""
+    pub uris: Vec<str> = []
+    pub ttl: u64 = 0
+}
+
+pub struct CallMemberParams {
+    pub room_id: str
+    pub user_id: str
+    pub device_id: str
+    pub call_id: str
+    pub focus_url: str
+    pub expires_ms: u64 = 3600000
+    pub active: bool = true
+}
+
+pub fn get_turn_server(c: MatrixClient) -> TurnServerInfo needs { http.Client } fails { Error } {
+    let doc = document(get_json(c, "/_matrix/client/v3/voip/turnServer")?)?
+    let n = doc.root()
+    TurnServerInfo {
+        username: string_field(n, "username") ?? "",
+        password: string_field(n, "password") ?? "",
+        uris: strings(n, "uris"),
+        ttl: number_field(n, "ttl")
+    }
+}
+
+pub fn discover_rtc_foci(c: MatrixClient) -> Vec<str> needs { http.Client } fails { Error } {
+    let raw = get_json(c, "/.well-known/matrix/client") catch {
+        Error.Api { status, .. } if status == 404 => return []
+        _ => ?
+    }
+    let doc = document(raw)?
+    let out: Vec<str> = []
+    if doc.root().get("org.matrix.rtc.foci") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(item) {
+            if string_field(item, "livekit_service_url") is .Some(url) {
+                out.push(url)
+            } else if string_field(item, "url") is .Some(url) {
+                out.push(url)
+            } else if item.as_str() is .Some(url) {
+                out.push(url)
+            }
+        }
+    }
+    out
+}
+
+pub fn send_call_member_state(mut c: MatrixClient, params: CallMemberParams) -> str needs { http.Client } fails { Error } {
+    let state_key = "_${params.user_id}_${params.device_id}"
+    let content = if params.active {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("memberships")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("application", "m.call")
+        w.field_str("call_id", params.call_id)
+        w.field_str("device_id", params.device_id)
+        w.field_str("scope", "m.room")
+        w.field_u64("expires", params.expires_ms)
+        if !params.focus_url.is_empty() {
+            w.key("foci_preferred")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "livekit")
+            w.field_str("livekit_service_url", params.focus_url)
+            w.end_object()
+            w.end_array()
+        }
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.finish()
+    } else {
+        "{}"
+    }
+    send_state_event(mut c, params.room_id, "org.matrix.msc3401.call.member", state_key, content)?
+}
