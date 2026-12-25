@@ -6,6 +6,22 @@
 
 ---
 
+## Installation
+
+**Recommended: Install with your AI agent**
+
+Tell your coding agent:
+
+```text
+Read https://raw.githubusercontent.com/grierj/plasma/master/INSTALL.md and install Plasma to my local system.
+```
+
+*(If you already cloned this repository: `"Read INSTALL.md and install Plasma to my local system."`)*
+
+Prefer to install manually or inspect every step first? See [`INSTALL.md`](INSTALL.md) for the full prebuilt and build-from-source runbook, or download the latest archive from [GitHub Releases](https://github.com/grierj/plasma/releases).
+
+---
+
 ## Features
 
 ### 1. Pure-Blood Matrix End-to-End Encryption (`pkg/crypto`)
@@ -153,13 +169,17 @@ Spins up a local Matrix Synapse container and runs a real Rust `vodozemac` peer 
 
 ## Packaging
 
-- **Freedesktop Entry:** [`packaging/linux/plasma.desktop`](packaging/linux/plasma.desktop)
+- **Agent-First Install Guide:** [`INSTALL.md`](INSTALL.md)
+- **Freedesktop Entry & Icon:** [`packaging/linux/plasma.desktop`](packaging/linux/plasma.desktop), [`packaging/linux/plasma.svg`](packaging/linux/plasma.svg)
 - **Arch Linux PKGBUILD:** [`packaging/linux/PKGBUILD`](packaging/linux/PKGBUILD)
-- **Reproducible Linux Release Tarball:**
+- **Reproducible Portable Linux Release Tarball:**
 
 ```bash
 ./packaging/build-release.sh
-# Produces dist/plasma-v0.1.0-linux-x86_64.tar.gz (containing plasma, plasma.desktop, README.md, and SHA256SUMS)
+# Produces dist/plasma-v0.1.0-linux-x86_64.tar.gz and dist/SHA256SUMS
+# Bundle layout: bin/plasma, lib/libwgpu_native.so, share/applications/plasma.desktop,
+#                share/icons/hicolor/scalable/apps/plasma.svg, INSTALL.md, README.md,
+#                LICENSE, THIRD_PARTY_NOTICES.md, and inner SHA256SUMS
 ```
 
 ---
