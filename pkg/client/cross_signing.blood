@@ -1,0 +1,284 @@
+namespace plasma.client
+
+priv const SSSS_ALGO: str = "m.secret_storage.v1.aes-hmac-sha2"
+priv const BACKUP_ALGO: str = "m.megolm_backup.v1.curve25519-aes-sha2"
+priv const SECRET_MSK: str = "m.cross_signing.master"
+priv const SECRET_SSK: str = "m.cross_signing.self_signing"
+priv const SECRET_USK: str = "m.cross_signing.user_signing"
+priv const SECRET_BACKUP: str = "m.megolm_backup.v1"
+
+priv fn decode_secret_32(bytes: [u8]) -> Option<[u8; 32]> {
+    if bytes.len() == 32 {
+        let out: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut out, bytes)
+        return .Some(out)
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return .None }
+    let trimmed = text.trim()
+    let raw: [u8; 32] = [0; 32]
+    if (std.enc.base64_decode_into(trimmed, .StandardNoPad, mut raw) ?? 0) == 32 {
+        return .Some(raw)
+    }
+    if (std.enc.base64_decode_into(trimmed, .Standard, mut raw) ?? 0) == 32 {
+        return .Some(raw)
+    }
+    .None
+}
+
+priv fn ssss_encrypted_account_data(key_id: str, sec: plasma.crypto.SsssSecret) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("encrypted")
+    w.begin_object()
+    w.key(key_id)
+    w.begin_object()
+    w.field_str("iv", sec.iv)
+    w.field_str("ciphertext", sec.ciphertext)
+    w.field_str("mac", sec.mac)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn upload_ssss_secret(
+    mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore,
+    master_key: Option<[u8; 32]>,
+    ssss_key: [u8; 32],
+    key_id: str,
+    secret_name: str,
+    seed: [u8; 32],
+) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let b64_seed = std.enc.base64_str(seed, .StandardNoPad)
+    let iv = iv16()?
+    let encrypted = plasma.crypto.encrypt_secret(ssss_key, secret_name, std.bytes.of_str(b64_seed), iv)
+    let content = ssss_encrypted_account_data(key_id, encrypted)
+    plasma.matrix.set_account_data(mut mc, secret_name, content) catch { err => fail Error.Matrix { err } }
+    store.set_account_data("", secret_name, content) catch { err => fail Error.Store { err } }
+    let n = nonce12()?
+    store.save_secret_sealed(secret_name, seed, master_key, n) catch { err => fail Error.Store { err } }
+}
+
+priv fn self_sign_own_device_with_ssk(
+    mgr: E2eeManager,
+    mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore,
+    ssk: plasma.crypto.CrossSigningKeyPair,
+) needs { http.Client, std.sys.Fs } fails { Error } {
+    let dev_raw = device_json(mgr)?
+    let signed_dev = plasma.crypto.sign_device_json(ssk, mgr.user_id, dev_raw) catch { err => fail crypto_error(err) }
+    let sig_payload = "{${q(mgr.user_id)}:{${q(mgr.device_id)}:$signed_dev}}"
+    let _ = plasma.matrix.upload_key_signatures(mut mc, sig_payload) catch { err => fail Error.Matrix { err } }
+    let dev = plasma.model.DeviceInfo {
+        user_id: mgr.user_id.clone(),
+        device_id: mgr.device_id.clone(),
+        curve25519_key: mgr.account.identity_curve25519_b64(),
+        ed25519_key: mgr.account.identity_ed25519_b64(),
+        verified: true,
+        trust: .VerifiedCrossSigned,
+    }
+    save_device_with_raw(mut store, dev, signed_dev)?
+}
+
+priv fn sign_peer_master_on_sas(
+    mut mgr: E2eeManager,
+    mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore,
+    peer_user_id: str,
+) needs { http.Client, std.sys.Fs } fails { Error } {
+    let usk_opt = store.load_secret_sealed(SECRET_USK, mgr.master_key) catch { err => fail Error.Store { err } }
+    let .Some(usk_raw) = usk_opt else { return }
+    let .Some(usk_seed) = decode_secret_32(usk_raw) else { return }
+    let usk = plasma.crypto.CrossSigningKeyPair.from_seed(usk_seed)
+    let peer_keys = store.load_cross_signing_keys(peer_user_id) catch { err => fail Error.Store { err } }
+    let peer_master: Option<plasma.store.StoredCrossSigningKey> = .None
+    for k in peer_keys {
+        if k.usage == "master" { peer_master = .Some(k.clone()) }
+    }
+    if peer_master.is_none() {
+        query_and_store_devices(mut mgr, mut mc, mut store, [peer_user_id.clone()])?
+        let refreshed = store.load_cross_signing_keys(peer_user_id) catch { err => fail Error.Store { err } }
+        for k in refreshed {
+            if k.usage == "master" { peer_master = .Some(k.clone()) }
+        }
+    }
+    let .Some(pm) = peer_master else { return }
+    let signed_master = plasma.crypto.sign_peer_master_key(usk, mgr.user_id, pm.raw_json) catch { err => fail crypto_error(err) }
+    let sig_payload = "{${q(peer_user_id)}:{${q(pm.pubkey)}:$signed_master}}"
+    let _ = plasma.matrix.upload_key_signatures(mut mc, sig_payload) catch { err => fail Error.Matrix { err } }
+    store.upsert_cross_signing_key(plasma.store.StoredCrossSigningKey {
+        user_id: peer_user_id.clone(),
+        usage: "master",
+        pubkey: pm.pubkey.clone(),
+        raw_json: signed_master,
+        verified: true,
+    }) catch { err => fail Error.Store { err } }
+}
+
+pub fn PlasmaEngine.bootstrap_cross_signing(mut e: PlasmaEngine, password: Option<str>) -> str
+    needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
+    defer { e.e2ee = .Some(move mgr) }
+
+    // 1. Generate CrossSigningKeys (MSK/SSK/USK) + 32-byte SSSS recovery key + BackupKey.
+    let rng_96: [u8; 96] = [0; 96]
+    let _ = std.slice.copy_bytes(mut rng_96, random_bytes(96)?)
+    let cs = plasma.crypto.CrossSigningKeys.generate(rng_96)
+    let ssss_key = secret()?
+    let recovery_key = plasma.crypto.encode_recovery_key(ssss_key)
+    let backup_secret = secret()?
+    let backup_key = plasma.crypto.BackupKey.new(backup_secret)
+
+    // 2. Upload MSK/SSK/USK to homeserver (with optional password UIA).
+    let master_json = cs.master_key_json(mgr.user_id)
+    let ssk_json = cs.self_signing_key_json(mgr.user_id)
+    let usk_json = cs.user_signing_key_json(mgr.user_id)
+    plasma.matrix.upload_cross_signing_keys(mut e.mc, plasma.matrix.CrossSigningUpload {
+        master_json: master_json.clone(),
+        self_signing_json: ssk_json.clone(),
+        user_signing_json: usk_json.clone(),
+        user_id: .Some(mgr.user_id.clone()),
+        password: password.clone(),
+    }) catch { err => fail Error.Matrix { err } }
+
+    // 3. Upload SSSS metadata + encrypted private seeds to account data & seal locally.
+    let key_id = std.enc.hex_str(random_bytes(16)?)
+    let zero_block: [u8; 32] = [0; 32]
+    let check_enc = plasma.crypto.encrypt_secret(ssss_key, "", zero_block, iv16()?)
+    let key_meta = "{\"algorithm\":\"$SSSS_ALGO\",\"iv\":${q(check_enc.iv)},\"mac\":${q(check_enc.mac)}}"
+    let default_meta = "{\"key\":${q(key_id)}}"
+    plasma.matrix.set_account_data(mut e.mc, "m.secret_storage.key.$key_id", key_meta) catch { err => fail Error.Matrix { err } }
+    plasma.matrix.set_account_data(mut e.mc, "m.secret_storage.default_key", default_meta) catch { err => fail Error.Matrix { err } }
+    e.store.set_account_data("", "m.secret_storage.key.$key_id", key_meta) catch { err => fail Error.Store { err } }
+    e.store.set_account_data("", "m.secret_storage.default_key", default_meta) catch { err => fail Error.Store { err } }
+
+    upload_ssss_secret(mut e.mc, mut e.store, e.master_key, ssss_key, key_id, SECRET_MSK, cs.master.seed_bytes())?
+    upload_ssss_secret(mut e.mc, mut e.store, e.master_key, ssss_key, key_id, SECRET_SSK, cs.self_signing.seed_bytes())?
+    upload_ssss_secret(mut e.mc, mut e.store, e.master_key, ssss_key, key_id, SECRET_USK, cs.user_signing.seed_bytes())?
+    upload_ssss_secret(mut e.mc, mut e.store, e.master_key, ssss_key, key_id, SECRET_BACKUP, backup_key.secret_bytes())?
+
+    // 4. Sign own device key with SSK and upload signature.
+    self_sign_own_device_with_ssk(mgr, mut e.mc, mut e.store, cs.self_signing)?
+
+    // 5. Create Megolm key backup version and persist local cross_signing_keys.
+    let raw_auth = "{\"public_key\":${q(backup_key.public_key_b64())}}"
+    let signed_auth = cs.master.sign_json(raw_auth, mgr.user_id) catch { err => fail crypto_error(err) }
+    let backup_version = plasma.matrix.create_key_backup_version(mut e.mc, BACKUP_ALGO, signed_auth) catch { err => fail Error.Matrix { err } }
+
+    e.store.upsert_cross_signing_key(plasma.store.StoredCrossSigningKey {
+        user_id: mgr.user_id.clone(),
+        usage: "master",
+        pubkey: cs.master.public_b64(),
+        raw_json: master_json,
+        verified: true,
+    }) catch { err => fail Error.Store { err } }
+    e.store.upsert_cross_signing_key(plasma.store.StoredCrossSigningKey {
+        user_id: mgr.user_id.clone(),
+        usage: "self_signing",
+        pubkey: cs.self_signing.public_b64(),
+        raw_json: ssk_json,
+        verified: true,
+    }) catch { err => fail Error.Store { err } }
+    e.store.upsert_cross_signing_key(plasma.store.StoredCrossSigningKey {
+        user_id: mgr.user_id.clone(),
+        usage: "user_signing",
+        pubkey: cs.user_signing.public_b64(),
+        raw_json: usk_json,
+        verified: true,
+    }) catch { err => fail Error.Store { err } }
+
+    e.store.set_meta("backup_version", backup_version) catch { err => fail Error.Store { err } }
+    e.store.set_meta("backup_count", "0") catch { err => fail Error.Store { err } }
+    e.recovery_key_display = recovery_key.clone()
+    recovery_key
+}
+
+priv fn find_cs_key(keys: [plasma.store.StoredCrossSigningKey], user_id: str, usage: str) -> Option<plasma.store.StoredCrossSigningKey> {
+    for k in keys {
+        if k.user_id == user_id && k.usage == usage {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+priv fn decode_pub32(b64: str) -> Option<[u8; 32]> {
+    let raw: [u8; 32] = [0; 32]
+    if (std.enc.base64_decode_into(b64, .StandardNoPad, mut raw) ?? 0) == 32 {
+        return .Some(raw)
+    }
+    .None
+}
+
+priv fn compute_device_trust(
+    mut store: plasma.store.PlasmaStore,
+    all_cs: [plasma.store.StoredCrossSigningKey],
+    me: str,
+    dev: plasma.model.DeviceInfo,
+) -> plasma.model.DeviceTrust needs { std.sys.Fs } fails { Error } {
+    if dev.blacklisted { return .Blacklisted }
+    let raw_opt = store.get_meta("dev_raw:${dev.user_id}:${dev.device_id}") catch { err => fail Error.Store { err } }
+    if raw_opt is .Some(dev_raw) {
+        if find_cs_key(all_cs, me, "master") is .Some(own_master) {
+            if decode_pub32(own_master.pubkey) is .Some(own_master_pub) {
+                if dev.user_id == me {
+                    if find_cs_key(all_cs, me, "self_signing") is .Some(own_ssk) {
+                        if plasma.crypto.verify_self_signed_device(own_master_pub, own_ssk.raw_json, dev_raw, me, dev.device_id) {
+                            return .VerifiedCrossSigned
+                        }
+                    }
+                } else {
+                    if find_cs_key(all_cs, me, "user_signing") is .Some(own_usk) {
+                        if find_cs_key(all_cs, dev.user_id, "master") is .Some(peer_master) {
+                            if find_cs_key(all_cs, dev.user_id, "self_signing") is .Some(peer_ssk) {
+                                if plasma.crypto.verify_user_device_via_cross_signing(
+                                    own_master_pub,
+                                    own_usk.raw_json,
+                                    peer_master.raw_json,
+                                    peer_ssk.raw_json,
+                                    dev_raw,
+                                    me,
+                                    dev.user_id,
+                                    dev.device_id,
+                                ) {
+                                    return .VerifiedCrossSigned
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if dev.verified { .VerifiedLocal } else { .Unverified }
+}
+
+priv fn compute_cross_signing_status(
+    mut store: plasma.store.PlasmaStore,
+    all_cs: [plasma.store.StoredCrossSigningKey],
+    devices: [plasma.model.DeviceInfo],
+    session: Option<plasma.model.SessionInfo>,
+) -> plasma.model.CrossSigningStatus needs { std.sys.Fs } fails { Error } {
+    let status = plasma.model.CrossSigningStatus {}
+    let .Some(sess) = session else { return status }
+    if find_cs_key(all_cs, sess.user_id, "master") is .Some(mk) {
+        status.initialized = true
+        status.master_pub = mk.pubkey.clone()
+    }
+    for dev in devices {
+        if dev.user_id == sess.user_id && dev.device_id == sess.device_id {
+            status.self_signed_device = dev.trust == .VerifiedCrossSigned
+        }
+    }
+    if (store.get_meta("backup_version") catch { err => fail Error.Store { err } }) is .Some(ver) {
+        if !ver.is_empty() {
+            status.backup_enabled = true
+            status.backup_version = ver
+        }
+    }
+    if (store.get_meta("backup_count") catch { err => fail Error.Store { err } }) is .Some(cnt) {
+        status.backed_up_count = std.num.parse_u64(cnt) ?? 0
+    }
+    status
+}

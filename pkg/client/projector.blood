@@ -88,17 +88,30 @@ priv fn sender_verified(ev: plasma.store.StoredEvent, devices: Vec<plasma.model.
     let .Some(content) = doc.root().get("content") else { return false }
     let key = value(content, "sender_key")
     for dev in devices {
-        if dev.user_id == ev.sender && dev.curve25519_key == key && dev.verified && !dev.blacklisted { return true }
+        if dev.user_id == ev.sender && dev.curve25519_key == key && (dev.verified || dev.trust == .VerifiedCrossSigned) && !dev.blacklisted {
+            return true
+        }
+    }
+    false
+}
+
+priv fn slice_contains_str(list: [str], needle: str) -> bool {
+    for item in list {
+        if item == needle { return true }
     }
     false
 }
 
 priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.model.RoomMember>,
-    devices: Vec<plasma.model.DeviceInfo>, me: str) -> Vec<plasma.model.TimelineItem> {
+    devices: Vec<plasma.model.DeviceInfo>, pinned: [str], receipts: [plasma.model.ReadReceipt],
+    me: str) -> (Vec<plasma.model.TimelineItem>, Vec<plasma.model.ThreadSummary>) {
     events.sort_by_key { ev => ev.origin_server_ts }
     let removed = redactions(events)
     let items: Vec<plasma.model.TimelineItem> = []
     let indexes: Map<str, u64> = Map.new()
+    let member_names: Map<str, str> = Map.new()
+    for m in members { member_names.insert(m.user_id.clone(), m.display_name.clone()) }
+
     for ev in events {
         let .Ok(doc) = try document(ev.decrypted_json.clone() ?? ev.raw_json.clone()) else { continue }
         let root = doc.root()
@@ -106,8 +119,14 @@ priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.
         let .Some(content) = root.get("content") else { continue }
         let redacted = removed.contains(ev.event_id)
         let item = plasma.model.TimelineItem {
-            room_id: ev.room_id.clone(), event_id: ev.event_id.clone(), sender: ev.sender.clone(), sender_name: ev.sender.clone(),
-            origin_server_ts: ev.origin_server_ts, encrypted: ev.event_type == "m.room.encrypted", redacted
+            room_id: ev.room_id.clone(),
+            event_id: ev.event_id.clone(),
+            sender: ev.sender.clone(),
+            sender_name: ev.sender.clone(),
+            origin_server_ts: ev.origin_server_ts,
+            encrypted: ev.event_type == "m.room.encrypted",
+            redacted,
+            pinned: slice_contains_str(pinned, ev.event_id),
         }
         if content.get("m.relates_to") is .Some(rel) {
             let target = value(rel, "event_id")
@@ -155,20 +174,88 @@ priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.
         indexes.insert(ev.event_id.clone(), items.len())
         items.push(item)
     }
-    items
+
+    // Attach read receipts to matching timeline items.
+    for r in receipts {
+        if indexes.get_cloned(r.event_id) is .Some(idx) {
+            let disp = member_names.get_cloned(r.user_id) ?? r.user_id.clone()
+            items[idx].read_by.push(plasma.model.ReadReceipt {
+                user_id: r.user_id.clone(),
+                display_name: disp,
+                event_id: r.event_id.clone(),
+                ts: r.ts,
+            })
+        }
+    }
+
+    // Aggregate threads and update thread_reply_count on root items.
+    let threads: Vec<plasma.model.ThreadSummary> = []
+    let thread_idx: Map<str, u64> = Map.new()
+    for i in 0..items.len() {
+        let .Some(root_id) = items[i].thread_root_id.clone() else { continue }
+        if indexes.get_cloned(root_id) is .Some(ridx) {
+            items[ridx].thread_reply_count += 1
+        }
+        let sender_is_me = items[i].sender == me
+        match thread_idx.get_cloned(root_id) {
+            .Some(tidx) => {
+                threads[tidx].reply_count += 1
+                if items[i].origin_server_ts >= threads[tidx].latest_ts {
+                    threads[tidx].latest_ts = items[i].origin_server_ts
+                    threads[tidx].latest_preview = items[i].body.clone()
+                }
+                if sender_is_me { threads[tidx].participated = true }
+            }
+            .None => {
+                let root_sender = ""
+                let root_preview = ""
+                let root_participated = sender_is_me
+                if indexes.get_cloned(root_id) is .Some(ridx) {
+                    root_sender = items[ridx].sender_name.clone()
+                    root_preview = items[ridx].body.clone()
+                    if items[ridx].sender == me { root_participated = true }
+                }
+                thread_idx.insert(root_id.clone(), threads.len())
+                threads.push(plasma.model.ThreadSummary {
+                    root_event_id: root_id,
+                    room_id: items[i].room_id.clone(),
+                    root_sender_name: root_sender,
+                    root_preview,
+                    reply_count: 1,
+                    latest_ts: items[i].origin_server_ts,
+                    latest_preview: items[i].body.clone(),
+                    participated: root_participated,
+                })
+            }
+        }
+    }
+
+    (items, threads)
 }
 
 pub fn project_snapshot(mut store: plasma.store.PlasmaStore, session: Option<plasma.model.SessionInfo>,
     connection: plasma.model.ConnectionStatus, own_fingerprint: str, typing_by_room: Map<str, Vec<str>>,
     sas: Option<plasma.model.SasVerificationState>) -> plasma.model.UiSnapshot needs { std.sys.Fs } fails { Error } {
     let me = if session is .Some(s) { s.user_id.clone() } else { "" }
+    let devices = store.load_all_device_keys() catch { err => fail Error.Store { err } }
+    let all_cs = store.load_all_cross_signing_keys() catch { err => fail Error.Store { err } }
+    for dev in mut devices {
+        dev.trust = compute_device_trust(mut store, all_cs, me, dev)?
+        if dev.trust == .VerifiedCrossSigned { dev.verified = true }
+    }
+    let cs_status = compute_cross_signing_status(mut store, all_cs, devices, session)?
     let snap = plasma.model.UiSnapshot {
-        session: session.clone(), connection: connection.clone(), own_device_fingerprint: own_fingerprint.clone(),
-        sas: sas.clone(), devices: store.load_all_device_keys() catch { err => fail Error.Store { err } }
+        session: session.clone(),
+        connection: connection.clone(),
+        own_device_fingerprint: own_fingerprint.clone(),
+        sas: sas.clone(),
+        devices,
+        cross_signing: cs_status,
     }
     let rooms = store.load_rooms() catch { err => fail Error.Store { err } }
     let children = store.load_all_space_children() catch { err => fail Error.Store { err } }
     for room in mut rooms {
+        hydrate_room(mut store, mut room)?
         if room.kind == .Space {
             let space = plasma.model.SpaceSummary {
                 space_id: room.room_id.clone(), name: room.name.clone(), initials: initials(room.name),
@@ -185,7 +272,10 @@ pub fn project_snapshot(mut store: plasma.store.PlasmaStore, session: Option<pla
         }
         let members = store.load_members(room.room_id) catch { err => fail Error.Store { err } }
         for member in mut members {
-            member.power_level = room.power_levels.user_level(member.user_id)
+            member.power_level = room.power_levels.effective_level(member.user_id)
+            let (pres, sm) = load_user_presence(mut store, member.user_id)?
+            member.presence = pres
+            member.status_msg = sm
             if member.membership == .Join { room.member_count += 1 }
         }
         let window = store.get_meta("window:${room.room_id}") catch { err => fail Error.Store { err } }
@@ -197,15 +287,19 @@ pub fn project_snapshot(mut store: plasma.store.PlasmaStore, session: Option<pla
                 ev.origin_server_ts = std.num.parse_i64(echo ?? "") ?? ev.origin_server_ts
             }
         }
-        let items = timeline(mut events, members, snap.devices, me)
+        let receipts = store.load_read_receipts(room.room_id) catch { err => fail Error.Store { err } }
+        let (items, threads) = timeline(mut events, members, snap.devices, room.pinned_event_ids, receipts, me)
         if !items.is_empty() {
             let last = items.len() - 1
             room.last_message_preview = items[last].body.clone()
             room.last_activity_ts = std.num.max(room.last_activity_ts, items[last].origin_server_ts)
         }
         room.typing_users = typing_by_room.get_cloned(room.room_id) ?? []
+        let audit = store.load_audit_entries(room.room_id, 100) catch { err => fail Error.Store { err } }
         snap.messages_by_room.insert(room.room_id.clone(), items)
         snap.members_by_room.insert(room.room_id.clone(), members)
+        snap.threads_by_room.insert(room.room_id.clone(), threads)
+        snap.audit_by_room.insert(room.room_id.clone(), audit)
         snap.rooms.push(room.clone())
     }
     for space in mut snap.spaces {

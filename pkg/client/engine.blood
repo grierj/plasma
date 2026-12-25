@@ -7,6 +7,15 @@ pub linear struct PlasmaEngine {
     pub sync_token: Option<str> = .None
     pub connection: plasma.model.ConnectionStatus = .Disconnected
     pub typing_by_room: Map<str, Vec<str>> = Map.new()
+    pub master_key: Option<[u8; 32]> = .None
+    pub keyring_active: bool = false
+    pub sliding_sync_enabled: bool = false
+    pub sync_mode: str = "v3"
+    pub last_search_results: Vec<plasma.model.SearchHit> = []
+    pub directory_rooms: Vec<plasma.model.PublicRoomEntry> = []
+    pub active_call: Option<plasma.model.CallSessionState> = .None
+    priv sliding_pos: Option<str> = .None
+    priv recovery_key_display: str = ""
 }
 
 priv fn loopback(home: str) -> bool {
@@ -20,22 +29,57 @@ priv fn client(home: str) -> plasma.matrix.MatrixClient {
     mc
 }
 
-pub fn PlasmaEngine.open(db_path: str, homeserver: str) -> PlasmaEngine needs { std.sys.Fs } fails { Error } {
+pub fn PlasmaEngine.open_with_key(
+    db_path: str,
+    homeserver: str,
+    master_key: Option<[u8; 32]>,
+) -> PlasmaEngine needs { std.sys.Fs } fails { Error } {
     let store = plasma.store.PlasmaStore.open(db_path) catch { err => fail Error.Store { err } }
-    PlasmaEngine { store: move store, mc: client(homeserver) }
+    PlasmaEngine {
+        store: move store,
+        mc: client(homeserver),
+        master_key,
+        keyring_active: master_key.is_some(),
+    }
+}
+
+pub fn PlasmaEngine.open(db_path: str, homeserver: str) -> PlasmaEngine needs { std.sys.Fs } fails { Error } {
+    PlasmaEngine.open_with_key(db_path, homeserver, .None)?
 }
 
 pub fn PlasmaEngine.close(move e: PlasmaEngine) needs { std.sys.Fs } {
-    let PlasmaEngine { store, mc, e2ee, sync_token, connection, typing_by_room } = move e
+    let PlasmaEngine {
+        store,
+        mc,
+        e2ee,
+        sync_token,
+        connection,
+        typing_by_room,
+        master_key,
+        keyring_active,
+        sliding_sync_enabled,
+        sync_mode,
+        last_search_results,
+        directory_rooms,
+        active_call,
+        sliding_pos,
+        recovery_key_display,
+    } = move e
     plasma.store.PlasmaStore.close(move store)
+}
+
+pub fn PlasmaEngine.set_sliding_sync(mut e: PlasmaEngine, enabled: bool) {
+    e.sliding_sync_enabled = enabled
+    e.sync_mode = if enabled { "sliding" } else { "v3" }
 }
 
 priv fn activate(mut e: PlasmaEngine, session: plasma.model.SessionInfo) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
     let mc = plasma.matrix.MatrixClient.from_session(session)
     mc.allow_insecure_local = loopback(session.homeserver)
-    let mgr = E2eeManager.open(mut e.store, session.user_id, session.device_id)?
+    let mgr = E2eeManager.open_with_key(mut e.store, session.user_id, session.device_id, e.master_key)?
     ensure_keys_uploaded(mut mgr, mut mc, mut e.store, 50)?
     e.sync_token = e.store.get_sync_token() catch { err => fail Error.Store { err } }
+    e.sliding_pos = e.store.get_meta("sliding_pos") catch { err => fail Error.Store { err } }
     e.mc = mc
     e.e2ee = .Some(mgr)
     e.connection = .Syncing
@@ -54,6 +98,7 @@ pub fn PlasmaEngine.login_password(mut e: PlasmaEngine, homeserver: str, usernam
     }
     e.store.set_meta("store_user", session.user_id) catch { err => fail Error.Store { err } }
     e.store.delete_meta("sync_token") catch { err => fail Error.Store { err } }
+    e.store.delete_meta("sliding_pos") catch { err => fail Error.Store { err } }
     e.store.save_session(session) catch { err => fail Error.Store { err } }
     activate(mut e, session)?
     session
@@ -69,16 +114,37 @@ pub fn PlasmaEngine.restore_session(mut e: PlasmaEngine) -> bool needs { http.Cl
 pub fn PlasmaEngine.logout(mut e: PlasmaEngine) needs { http.Client, std.sys.Fs } fails { Error } {
     if e.e2ee.is_some() { plasma.matrix.logout(mut e.mc) catch { err => fail Error.Matrix { err } } }
     e.store.clear_session() catch { err => fail Error.Store { err } }
+    e.store.delete_meta("sliding_pos") catch { err => fail Error.Store { err } }
     e.e2ee = .None
     e.sync_token = .None
+    e.sliding_pos = .None
     e.connection = .Disconnected
     e.typing_by_room = Map.new()
+    e.last_search_results = []
+    e.directory_rooms = []
+    e.active_call = .None
+    e.recovery_key_display = ""
 }
 
 pub fn PlasmaEngine.snapshot(mut e: PlasmaEngine) -> plasma.model.UiSnapshot needs { std.sys.Fs } fails { Error } {
-    let .Some(mgr) = e.e2ee else { return plasma.model.UiSnapshot { connection: e.connection.clone() } }
+    let .Some(mgr) = e.e2ee else {
+        return plasma.model.UiSnapshot {
+            connection: e.connection.clone(),
+            keyring_active: e.keyring_active,
+            sync_mode: e.sync_mode.clone(),
+        }
+    }
     let session = e.store.load_session() catch { err => fail Error.Store { err } }
-    project_snapshot(mut e.store, session, e.connection, own_fingerprint(mgr), e.typing_by_room, mgr.sas_state)?
+    let snap = project_snapshot(mut e.store, session, e.connection, own_fingerprint(mgr), e.typing_by_room, mgr.sas_state)?
+    snap.search_results = e.last_search_results.clone()
+    snap.directory_rooms = e.directory_rooms.clone()
+    snap.active_call = e.active_call.clone()
+    snap.keyring_active = e.keyring_active
+    snap.sync_mode = e.sync_mode.clone()
+    if !e.recovery_key_display.is_empty() {
+        snap.cross_signing.recovery_key_display = e.recovery_key_display.clone()
+    }
+    snap
 }
 
 pub fn PlasmaEngine.fetch_media(mut e: PlasmaEngine, mxc_uri: str) -> Vec<u8>
@@ -91,6 +157,40 @@ pub fn PlasmaEngine.fetch_media(mut e: PlasmaEngine, mxc_uri: str) -> Vec<u8>
         mxc_uri: mxc_uri.clone(), data: data.clone(), content_type: "application/octet-stream", fetched_ts: now_ms()
     }) catch { err => fail Error.Store { err } }
     data
+}
+
+pub fn PlasmaEngine.fetch_decrypted_media(mut e: PlasmaEngine, media: plasma.model.MediaInfo) -> Vec<u8>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let raw = e.fetch_media(media.url)?
+    if media.encrypted_file_json is .Some(enc_json) {
+        let (_, key_b64url, iv_b64, sha256_b64) = plasma.crypto.decode_encrypted_file_json(enc_json) catch {
+            err => fail crypto_error(err)
+        }
+        return plasma.crypto.decrypt_attachment(raw, key_b64url, iv_b64, sha256_b64) catch {
+            err => fail crypto_error(err)
+        }
+    }
+    raw
+}
+
+pub fn PlasmaEngine.request_room_key(mut e: PlasmaEngine, room_id: str, sender_key: str, session_id: str)
+    needs { http.Client, std.sys.Random } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let req_id = std.enc.hex_str(random_bytes(16)?)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", "request")
+    w.key("body")
+    w.begin_object()
+    w.field_str("algorithm", MEGOLM)
+    w.field_str("room_id", room_id)
+    w.field_str("sender_key", sender_key)
+    w.field_str("session_id", session_id)
+    w.end_object()
+    w.field_str("request_id", req_id)
+    w.field_str("requesting_device_id", mgr.device_id)
+    w.end_object()
+    send_device(mut e.mc, "m.room_key_request", device_map(mgr.user_id, "*", w.finish()))?
 }
 
 pub fn PlasmaEngine.start_sas_verification(mut e: PlasmaEngine, user_id: str, device_id: str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {

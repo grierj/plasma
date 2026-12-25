@@ -332,3 +332,361 @@ test "replays stay encrypted and key counts recover after claims" {
         }
     }
 }
+
+test "cross-signing bootstrap, SAS master signing, device trust, and Megolm backup recovery" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_cs_backup_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(dir.join("bob.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let (_, room) = setup(mut alice, mut bob, HOME)?
+            let _ = alice.send_message(room, "Secret before backup", .None)?
+            bob.sync_once(0)?
+            let _ = bob.send_message(room, "Bob reply before backup", .None)?
+            alice.sync_once(0)?
+
+            // Bootstrap cross-signing + SSSS + key backup for Alice and Bob
+            let rec_key = alice.bootstrap_cross_signing(.Some("alice-pass"))?
+            let decoded_rec = plasma.crypto.decode_recovery_key(rec_key) catch { err => fail crypto_error(err) }
+            assert decoded_rec.len() == 32
+            let a_snap = alice.snapshot()?
+            assert a_snap.cross_signing.initialized
+            assert a_snap.cross_signing.self_signed_device
+            assert a_snap.cross_signing.backup_enabled
+            assert !a_snap.cross_signing.backup_version.is_empty()
+            assert a_snap.cross_signing.recovery_key_display == rec_key
+            let a_sess = alice.store.load_session()?.get()?
+            let own_cs_verified = false
+            for dev in a_snap.devices {
+                if dev.user_id == a_sess.user_id && dev.device_id == a_sess.device_id {
+                    own_cs_verified = dev.trust == .VerifiedCrossSigned
+                }
+            }
+            assert own_cs_verified
+
+            let _ = bob.bootstrap_cross_signing(.Some("bob-pass"))?
+            let b_sess = bob.store.load_session()?.get()?
+            alice.start_sas_verification(b_sess.user_id, b_sess.device_id)?
+            for _ in 0..4 {
+                bob.sync_once(0)?
+                alice.sync_once(0)?
+            }
+            alice.confirm_sas()?
+            bob.sync_once(0)?
+            bob.confirm_sas()?
+            alice.sync_once(0)?
+            let alice_bob_keys = alice.store.load_cross_signing_keys(b_sess.user_id)?
+            let bob_master_verified = false
+            for k in alice_bob_keys {
+                if k.usage == "master" && k.verified { bob_master_verified = true }
+            }
+            assert bob_master_verified
+
+            // Backup Alice's inbound Megolm sessions
+            let backed = alice.backup_inbound_sessions()?
+            assert backed >= 2
+
+            // Brand-new 2nd Alice device restores from 48-char recovery key and decrypts room history
+            let alice2 = PlasmaEngine.open(dir.join("alice2.db")?, HOME)?
+            defer PlasmaEngine.close(move alice2)
+            let _ = alice2.login_password(HOME, "alice", "alice-pass", "Alice Phone")?
+            alice2.sync_once(0)?
+            let before_restore = messages(mut alice2, room)?
+            assert before_restore.len() == 2
+            assert before_restore[0].kind == .EncryptedPending
+            let restored = alice2.restore_from_recovery_key(rec_key)?
+            assert restored >= 2
+            let after_restore = messages(mut alice2, room)?
+            assert after_restore.len() == 2
+            assert after_restore[0].body == "Secret before backup"
+            assert after_restore[1].body == "Bob reply before backup"
+            let a2_snap = alice2.snapshot()?
+            assert a2_snap.cross_signing.initialized
+            assert a2_snap.cross_signing.self_signed_device
+        }
+    }
+}
+
+test "encrypted v2 attachments, hoisted relates_to threads, pins, receipts, presence, search, and previews" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_features_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(dir.join("bob.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let (_, room) = setup(mut alice, mut bob, HOME)?
+
+            // Matrix v2 encrypted attachment
+            let att_bytes = str_to_vec("Top secret encrypted attachment body")
+            let _ = alice.send_attachment(AttachmentUpload {
+                room_id: room.clone(),
+                data: att_bytes.clone(),
+                filename: "classified.txt",
+                mime: "text/plain",
+                msgtype: "m.file",
+            })?
+            bob.sync_once(0)?
+            let bob_items = messages(mut bob, room)?
+            assert bob_items.len() == 1 && bob_items[0].encrypted && bob_items[0].kind == .File
+            let media = bob_items[0].media.clone().get()?
+            assert media.encrypted_file_json.is_some()
+            let decrypted_att = bob.fetch_decrypted_media(media)?
+            assert decrypted_att == att_bytes
+
+            // Thread reply with hoisted m.relates_to in encrypted room
+            let root_id = alice.send_message(room, "Thread root about quantum fusion", .None)?
+            let reply_id = alice.send_thread_reply(room, root_id, "First thread reply on fusion")?
+            let raw_rows = alice.store.load_recent_events(room, 10)?
+            let hoisted_found = false
+            for r in raw_rows {
+                if r.event_id == reply_id && r.raw_json.contains("\"m.relates_to\"") {
+                    hoisted_found = true
+                }
+            }
+            assert hoisted_found
+
+            // Pinning & unpinning
+            alice.pin_event(room, root_id)?
+            bob.sync_once(0)?
+            let b_snap = bob.snapshot()?
+            let b_room = find_room(b_snap, room).get()?
+            assert b_room.pinned_event_ids.contains(root_id)
+            let b_threads = b_snap.threads_by_room.get_cloned(room) ?? []
+            assert b_threads.len() == 1
+            assert b_threads[0].root_event_id == root_id && b_threads[0].reply_count == 1
+            let b_msgs = messages(mut bob, room)?
+            assert b_msgs[1].pinned && b_msgs[1].thread_reply_count == 1
+
+            alice.unpin_event(room, root_id)?
+            bob.sync_once(0)?
+            assert !find_room(bob.snapshot()?, room).get()?.pinned_event_ids.contains(root_id)
+
+            // Read receipts & presence
+            bob.send_read_receipt(room, root_id)?
+            bob.set_presence(.Online, "Building Plasma")?
+            alice.send_typing(room, true)?
+            alice.sync_once(0)?
+            let a_snap = alice.snapshot()?
+            let a_msgs = a_snap.messages_by_room.get_cloned(room) ?? []
+            let saw_bob_receipt = false
+            for rr in a_msgs[1].read_by {
+                if rr.user_id == "@bob:matrix.test" { saw_bob_receipt = true }
+            }
+            assert saw_bob_receipt
+            let a_members = a_snap.members_by_room.get_cloned(room) ?? []
+            let bob_online = false
+            for m in a_members {
+                if m.user_id == "@bob:matrix.test" && m.presence == .Online && m.status_msg == "Building Plasma" {
+                    bob_online = true
+                }
+            }
+            assert bob_online
+
+            // Combined local decrypted + server search
+            let hits = bob.search_messages("fusion", .Some(room.clone()))?
+            assert hits.len() >= 2
+            assert bob.snapshot()?.search_results.len() >= 2
+
+            // Link preview
+            let preview = alice.fetch_link_preview("https://plasma.chat")?.get()?
+            assert preview.title.contains("plasma.chat")
+        }
+    }
+}
+
+test "custom roles, space propagation, room v12 creators, directory, knock, RTC, and slash commands" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_roles_rtc_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(dir.join("bob.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let (space, ch1) = setup(mut alice, mut bob, HOME)?
+            let ch2 = alice.create_room("announcements", "Space updates", .Some(space.clone()), false, true)?
+
+            // Custom roles + Space role template preview & propagation
+            let roles = plasma.model.default_custom_roles()
+            roles.push(plasma.model.CustomRole {
+                id: "builder",
+                name: "Builder",
+                color_rgb: 0x33aa77,
+                power_level: 35,
+                badge: "B",
+                hoist: true,
+                description: "Core contributors",
+            })
+            let tpl_pl = plasma.model.PowerLevels.default()
+            tpl_pl.kick = 60
+            let tpl = plasma.model.SpaceRoleTemplate {
+                id: "hq-default",
+                name: "HQ Standard",
+                roles: roles.clone(),
+                power_levels: tpl_pl,
+            }
+            let diffs = alice.preview_space_role_propagation(space, tpl)?
+            assert diffs.len() == 2
+            let applied = alice.apply_role_template_to_space(space, tpl)?
+            assert applied == 2
+            let snap_after = alice.snapshot()?
+            let ch1_summary = find_room(snap_after, ch1).get()?
+            assert ch1_summary.custom_roles.len() == roles.len()
+            assert ch1_summary.power_levels.kick == 60
+            let audits = snap_after.audit_by_room.get_cloned(ch1) ?? []
+            assert !audits.is_empty()
+
+            // Room v12 creator handling via apply_state
+            let v12_room = plasma.model.RoomSummary { room_id: "!v12:matrix.test", name: "v12" }
+            let v12_meta = StoredRoomMeta {}
+            apply_state(mut alice.store, mut v12_room, mut v12_meta, plasma.matrix.RawMatrixEvent {
+                event_type: "m.room.create",
+                event_id: "$$c1",
+                sender: "@alice:matrix.test",
+                state_key: .Some(""),
+                content_json: r#"{"room_version":"12","additional_creators":["@coowner:matrix.test"]}"#,
+            })?
+            assert v12_room.room_version == "12"
+            assert v12_room.power_levels.effective_level("@alice:matrix.test") == 100
+            assert v12_room.power_levels.effective_level("@coowner:matrix.test") == 100
+            v12_room.power_levels.set_user_level("@alice:matrix.test", 100)
+            v12_room.power_levels.set_user_level("@bob:matrix.test", 50)
+            let wire_v12 = v12_room.power_levels.to_json_wire()
+            assert !wire_v12.contains("@alice:matrix.test")
+            assert wire_v12.contains("@bob:matrix.test")
+
+            // Push levels, directory search, knocking
+            alice.set_room_push_level(ch1, .MentionsOnly)?
+            assert find_room(alice.snapshot()?, ch1).get()?.push_level == .MentionsOnly
+            let pub_rooms = bob.search_public_rooms("announcements")?
+            assert pub_rooms.len() == 1 && pub_rooms[0].room_id == ch2
+            assert bob.snapshot()?.directory_rooms.len() == 1
+            assert bob.knock_room(ch2, "Please let me join")? == ch2
+
+            // MatrixRTC voice call state
+            alice.join_voice_call(ch1, true)?
+            let c1 = alice.snapshot()?.active_call.get()?
+            assert c1.active && c1.video_enabled && !c1.muted && !c1.deafened
+            assert find_room(alice.snapshot()?, ch1).get()?.active_call_count == 1
+            alice.toggle_call_mute()
+            alice.toggle_call_deafen()
+            alice.toggle_call_video()
+            let c2 = alice.snapshot()?.active_call.get()?
+            assert c2.muted && c2.deafened && !c2.video_enabled
+            bob.sync_once(0)?
+            assert find_room(bob.snapshot()?, ch1).get()?.active_call_count == 1
+            alice.leave_voice_call()?
+            assert alice.snapshot()?.active_call.is_none()
+            assert find_room(alice.snapshot()?, ch1).get()?.active_call_count == 0
+
+            // Slash commands
+            assert !alice.execute_slash_command(ch2, "not a slash command")?
+            assert alice.execute_slash_command(ch2, "/topic Fresh slash topic")?
+            assert find_room(alice.snapshot()?, ch2).get()?.topic == "Fresh slash topic"
+            assert alice.execute_slash_command(ch2, "/me waves hello")?
+            assert alice.execute_slash_command(ch2, "/shrug done")?
+            let ch2_msgs = messages(mut alice, ch2)?
+            assert ch2_msgs.len() == 2 && ch2_msgs[0].kind == .Emote
+            assert ch2_msgs[1].body.contains("done")
+        }
+    }
+}
+
+test "sealed master-key persistence, sliding sync, room key forwarding, and worker_with_key" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_sealed_sliding_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let mk: [u8; 32] = [0x42; 32]
+            let wrong_mk: [u8; 32] = [0x99; 32]
+            let path_a = dir.join("alice_sealed.db")?
+            let path_b = dir.join("bob.db")?
+            let room = ""
+            {
+                let alice = PlasmaEngine.open_with_key(path_a, HOME, .Some(mk))?
+                defer PlasmaEngine.close(move alice)
+                let bob = PlasmaEngine.open(path_b, HOME)?
+                defer PlasmaEngine.close(move bob)
+                assert alice.keyring_active
+                let (_, r) = setup(mut alice, mut bob, HOME)?
+                room = r
+                let _ = alice.bootstrap_cross_signing(.Some("alice-pass"))?
+                let _ = alice.send_message(room, "sealed secret", .None)?
+                // Sliding sync on Bob
+                bob.set_sliding_sync(true)
+                assert bob.sync_mode == "sliding"
+                bob.sync_once(0)?
+                let b_snap = bob.snapshot()?
+                assert b_snap.sync_mode == "sliding"
+                assert messages(mut bob, room)?[0].body == "sealed secret"
+            }
+
+            // Wrong master key must fail to unseal crypto account
+            {
+                let bad = PlasmaEngine.open_with_key(path_a, HOME, .Some(wrong_mk))?
+                defer PlasmaEngine.close(move bad)
+                assert (try bad.restore_session()).is_err()
+            }
+
+            // Correct master key restores cleanly
+            {
+                let good = PlasmaEngine.open_with_key(path_a, HOME, .Some(mk))?
+                defer PlasmaEngine.close(move good)
+                assert good.restore_session()?
+                let snap = good.snapshot()?
+                assert snap.keyring_active && snap.cross_signing.initialized
+                let orig_in = good.store.load_all_inbound_group_sessions()?
+                assert !orig_in.is_empty()
+
+                // Test request_room_key + m.forwarded_room_key with a 2nd verified own device
+                let alice2 = PlasmaEngine.open(dir.join("alice2_fwd.db")?, HOME)?
+                defer PlasmaEngine.close(move alice2)
+                let a2_sess = alice2.login_password(HOME, "alice", "alice-pass", "Alice 2")?
+                good.sync_once(0)?
+                alice2.sync_once(0)?
+                // Mark devices mutually verified
+                let a1_sess = good.store.load_session()?.get()?
+                good.store.set_device_verified(a2_sess.user_id, a2_sess.device_id, true)?
+                alice2.store.set_device_verified(a1_sess.user_id, a1_sess.device_id, true)?
+                alice2.request_room_key(room, orig_in[0].sender_key, orig_in[0].session_id)?
+                good.sync_once(0)?
+                alice2.sync_once(0)?
+                assert messages(mut alice2, room)?[0].body == "sealed secret"
+            }
+
+            // Background worker with master key & sliding sync + new EngineCmd variants
+            let commands = std.sync.Channel.unbounded<EngineCmd>()
+            defer std.sync.Channel.release(move commands)
+            let events = std.sync.Channel.unbounded<EngineEvent>()
+            defer std.sync.Channel.release(move events)
+            let sink = events.sink()
+            defer std.sync.Sink.release(move sink)
+            assert commands.send(.RestoreSession).is_ok()
+            assert commands.send(.SetPresence { presence: .Online, status_msg: "Worker ready" }).is_ok()
+            assert commands.send(.JoinCall { room_id: room.clone(), with_video: false }).is_ok()
+            assert commands.send(.ToggleCallMute).is_ok()
+            assert commands.send(.LeaveCall).is_ok()
+            assert commands.send(.SearchDirectory { query: "" }).is_ok()
+            assert commands.send(.Shutdown).is_ok()
+            run_worker_with_key(path_a, HOME, .Some(mk), true, commands, sink)
+            for _ in 0..6 {
+                let ev = events.recv()?
+                assert ev is .Snapshot(_)
+            }
+            assert events.recv()? is .Stopped
+        }
+    }
+}

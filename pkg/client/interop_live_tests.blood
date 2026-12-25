@@ -1,0 +1,219 @@
+namespace plasma.client
+
+priv struct InteropConfig {
+    home: str
+    alice_user: str
+    alice_pass: str
+    peer_user: str
+    peer_result_file: str
+    backup_file: str
+    expected_text: str
+    expected_att_text: str
+    reply_text: str
+    reply_att_text: str
+}
+
+priv fn write_interop_backup_file(
+    mut alice: PlasmaEngine,
+    room: str,
+    backup_file: str,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Error } {
+    if backup_file.is_empty() { return }
+    let .Some(mgr) = alice.e2ee else { fail .NotLoggedIn }
+    let sessions = alice.store.load_all_inbound_group_sessions() catch { err => fail Error.Store { err } }
+    let found_sid = ""
+    let found_export = ""
+    for row in sessions {
+        if row.room_id != room { continue }
+        let .Ok(igs) = try plasma.crypto.InboundGroupSession.unpickle(mgr.pickle_key, row.pickle) else { continue }
+        let .Ok(exported) = try igs.export_at(igs.first_known_index()) else { continue }
+        found_sid = igs.session_id()
+        found_export = exported
+        break
+    }
+    assert !found_sid.is_empty() && !found_export.is_empty()
+
+    let bk_secret = secret()?
+    let bk = plasma.crypto.BackupKey.new(bk_secret)
+    let recovery_key = bk.to_recovery_key()
+    let payload_w = std.json.Writer.new()
+    payload_w.begin_object()
+    payload_w.field_str("session_id", found_sid)
+    payload_w.field_str("session_key", found_export)
+    payload_w.field_str("algorithm", MEGOLM)
+    payload_w.end_object()
+
+    let eph = secret()?
+    let enc = plasma.crypto.encrypt_backup_session(bk.public_key_bytes(), eph, payload_w.finish()) catch {
+        err => fail crypto_error(err)
+    }
+    let out_w = std.json.Writer.new()
+    out_w.begin_object()
+    out_w.field_str("recovery_key", recovery_key)
+    out_w.field_str("ephemeral", enc.ephemeral)
+    out_w.field_str("ciphertext", enc.ciphertext)
+    out_w.field_str("mac", enc.mac)
+    out_w.field_str("expected_session_id", found_sid)
+    out_w.end_object()
+
+    let tmp_path = "${backup_file}.tmp"
+    std.sys.Fs.write(tmp_path, str_to_vec(out_w.finish())) catch {
+        e => fail Error.InvalidState { message: "failed to write backup tmp file: $e" }
+    }
+    std.sys.Fs.rename(tmp_path, backup_file) catch {
+        e => fail Error.InvalidState { message: "failed to rename backup file: $e" }
+    }
+    std.sys.Stdio.write_out("[interop] wrote key backup blob for session $found_sid -> $backup_file\n") ?? ()
+}
+
+priv fn run_vodozemac_interop(cfg: InteropConfig)
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Error, std.NotFound } {
+    let dir = std.r#test.TempDir.with_prefix("plasma_vodo_interop_") catch {
+        e => fail Error.InvalidState { message: "temp dir failed: $e" }
+    }
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let db_path = dir.join("alice.db") catch {
+        e => fail Error.InvalidState { message: "join alice.db failed: $e" }
+    }
+
+    let alice = PlasmaEngine.open(db_path, cfg.home)?
+    defer PlasmaEngine.close(move alice)
+
+    // 1. Login Plasma Alice
+    let alice_sess = alice.login_password(cfg.home, cfg.alice_user, cfg.alice_pass, "Plasma Interop Alice")?
+    std.sys.Stdio.write_out("[interop] 1/7 logged in as ${alice_sess.user_id} / ${alice_sess.device_id}\n") ?? ()
+
+    // 2. Create encrypted room & invite vodozemac peer
+    let room = alice.create_room("vodozemac-interop", "Plasma <-> vodozemac E2EE interop", .None, true, false)?
+    alice.invite_user(room, cfg.peer_user)?
+    std.sys.Stdio.write_out("[interop] 2/7 created encrypted room $room and invited ${cfg.peer_user}\n") ?? ()
+
+    // 3. Poll sync until vodozemac peer joins
+    let peer_joined = false
+    for _ in 0..60 {
+        alice.sync_once(500)?
+        if find_room(alice.snapshot()?, room) is .Some(r) {
+            if r.member_count >= 2 {
+                peer_joined = true
+                break
+            }
+        }
+    }
+    assert peer_joined
+    std.sys.Stdio.write_out("[interop] 3/7 peer joined room $room\n") ?? ()
+
+    // 4. Send encrypted Olm+Megolm text + optional backup blob + Matrix v2 encrypted attachment
+    let txt_id = alice.send_message(room, cfg.expected_text, .None)?
+    assert !txt_id.is_empty()
+    write_interop_backup_file(mut alice, room, cfg.backup_file)?
+    let att_id = alice.send_attachment(AttachmentUpload {
+        room_id: room.clone(),
+        data: str_to_vec(cfg.expected_att_text),
+        filename: "from_plasma.txt",
+        mime: "text/plain",
+        msgtype: "m.file",
+    })?
+    assert !att_id.is_empty()
+    std.sys.Stdio.write_out("[interop] 4/7 sent encrypted text ($txt_id) + v2 encrypted attachment ($att_id)\n") ?? ()
+
+    // 5. Poll sync until Alice receives and decrypts BOTH vodozemac's reply text AND v2 attachment
+    let got_reply_text = false
+    let got_reply_att = false
+    for _ in 0..60 {
+        alice.sync_once(500)?
+        let items = messages(mut alice, room)?
+        for item in items {
+            if item.sender != cfg.peer_user || !item.encrypted { continue }
+            if item.body == cfg.reply_text {
+                got_reply_text = true
+            }
+            if item.media is .Some(media) {
+                if media.encrypted_file_json.is_some() {
+                    let dec_bytes = alice.fetch_decrypted_media(media)?
+                    let dec_str = std.text.from_utf8(dec_bytes) catch {
+                        std.Malformed { .. } => fail Error.InvalidState { message: "reply attachment not valid UTF-8" }
+                    }
+                    if dec_str == cfg.reply_att_text {
+                        got_reply_att = true
+                    }
+                }
+            }
+        }
+        if got_reply_text && got_reply_att { break }
+    }
+    assert got_reply_text
+    assert got_reply_att
+    std.sys.Stdio.write_out("[interop] 5-6/7 decrypted vodozemac reply text and v2 encrypted attachment!\n") ?? ()
+
+    // 7. Verify vodozemac peer result file reports ok=true and backup_verified=true
+    if !cfg.peer_result_file.is_empty() {
+        let result_json = ""
+        for _ in 0..30 {
+            if (try std.sys.Fs.exists(cfg.peer_result_file)) is .Ok(true) {
+                let maybe_text: Option<str> = try std.sys.Fs.read_text(cfg.peer_result_file)
+                if maybe_text is .Some(text) {
+                    if !text.trim().is_empty() {
+                        result_json = text
+                        break
+                    }
+                }
+            }
+            alice.sync_once(250)?
+        }
+        assert !result_json.is_empty()
+        let rdoc = document(result_json)?
+        let rroot = rdoc.root()
+        assert rroot.get("ok").get()?.as_bool() == .Some(true)
+        if !cfg.backup_file.is_empty() {
+            assert rroot.get("backup_verified").get()?.as_bool() == .Some(true)
+        }
+        std.sys.Stdio.write_out("[interop] 7/7 verified vodozemac peer result JSON (ok=true, backup_verified=true)\n") ?? ()
+    }
+}
+
+test "Plasma <-> vodozemac interop live E2EE messaging, v2 attachments, and key backup" {
+    // Unconditional wire-format & crypto assertions so this test is always non-vacuous.
+    let test_secret: [u8; 32] = [0x2a; 32]
+    let bk = plasma.crypto.BackupKey.new(test_secret)
+    let rk = bk.to_recovery_key()
+    let decoded_rk = plasma.crypto.decode_recovery_key(rk) catch { err => fail crypto_error(err) }
+    assert decoded_rk == test_secret
+    let eph: [u8; 32] = [0x5c; 32]
+    let enc_bk = plasma.crypto.encrypt_backup_session(bk.public_key_bytes(), eph, r#"{"session_id":"s1"}"#) catch {
+        err => fail crypto_error(err)
+    }
+    let dec_bk = plasma.crypto.decrypt_backup_session(bk, enc_bk) catch { err => fail crypto_error(err) }
+    assert dec_bk == r#"{"session_id":"s1"}"#
+
+    let att_key: [u8; 32] = [0x11; 32]
+    let att_iv: [u8; 16] = [0x22; 16]
+    let att_plain = str_to_vec("interop attachment check")
+    let att = plasma.crypto.encrypt_attachment(att_plain, att_key, att_iv)
+    let file_json = plasma.crypto.encode_encrypted_file_json("mxc://localhost/test1", att)
+    let (u, k, iv, sha) = plasma.crypto.decode_encrypted_file_json(file_json) catch { err => fail crypto_error(err) }
+    assert u == "mxc://localhost/test1"
+    let dec_att = plasma.crypto.decrypt_attachment(att.ciphertext, k, iv, sha) catch { err => fail crypto_error(err) }
+    assert dec_att == att_plain
+
+    provide { std.sys.Host } {
+        let .Some(home) = std.sys.Env.var("PLASMA_INTEROP_URL") else { return }
+        if home.trim().is_empty() { return }
+        let cfg = InteropConfig {
+            home: home.trim(),
+            alice_user: std.sys.Env.var("PLASMA_INTEROP_ALICE") ?? "plasma_alice",
+            alice_pass: std.sys.Env.var("PLASMA_INTEROP_ALICE_PASS") ?? "alice-pass-123",
+            peer_user: std.sys.Env.var("PLASMA_INTEROP_PEER_USER") ?? "@vodo_bob:localhost",
+            peer_result_file: std.sys.Env.var("PLASMA_INTEROP_PEER_RESULT") ?? "",
+            backup_file: std.sys.Env.var("PLASMA_INTEROP_BACKUP_FILE") ?? "",
+            expected_text: std.sys.Env.var("PLASMA_INTEROP_EXPECTED_TEXT") ?? "Hello vodozemac from Plasma pure-Blood E2EE!",
+            expected_att_text: std.sys.Env.var("PLASMA_INTEROP_EXPECTED_ATTACHMENT_TEXT") ?? "Plasma v2 AES-256-CTR attachment payload -> vodozemac",
+            reply_text: std.sys.Env.var("PLASMA_INTEROP_REPLY_TEXT") ?? "Hello Plasma from Element Rust vodozemac!",
+            reply_att_text: std.sys.Env.var("PLASMA_INTEROP_REPLY_ATTACHMENT_TEXT") ?? "Vodozemac v2 AES-256-CTR attachment payload -> Plasma",
+        }
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {
+            allow_http: true, allow_private_ips: true
+        }) } {
+            run_vodozemac_interop(cfg)?
+        }
+    }
+}

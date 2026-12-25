@@ -22,6 +22,30 @@ pub enum EngineCmd {
     ConfirmSas
     CancelSas
     FetchMedia { mxc_uri: str }
+    SendTyping { room_id: str, typing: bool }
+    SendReadReceipt { room_id: str, event_id: str }
+    SetPresence { presence: plasma.model.Presence, status_msg: str }
+    SendThreadReply { room_id: str, thread_root_id: str, body: str }
+    PinEvent { room_id: str, event_id: str }
+    UnpinEvent { room_id: str, event_id: str }
+    SearchMessages { query: str, room_id: Option<str> }
+    SendAttachment { req: AttachmentUpload }
+    FetchDecryptedMedia { media: plasma.model.MediaInfo }
+    BootstrapCrossSigning { password: Option<str> }
+    BackupSessions
+    RestoreRecoveryKey { recovery_key: str }
+    SaveCustomRoles { room_id: str, roles: Vec<plasma.model.CustomRole> }
+    ApplyRoleTemplate { space_id: str, template: plasma.model.SpaceRoleTemplate }
+    SetPushLevel { room_id: str, level: plasma.model.PushLevel }
+    SearchDirectory { query: str }
+    KnockRoom { room_id_or_alias: str, reason: str }
+    JoinCall { room_id: str, with_video: bool }
+    LeaveCall
+    ToggleCallMute
+    ToggleCallDeafen
+    ToggleCallVideo
+    SetSlidingSync { enabled: bool }
+    ExecuteSlash { room_id: str, input: str }
     Shutdown
 }
 
@@ -64,21 +88,52 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> EngineEve
         .ConfirmSas => e.confirm_sas()?
         .CancelSas => e.cancel_sas()?
         .FetchMedia { mxc_uri } => return .MediaReady { mxc_uri: mxc_uri.clone(), data: e.fetch_media(mxc_uri)? }
+        .SendTyping { room_id, typing } => e.send_typing(room_id, typing)?
+        .SendReadReceipt { room_id, event_id } => e.send_read_receipt(room_id, event_id)?
+        .SetPresence { presence, status_msg } => e.set_presence(presence, status_msg)?
+        .SendThreadReply { room_id, thread_root_id, body } => { let _ = e.send_thread_reply(room_id, thread_root_id, body)? }
+        .PinEvent { room_id, event_id } => e.pin_event(room_id, event_id)?
+        .UnpinEvent { room_id, event_id } => e.unpin_event(room_id, event_id)?
+        .SearchMessages { query, room_id } => { let _ = e.search_messages(query, room_id)? }
+        .SendAttachment { req } => { let _ = e.send_attachment(req)? }
+        .FetchDecryptedMedia { media } => return .MediaReady { mxc_uri: media.url.clone(), data: e.fetch_decrypted_media(media)? }
+        .BootstrapCrossSigning { password } => { let _ = e.bootstrap_cross_signing(password)? }
+        .BackupSessions => { let _ = e.backup_inbound_sessions()? }
+        .RestoreRecoveryKey { recovery_key } => { let _ = e.restore_from_recovery_key(recovery_key)? }
+        .SaveCustomRoles { room_id, roles } => e.save_custom_roles(room_id, roles)?
+        .ApplyRoleTemplate { space_id, template } => { let _ = e.apply_role_template_to_space(space_id, template)? }
+        .SetPushLevel { room_id, level } => e.set_room_push_level(room_id, level)?
+        .SearchDirectory { query } => { let _ = e.search_public_rooms(query)? }
+        .KnockRoom { room_id_or_alias, reason } => { let _ = e.knock_room(room_id_or_alias, reason)? }
+        .JoinCall { room_id, with_video } => e.join_voice_call(room_id, with_video)?
+        .LeaveCall => e.leave_voice_call()?
+        .ToggleCallMute => e.toggle_call_mute()
+        .ToggleCallDeafen => e.toggle_call_deafen()
+        .ToggleCallVideo => e.toggle_call_video()
+        .SetSlidingSync { enabled } => e.set_sliding_sync(enabled)
+        .ExecuteSlash { room_id, input } => { let _ = e.execute_slash_command(room_id, input)? }
         .Shutdown => return .Stopped
     }
     .Snapshot(e.snapshot()?)
 }
 
-pub fn run_worker(db_path: str, default_homeserver: str, cmd_rx: std.sync.Channel<EngineCmd>,
-    evt_tx: std.sync.Sink<EngineEvent>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+pub fn run_worker_with_key(
+    db_path: str,
+    default_homeserver: str,
+    master_key: Option<[u8; 32]>,
+    sliding_sync: bool,
+    cmd_rx: std.sync.Channel<EngineCmd>,
+    evt_tx: std.sync.Sink<EngineEvent>,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     defer { let _ = evt_tx.send(.Stopped) }
-    let e = PlasmaEngine.open(db_path, default_homeserver) catch {
+    let e = PlasmaEngine.open_with_key(db_path, default_homeserver, master_key) catch {
         err => {
             let _ = evt_tx.send(.Error { message: std.text.show(err) })
             return
         }
     }
     defer PlasmaEngine.close(move e)
+    e.set_sliding_sync(sliding_sync)
     let delay: u64 = 250000000
     while true {
         let timeout: u64 = 0
@@ -101,4 +156,9 @@ pub fn run_worker(db_path: str, default_homeserver: str, cmd_rx: std.sync.Channe
         delay = if event is .Error { .. } { std.num.min(delay * 2, 8000000000) } else { 250000000 }
         if evt_tx.send(event).is_err() { return }
     }
+}
+
+pub fn run_worker(db_path: str, default_homeserver: str, cmd_rx: std.sync.Channel<EngineCmd>,
+    evt_tx: std.sync.Sink<EngineEvent>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    run_worker_with_key(db_path, default_homeserver, .None, false, cmd_rx, evt_tx)
 }

@@ -1,9 +1,135 @@
 namespace plasma.client
 
+@derive(std.Json)
+priv struct StoredCallMember {
+    pub state_key: str
+    pub user_id: str
+    pub device_id: str
+}
+
+@derive(std.Json)
+priv struct StoredKnock {
+    pub user_id: str
+    pub display_name: str
+    pub reason: str
+    pub ts: i64
+}
+
+@derive(std.Json)
+priv struct StoredRoomMeta {
+    pub room_version: str = "11"
+    pub creators: Vec<str> = []
+    pub pinned_event_ids: Vec<str> = []
+    pub join_rule: str = "invite"
+    pub push_level: str = "all"
+    pub call_members: Vec<StoredCallMember> = []
+    pub pending_knocks: Vec<StoredKnock> = []
+}
+
+@derive(std.Json)
+priv struct StoredPresence {
+    pub presence: str
+    pub status_msg: str
+}
+
+priv fn push_level_to_str(level: plasma.model.PushLevel) -> str {
+    match level {
+        .All => "all"
+        .MentionsOnly => "mentions"
+        .Muted => "mute"
+    }
+}
+
+priv fn push_level_from_str(s: str) -> plasma.model.PushLevel {
+    match s {
+        "mentions" | "mentions_only" => .MentionsOnly
+        "mute" | "muted" | "none" | "off" => .Muted
+        _ => .All
+    }
+}
+
+priv fn presence_to_str(p: plasma.model.Presence) -> str {
+    match p {
+        .Online => "online"
+        .Unavailable => "unavailable"
+        .Offline => "offline"
+    }
+}
+
+priv fn presence_from_str(s: str) -> plasma.model.Presence {
+    match s {
+        "online" => .Online
+        "unavailable" => .Unavailable
+        _ => .Offline
+    }
+}
+
+priv fn load_room_meta(mut store: plasma.store.PlasmaStore, room_id: str) -> StoredRoomMeta needs { std.sys.Fs } fails { Error } {
+    let raw_opt = store.get_meta("room_meta:$room_id") catch { err => fail Error.Store { err } }
+    let .Some(raw) = raw_opt else { return StoredRoomMeta {} }
+    std.json.decode<StoredRoomMeta>(raw) ?? StoredRoomMeta {}
+}
+
+priv fn save_room_meta(mut store: plasma.store.PlasmaStore, room_id: str, meta: StoredRoomMeta) needs { std.sys.Fs } fails { Error } {
+    store.set_meta("room_meta:$room_id", std.json.encode(meta)) catch { err => fail Error.Store { err } }
+}
+
+priv fn sync_meta_into_room(mut room: plasma.model.RoomSummary, meta: StoredRoomMeta) {
+    room.room_version = if meta.room_version.is_empty() { "11" } else { meta.room_version.clone() }
+    room.power_levels.room_version = room.room_version.clone()
+    room.power_levels.creators = meta.creators.clone()
+    room.pinned_event_ids = meta.pinned_event_ids.clone()
+    room.join_rule = if meta.join_rule.is_empty() { "invite" } else { meta.join_rule.clone() }
+    room.push_level = push_level_from_str(meta.push_level)
+    room.active_call_count = meta.call_members.len()
+    let knocks: Vec<plasma.model.KnockRequest> = []
+    for k in meta.pending_knocks {
+        knocks.push(plasma.model.KnockRequest {
+            user_id: k.user_id.clone(),
+            display_name: k.display_name.clone(),
+            reason: k.reason.clone(),
+            ts: k.ts,
+        })
+    }
+    room.pending_knocks = knocks
+}
+
+priv fn save_room_meta_from_summary(mut store: plasma.store.PlasmaStore, room: plasma.model.RoomSummary) needs { std.sys.Fs } fails { Error } {
+    let meta = load_room_meta(mut store, room.room_id)?
+    meta.room_version = if room.room_version.is_empty() { "11" } else { room.room_version.clone() }
+    meta.creators = room.power_levels.creators.clone()
+    meta.pinned_event_ids = room.pinned_event_ids.clone()
+    meta.join_rule = if room.join_rule.is_empty() { "invite" } else { room.join_rule.clone() }
+    meta.push_level = push_level_to_str(room.push_level)
+    save_room_meta(mut store, room.room_id, meta)?
+}
+
+priv fn hydrate_room(mut store: plasma.store.PlasmaStore, mut room: plasma.model.RoomSummary) needs { std.sys.Fs } fails { Error } {
+    let meta = load_room_meta(mut store, room.room_id)?
+    sync_meta_into_room(mut room, meta)
+    room.custom_roles = store.load_custom_roles(room.room_id) catch { err => fail Error.Store { err } }
+}
+
+priv fn save_user_presence(mut store: plasma.store.PlasmaStore, user_id: str, presence: plasma.model.Presence, status_msg: str) needs { std.sys.Fs } fails { Error } {
+    let rec = StoredPresence { presence: presence_to_str(presence), status_msg: status_msg.clone() }
+    store.set_meta("presence:$user_id", std.json.encode(rec)) catch { err => fail Error.Store { err } }
+}
+
+priv fn load_user_presence(mut store: plasma.store.PlasmaStore, user_id: str) -> (plasma.model.Presence, str) needs { std.sys.Fs } fails { Error } {
+    let raw_opt = store.get_meta("presence:$user_id") catch { err => fail Error.Store { err } }
+    let .Some(raw) = raw_opt else { return (.Offline, "") }
+    let .Ok(rec) = try std.json.decode<StoredPresence>(raw) else { return (.Offline, "") }
+    (presence_from_str(rec.presence), rec.status_msg)
+}
+
 priv fn lookup_room(mut store: plasma.store.PlasmaStore, id: str) -> Option<plasma.model.RoomSummary> needs { std.sys.Fs } fails { Error } {
     let rooms = store.load_rooms() catch { err => fail Error.Store { err } }
     for room in rooms {
-        if room.room_id == id { return .Some(room.clone()) }
+        if room.room_id == id {
+            let found = room.clone()
+            hydrate_room(mut store, mut found)?
+            return .Some(found)
+        }
     }
     .None
 }
@@ -13,37 +139,190 @@ priv fn summary(mut store: plasma.store.PlasmaStore, id: str) -> plasma.model.Ro
 }
 
 priv fn membership(mut store: plasma.store.PlasmaStore, room: str, user: str,
-    status: plasma.model.Membership, name: str, avatar: Option<str>) needs { std.sys.Fs } fails { Error } {
+    status: plasma.model.Membership, name: str, avatar: Option<str>, power_level: i64) needs { std.sys.Fs } fails { Error } {
     if status == .Leave || status == .Ban { invalidate_outbound_session(mut store, room)? }
     store.upsert_member(room, plasma.model.RoomMember {
-        user_id: user.clone(), display_name: if name.is_empty() { user.clone() } else { name.clone() },
-        avatar_mxc: avatar.clone(), membership: status
+        user_id: user.clone(),
+        display_name: if name.is_empty() { user.clone() } else { name.clone() },
+        avatar_mxc: avatar.clone(),
+        membership: status,
+        power_level,
     }) catch { err => fail Error.Store { err } }
 }
 
+priv fn record_audit(
+    mut store: plasma.store.PlasmaStore,
+    room_id: str,
+    ev: plasma.matrix.RawMatrixEvent,
+    action: str,
+    target: str,
+    detail: str,
+) needs { std.sys.Fs } fails { Error } {
+    let eid = if !ev.event_id.is_empty() { ev.event_id.clone() } else { "${ev.event_type}:${ev.origin_server_ts}:$target" }
+    store.append_audit_entry(plasma.model.AuditLogEntry {
+        event_id: eid,
+        room_id: room_id.clone(),
+        actor: ev.sender.clone(),
+        action: action.clone(),
+        target: target.clone(),
+        detail: detail.clone(),
+        ts: ev.origin_server_ts,
+    }) catch { err => fail Error.Store { err } }
+}
+
+priv fn remove_knock(mut knocks: Vec<StoredKnock>, user_id: str) {
+    let kept: Vec<StoredKnock> = []
+    for k in knocks {
+        if k.user_id != user_id { kept.push(k.clone()) }
+    }
+    knocks = kept
+}
+
+priv fn upsert_knock(mut knocks: Vec<StoredKnock>, entry: StoredKnock) {
+    remove_knock(mut knocks, entry.user_id)
+    knocks.push(entry.clone())
+}
+
+priv fn update_call_members(mut members: Vec<StoredCallMember>, state_key: str, sender: str, n: std.json.DocNode) {
+    let kept: Vec<StoredCallMember> = []
+    for m in members {
+        if m.state_key != state_key { kept.push(m.clone()) }
+    }
+    if n.get("memberships") is .Some(list) {
+        if list.is_array() {
+            let it = list.elems()
+            if it.next(list) is .Some(first) {
+                let dev_id = value(first, "device_id")
+                kept.push(StoredCallMember {
+                    state_key: state_key.clone(),
+                    user_id: sender.clone(),
+                    device_id: dev_id,
+                })
+            }
+        }
+    }
+    members = kept
+}
+
 priv fn apply_state(mut store: plasma.store.PlasmaStore, mut room: plasma.model.RoomSummary,
-    ev: plasma.matrix.RawMatrixEvent) needs { std.sys.Fs } fails { Error } {
+    mut meta: StoredRoomMeta, ev: plasma.matrix.RawMatrixEvent) needs { std.sys.Fs } fails { Error } {
     let .Some(key) = ev.state_key else { return }
     let doc = document(ev.content_json)?
     let n = doc.root()
     match ev.event_type {
-        "m.room.create" => { if value(n, "type") == "m.space" { room.kind = .Space } }
-        "m.room.name" => room.name = value(n, "name")
-        "m.room.topic" => room.topic = value(n, "topic")
+        "m.room.create" => {
+            if value(n, "type") == "m.space" { room.kind = .Space }
+            let ver = value(n, "room_version")
+            meta.room_version = if ver.is_empty() { "11" } else { ver }
+            room.room_version = meta.room_version.clone()
+            room.power_levels.room_version = meta.room_version.clone()
+            if !ev.sender.is_empty() && !meta.creators.contains(ev.sender) {
+                meta.creators.push(ev.sender.clone())
+            }
+            let creator_field = value(n, "creator")
+            if !creator_field.is_empty() && !meta.creators.contains(creator_field) {
+                meta.creators.push(creator_field)
+            }
+            if n.get("additional_creators") is .Some(arr) {
+                if arr.is_array() {
+                    let it = arr.elems()
+                    while it.next(arr) is .Some(el) {
+                        if el.as_str() is .Some(cid) {
+                            if !cid.is_empty() && !meta.creators.contains(cid) {
+                                meta.creators.push(cid)
+                            }
+                        }
+                    }
+                }
+            }
+            room.power_levels.creators = meta.creators.clone()
+        }
+        "m.room.name" => {
+            let name = value(n, "name")
+            room.name = name.clone()
+            record_audit(mut store, room.room_id, ev, "room_name", room.room_id, name)?
+        }
+        "m.room.topic" => {
+            let topic = value(n, "topic")
+            room.topic = topic.clone()
+            record_audit(mut store, room.room_id, ev, "room_topic", room.room_id, topic)?
+        }
         "m.room.avatar" => room.avatar_mxc = field(n, "url")
         "m.room.canonical_alias" => room.canonical_alias = field(n, "alias")
-        "m.room.encryption" => room.is_encrypted = true
+        "m.room.encryption" => {
+            room.is_encrypted = true
+            record_audit(mut store, room.room_id, ev, "encryption", room.room_id, value(n, "algorithm"))?
+        }
+        "m.room.join_rules" => {
+            let jr = value(n, "join_rule")
+            if !jr.is_empty() {
+                meta.join_rule = jr.clone()
+                room.join_rule = jr
+            }
+        }
+        "m.room.pinned_events" => {
+            let pins: Vec<str> = []
+            if n.get("pinned") is .Some(arr) {
+                if arr.is_array() {
+                    let it = arr.elems()
+                    while it.next(arr) is .Some(el) {
+                        if el.as_str() is .Some(pid) {
+                            if !pid.is_empty() && !pins.contains(pid) { pins.push(pid) }
+                        }
+                    }
+                }
+            }
+            meta.pinned_event_ids = pins.clone()
+            room.pinned_event_ids = pins
+        }
+        "org.plasma.roles" => {
+            if (try plasma.model.decode_custom_roles(ev.content_json)) is .Ok(roles) {
+                store.save_custom_roles(room.room_id, roles) catch { err => fail Error.Store { err } }
+                room.custom_roles = roles
+                record_audit(mut store, room.room_id, ev, "custom_roles", room.room_id, "Updated custom roles")?
+            }
+        }
+        "org.matrix.msc3401.call.member" => {
+            update_call_members(mut meta.call_members, key, ev.sender, n)
+            room.active_call_count = meta.call_members.len()
+        }
         "m.room.power_levels" => {
-            if (try plasma.model.PowerLevels.from_json(ev.content_json)) is .Ok(pl) { room.power_levels = pl }
+            if (try plasma.model.PowerLevels.from_json(ev.content_json)) is .Ok(pl) {
+                pl.room_version = meta.room_version.clone()
+                pl.creators = meta.creators.clone()
+                room.power_levels = pl
+                record_audit(mut store, room.room_id, ev, "power_levels", room.room_id, "Updated power levels")?
+            }
         }
         "m.room.member" => {
-            let status: plasma.model.Membership = match value(n, "membership") {
+            let mem_str = value(n, "membership")
+            let disp = value(n, "displayname")
+            if mem_str == "knock" {
+                upsert_knock(mut meta.pending_knocks, StoredKnock {
+                    user_id: key.clone(),
+                    display_name: if disp.is_empty() { key.clone() } else { disp },
+                    reason: value(n, "reason"),
+                    ts: ev.origin_server_ts,
+                })
+                record_audit(mut store, room.room_id, ev, "knock", key, value(n, "reason"))?
+                return
+            }
+            remove_knock(mut meta.pending_knocks, key)
+            let status: plasma.model.Membership = match mem_str {
                 "join" => .Join
                 "invite" => .Invite
                 "ban" => .Ban
                 _ => .Leave
             }
-            membership(mut store, room.room_id, key, status, value(n, "displayname"), field(n, "avatar_url"))?
+            let lv = room.power_levels.effective_level(key)
+            membership(mut store, room.room_id, key, status, disp, field(n, "avatar_url"), lv)?
+            if status == .Invite {
+                record_audit(mut store, room.room_id, ev, "invite", key, "")?
+            } else if status == .Ban {
+                record_audit(mut store, room.room_id, ev, "ban", key, value(n, "reason"))?
+            } else if status == .Leave && !ev.sender.is_empty() && ev.sender != key {
+                record_audit(mut store, room.room_id, ev, "kick", key, value(n, "reason"))?
+            }
         }
         "m.space.child" => {
             let suggested = if n.get("suggested") is .Some(flag) { flag.as_bool() ?? false } else { false }
@@ -66,30 +345,54 @@ priv fn append_remote(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, roo
         plain = decrypt_content(mgr, mut store, room, ev.sender, ev.event_id, doc.root())?
     }
     store.append_event(room, ev.event_id, ev.sender, ev.event_type, ev.origin_server_ts, ev.raw_json, plain) catch { err => fail Error.Store { err } }
+    if plain is .Some(dec) {
+        index_message_json(mut store, room, ev.event_id, ev.sender, ev.origin_server_ts, dec)?
+    } else if ev.event_type == "m.room.message" {
+        index_message_json(mut store, room, ev.event_id, ev.sender, ev.origin_server_ts, ev.raw_json)?
+    } else if ev.event_type == "m.room.redaction" {
+        let target = ev.redacts.clone() ?? ""
+        let reason = if (try document(ev.content_json)) is .Ok(d) { value(d.root(), "reason") } else { "" }
+        record_audit(mut store, room, ev, "redaction", target, reason)?
+    }
     let local = store.get_meta("echo:${ev.event_id}") catch { err => fail Error.Store { err } }
     if local.is_some() { store.set_meta("echo:${ev.event_id}", "${ev.origin_server_ts}") catch { err => fail Error.Store { err } } }
 }
 
 priv fn apply_join(mut e: PlasmaEngine, mgr: E2eeManager, update: plasma.matrix.JoinedRoomSync) needs { std.sys.Fs } fails { Error } {
     let room = summary(mut e.store, update.room_id)?
-    for ev in update.state_events { apply_state(mut e.store, mut room, ev)? }
+    let meta = load_room_meta(mut e.store, update.room_id)?
+    for ev in update.state_events { apply_state(mut e.store, mut room, mut meta, ev)? }
     for ev in update.timeline_events {
         if ev.state_key.is_some() {
-            apply_state(mut e.store, mut room, ev)?
+            apply_state(mut e.store, mut room, mut meta, ev)?
         } else {
             append_remote(mgr, mut e.store, update.room_id, ev)?
         }
         room.last_activity_ts = std.num.max(room.last_activity_ts, ev.origin_server_ts)
     }
     for ev in update.ephemeral_events {
-        if ev.event_type != "m.typing" { continue }
-        let c = std.json.Cursor.new(std.bytes.of_str(ev.content_json))
-        let .Ok(users) = try c.field("user_ids") else { continue }
-        let ids = users.decode<Vec<str>>() ?? []
-        let names: Vec<str> = []
-        for id in ids { if id != mgr.user_id { names.push(id.clone()) } }
-        e.typing_by_room.insert(update.room_id.clone(), names)
+        if ev.event_type == "m.typing" {
+            let c = std.json.Cursor.new(std.bytes.of_str(ev.content_json))
+            let .Ok(users) = try c.field("user_ids") else { continue }
+            let ids = users.decode<Vec<str>>() ?? []
+            let names: Vec<str> = []
+            for id in ids { if id != mgr.user_id { names.push(id.clone()) } }
+            e.typing_by_room.insert(update.room_id.clone(), names)
+        } else if ev.event_type == "m.receipt" {
+            let receipts = plasma.matrix.parse_read_receipts(ev)
+            for r in receipts {
+                if r.receipt_type == "m.read" || r.receipt_type == "m.read.private" {
+                    e.store.upsert_read_receipt(update.room_id, plasma.model.ReadReceipt {
+                        user_id: r.user_id.clone(),
+                        event_id: r.event_id.clone(),
+                        ts: r.ts,
+                    }) catch { err => fail Error.Store { err } }
+                }
+            }
+        }
     }
+    sync_meta_into_room(mut room, meta)
+    save_room_meta(mut e.store, update.room_id, meta)?
     room.unread_count = update.notification_count
     room.highlight_count = update.highlight_count
     if room.prev_batch_token.is_none() || update.timeline_limited { room.prev_batch_token = update.prev_batch.clone() }
@@ -99,37 +402,111 @@ priv fn apply_join(mut e: PlasmaEngine, mgr: E2eeManager, update: plasma.matrix.
 priv fn forget_room(mut e: PlasmaEngine, id: str) needs { std.sys.Fs } fails { Error } {
     invalidate_outbound_session(mut e.store, id)?
     e.store.delete_room(id) catch { err => fail Error.Store { err } }
+    e.store.delete_meta("room_meta:$id") catch { err => fail Error.Store { err } }
     let _ = e.typing_by_room.remove(id)
+}
+
+priv fn fetch_sync_response(mut e: PlasmaEngine, timeout_ms: u64) -> (plasma.matrix.SyncResponse, bool)
+    needs { http.Client } fails { Error } {
+    if e.sliding_sync_enabled && e.sync_mode == "sliding" {
+        let params = plasma.matrix.SlidingSyncParams {
+            pos: e.sliding_pos.clone(),
+            timeout_ms,
+            timeline_limit: 50,
+        }
+        let sliding_res = try plasma.matrix.sliding_sync(mut e.mc, params)
+        match sliding_res {
+            .Ok(resp) => return (resp, true)
+            .Err(err) => {
+                if err is plasma.matrix.Error.Api { status, errcode, .. } {
+                    if errcode == "M_UNKNOWN_POS" && e.sliding_pos.is_some() {
+                        e.sliding_pos = .None
+                        let retry = plasma.matrix.sliding_sync(mut e.mc, plasma.matrix.SlidingSyncParams {
+                            pos: .None,
+                            timeout_ms,
+                            timeline_limit: 50,
+                        }) catch { err2 => fail Error.Matrix { err: err2 } }
+                        return (retry, true)
+                    }
+                    if status == 404 || errcode == "M_UNRECOGNIZED" || errcode == "M_UNKNOWN" {
+                        e.sync_mode = "v3"
+                    } else {
+                        fail Error.Matrix { err }
+                    }
+                } else {
+                    fail Error.Matrix { err }
+                }
+            }
+        }
+    }
+    let params = plasma.matrix.SyncParams { since: e.sync_token.clone(), timeout_ms }
+    let resp = plasma.matrix.sync(mut e.mc, params) catch { err => fail Error.Matrix { err } }
+    (resp, false)
 }
 
 pub fn PlasmaEngine.sync_once(mut e: PlasmaEngine, timeout_ms: u64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
     let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
     defer { e.e2ee = .Some(move mgr) }
-    let params = plasma.matrix.SyncParams { since: e.sync_token.clone(), timeout_ms }
-    let response = plasma.matrix.sync(mut e.mc, params) catch {
+    let (response, used_sliding) = fetch_sync_response(mut e, timeout_ms) catch {
         err => {
             let n = if e.connection is .Reconnecting { attempt, .. } { attempt + 1 } else { 1u64 }
             e.connection = .Reconnecting { attempt: n, error: std.text.show(err) }
-            fail Error.Matrix { err }
+            fail err
         }
     }
     query_and_store_devices(mut mgr, mut e.mc, mut e.store, response.device_lists_changed)?
     for user in response.device_lists_left { e.store.set_meta("active:$user", "[]") catch { err => fail Error.Store { err } } }
     let received = process_to_device(mut mgr, mut e.mc, mut e.store, response.to_device, now_ms())?
     replenish_otks_if_needed(mut mgr, mut e.mc, mut e.store, response.otks_count)?
+
+    for ad in response.account_data {
+        if !ad.event_type.is_empty() {
+            e.store.set_account_data("", ad.event_type, ad.content_json) catch { err => fail Error.Store { err } }
+        }
+    }
+
+    for pev in response.presence_events {
+        if pev.event_type == "m.presence" && !pev.sender.is_empty() {
+            if (try document(pev.content_json)) is .Ok(pdoc) {
+                let pr = presence_from_str(value(pdoc.root(), "presence"))
+                let sm = value(pdoc.root(), "status_msg")
+                save_user_presence(mut e.store, pev.sender, pr, sm)?
+            }
+        }
+    }
+
     for invite in response.invited {
         let room = summary(mut e.store, invite.room_id)?
-        for ev in invite.invite_state { apply_state(mut e.store, mut room, ev)? }
+        let meta = load_room_meta(mut e.store, invite.room_id)?
+        for ev in invite.invite_state { apply_state(mut e.store, mut room, mut meta, ev)? }
+        sync_meta_into_room(mut room, meta)
+        save_room_meta(mut e.store, invite.room_id, meta)?
+        e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+    }
+    for knocked in response.knocked {
+        let room = summary(mut e.store, knocked.room_id)?
+        let meta = load_room_meta(mut e.store, knocked.room_id)?
+        for ev in knocked.invite_state { apply_state(mut e.store, mut room, mut meta, ev)? }
+        sync_meta_into_room(mut room, meta)
+        save_room_meta(mut e.store, knocked.room_id, meta)?
         e.store.upsert_room(room) catch { err => fail Error.Store { err } }
     }
     for joined in response.joined { apply_join(mut e, mgr, joined)? }
     for left in response.left { forget_room(mut e, left.room_id)? }
+
     if received {
         let rooms = e.store.load_rooms() catch { err => fail Error.Store { err } }
         for room in rooms { retry_undecrypted_events(mut mgr, mut e.store, room.room_id)? }
     }
-    e.store.set_sync_token(response.next_batch) catch { err => fail Error.Store { err } }
-    e.sync_token = .Some(response.next_batch.clone())
+    refresh_active_call_participants(mut e)?
+
+    if used_sliding {
+        e.store.set_meta("sliding_pos", response.next_batch) catch { err => fail Error.Store { err } }
+        e.sliding_pos = .Some(response.next_batch.clone())
+    } else {
+        e.store.set_sync_token(response.next_batch) catch { err => fail Error.Store { err } }
+        e.sync_token = .Some(response.next_batch.clone())
+    }
     e.connection = .Synced
 }
 

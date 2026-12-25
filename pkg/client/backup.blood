@@ -1,0 +1,263 @@
+namespace plasma.client
+
+priv fn lookup_ed25519_for_curve(
+    mgr: E2eeManager,
+    devices: [plasma.model.DeviceInfo],
+    curve_key: str,
+) -> (str, str) {
+    if curve_key == mgr.account.identity_curve25519_b64() {
+        return (mgr.account.identity_ed25519_b64(), mgr.user_id.clone())
+    }
+    for dev in devices {
+        if dev.curve25519_key == curve_key {
+            return (dev.ed25519_key.clone(), dev.user_id.clone())
+        }
+    }
+    ("", "")
+}
+
+pub fn PlasmaEngine.backup_inbound_sessions(mut e: PlasmaEngine) -> u64
+    needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
+    defer { e.e2ee = .Some(move mgr) }
+
+    let backup_raw_opt = e.store.load_secret_sealed(SECRET_BACKUP, e.master_key) catch { err => fail Error.Store { err } }
+    let .Some(backup_raw) = backup_raw_opt else {
+        fail Error.InvalidState { message: "Megolm backup key not initialized" }
+    }
+    let .Some(backup_secret) = decode_secret_32(backup_raw) else {
+        fail crypto_error(.InvalidKey)
+    }
+    let backup_key = plasma.crypto.BackupKey.new(backup_secret)
+    let backup_pub = backup_key.public_key_bytes()
+
+    let version_opt = e.store.get_meta("backup_version") catch { err => fail Error.Store { err } }
+    let version = match version_opt {
+        .Some(v) if !v.is_empty() => v
+        _ => {
+            let info_opt = plasma.matrix.get_key_backup_version(e.mc, .None) catch { err => fail Error.Matrix { err } }
+            let .Some(info) = info_opt else {
+                fail Error.InvalidState { message: "No active key backup version on server" }
+            }
+            e.store.set_meta("backup_version", info.version) catch { err => fail Error.Store { err } }
+            info.version
+        }
+    }
+
+    let sessions = e.store.load_all_inbound_group_sessions() catch { err => fail Error.Store { err } }
+    if sessions.is_empty() {
+        return 0
+    }
+    let devices = e.store.load_all_device_keys() catch { err => fail Error.Store { err } }
+
+    let by_room: Map<str, Vec<str>> = Map.new()
+    let total: u64 = 0
+    for row in sessions {
+        let .Ok(igs) = try plasma.crypto.InboundGroupSession.unpickle(mgr.pickle_key, row.pickle) else { continue }
+        let first_idx = igs.first_known_index()
+        let exported = igs.export_at(first_idx) catch { err => fail crypto_error(err) }
+        let (ed_key, resolved_owner) = lookup_ed25519_for_curve(mgr, devices, row.sender_key)
+        let owner_meta = e.store.get_meta("owner:${row.sender_key}:${row.session_id}") catch { err => fail Error.Store { err } }
+        let owner_uid = owner_meta ?? resolved_owner
+
+        let inner_w = std.json.Writer.new()
+        inner_w.begin_object()
+        inner_w.field_str("algorithm", MEGOLM)
+        inner_w.key("forwarding_curve25519_key_chain")
+        inner_w.begin_array()
+        inner_w.end_array()
+        inner_w.key("sender_claimed_keys")
+        inner_w.begin_object()
+        if !ed_key.is_empty() { inner_w.field_str("ed25519", ed_key) }
+        inner_w.end_object()
+        inner_w.field_str("sender_key", row.sender_key)
+        inner_w.field_str("session_key", exported)
+        if !owner_uid.is_empty() { inner_w.field_str("sender_user_id", owner_uid) }
+        inner_w.end_object()
+
+        let eph = secret()?
+        let enc = plasma.crypto.encrypt_backup_session(backup_pub, eph, inner_w.finish()) catch { err => fail crypto_error(err) }
+
+        let sess_w = std.json.Writer.new()
+        sess_w.begin_object()
+        sess_w.field_u64("first_message_index", first_idx.to_u64())
+        sess_w.field_u64("forwarded_count", 0)
+        sess_w.field_bool("is_verified", true)
+        sess_w.key("session_data")
+        sess_w.begin_object()
+        sess_w.field_str("ephemeral", enc.ephemeral)
+        sess_w.field_str("ciphertext", enc.ciphertext)
+        sess_w.field_str("mac", enc.mac)
+        sess_w.end_object()
+        sess_w.end_object()
+
+        let entry = "${q(row.session_id)}:${sess_w.finish()}"
+        let list = by_room.remove(row.room_id) ?? []
+        list.push(entry)
+        by_room.insert(row.room_id.clone(), list)
+        total += 1
+    }
+
+    if total == 0 { return 0 }
+    let room_entries: Vec<str> = []
+    by_room.for_each { rid, sess_entries =>
+        room_entries.push("${q(rid)}:{\"sessions\":{${std.text.join(sess_entries, ",")}}}")
+    }
+    let payload = "{\"rooms\":{${std.text.join(room_entries, ",")}}}"
+    let (srv_count, _) = plasma.matrix.put_backup_keys(mut e.mc, version, payload) catch { err => fail Error.Matrix { err } }
+    let final_count = if srv_count > total { srv_count } else { total }
+    e.store.set_meta("backup_count", "$final_count") catch { err => fail Error.Store { err } }
+    total
+}
+
+priv fn fetch_and_decrypt_ssss_secret(
+    mc: plasma.matrix.MatrixClient,
+    ssss_key: [u8; 32],
+    key_id: str,
+    secret_name: str,
+) -> Option<[u8; 32]> needs { http.Client } fails { Error } {
+    let raw_opt = plasma.matrix.get_account_data(mc, secret_name) catch { err => fail Error.Matrix { err } }
+    let .Some(raw) = raw_opt else { return .None }
+    let doc = document(raw)?
+    let .Some(enc_map) = doc.root().get("encrypted") else { return .None }
+    let .Some(entry) = enc_map.get(key_id) else { return .None }
+    let sec = plasma.crypto.SsssSecret {
+        iv: value(entry, "iv"),
+        ciphertext: value(entry, "ciphertext"),
+        mac: value(entry, "mac"),
+    }
+    let plain = plasma.crypto.decrypt_secret(ssss_key, secret_name, sec) catch { err => fail crypto_error(err) }
+    decode_secret_32(plain)
+}
+
+pub fn PlasmaEngine.restore_from_recovery_key(mut e: PlasmaEngine, recovery_key: str) -> u64
+    needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
+    defer { e.e2ee = .Some(move mgr) }
+
+    let ssss_key = plasma.crypto.decode_recovery_key(recovery_key) catch { err => fail crypto_error(err) }
+    let backup_secret_opt: Option<[u8; 32]> = .None
+
+    let def_opt = plasma.matrix.get_account_data(e.mc, "m.secret_storage.default_key") catch { err => fail Error.Matrix { err } }
+    if def_opt is .Some(def_raw) {
+        let def_doc = document(def_raw)?
+        let key_id = value(def_doc.root(), "key")
+        if !key_id.is_empty() {
+            if fetch_and_decrypt_ssss_secret(e.mc, ssss_key, key_id, SECRET_MSK)? is .Some(msk_seed) {
+                let n_msk = nonce12()?
+                e.store.save_secret_sealed(SECRET_MSK, msk_seed, e.master_key, n_msk) catch { err => fail Error.Store { err } }
+                let msk = plasma.crypto.CrossSigningKeyPair.from_seed(msk_seed)
+                e.store.upsert_cross_signing_key(plasma.store.StoredCrossSigningKey {
+                    user_id: mgr.user_id.clone(),
+                    usage: "master",
+                    pubkey: msk.public_b64(),
+                    raw_json: build_master_json_from_pair(msk, mgr.user_id),
+                    verified: true,
+                }) catch { err => fail Error.Store { err } }
+            }
+            if fetch_and_decrypt_ssss_secret(e.mc, ssss_key, key_id, SECRET_SSK)? is .Some(ssk_seed) {
+                let n_ssk = nonce12()?
+                e.store.save_secret_sealed(SECRET_SSK, ssk_seed, e.master_key, n_ssk) catch { err => fail Error.Store { err } }
+                let ssk = plasma.crypto.CrossSigningKeyPair.from_seed(ssk_seed)
+                self_sign_own_device_with_ssk(mgr, mut e.mc, mut e.store, ssk)?
+            }
+            if fetch_and_decrypt_ssss_secret(e.mc, ssss_key, key_id, SECRET_USK)? is .Some(usk_seed) {
+                let n_usk = nonce12()?
+                e.store.save_secret_sealed(SECRET_USK, usk_seed, e.master_key, n_usk) catch { err => fail Error.Store { err } }
+            }
+            if fetch_and_decrypt_ssss_secret(e.mc, ssss_key, key_id, SECRET_BACKUP)? is .Some(bk_seed) {
+                let n_bk = nonce12()?
+                e.store.save_secret_sealed(SECRET_BACKUP, bk_seed, e.master_key, n_bk) catch { err => fail Error.Store { err } }
+                backup_secret_opt = .Some(bk_seed)
+            }
+            // Pull public cross-signing keys for own user from server so trust verification works immediately.
+            query_and_store_devices(mut mgr, mut e.mc, mut e.store, [mgr.user_id.clone()])?
+            let own_cs = e.store.load_cross_signing_keys(mgr.user_id) catch { err => fail Error.Store { err } }
+            for k in own_cs {
+                e.store.set_cross_signing_verified(mgr.user_id, k.usage, true) catch { err => fail Error.Store { err } }
+            }
+        }
+    }
+
+    let backup_key = match backup_secret_opt {
+        .Some(bk_seed) => plasma.crypto.BackupKey.new(bk_seed)
+        .None => plasma.crypto.BackupKey.new(ssss_key)
+    }
+
+    let ver_opt = plasma.matrix.get_key_backup_version(e.mc, .None) catch { err => fail Error.Matrix { err } }
+    let .Some(ver_info) = ver_opt else { return 0 }
+    e.store.set_meta("backup_version", ver_info.version) catch { err => fail Error.Store { err } }
+
+    let keys_raw = plasma.matrix.get_backup_keys(e.mc, ver_info.version) catch { err => fail Error.Matrix { err } }
+    let keys_doc = document(keys_raw)?
+    let .Some(rooms_node) = keys_doc.root().get("rooms") else { return 0 }
+
+    let devices = e.store.load_all_device_keys() catch { err => fail Error.Store { err } }
+    let restored: u64 = 0
+    let rit = rooms_node.fields()
+    while rit.next(rooms_node) is .Some(room_entry) {
+        let room_id = room_entry.key_str()
+        let .Some(sessions_node) = room_entry.value.get("sessions") else { continue }
+        let sit = sessions_node.fields()
+        while sit.next(sessions_node) is .Some(sess_entry) {
+            let session_id = sess_entry.key_str()
+            let .Some(sdata) = sess_entry.value.get("session_data") else { continue }
+            let enc = plasma.crypto.EncryptedBackupSession {
+                ephemeral: value(sdata, "ephemeral"),
+                ciphertext: value(sdata, "ciphertext"),
+                mac: value(sdata, "mac"),
+            }
+            let .Ok(plain_json) = try plasma.crypto.decrypt_backup_session(backup_key, enc) else { continue }
+            let .Ok(pdoc) = try document(plain_json) else { continue }
+            let proot = pdoc.root()
+            let sender_key = value(proot, "sender_key")
+            let session_key = value(proot, "session_key")
+            if sender_key.is_empty() || session_key.is_empty() { continue }
+
+            let igs = match try plasma.crypto.InboundGroupSession.from_export_key(session_key) {
+                .Ok(s) => s
+                .Err(_) => {
+                    let .Ok(s2) = try plasma.crypto.InboundGroupSession.from_session_key(session_key) else { continue }
+                    s2
+                }
+            }
+            if igs.session_id() != session_id { continue }
+
+            let should_save = true
+            let existing = e.store.load_inbound_group_session(room_id, sender_key, session_id) catch { err => fail Error.Store { err } }
+            if existing is .Some(row) {
+                if (try plasma.crypto.InboundGroupSession.unpickle(mgr.pickle_key, row.pickle)) is .Ok(prev) {
+                    if prev.first_known_index() <= igs.first_known_index() { should_save = false }
+                }
+            }
+            if should_save {
+                save_inbound(mgr, mut e.store, room_id, sender_key, igs)?
+            }
+
+            let owner_uid = value(proot, "sender_user_id")
+            if owner_uid.is_empty() {
+                let (_, resolved) = lookup_ed25519_for_curve(mgr, devices, sender_key)
+                owner_uid = resolved
+            }
+            if !owner_uid.is_empty() {
+                e.store.set_meta("owner:$sender_key:$session_id", owner_uid) catch { err => fail Error.Store { err } }
+            } else {
+                e.store.set_meta("backup_restored:$sender_key:$session_id", "1") catch { err => fail Error.Store { err } }
+            }
+            restored += 1
+        }
+    }
+
+    e.store.set_meta("backup_count", "$restored") catch { err => fail Error.Store { err } }
+    e.recovery_key_display = recovery_key.clone()
+    let rooms = e.store.load_rooms() catch { err => fail Error.Store { err } }
+    for room in rooms {
+        retry_undecrypted_events(mut mgr, mut e.store, room.room_id)?
+    }
+    restored
+}
+
+priv fn build_master_json_from_pair(msk: plasma.crypto.CrossSigningKeyPair, user_id: str) -> str {
+    let pub_b64 = msk.public_b64()
+    "{\"keys\":{${q("ed25519:$pub_b64")}:${q(pub_b64)}},\"usage\":[\"master\"],\"user_id\":${q(user_id)}}"
+}

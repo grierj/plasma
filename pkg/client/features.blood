@@ -1,0 +1,475 @@
+namespace plasma.client
+
+pub fn PlasmaEngine.send_typing(mut e: PlasmaEngine, room_id: str, typing: bool)
+    needs { http.Client } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    plasma.matrix.set_typing(mut e.mc, room_id, typing, 10000) catch { err => fail Error.Matrix { err } }
+}
+
+pub fn PlasmaEngine.send_read_receipt(mut e: PlasmaEngine, room_id: str, event_id: str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    plasma.matrix.send_read_receipt(mut e.mc, room_id, event_id) catch { err => fail Error.Matrix { err } }
+    e.store.upsert_read_receipt(room_id, plasma.model.ReadReceipt {
+        user_id: mgr.user_id.clone(),
+        event_id: event_id.clone(),
+        ts: now_ms(),
+    }) catch { err => fail Error.Store { err } }
+}
+
+pub fn PlasmaEngine.set_presence(mut e: PlasmaEngine, presence: plasma.model.Presence, status_msg: str)
+    needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    plasma.matrix.set_presence(mut e.mc, mgr.user_id, presence_to_str(presence), status_msg) catch {
+        err => fail Error.Matrix { err }
+    }
+    save_user_presence(mut e.store, mgr.user_id, presence, status_msg)?
+}
+
+pub fn PlasmaEngine.pin_event(mut e: PlasmaEngine, room_id: str, event_id: str)
+    needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let meta = load_room_meta(mut e.store, room_id)?
+    if !meta.pinned_event_ids.contains(event_id) {
+        meta.pinned_event_ids.push(event_id.clone())
+    }
+    let _ = plasma.matrix.set_pinned_events(mut e.mc, room_id, meta.pinned_event_ids) catch {
+        err => fail Error.Matrix { err }
+    }
+    save_room_meta(mut e.store, room_id, meta)?
+}
+
+pub fn PlasmaEngine.unpin_event(mut e: PlasmaEngine, room_id: str, event_id: str)
+    needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let meta = load_room_meta(mut e.store, room_id)?
+    let next: Vec<str> = []
+    for pid in meta.pinned_event_ids {
+        if pid != event_id { next.push(pid.clone()) }
+    }
+    let _ = plasma.matrix.set_pinned_events(mut e.mc, room_id, next) catch {
+        err => fail Error.Matrix { err }
+    }
+    meta.pinned_event_ids = next
+    save_room_meta(mut e.store, room_id, meta)?
+}
+
+priv fn sender_display_name(mut store: plasma.store.PlasmaStore, room_id: str, user_id: str) -> str needs { std.sys.Fs } fails { Error } {
+    let members = store.load_members(room_id) catch { err => fail Error.Store { err } }
+    for m in members {
+        if m.user_id == user_id && !m.display_name.is_empty() {
+            return m.display_name.clone()
+        }
+    }
+    user_id.clone()
+}
+
+pub fn PlasmaEngine.search_messages(mut e: PlasmaEngine, query: str, room_id: Option<str>) -> Vec<plasma.model.SearchHit>
+    needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let rooms = e.store.load_rooms() catch { err => fail Error.Store { err } }
+    let room_names: Map<str, str> = Map.new()
+    for r in rooms { room_names.insert(r.room_id.clone(), r.name.clone()) }
+
+    let hits: Vec<plasma.model.SearchHit> = []
+    let seen: Set<str> = Set.new()
+
+    // 1. Local decrypted search index
+    let local_rows = e.store.search_local_events(query, room_id, 50) catch { err => fail Error.Store { err } }
+    for row in local_rows {
+        if seen.contains(row.event_id) { continue }
+        let _ = seen.insert(row.event_id.clone())
+        let rname = room_names.get_cloned(row.room_id) ?? row.room_id.clone()
+        let sname = sender_display_name(mut e.store, row.room_id, row.sender)?
+        hits.push(plasma.model.SearchHit {
+            room_id: row.room_id.clone(),
+            room_name: rname,
+            event_id: row.event_id.clone(),
+            sender_name: sname,
+            snippet: row.body.clone(),
+            ts: row.ts,
+        })
+    }
+
+    // 2. Server-side search for unencrypted/remote events
+    let room_ids: Vec<str> = if room_id is .Some(rid) { [rid.clone()] } else { [] }
+    let srv_res = try plasma.matrix.search_events(mut e.mc, query, room_ids, 50)
+    if srv_res is .Ok(resp) {
+        for item in resp.results {
+            let eid = item.event.event_id.clone()
+            if eid.is_empty() || seen.contains(eid) { continue }
+            let _ = seen.insert(eid.clone())
+            let body = if (try document(item.event.content_json)) is .Ok(doc) {
+                value(doc.root(), "body")
+            } else {
+                ""
+            }
+            if body.is_empty() { continue }
+            let rid = item.room_id.clone()
+            let rname = room_names.get_cloned(rid) ?? rid.clone()
+            let sname = sender_display_name(mut e.store, rid, item.event.sender)?
+            hits.push(plasma.model.SearchHit {
+                room_id: rid,
+                room_name: rname,
+                event_id: eid,
+                sender_name: sname,
+                snippet: body,
+                ts: item.event.origin_server_ts,
+            })
+        }
+    }
+
+    e.last_search_results = hits.clone()
+    hits
+}
+
+pub fn PlasmaEngine.fetch_link_preview(mut e: PlasmaEngine, url: str) -> Option<plasma.model.LinkPreview>
+    needs { http.Client } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let info = plasma.matrix.fetch_url_preview(e.mc, url) catch {
+        plasma.matrix.Error.Api { status, errcode, .. }
+            if status == 404 || status == 400 || errcode == "M_NOT_FOUND" || errcode == "M_UNRECOGNIZED" || errcode == "M_UNKNOWN" => return .None
+        err => fail Error.Matrix { err }
+    }
+    .Some(plasma.model.LinkPreview {
+        url: url.clone(),
+        title: info.title ?? "",
+        description: info.description ?? "",
+        site_name: info.site_name ?? "",
+    })
+}
+
+pub fn PlasmaEngine.save_custom_roles(mut e: PlasmaEngine, room_id: str, roles: [plasma.model.CustomRole])
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let encoded = plasma.model.encode_custom_roles(roles)
+    let ev_id = plasma.matrix.send_state_event(mut e.mc, room_id, "org.plasma.roles", "", encoded) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.save_custom_roles(room_id, roles) catch { err => fail Error.Store { err } }
+    e.store.append_audit_entry(plasma.model.AuditLogEntry {
+        event_id: ev_id,
+        room_id: room_id.clone(),
+        actor: mgr.user_id.clone(),
+        action: "custom_roles",
+        target: room_id.clone(),
+        detail: "Saved ${roles.len()} custom roles",
+        ts: now_ms(),
+    }) catch { err => fail Error.Store { err } }
+}
+
+pub fn PlasmaEngine.save_role_template(mut e: PlasmaEngine, template: plasma.model.SpaceRoleTemplate)
+    needs { std.sys.Fs } fails { Error } {
+    let roles_json = plasma.model.encode_custom_roles(template.roles)
+    let pl_json = template.power_levels.to_json()
+    let encoded = "{\"id\":${q(template.id)},\"name\":${q(template.name)},\"roles\":$roles_json,\"power_levels\":$pl_json}"
+    e.store.save_role_template(template.id, template.name, encoded) catch { err => fail Error.Store { err } }
+}
+
+priv fn space_child_rooms(mut store: plasma.store.PlasmaStore, space_id: str) -> Vec<plasma.model.RoomSummary>
+    needs { std.sys.Fs } fails { Error } {
+    let links = store.load_space_children(space_id) catch { err => fail Error.Store { err } }
+    let child_ids: Set<str> = Set.new()
+    for link in links { let _ = child_ids.insert(link.child_id.clone()) }
+    let all_rooms = store.load_rooms() catch { err => fail Error.Store { err } }
+    let out: Vec<plasma.model.RoomSummary> = []
+    for room in all_rooms {
+        if room.kind == .Space { continue }
+        if child_ids.contains(room.room_id) || room.parent_space_id == .Some(space_id.clone()) {
+            let hydrated = room.clone()
+            hydrate_room(mut store, mut hydrated)?
+            out.push(hydrated)
+        }
+    }
+    out
+}
+
+pub fn PlasmaEngine.preview_space_role_propagation(
+    mut e: PlasmaEngine,
+    space_id: str,
+    template: plasma.model.SpaceRoleTemplate,
+) -> Vec<plasma.model.ChannelOverrideDiff> needs { std.sys.Fs } fails { Error } {
+    let children = space_child_rooms(mut e.store, space_id)?
+    plasma.model.compute_space_role_diff(template, children)
+}
+
+pub fn PlasmaEngine.apply_role_template_to_space(
+    mut e: PlasmaEngine,
+    space_id: str,
+    template: plasma.model.SpaceRoleTemplate,
+) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    e.save_role_template(template)?
+    let children = space_child_rooms(mut e.store, space_id)?
+    let updated: u64 = 0
+    for child in children {
+        let merged = template.power_levels.clone()
+        merged.room_version = child.room_version.clone()
+        merged.creators = child.power_levels.creators.clone()
+        child.power_levels.users.for_each { uid, lv =>
+            if !merged.users.contains(uid) {
+                merged.users.insert(uid.clone(), lv)
+            }
+        }
+        e.save_custom_roles(child.room_id, template.roles)?
+        e.update_power_levels(child.room_id, merged)?
+        updated += 1
+    }
+    updated
+}
+
+pub fn PlasmaEngine.set_room_push_level(mut e: PlasmaEngine, room_id: str, level: plasma.model.PushLevel)
+    needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let label = push_level_to_str(level)
+    plasma.matrix.set_room_push_level(mut e.mc, room_id, label) catch { err => fail Error.Matrix { err } }
+    let meta = load_room_meta(mut e.store, room_id)?
+    meta.push_level = label
+    save_room_meta(mut e.store, room_id, meta)?
+}
+
+pub fn PlasmaEngine.search_public_rooms(mut e: PlasmaEngine, query: str) -> Vec<plasma.model.PublicRoomEntry>
+    needs { http.Client } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let raw = plasma.matrix.get_public_rooms(mut e.mc, query, 50) catch { err => fail Error.Matrix { err } }
+    let out: Vec<plasma.model.PublicRoomEntry> = []
+    for r in raw {
+        out.push(plasma.model.PublicRoomEntry {
+            room_id: r.room_id.clone(),
+            name: r.name.clone() ?? r.room_id.clone(),
+            canonical_alias: r.canonical_alias.clone(),
+            topic: r.topic.clone() ?? "",
+            num_joined_members: r.num_joined_members,
+            join_rule: r.join_rule.clone(),
+            world_readable: r.world_readable,
+        })
+    }
+    e.directory_rooms = out.clone()
+    out
+}
+
+pub fn PlasmaEngine.knock_room(mut e: PlasmaEngine, room_id_or_alias: str, reason: str) -> str
+    needs { http.Client } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    plasma.matrix.knock_room(mut e.mc, room_id_or_alias, reason) catch { err => fail Error.Matrix { err } }
+}
+
+priv fn build_voice_participants(
+    mut store: plasma.store.PlasmaStore,
+    room_id: str,
+    own_user: str,
+    own_device: str,
+    own_muted: bool,
+    own_deafened: bool,
+    own_video: bool,
+) -> Vec<plasma.model.VoiceParticipant> needs { std.sys.Fs } fails { Error } {
+    let meta = load_room_meta(mut store, room_id)?
+    let out: Vec<plasma.model.VoiceParticipant> = []
+    let saw_self = false
+    for cm in meta.call_members {
+        let is_self = cm.user_id == own_user && cm.device_id == own_device
+        if is_self { saw_self = true }
+        let disp = sender_display_name(mut store, room_id, cm.user_id)?
+        out.push(plasma.model.VoiceParticipant {
+            user_id: cm.user_id.clone(),
+            display_name: disp,
+            device_id: cm.device_id.clone(),
+            muted: if is_self { own_muted } else { false },
+            deafened: if is_self { own_deafened } else { false },
+            video_enabled: if is_self { own_video } else { false },
+        })
+    }
+    if !saw_self {
+        let disp = sender_display_name(mut store, room_id, own_user)?
+        out.push(plasma.model.VoiceParticipant {
+            user_id: own_user.clone(),
+            display_name: disp,
+            device_id: own_device.clone(),
+            muted: own_muted,
+            deafened: own_deafened,
+            video_enabled: own_video,
+        })
+    }
+    out
+}
+
+priv fn refresh_active_call_participants(mut e: PlasmaEngine) needs { std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { return }
+    let .Some(call) = e.active_call.clone() else { return }
+    call.participants = build_voice_participants(
+        mut e.store,
+        call.room_id,
+        mgr.user_id,
+        mgr.device_id,
+        call.muted,
+        call.deafened,
+        call.video_enabled,
+    )?
+    e.active_call = .Some(call)
+}
+
+pub fn PlasmaEngine.join_voice_call(mut e: PlasmaEngine, room_id: str, with_video: bool)
+    needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let foci = (try plasma.matrix.discover_rtc_foci(e.mc)).ok() ?? []
+    let focus_url = foci.get_cloned(0) ?? ""
+    let call_id = "call:$room_id"
+    let _ = plasma.matrix.send_call_member_state(mut e.mc, plasma.matrix.CallMemberParams {
+        room_id: room_id.clone(),
+        user_id: mgr.user_id.clone(),
+        device_id: mgr.device_id.clone(),
+        call_id: call_id.clone(),
+        focus_url: focus_url.clone(),
+        active: true,
+    }) catch { err => fail Error.Matrix { err } }
+
+    let meta = load_room_meta(mut e.store, room_id)?
+    let state_key = "_${mgr.user_id}_${mgr.device_id}"
+    let kept: Vec<StoredCallMember> = []
+    for m in meta.call_members {
+        if m.state_key != state_key { kept.push(m.clone()) }
+    }
+    kept.push(StoredCallMember {
+        state_key,
+        user_id: mgr.user_id.clone(),
+        device_id: mgr.device_id.clone(),
+    })
+    meta.call_members = kept
+    save_room_meta(mut e.store, room_id, meta)?
+
+    let room = summary(mut e.store, room_id)?
+    let participants = build_voice_participants(
+        mut e.store,
+        room_id,
+        mgr.user_id,
+        mgr.device_id,
+        false,
+        false,
+        with_video,
+    )?
+    e.active_call = .Some(plasma.model.CallSessionState {
+        room_id: room_id.clone(),
+        room_name: room.name.clone(),
+        call_id,
+        active: true,
+        muted: false,
+        deafened: false,
+        video_enabled: with_video,
+        focus_url,
+        participants,
+    })
+}
+
+pub fn PlasmaEngine.leave_voice_call(mut e: PlasmaEngine) needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let .Some(call) = e.active_call.clone() else { return }
+    let _ = plasma.matrix.send_call_member_state(mut e.mc, plasma.matrix.CallMemberParams {
+        room_id: call.room_id.clone(),
+        user_id: mgr.user_id.clone(),
+        device_id: mgr.device_id.clone(),
+        call_id: call.call_id.clone(),
+        focus_url: call.focus_url.clone(),
+        active: false,
+    }) catch { err => fail Error.Matrix { err } }
+
+    let meta = load_room_meta(mut e.store, call.room_id)?
+    let state_key = "_${mgr.user_id}_${mgr.device_id}"
+    let kept: Vec<StoredCallMember> = []
+    for m in meta.call_members {
+        if m.state_key != state_key { kept.push(m.clone()) }
+    }
+    meta.call_members = kept
+    save_room_meta(mut e.store, call.room_id, meta)?
+    e.active_call = .None
+}
+
+priv fn sync_own_call_flags(mut call: plasma.model.CallSessionState, user_id: str, device_id: str) {
+    for p in mut call.participants {
+        if p.user_id == user_id && p.device_id == device_id {
+            p.muted = call.muted
+            p.deafened = call.deafened
+            p.video_enabled = call.video_enabled
+        }
+    }
+}
+
+pub fn PlasmaEngine.toggle_call_mute(mut e: PlasmaEngine) {
+    let .Some(mgr) = e.e2ee else { return }
+    let .Some(call) = e.active_call.clone() else { return }
+    call.muted = !call.muted
+    sync_own_call_flags(mut call, mgr.user_id, mgr.device_id)
+    e.active_call = .Some(call)
+}
+
+pub fn PlasmaEngine.toggle_call_deafen(mut e: PlasmaEngine) {
+    let .Some(mgr) = e.e2ee else { return }
+    let .Some(call) = e.active_call.clone() else { return }
+    call.deafened = !call.deafened
+    if call.deafened { call.muted = true }
+    sync_own_call_flags(mut call, mgr.user_id, mgr.device_id)
+    e.active_call = .Some(call)
+}
+
+pub fn PlasmaEngine.toggle_call_video(mut e: PlasmaEngine) {
+    let .Some(mgr) = e.e2ee else { return }
+    let .Some(call) = e.active_call.clone() else { return }
+    call.video_enabled = !call.video_enabled
+    sync_own_call_flags(mut call, mgr.user_id, mgr.device_id)
+    e.active_call = .Some(call)
+}
+
+pub fn PlasmaEngine.execute_slash_command(mut e: PlasmaEngine, room_id: str, input: str) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let .Some(cmd) = plasma.model.parse_slash_command(input) else { return false }
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    match cmd {
+        .Me { text } => {
+            let content = "{\"msgtype\":\"m.emote\",\"body\":${q(text)}}"
+            let _ = send_content(mut e, room_id, "m.room.message", content)?
+        }
+        .Topic { topic } => {
+            plasma.matrix.set_room_topic(mut e.mc, room_id, topic) catch { err => fail Error.Matrix { err } }
+            let room = summary(mut e.store, room_id)?
+            room.topic = topic
+            e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+        }
+        .Invite { user_id } => e.invite_user(room_id, user_id)?
+        .Kick { user_id, reason } => e.kick_user(room_id, user_id, reason)?
+        .Ban { user_id, reason } => e.ban_user(room_id, user_id, reason)?
+        .Nick { name } => {
+            plasma.matrix.set_display_name(mut e.mc, mgr.user_id, name) catch { err => fail Error.Matrix { err } }
+            if (e.store.load_session() catch { err => fail Error.Store { err } }) is .Some(sess) {
+                sess.display_name = name
+                e.store.save_session(sess) catch { err => fail Error.Store { err } }
+            }
+        }
+        .Join { target } => { let _ = e.join_room(target)? }
+        .Leave => e.leave_room(room_id)?
+        .Verify { user_id } => {
+            let devices = e.store.load_device_keys(user_id) catch { err => fail Error.Store { err } }
+            if devices.is_empty() {
+                let .Some(m) = e.e2ee.take() else { fail .NotLoggedIn }
+                defer { e.e2ee = .Some(move m) }
+                query_and_store_devices(mut m, mut e.mc, mut e.store, [user_id.clone()])?
+                devices = e.store.load_device_keys(user_id) catch { err => fail Error.Store { err } }
+            }
+            let target_dev = ""
+            for dev in devices {
+                if !dev.blacklisted {
+                    target_dev = dev.device_id.clone()
+                    if !dev.verified { break }
+                }
+            }
+            if target_dev.is_empty() { fail Error.InvalidState { message: "No active device for $user_id" } }
+            e.start_sas_verification(user_id, target_dev)?
+        }
+        .Pin { event_id } => e.pin_event(room_id, event_id)?
+        .Search { query } => { let _ = e.search_messages(query, .Some(room_id.clone()))? }
+        .Shrug { text } => {
+            let body = if text.is_empty() { "¯\\_(ツ)_/¯" } else { "$text ¯\\_(ツ)_/¯" }
+            let _ = e.send_message(room_id, body, .None)?
+        }
+        .Plain { text } => { let _ = e.send_message(room_id, text, .None)? }
+    }
+    true
+}

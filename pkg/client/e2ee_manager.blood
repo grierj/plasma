@@ -11,6 +11,7 @@ pub struct E2eeManager {
     pub keys_uploaded: bool = false
     pub sas_session: Option<plasma.crypto.SasSession> = .None
     pub sas_state: Option<plasma.model.SasVerificationState> = .None
+    pub master_key: Option<[u8; 32]> = .None
     priv initiator: bool = false
     priv start_json: str = ""
     priv commitment: str = ""
@@ -19,13 +20,23 @@ pub struct E2eeManager {
     priv peer_ed: str = ""
 }
 
-priv fn persist(mgr: E2eeManager, mut store: plasma.store.PlasmaStore) needs { std.sys.Fs } fails { Error } {
-    store.save_crypto_account(mgr.account.pickle(mgr.pickle_key), std.enc.hex_str(mgr.pickle_key)) catch { err => fail Error.Store { err } }
+priv fn persist(mgr: E2eeManager, mut store: plasma.store.PlasmaStore) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let n = nonce12()?
+    store.save_crypto_account_sealed(
+        mgr.account.pickle(mgr.pickle_key),
+        std.enc.hex_str(mgr.pickle_key),
+        mgr.master_key,
+        n,
+    ) catch { err => fail Error.Store { err } }
 }
 
-pub fn E2eeManager.open(mut store: plasma.store.PlasmaStore, user_id: str, device_id: str) -> E2eeManager
-    needs { std.sys.Fs, std.sys.Random } fails { Error } {
-    let saved = store.load_crypto_account() catch { err => fail Error.Store { err } }
+pub fn E2eeManager.open_with_key(
+    mut store: plasma.store.PlasmaStore,
+    user_id: str,
+    device_id: str,
+    master_key: Option<[u8; 32]>,
+) -> E2eeManager needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let saved = store.load_crypto_account_sealed(master_key) catch { err => fail Error.Store { err } }
     let identity = q(user_id)
     identity.push(q(device_id))
     let owner = store.get_meta("account_owner") catch { err => fail Error.Store { err } }
@@ -37,21 +48,33 @@ pub fn E2eeManager.open(mut store: plasma.store.PlasmaStore, user_id: str, devic
             let account = plasma.crypto.OlmAccount.unpickle(key, pickle) catch { err => fail crypto_error(err) }
             let uploaded = store.get_meta("uploaded_device") catch { err => fail Error.Store { err } }
             return E2eeManager {
-                account, pickle_key: key, user_id: user_id.clone(), device_id: device_id.clone(),
-                keys_uploaded: uploaded == .Some(identity)
+                account,
+                pickle_key: key,
+                user_id: user_id.clone(),
+                device_id: device_id.clone(),
+                keys_uploaded: uploaded == .Some(identity),
+                master_key,
             }
         }
     }
     let seed: [u8; 64] = [0; 64]
     let _ = std.slice.copy_bytes(mut seed, random_bytes(64)?)
     let mgr = E2eeManager {
-        account: plasma.crypto.OlmAccount.new(seed), pickle_key: secret()?,
-        user_id: user_id.clone(), device_id: device_id.clone()
+        account: plasma.crypto.OlmAccount.new(seed),
+        pickle_key: secret()?,
+        user_id: user_id.clone(),
+        device_id: device_id.clone(),
+        master_key,
     }
     store.delete_meta("uploaded_device") catch { err => fail Error.Store { err } }
     persist(mgr, mut store)?
     store.set_meta("account_owner", identity) catch { err => fail Error.Store { err } }
     mgr
+}
+
+pub fn E2eeManager.open(mut store: plasma.store.PlasmaStore, user_id: str, device_id: str) -> E2eeManager
+    needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    E2eeManager.open_with_key(mut store, user_id, device_id, .None)?
 }
 
 pub fn own_fingerprint(mgr: E2eeManager) -> str {
@@ -80,6 +103,11 @@ priv fn device_json(mgr: E2eeManager) -> str fails { Error } {
     signed(mgr, fields)?
 }
 
+priv fn save_device_with_raw(mut store: plasma.store.PlasmaStore, dev: plasma.model.DeviceInfo, raw: str) needs { std.sys.Fs } fails { Error } {
+    store.upsert_device_key(dev, raw) catch { err => fail Error.Store { err } }
+    store.set_meta("dev_raw:${dev.user_id}:${dev.device_id}", raw) catch { err => fail Error.Store { err } }
+}
+
 priv fn upload(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore,
     count: u64) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
     let pending = mgr.account.unpublished_otk_count()
@@ -105,10 +133,15 @@ priv fn upload(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut sto
     mgr.account.mark_keys_as_published()
     persist(mgr, mut store)?
     if device is .Some(raw) {
-        store.upsert_device_key(plasma.model.DeviceInfo {
-            user_id: mgr.user_id.clone(), device_id: mgr.device_id.clone(), verified: true,
-            curve25519_key: mgr.account.identity_curve25519_b64(), ed25519_key: mgr.account.identity_ed25519_b64()
-        }, raw) catch { err => fail Error.Store { err } }
+        let dev = plasma.model.DeviceInfo {
+            user_id: mgr.user_id.clone(),
+            device_id: mgr.device_id.clone(),
+            verified: true,
+            trust: .VerifiedLocal,
+            curve25519_key: mgr.account.identity_curve25519_b64(),
+            ed25519_key: mgr.account.identity_ed25519_b64(),
+        }
+        save_device_with_raw(mut store, dev, raw)?
         store.set_meta("uploaded_device", "${q(mgr.user_id)}${q(mgr.device_id)}") catch { err => fail Error.Store { err } }
         mgr.keys_uploaded = true
     }
@@ -149,12 +182,61 @@ priv fn decode_device(n: std.json.DocNode, user: str, id: str) -> Option<plasma.
     .Some(dev)
 }
 
+priv fn extract_ed25519_pubkey(n: std.json.DocNode) -> Option<str> {
+    let keys = n.get("keys")?
+    let it = keys.fields()
+    while it.next(keys) is .Some(f) {
+        if f.key_str().starts_with("ed25519:") {
+            if f.value.as_str() is .Some(pub_b64) {
+                if valid_key(pub_b64) { return .Some(pub_b64) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn store_cross_signing_section(
+    mut store: plasma.store.PlasmaStore,
+    section_json: str,
+    usage: str,
+    user_ids: [str],
+) needs { std.sys.Fs } fails { Error } {
+    let .Ok(doc) = try document(section_json) else { return }
+    let root = doc.root()
+    for user in user_ids {
+        let .Some(key_node) = root.get(user) else { continue }
+        let .Some(pubkey) = extract_ed25519_pubkey(key_node) else { continue }
+        let raw = key_node.encode()
+        let verified = false
+        let existing = store.load_cross_signing_keys(user) catch { err => fail Error.Store { err } }
+        for prev in existing {
+            if prev.usage == usage && prev.pubkey == pubkey {
+                verified = prev.verified
+                // Preserve locally attached cross-signing signature if server omits merged signatures.
+                if prev.raw_json.len() > raw.len() && prev.verified {
+                    raw = prev.raw_json.clone()
+                }
+            }
+        }
+        store.upsert_cross_signing_key(plasma.store.StoredCrossSigningKey {
+            user_id: user.clone(),
+            usage: usage.clone(),
+            pubkey,
+            raw_json: raw,
+            verified,
+        }) catch { err => fail Error.Store { err } }
+    }
+}
+
 pub fn query_and_store_devices(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient,
     mut store: plasma.store.PlasmaStore, user_ids: [str]) needs { http.Client, std.sys.Fs } fails { Error } {
     if user_ids.len() == 0 { return }
-    let raw = plasma.matrix.query_keys(mut mc, user_ids) catch { err => fail Error.Matrix { err } }
-    let doc = document(raw)?
-    let .Some(users) = doc.root().get("device_keys") else { fail crypto_error(.InvalidMessage) }
+    let full = plasma.matrix.query_keys_full(mut mc, user_ids) catch { err => fail Error.Matrix { err } }
+    store_cross_signing_section(mut store, full.master_keys_json, "master", user_ids)?
+    store_cross_signing_section(mut store, full.self_signing_keys_json, "self_signing", user_ids)?
+    store_cross_signing_section(mut store, full.user_signing_keys_json, "user_signing", user_ids)?
+    let doc = document(full.device_keys_json)?
+    let users = doc.root()
     for user in user_ids {
         let .Some(devices) = users.get(user) else { continue }
         let old = store.load_device_keys(user) catch { err => fail Error.Store { err } }
@@ -169,16 +251,25 @@ pub fn query_and_store_devices(mut mgr: E2eeManager, mut mc: plasma.matrix.Matri
                 }
                 dev.verified = true
             }
+            let same_keys = false
             for previous in old {
                 if previous.device_id != id { continue }
                 dev.blacklisted = previous.blacklisted
                 if previous.ed25519_key == dev.ed25519_key && previous.curve25519_key == dev.curve25519_key {
                     dev.verified = previous.verified
+                    same_keys = true
                 } else {
                     dev.blacklisted = true
                 }
             }
-            store.upsert_device_key(dev, f.value.encode()) catch { err => fail Error.Store { err } }
+            let raw = f.value.encode()
+            if same_keys {
+                let prev_raw = store.get_meta("dev_raw:$user:$id") catch { err => fail Error.Store { err } }
+                if prev_raw is .Some(cached) {
+                    if cached.len() > raw.len() { raw = cached }
+                }
+            }
+            save_device_with_raw(mut store, dev, raw)?
             active.push(id)
         }
         store.set_meta("active:$user", std.json.encode(active)) catch { err => fail Error.Store { err } }
