@@ -219,8 +219,9 @@ test "switching Spaces and Home updates active room and sidebar" {
     assert s.selected_space_id == .Some("!space_blood:matrix.org")
     assert s.selected_room_id == .Some("!bl_general:matrix.org")
     let acts = s.drain_actions()
-    assert acts.len() == 1
+    assert acts.len() == 2
     assert acts[0] is .SelectRoom { room_id } && room_id == "!bl_general:matrix.org"
+    assert acts[1] is .SendReadReceipt { room_id, event_id } && room_id == "!bl_general:matrix.org" && event_id == r"$ev_bl_1"
 
     // Click Home Orb to view Direct Messages
     let home_btn = ui.key("plasma_root")
@@ -418,8 +419,9 @@ test "Ctrl+K Quick Switcher filters with fuzzy.Matcher and jumps to selected roo
     assert s.selected_room_id == .Some("!bl_compiler:matrix.org")
     assert s.selected_space_id == .Some("!space_blood:matrix.org")
     let acts = s.drain_actions()
-    assert acts.len() == 1
+    assert acts.len() == 2
     assert acts[0] is .SelectRoom { room_id } && room_id == "!bl_compiler:matrix.org"
+    assert acts[1] is .SendReadReceipt { room_id, event_id } && room_id == "!bl_compiler:matrix.org" && event_id == r"$ev_bc_1"
 }
 
 test "Permissions modal adjusts threshold and emits UiAction.UpdatePowerLevels" {
@@ -434,7 +436,18 @@ test "Permissions modal adjusts threshold and emits UiAction.UpdatePowerLevels" 
         .child("tl_header")
         .child("hdr_roles_btn")
     w.input_with(mut s, .Activate { id: roles_btn }, draw, on_scene)
-    assert s.modal == .Permissions
+    assert s.modal == .Permissions && s.roles_tab == .CustomRoles
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Switch to Thresholds tab
+    let th_tab = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("roles_tab_bar")
+        .child("tab_thresholds")
+    w.input_with(mut s, .Activate { id: th_tab }, draw, on_scene)
+    assert s.roles_tab == .Thresholds
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
 
@@ -576,4 +589,432 @@ test "Theme toggle Dark/Light, Member Drawer toggle, and remaining modals render
     assert s.modal == .MemberCard { user_id: "@devon:plasma.chat" }
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
+}
+
+test "Roles Studio 4 tabs: CustomRoles, Thresholds, SpaceSync, and AuditAndKnocks" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let roles_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("tl_header")
+        .child("hdr_roles_btn")
+    w.input_with(mut s, .Activate { id: roles_btn }, draw, on_scene)
+    assert s.modal == .Permissions && s.roles_tab == .CustomRoles
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Tab 1: Add custom role and Save Roles
+    let cr_input = custom_role_name_id()
+    w.input_with(mut s, .Focus { id: cr_input }, draw, on_scene)
+    assert w.edit_field_with(mut s, cr_input, type_change(0, "Maintainer"), draw, on_scene)
+    let add_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("custom_roles_body")
+        .child("add_role_row")
+        .child("add_role_btn")
+    w.input_with(mut s, .Activate { id: add_btn }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let save_roles_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("custom_roles_body")
+        .child("add_role_row")
+        .child("save_roles_btn")
+    w.input_with(mut s, .Activate { id: save_roles_btn }, draw, on_scene)
+    assert s.modal == .None
+    let cr_acts = s.drain_actions()
+    assert cr_acts.len() == 1
+    assert cr_acts[0] is .SaveCustomRoles { room_id, roles }
+        && room_id == "!hq_general:plasma.chat"
+        && roles.len() == 7
+
+    // Reopen Roles Studio -> Tab 3: Space Sync (shows diffs for newly added custom role)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: roles_btn }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let sp_tab = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("roles_tab_bar")
+        .child("tab_space_sync")
+    w.input_with(mut s, .Activate { id: sp_tab }, draw, on_scene)
+    assert s.roles_tab == .SpaceSync
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let prop_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("space_sync_body")
+        .child("space_sync_footer")
+        .child("propagate_space_btn")
+    w.input_with(mut s, .Activate { id: prop_btn }, draw, on_scene)
+    assert s.modal == .None
+    let sp_acts = s.drain_actions()
+    assert sp_acts.len() == 1
+    assert sp_acts[0] is .ApplyRoleTemplate { space_id, .. } && space_id == "!space_hq:plasma.chat"
+
+    // Reopen Roles Studio -> Tab 4: Audit & Knocks (Invite first knock, Dismiss second)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: roles_btn }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let ak_tab = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("roles_tab_bar")
+        .child("tab_audit_knocks")
+    w.input_with(mut s, .Activate { id: ak_tab }, draw, on_scene)
+    assert s.roles_tab == .AuditAndKnocks
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let inv_knock = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("audit_knocks_scroll")
+        .child("knock_row").index(0)
+        .child("knock_invite")
+    w.input_with(mut s, .Activate { id: inv_knock }, draw, on_scene)
+    let k_acts = s.drain_actions()
+    assert k_acts.len() == 1
+    assert k_acts[0] is .InviteMember { user_id, .. } && user_id == "@soren:matrix.org"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+}
+
+test "Security and Recovery modal: Bootstrap Cross-Signing, Backup, Restore, and Sync toggle" {
+    let s = PlasmaUiState.new_demo(.Light)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let shield_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("tl_header")
+        .child("hdr_shield_btn")
+    w.input_with(mut s, .Activate { id: shield_btn }, draw, on_scene)
+    assert s.modal == .Security
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Toggle Sliding Sync MSC3575 -> v3
+    let sync_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("sec_status_row")
+        .child("toggle_sync_btn")
+    w.input_with(mut s, .Activate { id: sync_btn }, draw, on_scene)
+    assert !s.sliding_sync_active && s.snapshot.sync_mode == "v3"
+    let sync_acts = s.drain_actions()
+    assert sync_acts.len() == 1 && sync_acts[0] is .SetSlidingSync { enabled } && !enabled
+
+    // Bootstrap Cross-Signing
+    let boot_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("cross_signing_box")
+        .child("cs_row")
+        .child("bootstrap_cs_btn")
+    w.input_with(mut s, .Activate { id: boot_btn }, draw, on_scene)
+    let boot_acts = s.drain_actions()
+    assert boot_acts.len() == 1 && boot_acts[0] is .BootstrapCrossSigning { .. }
+
+    // Backup Sessions
+    let bk_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("cross_signing_box")
+        .child("backup_row")
+        .child("backup_now_btn")
+    w.input_with(mut s, .Activate { id: bk_btn }, draw, on_scene)
+    let bk_acts = s.drain_actions()
+    assert bk_acts.len() == 1 && bk_acts[0] is .BackupSessions
+
+    // Restore from Recovery Key
+    let rk_id = recovery_key_id()
+    w.input_with(mut s, .Focus { id: rk_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, rk_id, type_change(0, "EsTc 4K9P 7X2M"), draw, on_scene)
+    let rest_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("cross_signing_box")
+        .child("restore_row")
+        .child("restore_key_btn")
+    w.input_with(mut s, .Activate { id: rest_btn }, draw, on_scene)
+    let rk_acts = s.drain_actions()
+    assert rk_acts.len() == 1 && rk_acts[0] is .RestoreRecoveryKey { recovery_key } && recovery_key == "EsTc 4K9P 7X2M"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+}
+
+test "Search Ctrl+F, Pins, Directory, and Attach File modals render cleanly and emit UiActions" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // 1. Ctrl+F opens Search modal, searches "Megolm", jumps to hit
+    w.input_with(mut s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, draw, on_scene)
+    assert s.modal == .Search
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let sq_id = search_query_id()
+    w.input_with(mut s, .Focus { id: sq_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, sq_id, type_change(0, "Megolm"), draw, on_scene)
+    let search_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("search_bar")
+        .child("search_submit_btn")
+    w.input_with(mut s, .Activate { id: search_btn }, draw, on_scene)
+    assert !s.snapshot.search_results.is_empty()
+    let sr_acts = s.drain_actions()
+    assert sr_acts.len() == 1 && sr_acts[0] is .SearchMessages { query, .. } && query == "Megolm"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_scene)
+    assert s.modal == .None
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // 2. Pins modal via header button + Unpin
+    let pins_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("tl_header")
+        .child("hdr_pins_btn")
+    w.input_with(mut s, .Activate { id: pins_btn }, draw, on_scene)
+    assert s.modal == .Pins
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let unpin_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("pins_scroll")
+        .child("pin_card").index(0)
+        .child("p_head")
+        .child("unpin_btn")
+    w.input_with(mut s, .Activate { id: unpin_btn }, draw, on_scene)
+    let pin_acts = s.drain_actions()
+    assert pin_acts.len() == 1 && pin_acts[0] is .UnpinEvent { event_id, .. } && event_id == r"$ev_hq_1"
+
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // 3. Directory modal via Space Rail compass button + Knock
+    let dir_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("rail")
+        .child("spaces_scroll")
+        .child("explore_slot")
+        .child("explore_btn")
+    w.input_with(mut s, .Activate { id: dir_btn }, draw, on_scene)
+    assert s.modal == .Directory
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let knock_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("dir_rooms_scroll")
+        .child("dir_room").index(3)
+        .child("dir_action_btn")
+    w.input_with(mut s, .Activate { id: knock_btn }, draw, on_scene)
+    assert s.modal == .None
+    let dir_acts = s.drain_actions()
+    assert dir_acts.len() == 1 && dir_acts[0] is .KnockRoom { room_id_or_alias, .. } && room_id_or_alias == "#gpu-ui:envs.net"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // 4. Attach File modal via composer attach button + Encrypt & Send
+    let att_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("composer_outer")
+        .child("composer_card")
+        .child("composer_row")
+        .child("attach_btn")
+    w.input_with(mut s, .Activate { id: att_btn }, draw, on_scene)
+    assert s.modal == .AttachFile
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let ap_id = attach_path_id()
+    w.input_with(mut s, .Focus { id: ap_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, ap_id, type_change(0, "/tmp/demo-capture.png"), draw, on_scene)
+    let send_att = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("attach_footer")
+        .child("attach_submit_btn")
+    w.input_with(mut s, .Activate { id: send_att }, draw, on_scene)
+    assert s.modal == .None
+    let att_acts = s.drain_actions()
+    assert att_acts.len() == 1 && att_acts[0] is .SendAttachment { file_path, .. } && file_path == "/tmp/demo-capture.png"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+}
+
+test "Thread Side Panel open, reply, close, and layout audit at 1440x900 and 1280x800" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Click "2 replies" pill on message 3 ($ev_hq_4)
+    let th_pill = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("messages_scroll")
+        .child("msg_group").index(3)
+        .child("head_row")
+        .child("body_col")
+        .child("thread_pill_row")
+        .child("thread_pill")
+    w.input_with(mut s, .Activate { id: th_pill }, draw, on_scene)
+    assert s.active_thread_root_id == .Some(r"$ev_hq_4")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("plasma_root").child("workspace").child("thread_panel")) is .Some(tp_r) && tp_r.w == 300.0
+    assert_clean_layout(w, s.mode)
+
+    // Reply in thread composer
+    let tc_id = thread_composer_id()
+    w.input_with(mut s, .Focus { id: tc_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, tc_id, type_change(0, "Thread reply verified!"), draw, on_scene)
+    let th_send = ui.key("plasma_root")
+        .child("workspace")
+        .child("thread_panel")
+        .child("thread_composer_outer")
+        .child("thread_composer_row")
+        .child("thread_send_btn")
+    w.input_with(mut s, .Activate { id: th_send }, draw, on_scene)
+    let th_acts = s.drain_actions()
+    assert th_acts.len() == 1
+    assert th_acts[0] is .SendThreadReply { thread_root_id, body, .. }
+        && thread_root_id == r"$ev_hq_4"
+        && body == "Thread reply verified!"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Escape closes Thread Side Panel
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_scene)
+    assert s.active_thread_root_id is .None
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+}
+
+test "Voice Connected Bar controls, PushLevel cycle, slash commands, and autocomplete popup" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let w = ui.Scene.open<PlasmaMsg>(512, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Voice Bar Mute -> Deafen -> Video -> Leave
+    let mute_btn = ui.key("plasma_root").child("workspace").child("sidebar").child("voice_bar").child("voice_controls").child("call_mute_btn")
+    let deaf_btn = ui.key("plasma_root").child("workspace").child("sidebar").child("voice_bar").child("voice_controls").child("call_deafen_btn")
+    let vid_btn = ui.key("plasma_root").child("workspace").child("sidebar").child("voice_bar").child("voice_controls").child("call_video_btn")
+    let leave_btn = ui.key("plasma_root").child("workspace").child("sidebar").child("voice_bar").child("voice_controls").child("call_leave_btn")
+
+    w.input_with(mut s, .Activate { id: mute_btn }, draw, on_scene)
+    assert s.snapshot.active_call is .Some(c1) && c1.muted
+    w.input_with(mut s, .Activate { id: deaf_btn }, draw, on_scene)
+    assert s.snapshot.active_call is .Some(c2) && c2.deafened
+    w.input_with(mut s, .Activate { id: vid_btn }, draw, on_scene)
+    assert s.snapshot.active_call is .Some(c3) && c3.video_enabled
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    w.input_with(mut s, .Activate { id: leave_btn }, draw, on_scene)
+    assert s.snapshot.active_call is .None
+    let vc_acts = s.drain_actions()
+    assert vc_acts.len() == 4
+    assert vc_acts[0] is .ToggleCallMute
+    assert vc_acts[1] is .ToggleCallDeafen
+    assert vc_acts[2] is .ToggleCallVideo
+    assert vc_acts[3] is .LeaveCall
+
+    // Rejoin call via header Voice button
+    let hdr_voice = ui.key("plasma_root").child("workspace").child("timeline").child("tl_header").child("hdr_voice_btn")
+    w.input_with(mut s, .Activate { id: hdr_voice }, draw, on_scene)
+    assert s.snapshot.active_call is .Some(c4) && c4.active
+    let jc_acts = s.drain_actions()
+    assert jc_acts.len() == 1 && jc_acts[0] is .JoinCall { room_id, .. } && room_id == "!hq_general:plasma.chat"
+
+    // Cycle push level on active channel row
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let push_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("sidebar")
+        .child("channels_scroll")
+        .child("cat_block").index(1)
+        .child("chan_row").index(1)
+        .child("push_btn")
+    w.input_with(mut s, .Activate { id: push_btn }, draw, on_scene)
+    let pl_acts = s.drain_actions()
+    assert pl_acts.len() == 1 && pl_acts[0] is .SetPushLevel { level, .. } && level == .MentionsOnly
+
+    // Autocomplete popup for slash command "/sh" -> click suggestion -> send "/shrug hello"
+    let comp_id = composer_field_id()
+    w.input_with(mut s, .Focus { id: comp_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, comp_id, type_change(0, "/sh"), draw, on_scene)
+    assert s.show_autocomplete && !s.autocomplete_items.is_empty() && s.autocomplete_items[0] == "/shrug"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let ac0 = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("composer_outer")
+        .child("autocomplete_popup")
+        .child("ac_item").index(0)
+    w.input_with(mut s, .Activate { id: ac0 }, draw, on_scene)
+    assert !s.show_autocomplete && s.composer.value == "/shrug "
+
+    let _ = s.drain_actions()
+    s.composer.set("/me tests pure-Blood slash commands")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Focus { id: comp_id }, draw, on_scene)
+    w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods {} }, draw, on_scene)
+    let sl_acts = s.drain_actions()
+    assert sl_acts.len() == 1 && sl_acts[0] is .ExecuteSlash { command, .. } && command == "/me tests pure-Blood slash commands"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+}
+
+test "Light Alabaster and Dark Obsidian full audits at 1440x900 and 1280x800 with unread divider" {
+    let s_light = PlasmaUiState.new_demo(.Light)
+    let w_l1 = ui.Scene.open<PlasmaMsg>(512, 1440.0, 900.0)
+    let sh_l1 = ui.FakeShell {}
+    let _ = w_l1.step_with(s_light, mut sh_l1, ui.OutlineText {}, draw)
+    assert_clean_layout(w_l1, s_light.mode)
+
+    // Switch to #e2ee-dev to render the NEW MESSAGES unread divider in Light mode at 1280x800
+    let w_l2 = ui.Scene.open<PlasmaMsg>(512, 1280.0, 800.0)
+    let sh_l2 = ui.FakeShell {}
+    let _ = w_l2.step_with(s_light, mut sh_l2, ui.OutlineText {}, draw)
+    let e2ee_row = ui.key("plasma_root")
+        .child("workspace")
+        .child("sidebar")
+        .child("channels_scroll")
+        .child("cat_block").index(2)
+        .child("chan_row").index(2)
+    w_l2.input_with(mut s_light, .Activate { id: e2ee_row }, draw, on_scene)
+    let _ = w_l2.step_with(s_light, mut sh_l2, ui.OutlineText {}, draw)
+    assert w_l2.rect_of(ui.key("plasma_root").child("workspace").child("timeline").child("messages_scroll").child("unread_divider")) is .Some(_)
+    assert_clean_layout(w_l2, s_light.mode)
+
+    // Also audit unread divider in Dark mode at 1280x800
+    s_light.mode = .Dark
+    w_l2.invalidate()
+    let _ = w_l2.step_with(s_light, mut sh_l2, ui.OutlineText {}, draw)
+    assert_clean_layout(w_l2, s_light.mode)
 }

@@ -1,47 +1,273 @@
 namespace plasma
 
 test "CLI argument parsing covers flags and rejects invalid inputs" {
-    let args = parse_args(["--demo", "--light", "--headless-render", "/tmp/out.png", "--frames", "6", "--width", "1280", "--height", "800"])?
+    let args = parse_args([
+        "--demo",
+        "--light",
+        "--sliding-sync",
+        "--diagnostics",
+        "--install-desktop",
+        "--autostart",
+        "--headless-render", "/tmp/out.png",
+        "--render-modal", "roles",
+        "--frames", "6",
+        "--width", "1280",
+        "--height", "800",
+    ])?
     assert args.demo
     assert args.mode == .Light
+    assert args.sliding_sync
+    assert args.show_diagnostics
+    assert args.install_desktop
+    assert args.autostart
     assert args.headless_render == .Some("/tmp/out.png")
+    assert args.render_modal == .Some("roles")
     assert args.frames == 6
     assert args.width == 1280.0
     assert args.height == 800.0
+
+    let usage = usage_text()
+    assert usage.contains("--sliding-sync")
+    assert usage.contains("--diagnostics")
+    assert usage.contains("--install-desktop")
+    assert usage.contains("--autostart")
+    assert usage.contains("--render-modal")
 
     let bad = try parse_args(["--bogus"])
     assert bad.is_err()
     let missing = try parse_args(["--homeserver"])
     assert missing.is_err()
+    let missing_modal = try parse_args(["--render-modal"])
+    assert missing_modal.is_err()
     let tiny = try parse_args(["--width", "100"])
     assert tiny.is_err()
 }
 
-test "action_to_cmd and apply_engine_event bridge state cleanly" {
-    let c1 = action_to_cmd(.SendMessage {
-        room_id: "!r:x",
-        body: "hi",
-        reply_to_event_id: .Some(r"$e1"),
-    })
-    assert c1 is .Some(.SendMessage { room_id, body, reply_to })
-        && room_id == "!r:x" && body == "hi" && reply_to == .Some(r"$e1")
+test "MIME and msgtype inference covers images, audio, video, and files" {
+    let (m1, t1) = infer_attachment_media("/tmp/photo.PNG")
+    assert m1 == "image/png" && t1 == "m.image"
+    let (m2, t2) = infer_attachment_media("shot.jpeg")
+    assert m2 == "image/jpeg" && t2 == "m.image"
+    let (m3, t3) = infer_attachment_media("pic.webp")
+    assert m3 == "image/webp" && t3 == "m.image"
+    let (m4, t4) = infer_attachment_media("clip.mp3")
+    assert m4 == "audio/mpeg" && t4 == "m.audio"
+    let (m5, t5) = infer_attachment_media("voice.ogg")
+    assert m5 == "audio/ogg" && t5 == "m.audio"
+    let (m6, t6) = infer_attachment_media("sound.wav")
+    assert m6 == "audio/wav" && t6 == "m.audio"
+    let (m7, t7) = infer_attachment_media("demo.mp4")
+    assert m7 == "video/mp4" && t7 == "m.video"
+    let (m8, t8) = infer_attachment_media("screen.webm")
+    assert m8 == "video/webm" && t8 == "m.video"
+    let (m9, t9) = infer_attachment_media("archive.tar.gz")
+    assert m9 == "application/octet-stream" && t9 == "m.file"
 
-    assert action_to_cmd(.SelectRoom { room_id: "!r:x" }) is .None
-    assert action_to_cmd(.SendTyping { room_id: "!r:x", typing: true }) is .None
+    assert basename_of_path("/home/alice/docs/report.pdf") == "report.pdf"
+    assert basename_of_path("  ") == "attachment"
+}
 
+test "action_to_cmd maps all Phase 1-4 UiAction variants including file attachments" {
+    provide { std.sys.Host } {
+        let c1 = action_to_cmd(.SendMessage {
+            room_id: "!r:x",
+            body: "hi",
+            reply_to_event_id: .Some(r"$e1"),
+        })?
+        assert c1 is .Some(.SendMessage { room_id, body, reply_to })
+            && room_id == "!r:x" && body == "hi" && reply_to == .Some(r"$e1")
+
+        assert (action_to_cmd(.SelectRoom { room_id: "!r:x" })?) is .None
+
+        let c_typing = action_to_cmd(.SendTyping { room_id: "!r:x", typing: true })?
+        assert c_typing is .Some(.SendTyping { room_id, typing }) && room_id == "!r:x" && typing
+
+        let c_rr = action_to_cmd(.SendReadReceipt { room_id: "!r:x", event_id: r"$ev9" })?
+        assert c_rr is .Some(.SendReadReceipt { room_id, event_id }) && room_id == "!r:x" && event_id == r"$ev9"
+
+        let c_thr = action_to_cmd(.SendThreadReply { room_id: "!r:x", thread_root_id: r"$root", body: "reply" })?
+        assert c_thr is .Some(.SendThreadReply { room_id, thread_root_id, body })
+            && room_id == "!r:x" && thread_root_id == r"$root" && body == "reply"
+
+        assert (action_to_cmd(.PinEvent { room_id: "!r:x", event_id: r"$p1" })?)
+            is .Some(.PinEvent { room_id, event_id }) && room_id == "!r:x" && event_id == r"$p1"
+        assert (action_to_cmd(.UnpinEvent { room_id: "!r:x", event_id: r"$p1" })?)
+            is .Some(.UnpinEvent { room_id, event_id }) && room_id == "!r:x" && event_id == r"$p1"
+
+        assert (action_to_cmd(.SearchMessages { query: "megolm", room_id: .Some("!r:x") })?)
+            is .Some(.SearchMessages { query, room_id }) && query == "megolm" && room_id == .Some("!r:x")
+
+        assert (action_to_cmd(.FetchDecryptedMedia { media: plasma.model.MediaInfo { url: "mxc://x/1", mime: "image/png" } })?)
+            is .Some(.FetchDecryptedMedia { media }) && media.url == "mxc://x/1"
+
+        assert (action_to_cmd(.BootstrapCrossSigning { password: .Some("pw") })?)
+            is .Some(.BootstrapCrossSigning { password }) && password == .Some("pw")
+        assert (action_to_cmd(.BackupSessions)?) is .Some(.BackupSessions)
+        assert (action_to_cmd(.RestoreRecoveryKey { recovery_key: "EsTc 1234" })?)
+            is .Some(.RestoreRecoveryKey { recovery_key }) && recovery_key == "EsTc 1234"
+
+        let roles = plasma.model.default_custom_roles()
+        assert (action_to_cmd(.SaveCustomRoles { room_id: "!r:x", roles: roles.clone() })?)
+            is .Some(.SaveCustomRoles { room_id, roles: got_roles }) && room_id == "!r:x" && got_roles.len() == roles.len()
+
+        let tpl = plasma.model.SpaceRoleTemplate { id: "t1", name: "Core", roles }
+        assert (action_to_cmd(.ApplyRoleTemplate { space_id: "!sp:x", template: tpl })?)
+            is .Some(.ApplyRoleTemplate { space_id, template }) && space_id == "!sp:x" && template.id == "t1"
+
+        assert (action_to_cmd(.SetPushLevel { room_id: "!r:x", level: .MentionsOnly })?)
+            is .Some(.SetPushLevel { room_id, level }) && room_id == "!r:x" && level == .MentionsOnly
+        assert (action_to_cmd(.SearchDirectory { query: "blood" })?)
+            is .Some(.SearchDirectory { query }) && query == "blood"
+        assert (action_to_cmd(.KnockRoom { room_id_or_alias: "#dev:x", reason: "hello" })?)
+            is .Some(.KnockRoom { room_id_or_alias, reason }) && room_id_or_alias == "#dev:x" && reason == "hello"
+
+        assert (action_to_cmd(.JoinCall { room_id: "!r:x", with_video: true })?)
+            is .Some(.JoinCall { room_id, with_video }) && room_id == "!r:x" && with_video
+        assert (action_to_cmd(.LeaveCall)?) is .Some(.LeaveCall)
+        assert (action_to_cmd(.ToggleCallMute)?) is .Some(.ToggleCallMute)
+        assert (action_to_cmd(.ToggleCallDeafen)?) is .Some(.ToggleCallDeafen)
+        assert (action_to_cmd(.ToggleCallVideo)?) is .Some(.ToggleCallVideo)
+
+        assert (action_to_cmd(.SetSlidingSync { enabled: true })?)
+            is .Some(.SetSlidingSync { enabled }) && enabled
+        assert (action_to_cmd(.ExecuteSlash { room_id: "!r:x", command: "/shrug hi" })?)
+            is .Some(.ExecuteSlash { room_id, input }) && room_id == "!r:x" && input == "/shrug hi"
+
+        // SendAttachment reads real file bytes and infers filename/MIME/msgtype
+        let tmp_dir = std.path.join(std.sys.temp_dir_for(std.path.host_flavor()), "plasma-cmd-attach-test")
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        let tmp_file = std.path.join(tmp_dir, "hello.wav")
+        let payload: Vec<u8> = [0x52u8, 0x49u8, 0x46u8, 0x46u8]
+        std.sys.Fs.write(tmp_file, payload)?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+        let c_att = action_to_cmd(.SendAttachment { room_id: "!r:x", file_path: tmp_file })?
+        assert c_att is .Some(.SendAttachment { req })
+            && req.room_id == "!r:x"
+            && req.filename == "hello.wav"
+            && req.mime == "audio/wav"
+            && req.msgtype == "m.audio"
+            && req.data.len() == 4
+
+        let bad_att = try action_to_cmd(.SendAttachment { room_id: "!r:x", file_path: "/nonexistent/plasma-missing-file.png" })
+        assert bad_att.is_err()
+    }
+}
+
+test "apply_engine_event skips first snapshot notifications and notifies on subsequent unmuted increases" {
     let s = plasma.ui.PlasmaUiState.new_login("https://matrix.org")
     let media: Vec<PendingMedia> = []
-    assert apply_engine_event(mut s, .LoginFailed { message: "bad password" }, mut media)
+    let tracker = NotificationTracker {}
+    let notifs: Vec<plasma.platform.NotificationRequest> = []
+
+    assert apply_engine_event(mut s, .LoginFailed { message: "bad password" }, mut media, mut tracker, mut notifs)
     assert s.login_error == .Some("bad password")
     assert !s.login_busy
 
-    let snap = plasma.model.build_demo_workspace()
-    assert apply_engine_event(mut s, .Snapshot(move snap), mut media)
+    // First snapshot after startup must NOT emit desktop notifications even when rooms have unreads
+    let snap1 = plasma.model.build_demo_workspace()
+    assert apply_engine_event(mut s, .Snapshot(move snap1), mut media, mut tracker, mut notifs)
     assert s.logged_in && s.login_error is .None
     assert s.snapshot.spaces.len() == 3
+    assert notifs.is_empty()
 
-    assert apply_engine_event(mut s, .LoggedOut, mut media)
+    // Second snapshot with increased unread on an .All room and a .MentionsOnly room + muted room
+    let snap2 = plasma.model.build_demo_workspace()
+    for r in mut snap2.rooms {
+        if r.room_id == "!hq_general:plasma.chat" {
+            r.unread_count = 1
+            r.push_level = .All
+        } else if r.room_id == "!hq_offtopic:plasma.chat" {
+            // MentionsOnly: unread without highlight should NOT notify
+            r.unread_count = 3
+            r.highlight_count = 0
+            r.push_level = .MentionsOnly
+        } else if r.room_id == "!hq_e2ee:plasma.chat" {
+            // MentionsOnly with increased highlight SHOULD notify
+            r.unread_count = 3
+            r.highlight_count = 2
+            r.push_level = .MentionsOnly
+        } else if r.room_id == "!hq_ui:plasma.chat" {
+            // Muted room must NEVER notify
+            r.unread_count = 5
+            r.highlight_count = 2
+            r.push_level = .Muted
+        }
+    }
+    assert apply_engine_event(mut s, .Snapshot(move snap2), mut media, mut tracker, mut notifs)
+    assert notifs.len() == 2
+    assert notifs[0].room_name == "general" && !notifs[0].is_mention
+    assert notifs[1].room_name == "e2ee-dev" && notifs[1].is_mention
+
+    // MediaReady queues pending media
+    assert apply_engine_event(mut s, .MediaReady { mxc_uri: "mxc://x/abc", data: [1u8, 2u8] }, mut media, mut tracker, mut notifs)
+    assert media.len() == 1 && media[0].mxc_uri == "mxc://x/abc"
+
+    // LoggedOut resets login state and notification tracker
+    assert apply_engine_event(mut s, .LoggedOut, mut media, mut tracker, mut notifs)
     assert !s.logged_in
+    assert !tracker.initialized
 
-    assert !apply_engine_event(mut s, .Stopped, mut media)
+    assert !apply_engine_event(mut s, .Stopped, mut media, mut tracker, mut notifs)
+}
+
+test "apply_render_modal opens each supported modal and thread panel cleanly" {
+    let s1 = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    apply_render_modal(mut s1, "roles")
+    assert s1.modal == .Permissions && s1.perm_draft.is_some()
+
+    let s2 = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    apply_render_modal(mut s2, "security")
+    assert s2.modal == .Security
+
+    let s3 = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    apply_render_modal(mut s3, "search")
+    assert s3.modal == .Search
+
+    let s4 = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    apply_render_modal(mut s4, "pins")
+    assert s4.modal == .Pins
+
+    let s5 = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    apply_render_modal(mut s5, "directory")
+    assert s5.modal == .Directory
+
+    let s6 = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    apply_render_modal(mut s6, "attach")
+    assert s6.modal == .AttachFile
+
+    let s7 = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    apply_render_modal(mut s7, "thread")
+    assert s7.active_thread_root_id == .Some(r"$ev_hq_4")
+}
+
+test "collect_missing_room_media deduplicates visible image attachments" {
+    let s = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    let rid = s.selected_room_id.clone() ?? "!hq_general:plasma.chat"
+    if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
+        msgs.push(plasma.model.TimelineItem {
+            event_id: r"$ev_img_1",
+            room_id: rid.clone(),
+            sender: "@aria:matrix.org",
+            sender_name: "Aria Chen",
+            origin_server_ts: 1735082000000,
+            kind: .Image,
+            body: "screenshot.png",
+            media: .Some(plasma.model.MediaInfo {
+                url: "mxc://plasma.chat/img001",
+                mime: "image/png",
+                filename: "screenshot.png",
+            }),
+        })
+        s.snapshot.messages_by_room.insert(rid, msgs)
+    }
+
+    let requested: Set<str> = Set.new()
+    let cmds1 = collect_missing_room_media(s, mut requested)
+    assert cmds1.len() == 1
+    assert cmds1[0] is .FetchDecryptedMedia { media } && media.url == "mxc://plasma.chat/img001"
+
+    // Calling again with same requested set must not re-fetch
+    let cmds2 = collect_missing_room_media(s, mut requested)
+    assert cmds2.is_empty()
 }

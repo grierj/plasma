@@ -5,6 +5,17 @@ pub struct PendingMedia {
     pub data: Vec<u8>
 }
 
+@derive(Eq, Show)
+pub struct BridgeError {
+    pub message: str
+}
+
+pub struct NotificationTracker {
+    pub initialized: bool = false
+    pub unread_by_room: Map<str, u64> = Map.new()
+    pub highlight_by_room: Map<str, u64> = Map.new()
+}
+
 pub fn resolve_data_dir(override_dir: Option<str>) -> str needs { std.sys.Env } {
     if override_dir is .Some(d) {
         if !d.trim().is_empty() { return d.trim() }
@@ -22,7 +33,76 @@ pub fn resolve_data_dir(override_dir: Option<str>) -> str needs { std.sys.Env } 
     ".plasma-data"
 }
 
-pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.EngineCmd> {
+priv fn ascii_lower(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+pub fn basename_of_path(file_path: str) -> str {
+    let trimmed = file_path.trim()
+    if trimmed.is_empty() { return "attachment" }
+    let name = (try std.path.file_name(trimmed)).ok() ?? trimmed.clone()
+    if name.is_empty() { "attachment" } else { name }
+}
+
+pub fn infer_attachment_media(file_path: str) -> (str, str) {
+    let ext_raw = (try std.path.extension(file_path.trim())).ok() ?? ""
+    let ext = ascii_lower(ext_raw)
+    match ext {
+        "png" => ("image/png", "m.image")
+        "jpg" | "jpeg" => ("image/jpeg", "m.image")
+        "webp" => ("image/webp", "m.image")
+        "gif" => ("image/gif", "m.image")
+        "mp3" => ("audio/mpeg", "m.audio")
+        "ogg" => ("audio/ogg", "m.audio")
+        "wav" => ("audio/wav", "m.audio")
+        "mp4" => ("video/mp4", "m.video")
+        "webm" => ("video/webm", "m.video")
+        "pdf" => ("application/pdf", "m.file")
+        "txt" | "md" => ("text/plain", "m.file")
+        _ => ("application/octet-stream", "m.file")
+    }
+}
+
+priv fn build_attachment_upload(move room_id: str, file_path: str) -> plasma.client.AttachmentUpload needs { std.sys.Fs } fails { BridgeError } {
+    let trimmed = file_path.trim()
+    if trimmed.is_empty() {
+        fail BridgeError { message: "Attachment path is empty" }
+    }
+    let data = std.sys.Fs.read(trimmed) catch {
+        err => fail BridgeError { message: "Failed to read attachment '$trimmed': $err" }
+    }
+    let filename = basename_of_path(trimmed)
+    let (mime, msgtype) = infer_attachment_media(trimmed)
+    let width: u32 = 0
+    let height: u32 = 0
+    if msgtype == "m.image" {
+        let decoded = try image.decode(data.view_of(), image.Caps.default())
+        if move decoded is .Ok(img) {
+            width = img.w
+            height = img.h
+        }
+    }
+    plasma.client.AttachmentUpload {
+        room_id,
+        data,
+        filename,
+        mime,
+        msgtype,
+        width,
+        height,
+    }
+}
+
+pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.EngineCmd> needs { std.sys.Fs } fails { BridgeError } {
     match move act {
         .Login { homeserver, username, password } =>
             .Some(.Login { homeserver, username, password })
@@ -39,6 +119,7 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
             .Some(.CreateRoom { name, topic, parent_space_id, is_encrypted, is_public })
         .CreateSpace { name, topic } =>
             .Some(.CreateSpace { name, topic })
+        .SelectRoom { .. } => .None
         .LoadOlder { room_id } => .Some(.LoadOlder { room_id })
         .UpdatePowerLevels { room_id, power_levels } =>
             .Some(.UpdatePowerLevels { room_id, power_levels })
@@ -49,18 +130,127 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
             .Some(.StartVerification { user_id, device_id })
         .ConfirmSas => .Some(.ConfirmSas)
         .CancelSas => .Some(.CancelSas)
+        .SendTyping { room_id, typing } => .Some(.SendTyping { room_id, typing })
         .FetchMedia { mxc_uri } => .Some(.FetchMedia { mxc_uri })
-        .SelectRoom { .. } | .SendTyping { .. } => .None
+        .SendReadReceipt { room_id, event_id } => .Some(.SendReadReceipt { room_id, event_id })
+        .SendThreadReply { room_id, thread_root_id, body } =>
+            .Some(.SendThreadReply { room_id, thread_root_id, body })
+        .PinEvent { room_id, event_id } => .Some(.PinEvent { room_id, event_id })
+        .UnpinEvent { room_id, event_id } => .Some(.UnpinEvent { room_id, event_id })
+        .SearchMessages { query, room_id } => .Some(.SearchMessages { query, room_id })
+        .SendAttachment { room_id, file_path } => {
+            let req = build_attachment_upload(move room_id, file_path)?
+            .Some(.SendAttachment { req })
+        }
+        .FetchDecryptedMedia { media } => .Some(.FetchDecryptedMedia { media })
+        .BootstrapCrossSigning { password } => .Some(.BootstrapCrossSigning { password })
+        .BackupSessions => .Some(.BackupSessions)
+        .RestoreRecoveryKey { recovery_key } => .Some(.RestoreRecoveryKey { recovery_key })
+        .SaveCustomRoles { room_id, roles } => .Some(.SaveCustomRoles { room_id, roles })
+        .ApplyRoleTemplate { space_id, template } => .Some(.ApplyRoleTemplate { space_id, template })
+        .SetPushLevel { room_id, level } => .Some(.SetPushLevel { room_id, level })
+        .SearchDirectory { query } => .Some(.SearchDirectory { query })
+        .KnockRoom { room_id_or_alias, reason } => .Some(.KnockRoom { room_id_or_alias, reason })
+        .JoinCall { room_id, with_video } => .Some(.JoinCall { room_id, with_video })
+        .LeaveCall => .Some(.LeaveCall)
+        .ToggleCallMute => .Some(.ToggleCallMute)
+        .ToggleCallDeafen => .Some(.ToggleCallDeafen)
+        .ToggleCallVideo => .Some(.ToggleCallVideo)
+        .SetSlidingSync { enabled } => .Some(.SetSlidingSync { enabled })
+        .ExecuteSlash { room_id, command } => .Some(.ExecuteSlash { room_id, input: command })
     }
+}
+
+priv fn latest_notification_message(
+    snap: plasma.model.UiSnapshot,
+    room: plasma.model.RoomSummary,
+    own_user_id: str,
+) -> (str, str) {
+    if snap.messages_by_room.get_view(room.room_id) is .Some(msgs) && !msgs.is_empty() {
+        let idx = msgs.len()
+        while idx > 0 {
+            idx -= 1
+            let item = msgs[idx]
+            if !own_user_id.is_empty() && item.sender == own_user_id {
+                continue
+            }
+            let sender = if item.sender_name.is_empty() { item.sender.clone() } else { item.sender_name.clone() }
+            let body = if item.body.is_empty() {
+                if room.last_message_preview.is_empty() { "New message" } else { room.last_message_preview.clone() }
+            } else {
+                item.body.clone()
+            }
+            return (sender, body)
+        }
+        let last = msgs[msgs.len() - 1]
+        let sender = if last.sender_name.is_empty() { last.sender.clone() } else { last.sender_name.clone() }
+        let body = if last.body.is_empty() {
+            if room.last_message_preview.is_empty() { "New message" } else { room.last_message_preview.clone() }
+        } else {
+            last.body.clone()
+        }
+        return (sender, body)
+    }
+    let fallback = if room.last_message_preview.is_empty() { "New message" } else { room.last_message_preview.clone() }
+    ("", fallback)
+}
+
+pub fn collect_snapshot_notifications(
+    mut tracker: NotificationTracker,
+    snap: plasma.model.UiSnapshot,
+    mut out: Vec<plasma.platform.NotificationRequest>,
+) {
+    let next_unread: Map<str, u64> = Map.new()
+    let next_highlight: Map<str, u64> = Map.new()
+    for room in snap.rooms {
+        next_unread.insert(room.room_id.clone(), room.unread_count)
+        next_highlight.insert(room.room_id.clone(), room.highlight_count)
+    }
+
+    if !tracker.initialized {
+        tracker.unread_by_room = move next_unread
+        tracker.highlight_by_room = move next_highlight
+        tracker.initialized = true
+        return
+    }
+
+    let own_user_id = if snap.session is .Some(sess) { sess.user_id.clone() } else { "" }
+    for room in snap.rooms {
+        let prev_unread = tracker.unread_by_room.get_cloned(room.room_id) ?? 0u64
+        let prev_highlight = tracker.highlight_by_room.get_cloned(room.room_id) ?? 0u64
+        let gained_unread = room.unread_count > prev_unread
+        let gained_highlight = room.highlight_count > prev_highlight
+        if !gained_unread && !gained_highlight {
+            continue
+        }
+        let is_mention = gained_highlight
+        if !plasma.platform.should_notify(room.push_level, is_mention) {
+            continue
+        }
+        let (sender_name, body) = latest_notification_message(snap, room, own_user_id)
+        out.push(plasma.platform.NotificationRequest {
+            room_name: room.name.clone(),
+            sender_name,
+            body,
+            push_level: room.push_level,
+            is_mention,
+        })
+    }
+
+    tracker.unread_by_room = move next_unread
+    tracker.highlight_by_room = move next_highlight
 }
 
 pub fn apply_engine_event(
     mut s: plasma.ui.PlasmaUiState,
     move ev: plasma.client.EngineEvent,
     mut pending_media: Vec<PendingMedia>,
+    mut notif_tracker: NotificationTracker,
+    mut pending_notifs: Vec<plasma.platform.NotificationRequest>,
 ) -> bool {
     match move ev {
         .Snapshot(snap) => {
+            collect_snapshot_notifications(mut notif_tracker, snap, mut pending_notifs)
             let has_session = snap.session.is_some()
             if has_session {
                 s.logged_in = true
@@ -90,9 +280,81 @@ pub fn apply_engine_event(
             let fresh = plasma.ui.PlasmaUiState.new_login(hs)
             fresh.mode = mode
             s = move fresh
+            notif_tracker = NotificationTracker {}
             true
         }
         .Stopped => false
+    }
+}
+
+pub fn collect_missing_room_media(
+    s: plasma.ui.PlasmaUiState,
+    mut requested_uris: Set<str>,
+) -> Vec<plasma.client.EngineCmd> {
+    let out: Vec<plasma.client.EngineCmd> = []
+    let .Some(rid) = s.selected_room_id else { return out }
+    let .Some(msgs) = s.snapshot.messages_by_room.get_view(rid) else { return out }
+    for i in 0..msgs.len() {
+        let item = msgs[i]
+        if item.media is .Some(media) {
+            let is_image = item.kind == .Image || media.mime.starts_with("image/")
+            if is_image && !media.url.is_empty() && !s.image_ids.contains(media.url) && !requested_uris.contains(media.url) {
+                let _ = requested_uris.insert(media.url.clone())
+                out.push(.FetchDecryptedMedia { media: media.clone() })
+            }
+        }
+    }
+    out
+}
+
+pub fn apply_render_modal(mut state: plasma.ui.PlasmaUiState, modal_name: str) {
+    let name = ascii_lower(modal_name.trim())
+    match name {
+        "roles" | "permissions" => {
+            if plasma.ui.active_room_index(state) is .Some(rix) {
+                state.perm_draft = .Some(state.snapshot.rooms[rix].power_levels.clone())
+                state.perm_selected_role = .Owner
+            }
+            state.modal = .Permissions
+        }
+        "security" => {
+            state.modal = .Security
+        }
+        "search" => {
+            state.modal = .Search
+        }
+        "pins" => {
+            state.modal = .Pins
+        }
+        "directory" => {
+            state.modal = .Directory
+        }
+        "attach" | "attach-file" => {
+            state.modal = .AttachFile
+        }
+        "audit" | "audit-log" => {
+            state.modal = .AuditLog
+        }
+        "thread" => {
+            if state.selected_room_id is .Some(rid) {
+                if state.snapshot.threads_by_room.get_view(rid) is .Some(threads) {
+                    if threads.get_view(0) is .Some(first) {
+                        state.active_thread_root_id = .Some(first.root_event_id.clone())
+                        return
+                    }
+                }
+            }
+            for room in state.snapshot.rooms {
+                if state.snapshot.threads_by_room.get_view(room.room_id) is .Some(threads) {
+                    if threads.get_view(0) is .Some(first) {
+                        state.selected_room_id = .Some(room.room_id.clone())
+                        state.active_thread_root_id = .Some(first.root_event_id.clone())
+                        return
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 

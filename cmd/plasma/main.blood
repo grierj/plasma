@@ -1,17 +1,19 @@
 namespace plasma
 
 priv const MAIN_WIN_ID: u8 = 0u8
+priv const APP_VERSION: str = "0.1.0"
 
 priv struct AppHost {
     ui: plasma.ui.PlasmaUiState
     width: f32
     height: f32
-    restore_sent: bool = false
 }
 
 priv linear struct WorkerStart {
     db_path: str
     homeserver: str
+    master_key: Option<[u8; 32]>
+    sliding_sync: bool
     cmd_rx: std.sync.Channel<plasma.client.EngineCmd>
     evt_tx: std.sync.Sink<plasma.client.EngineEvent>
 }
@@ -42,9 +44,38 @@ priv fn drop_cmd(move _c: plasma.client.EngineCmd) {}
 priv fn drop_evt(move _e: plasma.client.EngineEvent) {}
 
 priv fn drop_worker_start(move ws: WorkerStart) {
-    let WorkerStart { db_path: _, homeserver: _, cmd_rx, evt_tx } = ws
+    let WorkerStart { db_path: _, homeserver: _, master_key: _, sliding_sync: _, cmd_rx, evt_tx } = ws
     std.sync.Channel.close_drain(move cmd_rx, drop_cmd)
     std.sync.Sink.release(move evt_tx)
+}
+
+priv fn run_diagnostics(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let kr = plasma.platform.load_or_create_master_key("default")
+    let data_dir = resolve_data_dir(args.data_dir)
+    let sync_mode = if args.sliding_sync { "sliding" } else { "v3" }
+    let report = plasma.platform.collect_diagnostics(plasma.platform.DiagnosticsInput {
+        app_version: APP_VERSION,
+        data_dir,
+        keyring_backend: kr.backend,
+        sync_mode,
+    })
+    std.sys.Stdio.write_out(report) ?? ()
+    0u8
+}
+
+priv fn run_install_desktop(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let resolved = (try std.sys.Process.self_path()).ok() ?? "plasma"
+    let exec_path = if resolved.trim().is_empty() { "plasma" } else { resolved }
+    let written = plasma.platform.install_desktop_entry(exec_path, args.autostart) catch {
+        err => {
+            std.sys.Stdio.eprintln("plasma: failed to install desktop entry: $err")
+            return 2u8
+        }
+    }
+    for path in written {
+        std.sys.Stdio.write_out("installed $path\n") ?? ()
+    }
+    0u8
 }
 
 priv fn run_headless_render(args: CliArgs, out_path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
@@ -60,6 +91,9 @@ priv fn run_headless_render(args: CliArgs, out_path: str) -> u8 needs { ui.Windo
         ls
     } else {
         plasma.ui.PlasmaUiState.new_demo(args.mode)
+    }
+    if args.render_modal is .Some(modal_name) {
+        apply_render_modal(mut state, modal_name)
     }
     let w = ui.Scene.open<plasma.ui.PlasmaMsg>(1024, args.width, args.height)
     let f: u64 = 0
@@ -79,7 +113,7 @@ priv fn run_headless_render(args: CliArgs, out_path: str) -> u8 needs { ui.Windo
     0u8
 }
 
-priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, ui.WindowHost, std.tasks.Tasks, http.Client } {
+priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ui.WindowHost, std.tasks.Tasks, http.Client } {
     let data_dir = resolve_data_dir(args.data_dir)
     std.sys.Fs.make_dir_all(data_dir) catch {
         e => {
@@ -88,6 +122,7 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
         }
     }
     let db_path = std.path.join(data_dir, "plasma.db")
+    let kr = plasma.platform.load_or_create_master_key("default")
     let cmd_ch = std.sync.Channel.unbounded<plasma.client.EngineCmd>()
     let cmd_sink = cmd_ch.sink()
     let evt_ch = std.sync.Channel.unbounded<plasma.client.EngineEvent>()
@@ -98,6 +133,8 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     match start_q.send(WorkerStart {
         db_path,
         homeserver: hs,
+        master_key: kr.key,
+        sliding_sync: args.sliding_sync,
         cmd_rx: move cmd_ch,
         evt_tx: move evt_sink,
     }) {
@@ -118,14 +155,25 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
 
     let initial_ui = plasma.ui.PlasmaUiState.new_login(args.homeserver)
     initial_ui.mode = args.mode
+    initial_ui.sliding_sync_active = args.sliding_sync
     let app = AppHost { ui: move initial_ui, width: args.width, height: args.height }
     let pending_media: Vec<PendingMedia> = []
+    let notif_tracker = NotificationTracker {}
+    let pending_notifs: Vec<plasma.platform.NotificationRequest> = []
+    let requested_media: Set<str> = Set.new()
 
     scope {
         let worker = fork {
             let start_res = try start_q.recv()
             if move start_res is .Ok(start) {
-                plasma.client.run_worker(start.db_path, start.homeserver, start.cmd_rx, start.evt_tx)
+                plasma.client.run_worker_with_key(
+                    start.db_path,
+                    start.homeserver,
+                    start.master_key,
+                    start.sliding_sync,
+                    start.cmd_rx,
+                    start.evt_tx,
+                )
                 drop_worker_start(move start)
             }
         }
@@ -137,11 +185,21 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
             loop {
                 match evt_ch.try_recv() {
                     .Ok(ev) => {
-                        if apply_engine_event(mut app.ui, move ev, mut pending_media) {
+                        let is_logout = ev is .LoggedOut
+                        if apply_engine_event(mut app.ui, move ev, mut pending_media, mut notif_tracker, mut pending_notifs) {
                             dirty = true
+                        }
+                        if is_logout {
+                            requested_media.clear()
                         }
                     }
                     .Err(_) => break
+                }
+            }
+            if !pending_notifs.is_empty() {
+                let to_send = std.mem.replace(mut pending_notifs, [])
+                for req in move to_send {
+                    let _ = plasma.platform.send_notification(req)
                 }
             }
             if !pending_media.is_empty() {
@@ -149,6 +207,12 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
                     if upload_pending_media(mut app.ui, mut win, mut pending_media) {
                         dirty = true
                     }
+                }
+            }
+            if app.ui.logged_in {
+                let media_cmds = collect_missing_room_media(app.ui, mut requested_media)
+                for mcmd in move media_cmds {
+                    let _ = cmd_sink.try_send(move mcmd)
                 }
             }
             if dirty { r.invalidate_all() }
@@ -159,8 +223,15 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
 
             let actions = app.ui.drain_actions()
             for act in move actions {
-                if action_to_cmd(move act) is .Some(cmd) {
-                    let _ = cmd_sink.try_send(move cmd)
+                match try action_to_cmd(move act) {
+                    .Ok(.Some(cmd)) => {
+                        let _ = cmd_sink.try_send(move cmd)
+                    }
+                    .Ok(.None) => {}
+                    .Err(err) => {
+                        app.ui.toast_text = .Some(err.message)
+                        r.invalidate_all()
+                    }
                 }
             }
         }
@@ -190,14 +261,23 @@ pub fn main() -> u8 {
             return 0u8
         }
         if args.show_version {
-            std.sys.Stdio.write_out("plasma 0.1.0 (blood 0.0.22)\n") ?? ()
+            std.sys.Stdio.write_out("plasma $APP_VERSION (blood 0.0.22)\n") ?? ()
             return 0u8
+        }
+        if args.show_diagnostics {
+            return run_diagnostics(args)
+        }
+        if args.install_desktop {
+            return run_install_desktop(args)
         }
         if args.headless_render is .Some(out_path) {
             return run_headless_render(args, out_path)
         }
         if args.demo {
             let demo_state = plasma.ui.PlasmaUiState.new_demo(args.mode)
+            if args.render_modal is .Some(modal_name) {
+                apply_render_modal(mut demo_state, modal_name)
+            }
             return ui.app.run("Plasma — Demo", args.width, args.height, move demo_state, plasma.ui.draw, plasma.ui.on)
         }
         provide {

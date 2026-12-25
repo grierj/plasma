@@ -114,17 +114,23 @@ pub fn draw_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>)
         match s.modal {
             .None => {}
             .QuickSwitcher => draw_quick_switcher_card(s, p, mut v)
-            .Permissions => draw_permissions_card(s, p, mut v)
+            .Permissions => draw_permissions_studio(s, p, mut v)
             .CreateRoom => draw_create_card(s, p, false, mut v)
             .CreateSpace => draw_create_card(s, p, true, mut v)
-            .Security => draw_security_card(s, p, mut v)
+            .Security => draw_security_studio(s, p, mut v)
             .Settings => draw_settings_card(s, p, mut v)
             .MemberCard { user_id } => draw_member_card(s, user_id, p, mut v)
+            .Search => draw_search_modal(s, p, mut v)
+            .Pins => draw_pins_modal(s, p, mut v)
+            .Directory => draw_directory_modal(s, p, mut v)
+            .AttachFile => draw_attach_modal(s, p, mut v)
+            .AuditLog => draw_audit_modal(s, p, mut v)
         }
     }
 }
 
-priv fn modal_card_style(p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) -> ui.StyleId {
+/// Shared elevated modal card surface style.
+pub fn modal_card_style(p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) -> ui.StyleId {
     v.style(ui.Style {
         overlay: true,
         blocks_input: true,
@@ -132,14 +138,15 @@ priv fn modal_card_style(p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) -> ui.Styl
         border_w: 1.0,
         border: .Some(p.border),
         radius: 14.0,
-        pad: ui.Insets.all(22.0),
+        pad: ui.Insets.all(20.0),
         shadow_blur: 28.0,
         shadow_dy: 10.0,
         shadow_alpha: 0.42,
     })
 }
 
-priv fn modal_input_style(p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) -> ui.StyleId {
+/// Shared modal text input style.
+pub fn modal_input_style(p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) -> ui.StyleId {
     v.style(ui.Style {
         pad: ui.Insets.xy(12.0, 8.0),
         radius: 9.0,
@@ -202,7 +209,7 @@ priv fn draw_quick_switcher_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.V
         draw_modal_header("Quick Switcher", "Fuzzy search channels, Spaces, and Direct Messages", p, mut v)
 
         v.col("switcher_search", ui.Box { w: .Fill }) { mut v =>
-            v.text_field("switcher_input", "Type a channel, person, or topic…", s.switcher_query, spec, on_switcher_change)
+            v.text_field("switcher_input", "Type a channel, person, or topic...", s.switcher_query, spec, on_switcher_change)
             v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SwitcherConfirmTop)
         }
 
@@ -235,223 +242,6 @@ priv fn draw_quick_switcher_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.V
                         v.text("sp", ellipsize(sp_label, 18), meta_st)
                     }
                 }
-            }
-        }
-    }
-}
-
-priv fn threshold_value_of(pl: plasma.model.PowerLevels, field: str) -> i64 {
-    if field == "send" { pl.events_default }
-    else if field == "invite" { pl.invite }
-    else if field == "kick" { pl.kick }
-    else if field == "ban" { pl.ban }
-    else if field == "redact" { pl.redact }
-    else if field == "state" { pl.state_default }
-    else { pl.event_level("m.room.power_levels", true) }
-}
-
-priv fn draw_threshold_stepper(
-    key_prefix: str,
-    label: str,
-    field: str,
-    val: i64,
-    editable: bool,
-    p: PlasmaPalette,
-    mut v: ui.View<PlasmaMsg>,
-) {
-    let row_st = v.style(ui.Style {
-        bg: .Some(p.sidebar_bg),
-        radius: 8.0,
-        pad: ui.Insets.xy(10.0, 6.0),
-    })
-    let lbl_st = v.style(ui.Style {
-        color: .Some(p.text_primary),
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-    })
-    let val_st = v.style(ui.Style {
-        color: .Some(role_color(p, plasma.model.RoleTier.from_level(val))),
-        font: ui.Font.aligned(11.5, ui.FACE_MONO, .Center),
-        text_align: .Some(.Center),
-    })
-    let step_btn_st = v.style(ui.Style {
-        border_w: 1.0,
-        border: .Some(p.border),
-        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_primary, 6.0, 8.0, 2.0, 12.0, ui.FACE_BOLD)
-    })
-
-    let tier = plasma.model.RoleTier.from_level(val)
-    let val_str = tier.label()
-    val_str.push(" (")
-    std.text.push_i64(mut val_str, val)
-    val_str.push(")")
-
-    v.row(key_prefix, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, style: row_st }) { mut v =>
-        v.text("lbl", label, lbl_st)
-        v.space()
-        if editable {
-            v.button_box("dec", "−", .Fixed { pt: 26.0 }, .Fixed { pt: 24.0 }, step_btn_st, .PermAdjustThreshold { field: field.clone(), delta: -25 })
-        }
-        v.text("val", val_str, val_st)
-        if editable {
-            v.button_box("inc", "+", .Fixed { pt: 26.0 }, .Fixed { pt: 24.0 }, step_btn_st, .PermAdjustThreshold { field: field.clone(), delta: 25 })
-        }
-    }
-}
-
-priv fn draw_permissions_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
-    let card_st = modal_card_style(p, mut v)
-    let .Some(room_ix) = active_room_index(s) else { return }
-    let room = s.snapshot.rooms[room_ix]
-    let draft = match s.perm_draft {
-        .Some(pl) => pl.clone()
-        .None => room.power_levels.clone()
-    }
-    let me_id = current_user_id(s)
-    let editable = room.power_levels.can_edit_power_levels(me_id)
-
-    let sec_lbl_st = v.style(ui.Style {
-        color: .Some(p.text_muted),
-        font: ui.Font.sized(10.5, ui.FACE_BOLD),
-    })
-    let desc_box_st = v.style(ui.Style {
-        bg: .Some(p.sidebar_bg),
-        border_w: 1.0,
-        border: .Some(p.border),
-        radius: 8.0,
-        pad: ui.Insets.xy(10.0, 8.0),
-    })
-    let desc_txt_st = v.style(ui.Style {
-        color: .Some(p.text_secondary),
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
-    })
-    let primary_btn_st = v.style(pill_button_style(
-        p.accent, p.accent_hover, p.on_accent, 9.0, 14.0, 7.0, 12.5, ui.FACE_BOLD
-    ))
-    let cancel_btn_st = v.style(ui.Style {
-        border_w: 1.0,
-        border: .Some(p.border),
-        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, 9.0, 12.0, 7.0, 12.5, ui.FACE_SEMIBOLD)
-    })
-
-    let presets = plasma.model.default_role_presets()
-
-    v.col("modal_card", ui.Box { w: .Fixed { pt: 640.0 }, gap: 14.0, style: card_st }) { mut v =>
-        let sub = "Discord-tier roles compiled to Matrix m.room.power_levels · #"
-        sub.push(ellipsize(room.name, 18))
-        draw_modal_header("Roles & Permissions", sub, p, mut v)
-
-        v.row("perm_cols", ui.Box { w: .Fill, h: .Fixed { pt: 360.0 }, align: .Start, gap: 16.0 }) { mut v =>
-            // Left: Role Tier Selector
-            v.col("roles_left", ui.Box { w: .Fixed { pt: 184.0 }, h: .Fill, gap: 6.0 }) { mut v =>
-                v.text("rl_hdr", "ROLE TIERS", sec_lbl_st)
-                for i in 0..presets.len() {
-                    let pr = presets[i]
-                    let tier = plasma.model.RoleTier.from_level(pr.level)
-                    let selected = s.perm_selected_role == tier
-                    let t_col = role_color(p, tier)
-                    let r_st = v.style(ui.Style {
-                        bg: .Some(if selected { p.active_bg } else { p.sidebar_bg }),
-                        hover_bg: .Some(p.hover_bg),
-                        border_w: 1.0,
-                        border: .Some(if selected { t_col } else { p.border }),
-                        radius: 8.0,
-                        pad: ui.Insets.xy(10.0, 6.0),
-                    })
-                    let nm_st = v.style(ui.Style {
-                        color: .Some(t_col),
-                        font: ui.Font.sized(12.5, ui.FACE_BOLD),
-                    })
-                    let lv_st = v.style(ui.Style {
-                        color: .Some(p.text_muted),
-                        font: ui.Font.sized(11.0, ui.FACE_MONO),
-                    })
-                    let lv_s: str = ""
-                    std.text.push_i64(mut lv_s, pr.level)
-
-                    v.row_at("role_item", i, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, style: r_st }) { mut v =>
-                        v.on_click(.PermSelectRole { role: tier })
-                        v.text("nm", pr.name, nm_st)
-                        v.space()
-                        v.text("lv", lv_s, lv_st)
-                    }
-                }
-
-                // Selected role description
-                let sel_desc: str = ""
-                for pr in presets {
-                    if plasma.model.RoleTier.from_level(pr.level) == s.perm_selected_role {
-                        sel_desc = pr.description.clone()
-                        break
-                    }
-                }
-                v.col("role_desc_box", ui.Box { w: .Fill, style: desc_box_st }) { mut v =>
-                    v.text_box("desc", sel_desc, .Fill, .Hug, desc_txt_st)
-                }
-            }
-
-            // Right: Thresholds & Member Assignments
-            v.scroll("perm_right_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-                v.text("th_hdr", "ACTION POWER THRESHOLDS", sec_lbl_st)
-                draw_threshold_stepper("th_send", "Send Messages", "send", threshold_value_of(draft, "send"), editable, p, mut v)
-                draw_threshold_stepper("th_invite", "Invite Users", "invite", threshold_value_of(draft, "invite"), editable, p, mut v)
-                draw_threshold_stepper("th_kick", "Kick Members", "kick", threshold_value_of(draft, "kick"), editable, p, mut v)
-                draw_threshold_stepper("th_ban", "Ban Members", "ban", threshold_value_of(draft, "ban"), editable, p, mut v)
-                draw_threshold_stepper("th_redact", "Delete Others' Messages", "redact", threshold_value_of(draft, "redact"), editable, p, mut v)
-                draw_threshold_stepper("th_state", "Edit Room Topic & State", "state", threshold_value_of(draft, "state"), editable, p, mut v)
-                draw_threshold_stepper("th_perms", "Modify Roles & Permissions", "perms", threshold_value_of(draft, "perms"), editable, p, mut v)
-
-                v.text("mem_hdr", "MEMBER ROLE ASSIGNMENTS", sec_lbl_st)
-                let members: Vec<plasma.model.RoomMember> = match s.snapshot.members_by_room.get_cloned(room.room_id) {
-                    .Some(list) => list
-                    .None => []
-                }
-                let step_btn_st = v.style(ui.Style {
-                    border_w: 1.0,
-                    border: .Some(p.border),
-                    ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_primary, 6.0, 8.0, 2.0, 11.5, ui.FACE_BOLD)
-                })
-                let mrow_st = v.style(ui.Style {
-                    bg: .Some(p.sidebar_bg),
-                    radius: 8.0,
-                    pad: ui.Insets.xy(10.0, 5.0),
-                })
-
-                for m_i in 0..members.len() {
-                    let m = members[m_i]
-                    let lv = match draft.users.get_cloned(m.user_id) {
-                        .Some(u_lv) => u_lv
-                        .None => m.power_level
-                    }
-                    let m_tier = plasma.model.RoleTier.from_level(lv)
-                    let m_col = role_color(p, m_tier)
-                    let mn_st = v.style(ui.Style {
-                        color: .Some(p.text_primary),
-                        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
-                    })
-                    let mt_st = v.style(ui.Style {
-                        color: .Some(m_col),
-                        font: ui.Font.sized(11.5, ui.FACE_BOLD),
-                    })
-                    v.row_at("perm_mem", m_i, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, style: mrow_st }) { mut v =>
-                        v.text("nm", ellipsize(m.display_name, 16), mn_st)
-                        v.space()
-                        if editable {
-                            v.button_box("dem", "−", .Fixed { pt: 26.0 }, .Fixed { pt: 24.0 }, step_btn_st, .PermCycleMemberRole { user_id: m.user_id.clone(), promote: false })
-                        }
-                        v.text("tr", m_tier.label(), mt_st)
-                        if editable {
-                            v.button_box("pro", "+", .Fixed { pt: 26.0 }, .Fixed { pt: 24.0 }, step_btn_st, .PermCycleMemberRole { user_id: m.user_id.clone(), promote: true })
-                        }
-                    }
-                }
-            }
-        }
-
-        v.row("perm_footer", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-            v.space()
-            v.button_box("perm_cancel", "Cancel", .Hug, .Fixed { pt: 34.0 }, cancel_btn_st, .CloseModal)
-            if editable {
-                v.button_box("perm_save_btn", "Save Permissions", .Hug, .Fixed { pt: 34.0 }, primary_btn_st, .PermSave)
             }
         }
     }
@@ -566,168 +356,6 @@ priv fn draw_create_card(s: PlasmaUiState, p: PlasmaPalette, is_space: bool, mut
     }
 }
 
-priv fn draw_security_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
-    let card_st = modal_card_style(p, mut v)
-    let box_st = v.style(ui.Style {
-        bg: .Some(p.code_bg),
-        border_w: 1.0,
-        border: .Some(p.border),
-        radius: 10.0,
-        pad: ui.Insets.all(12.0),
-    })
-    let sec_lbl_st = v.style(ui.Style {
-        color: .Some(p.text_muted),
-        font: ui.Font.sized(10.5, ui.FACE_BOLD),
-    })
-    let mono_key_st = v.style(ui.Style {
-        color: .Some(p.emerald),
-        font: ui.Font.sized(12.0, ui.FACE_MONO),
-    })
-    let body_st = v.style(ui.Style {
-        color: .Some(p.text_primary),
-        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
-    })
-    let muted_st = v.style(ui.Style {
-        color: .Some(p.text_muted),
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
-    })
-    let emoji_card_st = v.style(ui.Style {
-        bg: .Some(p.sidebar_bg),
-        border_w: 1.0,
-        border: .Some(p.border),
-        radius: 9.0,
-        pad: ui.Insets.xy(4.0, 6.0),
-    })
-    let emoji_sym_st = v.style(ui.Style {
-        color: .Some(p.text_primary),
-        font: ui.Font.aligned(18.0, ui.FACE_REGULAR, .Center),
-        text_align: .Some(.Center),
-    })
-    let emoji_lbl_st = v.style(ui.Style {
-        color: .Some(p.text_secondary),
-        font: ui.Font.aligned(9.5, ui.FACE_SEMIBOLD, .Center),
-        text_align: .Some(.Center),
-    })
-    let dec_st = v.style(ui.Style {
-        color: .Some(p.accent),
-        font: ui.Font.aligned(12.5, ui.FACE_MONO, .Center),
-        text_align: .Some(.Center),
-    })
-    let match_btn_st = v.style(pill_button_style(
-        p.emerald, p.accent_hover, p.on_accent, 9.0, 14.0, 7.0, 12.5, ui.FACE_BOLD
-    ))
-    let mismatch_btn_st = v.style(pill_button_style(
-        p.coral_tint, p.hover_bg, p.coral, 9.0, 14.0, 7.0, 12.5, ui.FACE_BOLD
-    ))
-    let verify_dev_btn_st = v.style(pill_button_style(
-        p.accent_tint, p.hover_bg, p.accent, 7.0, 10.0, 4.0, 11.0, ui.FACE_BOLD
-    ))
-
-    let dev_id = if s.snapshot.session is .Some(sess) && !sess.device_id.is_empty() {
-        sess.device_id.clone()
-    } else {
-        "PLASMA01LIN"
-    }
-    let fp = if s.snapshot.own_device_fingerprint.is_empty() {
-        "9A8B 7C6D 5E4F 3A2B 1C0D E9F8 A7B6 5432"
-    } else {
-        s.snapshot.own_device_fingerprint.clone()
-    }
-
-    v.col("modal_card", ui.Box { w: .Fixed { pt: 520.0 }, gap: 14.0, style: card_st }) { mut v =>
-        draw_modal_header("E2EE Device Keys & SAS Verification", "Pure-Blood Olm v3, Megolm v1 & HKDF-SHA256 Short Auth String", p, mut v)
-
-        // Own Device Card
-        v.col("own_device_box", ui.Box { w: .Fill, gap: 5.0, style: box_st }) { mut v =>
-            let hdr = "THIS DEVICE · "
-            hdr.push(dev_id)
-            v.text("dev_hdr", hdr, sec_lbl_st)
-            v.text_box("ed25519_fp", fp, .Fill, .Hug, mono_key_st)
-        }
-
-        // Interactive SAS Verification Section
-        if s.snapshot.sas is .Some(sas) {
-            v.col("sas_box", ui.Box { w: .Fill, gap: 10.0, style: box_st }) { mut v =>
-                v.row("sas_top", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                    let peer_str = "SAS Verification with "
-                    peer_str.push(ellipsize(sas.peer_user_id, 22))
-                    peer_str.push(" (")
-                    peer_str.push(ellipsize(sas.peer_device_id, 12))
-                    peer_str.push(")")
-                    v.text("peer", peer_str, body_st)
-                    v.space()
-                    let st_txt = match sas.stage {
-                        .Verified | .Confirmed => "Verified"
-                        .Cancelled => "Cancelled"
-                        _ => "Compare Codes"
-                    }
-                    v.text("stage", st_txt, if sas.stage is .Verified | .Confirmed { mono_key_st } else { muted_st })
-                }
-
-                if !sas.emojis.is_empty() {
-                    v.row("sas_emojis_grid", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
-                        for e_i in 0..sas.emojis.len() {
-                            let em = sas.emojis[e_i]
-                            v.col_at("em", e_i, ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 3.0, style: emoji_card_st }) { mut v =>
-                                v.text_box("sym", em.symbol, .Fill, .Hug, emoji_sym_st)
-                                v.text_box("dsc", ellipsize(em.description, 7), .Fill, .Hug, emoji_lbl_st)
-                            }
-                        }
-                    }
-                }
-
-                if sas.has_decimals {
-                    let dec_line = "SAS Decimals:  ${sas.decimal_a}   ·   ${sas.decimal_b}   ·   ${sas.decimal_c}"
-                    v.text_box("sas_decimals", dec_line, .Fill, .Hug, dec_st)
-                }
-
-                if sas.stage is .ShowingSas | .KeyExchanged | .Accepted | .Started | .Ready {
-                    v.row("sas_btns", ui.Box { w: .Fill, align: .Center, justify: .End, gap: 10.0 }) { mut v =>
-                        v.button_box("sas_cancel_btn", "Don't Match", .Hug, .Fixed { pt: 34.0 }, mismatch_btn_st, .CancelSas)
-                        v.button_box("sas_confirm_btn", "They Match", .Hug, .Fixed { pt: 34.0 }, match_btn_st, .ConfirmSas)
-                    }
-                }
-            }
-        }
-
-        // Known Peer Devices
-        v.col("devices_list", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-            v.text("dev_list_hdr", "SESSION DEVICES", sec_lbl_st)
-            let dev_row_st = v.style(ui.Style {
-                bg: .Some(p.sidebar_bg),
-                radius: 8.0,
-                pad: ui.Insets.xy(10.0, 6.0),
-            })
-            for d_i in 0..s.snapshot.devices.len() {
-                let d = s.snapshot.devices[d_i]
-                v.row_at("dev_row", d_i, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 8.0, style: dev_row_st }) { mut v =>
-                    let d_name = if d.display_name.is_empty() { d.device_id.clone() } else { d.display_name.clone() }
-                    v.text("dn", ellipsize(d_name, 18), body_st)
-                    v.text("du", ellipsize(d.user_id, 18), muted_st)
-                    v.space()
-                    if d.verified {
-                        v.row("ver_row", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-                            v.canvas_static("lk", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
-                                paint_lock_icon(p.emerald, 10.0, mut c)
-                            }
-                            v.text("ver", "Verified", mono_key_st)
-                        }
-                    } else {
-                        v.button_box(
-                            "ver_btn",
-                            "Verify",
-                            .Hug,
-                            .Fixed { pt: 24.0 },
-                            verify_dev_btn_st,
-                            .StartDeviceVerification { user_id: d.user_id.clone(), device_id: d.device_id.clone() },
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
 priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
     let card_st = modal_card_style(p, mut v)
     let input_st = modal_input_style(p, mut v)
@@ -832,12 +460,12 @@ priv fn draw_member_card(s: PlasmaUiState, target_uid: str, p: PlasmaPalette, mu
     let .Some(room_ix) = active_room_index(s) else { return }
     let room = s.snapshot.rooms[room_ix]
     let me_id = current_user_id(s)
-    let me_level = room.power_levels.user_level(me_id)
+    let me_level = room.power_levels.effective_level(me_id)
 
     let target_name = target_uid.clone()
     let target_status: str = ""
     let target_pres: plasma.model.Presence = .Offline
-    let target_level: i64 = room.power_levels.user_level(target_uid)
+    let target_level: i64 = room.power_levels.effective_level(target_uid)
 
     if s.snapshot.members_by_room.get_view(room.room_id) is .Some(members) {
         for i in 0..members.len() {
@@ -871,6 +499,11 @@ priv fn draw_member_card(s: PlasmaUiState, target_uid: str, p: PlasmaPalette, mu
     let uid_st = v.style(ui.Style {
         color: .Some(p.text_muted),
         font: ui.Font.sized(12.0, ui.FACE_MONO),
+    })
+    let pres_dot_st = v.style(ui.Style {
+        bg: .Some(presence_color(p, target_pres)),
+        corners: .Circle,
+        radius: 4.0,
     })
     let role_pill_st = v.style(ui.Style {
         bg: .Some(t_col.with_alpha(0.18)),
@@ -914,13 +547,10 @@ priv fn draw_member_card(s: PlasmaUiState, target_uid: str, p: PlasmaPalette, mu
                 v.text("nm", ellipsize(target_name, 22), name_st)
                 v.text("id", ellipsize(target_uid, 28), uid_st)
                 if !target_status.is_empty() {
-                    let pres_prefix = match target_pres {
-                        .Online => "● "
-                        .Unavailable => "◐ "
-                        .Offline => "○ "
+                    v.row("st_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        v.rect("pdot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: pres_dot_st })
+                        v.text("st", ellipsize(target_status, 26), lbl_st)
                     }
-                    pres_prefix.push(ellipsize(target_status, 26))
-                    v.text("st", pres_prefix, lbl_st)
                 }
             }
         }

@@ -95,7 +95,7 @@ priv fn parse_markdown_blocks(body: str) -> Vec<MdBlockItem> {
                         .Checked => "[x]"
                         .Unchecked => "[ ]"
                         .None => match kind {
-                            .Bullet => "•"
+                            .Bullet => "-"
                             .Ordered { start } => {
                                 if position is .First { .. } {
                                     ordered_next = start
@@ -182,15 +182,15 @@ priv fn draw_markdown_body(
     })
 
     if msg_item.redacted || msg_item.kind is .Redacted {
-        v.text_box("redacted_txt", "🗑 Message deleted", .Fill, .Hug, redacted_st)
+        v.text_box("redacted_txt", "[deleted] Message deleted", .Fill, .Hug, redacted_st)
         return
     }
     if msg_item.kind is .EncryptedPending {
-        v.text_box("enc_wait", "Waiting for Megolm session key…", .Fill, .Hug, redacted_st)
+        v.text_box("enc_wait", "Waiting for Megolm session key...", .Fill, .Hug, redacted_st)
         return
     }
     if msg_item.kind is .DecryptionFailed {
-        v.text_box("enc_err", "⚠ Unable to decrypt message (missing Megolm key)", .Fill, .Hug, err_st)
+        v.text_box("enc_err", "[!] Unable to decrypt message (missing Megolm key)", .Fill, .Hug, err_st)
         return
     }
 
@@ -310,6 +310,26 @@ priv fn on_composer_change(move ch: ui.FieldChange) -> PlasmaMsg {
     .ComposerChanged(move ch)
 }
 
+priv fn sender_trust_of(s: PlasmaUiState, item: plasma.model.TimelineItem) -> plasma.model.DeviceTrust {
+    let saw_cross = false
+    let saw_local = false
+    let saw_black = false
+    for d in s.snapshot.devices {
+        if d.user_id == item.sender {
+            match d.trust {
+                .VerifiedCrossSigned => saw_cross = true
+                .VerifiedLocal => saw_local = true
+                .Blacklisted => saw_black = true
+                .Unverified => {}
+            }
+        }
+    }
+    if saw_black { return .Blacklisted }
+    if saw_cross { return .VerifiedCrossSigned }
+    if saw_local { return .VerifiedLocal }
+    if item.verified_sender { .VerifiedCrossSigned } else { .Unverified }
+}
+
 priv fn draw_message_actions(
     item: plasma.model.TimelineItem,
     can_edit: bool,
@@ -333,9 +353,6 @@ priv fn draw_message_actions(
 
     v.row("msg_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
         v.button_box("act_like", "+1", .Hug, .Fixed { pt: 22.0 }, act_btn_st, .QuickReact { event_id: item.event_id.clone(), key: "👍" })
-        if is_selected {
-            v.button_box("act_fire", "+fire", .Hug, .Fixed { pt: 22.0 }, act_btn_st, .QuickReact { event_id: item.event_id.clone(), key: "🔥" })
-        }
         v.button_box("act_reply", "Reply", .Hug, .Fixed { pt: 22.0 }, act_btn_st, .StartReply { event_id: item.event_id.clone() })
         if is_selected && can_edit {
             v.button_box("act_edit", "Edit", .Hug, .Fixed { pt: 22.0 }, act_btn_st, .StartEdit { event_id: item.event_id.clone() })
@@ -346,12 +363,42 @@ priv fn draw_message_actions(
     }
 }
 
+priv fn draw_selected_extra_actions(
+    item: plasma.model.TimelineItem,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    if item.redacted || item.kind is .Redacted { return }
+    let act_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 6.0, 8.0, 2.5, 10.5, ui.FACE_SEMIBOLD)
+    })
+    let pin_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(if item.pinned { p.amber } else { p.border }),
+        ..pill_button_style(
+            if item.pinned { p.amber_tint } else { p.elevated_bg },
+            p.hover_bg,
+            if item.pinned { p.amber } else { p.text_secondary },
+            6.0, 8.0, 2.5, 10.5, ui.FACE_SEMIBOLD
+        )
+    })
+
+    v.row("sel_tools_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+        v.button_box("act_fire", "+fire", .Hug, .Fixed { pt: 22.0 }, act_btn_st, .QuickReact { event_id: item.event_id.clone(), key: "🔥" })
+        v.button_box("act_thread", "Thread", .Hug, .Fixed { pt: 22.0 }, act_btn_st, .OpenThread { root_event_id: item.event_id.clone() })
+        v.button_box("act_pin", if item.pinned { "Unpin" } else { "Pin" }, .Hug, .Fixed { pt: 22.0 }, pin_btn_st, .TogglePinEvent { event_id: item.event_id.clone() })
+    }
+}
+
 priv fn draw_message_media_and_reactions(
     s: PlasmaUiState,
     item: plasma.model.TimelineItem,
     p: PlasmaPalette,
     mut v: ui.View<PlasmaMsg>,
 ) {
+    // Rich attachment cards (Image / File / Audio / Video)
     if !item.redacted && item.media is .Some(media) {
         let media_card_st = v.style(ui.Style {
             bg: .Some(p.elevated_bg),
@@ -361,29 +408,173 @@ priv fn draw_message_media_and_reactions(
             pad: ui.Insets.all(10.0),
         })
         let media_lbl_st = v.style(ui.Style {
-            color: .Some(p.text_secondary),
-            font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+            color: .Some(p.text_primary),
+            font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+        })
+        let media_sub_st = v.style(ui.Style {
+            color: .Some(p.text_muted),
+            font: ui.Font.sized(10.5, ui.FACE_MONO),
+        })
+        let enc_pill_st = v.style(ui.Style {
+            bg: .Some(p.emerald_tint),
+            corners: .Capsule,
+            radius: 999.0,
+            pad: ui.Insets.xy(6.0, 1.5),
+        })
+        let enc_txt_st = v.style(ui.Style {
+            color: .Some(p.emerald),
+            font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+            text_align: .Some(.Center),
         })
         let fetch_btn_st = v.style(pill_button_style(
             p.accent_tint, p.hover_bg, p.accent, 7.0, 10.0, 4.0, 11.0, ui.FACE_BOLD
         ))
+        let icon_box_st = v.style(ui.Style {
+            bg: .Some(p.sidebar_bg),
+            border_w: 1.0,
+            border: .Some(p.border),
+            radius: 8.0,
+        })
+
+        let is_enc_media = media.encrypted_file_json.is_some()
+        let uploaded_img = lookup_image(s, .Some(media.url.clone()))
+        let fname = if media.filename.is_empty() { "attachment" } else { ellipsize(media.filename, 28) }
+        let meta_desc: str = ""
+        if !media.mime.is_empty() {
+            meta_desc.push(ellipsize(media.mime, 22))
+        }
+        let sz_s = format_byte_size(media.size)
+        if !sz_s.is_empty() {
+            if !meta_desc.is_empty() { meta_desc.push(" · ") }
+            meta_desc.push(sz_s)
+        }
 
         v.col("media_box", ui.Box { w: .Hug, gap: 6.0, style: media_card_st }) { mut v =>
-            if lookup_image(s, .Some(media.url.clone())) is .Some(img_id) {
+            if item.kind is .Image && uploaded_img is .Some(img_id) {
                 let iw = if media.w > 0 && media.w <= 360 { media.w.to_f32() } else { 240.0 }
                 let ih = if media.h > 0 && media.h <= 260 { media.h.to_f32() } else { 160.0 }
                 v.image("inline_img", ui.Size { w: iw, h: ih }, img_id)
             }
-            let fname = if media.filename.is_empty() { "attachment" } else { ellipsize(media.filename, 28) }
-            v.row("media_meta", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                v.text("fname", fname, media_lbl_st)
-                if !media.url.is_empty() && lookup_image(s, .Some(media.url.clone())) is .None {
-                    v.button_box("load_media", "Load", .Hug, .Fixed { pt: 24.0 }, fetch_btn_st, .SelectMessage { event_id: item.event_id.clone() })
+            v.row("media_meta", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                v.col("media_ico_box", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: icon_box_st }) { mut v =>
+                    match item.kind {
+                        .Audio => {
+                            v.canvas_static("aud_ico", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+                                paint_waveform_icon(p.accent, 16.0, mut c)
+                            }
+                        }
+                        .Video => {
+                            v.canvas_static("vid_ico", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+                                paint_play_icon(p.accent, 16.0, mut c)
+                            }
+                        }
+                        _ => {
+                            v.canvas_static("fil_ico", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+                                paint_file_icon(p.accent, 16.0, mut c)
+                            }
+                        }
+                    }
+                }
+                v.col("media_text", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                    v.row("m_top", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("fname", fname, media_lbl_st)
+                        if is_enc_media {
+                            v.row("enc_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 3.0, style: enc_pill_st }) { mut v =>
+                                v.canvas_static("lk", ui.Size { w: 8.0, h: 8.0 }) { mut c =>
+                                    paint_lock_icon(p.emerald, 8.0, mut c)
+                                }
+                                v.text("el", "Encrypted", enc_txt_st)
+                            }
+                        }
+                    }
+                    if !meta_desc.is_empty() {
+                        v.text("msub", meta_desc, media_sub_st)
+                    }
+                }
+                if !media.url.is_empty() && uploaded_img is .None {
+                    let btn_lbl = if is_enc_media { "Decrypt" } else { "Load" }
+                    v.button_box("load_media", btn_lbl, .Hug, .Fixed { pt: 24.0 }, fetch_btn_st, .FetchDecryptedMedia { event_id: item.event_id.clone() })
                 }
             }
         }
     }
 
+    // Link Preview Embed Card (3pt left accent bar)
+    if !item.redacted && item.link_preview is .Some(lp) {
+        let lp_card_st = v.style(ui.Style {
+            bg: .Some(p.elevated_bg),
+            border_w: 1.0,
+            border: .Some(p.border),
+            radius: 9.0,
+            pad: ui.Insets.xy(10.0, 8.0),
+        })
+        let lp_bar_st = v.style(ui.Style {
+            bg: .Some(p.accent),
+            radius: 1.5,
+        })
+        let lp_site_st = v.style(ui.Style {
+            color: .Some(p.accent),
+            font: ui.Font.sized(10.5, ui.FACE_BOLD),
+        })
+        let lp_title_st = v.style(ui.Style {
+            color: .Some(p.text_primary),
+            font: ui.Font.sized(12.5, ui.FACE_BOLD),
+        })
+        let lp_desc_st = v.style(ui.Style {
+            color: .Some(p.text_secondary),
+            font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        })
+
+        v.row("link_preview", ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: 10.0, style: lp_card_st }) { mut v =>
+            v.rect("lp_accent", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 46.0 }, style: lp_bar_st })
+            v.col("lp_body", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                if !lp.site_name.is_empty() {
+                    v.text("site", ellipsize(lp.site_name, 30), lp_site_st)
+                }
+                if !lp.title.is_empty() {
+                    v.text_box("title", ellipsize(lp.title, 64), .Fill, .Hug, lp_title_st)
+                }
+                if !lp.description.is_empty() {
+                    v.text_box("desc", ellipsize(lp.description, 110), .Fill, .Hug, lp_desc_st)
+                }
+            }
+        }
+    }
+
+    // Thread reply pill ("N replies" -> opens right Thread Side Panel)
+    if !item.redacted && item.thread_reply_count > 0 {
+        let th_pill_st = v.style(ui.Style {
+            bg: .Some(p.accent_tint),
+            hover_bg: .Some(p.hover_bg),
+            border_w: 1.0,
+            border: .Some(p.accent_border),
+            corners: .Capsule,
+            radius: 999.0,
+            pad: ui.Insets.xy(10.0, 3.0),
+        })
+        let th_txt_st = v.style(ui.Style {
+            color: .Some(p.accent),
+            font: ui.Font.sized(11.0, ui.FACE_BOLD),
+        })
+        let th_lbl: str = ""
+        std.text.push_u64(mut th_lbl, item.thread_reply_count)
+        if item.thread_reply_count == 1 {
+            th_lbl.push(" reply")
+        } else {
+            th_lbl.push(" replies")
+        }
+        v.row("thread_pill_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            v.row("thread_pill", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 5.0, style: th_pill_st }) { mut v =>
+                v.on_click(.OpenThread { root_event_id: item.event_id.clone() })
+                v.canvas_static("th_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                    paint_thread_icon(p.accent, 11.0, mut c)
+                }
+                v.text("lbl", th_lbl, th_txt_st)
+            }
+        }
+    }
+
+    // Reactions row
     if !item.redacted && !item.reactions.is_empty() {
         v.row("reactions_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
             for rx_i in 0..item.reactions.len() {
@@ -409,6 +600,40 @@ priv fn draw_message_media_and_reactions(
                     rx_st,
                     .ToggleReaction { event_id: item.event_id.clone(), key: rx.key.clone() },
                 )
+            }
+        }
+    }
+
+    // Read Receipt Strip (compact initials chips)
+    if !item.redacted && !item.read_by.is_empty() {
+        let rr_lbl_st = v.style(ui.Style {
+            color: .Some(p.text_muted),
+            font: ui.Font.sized(10.0, ui.FACE_REGULAR),
+        })
+        let chip_txt_st = v.style(ui.Style {
+            color: .Some(p.on_accent),
+            font: ui.Font.aligned(8.5, ui.FACE_BOLD, .Center),
+            text_align: .Some(.Center),
+        })
+        v.row("read_receipts_row", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+            v.text("rr_lbl", "Seen by", rr_lbl_st)
+            let cap = if item.read_by.len() > 5 { 5 } else { item.read_by.len() }
+            for r_i in 0..cap {
+                let rr = item.read_by[r_i]
+                let chip_st = v.style(ui.Style {
+                    bg: .Some(user_color(p, rr.user_id)),
+                    corners: .Circle,
+                    radius: 9.0,
+                })
+                let disp = if rr.display_name.is_empty() { rr.user_id } else { rr.display_name }
+                v.col_at("rr_chip", r_i, ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: chip_st }) { mut v =>
+                    v.text("ini", initials_of(disp), chip_txt_st)
+                }
+            }
+            if item.read_by.len() > 5 {
+                let extra: str = "+"
+                std.text.push_u64(mut extra, item.read_by.len() - 5)
+                v.text("rr_more", extra, rr_lbl_st)
             }
         }
     }
@@ -445,7 +670,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
     let me_id = current_user_id(s)
 
     let header_st = v.style(ui.Style {
-        pad: ui.Insets.xy(16.0, 10.0),
+        pad: ui.Insets.xy(12.0, 10.0),
     })
     let sigil_st = v.style(ui.Style {
         color: .Some(p.accent),
@@ -453,68 +678,123 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
     })
     let rname_st = v.style(ui.Style {
         color: .Some(p.text_primary),
-        font: ui.Font.sized(15.0, ui.FACE_BOLD),
+        font: ui.Font.sized(14.5, ui.FACE_BOLD),
     })
     let topic_st = v.style(ui.Style {
         color: .Some(p.text_muted),
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
     })
     let e2ee_chip_st = v.style(ui.Style {
         bg: .Some(if room.is_encrypted { p.emerald_tint } else { p.elevated_bg }),
         corners: .Capsule,
         radius: 999.0,
-        pad: ui.Insets.xy(8.0, 2.5),
+        pad: ui.Insets.xy(7.0, 2.5),
     })
     let e2ee_chip_txt = v.style(ui.Style {
         color: .Some(if room.is_encrypted { p.emerald } else { p.text_muted }),
-        font: ui.Font.aligned(10.5, ui.FACE_BOLD, .Center),
+        font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
         text_align: .Some(.Center),
     })
 
     let hdr_pill_st = v.style(ui.Style {
         border_w: 1.0,
         border: .Some(p.border),
-        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 8.0, 9.0, 5.0, 11.5, ui.FACE_SEMIBOLD)
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 8.0, 8.0, 4.0, 11.0, ui.FACE_SEMIBOLD)
     })
     let hdr_pill_active_st = v.style(ui.Style {
         border_w: 1.0,
         border: .Some(p.accent_border),
-        ..pill_button_style(p.accent_tint, p.hover_bg, p.accent, 8.0, 9.0, 5.0, 11.5, ui.FACE_BOLD)
+        ..pill_button_style(p.accent_tint, p.hover_bg, p.accent, 8.0, 8.0, 4.0, 11.0, ui.FACE_BOLD)
+    })
+    let hdr_icon_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 8.0,
+    })
+    let call_in_room = s.snapshot.active_call is .Some(c) && c.active && c.room_id == room.room_id
+    let hdr_voice_st = v.style(ui.Style {
+        bg: .Some(if call_in_room { p.emerald_tint } else { p.elevated_bg }),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(if call_in_room { p.emerald } else { p.border }),
+        radius: 8.0,
+    })
+    let pins_cnt_st = v.style(ui.Style {
+        color: .Some(if room.pinned_event_ids.len() > 0 { p.amber } else { p.text_muted }),
+        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+    })
+    let hdr_pins_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 8.0,
+        pad: ui.Insets.xy(7.0, 0.0),
     })
     let sas_waiting = s.snapshot.sas is .Some(sas) && sas.stage is .ShowingSas
+    let cs_ok = s.snapshot.cross_signing.initialized
     let hdr_shield_st = v.style(ui.Style {
         border_w: 1.0,
-        border: .Some(if sas_waiting { p.amber } else { p.border }),
+        border: .Some(if sas_waiting { p.amber } else if cs_ok { p.emerald.with_alpha(0.55) } else { p.border }),
         ..pill_button_style(
-            if sas_waiting { p.amber_tint } else { p.elevated_bg },
+            if sas_waiting { p.amber_tint } else if cs_ok { p.emerald_tint } else { p.elevated_bg },
             p.hover_bg,
-            if sas_waiting { p.amber } else { p.emerald },
-            8.0, 9.0, 5.0, 11.5, ui.FACE_BOLD
+            if sas_waiting { p.amber } else if cs_ok { p.emerald } else { p.text_muted },
+            8.0, 8.0, 4.0, 11.0, ui.FACE_BOLD
         )
     })
 
+    let right_pane_open = s.active_thread_root_id is .Some(_) || s.show_members
+    let pin_count = room.pinned_event_ids.len()
+
     v.col("timeline", ui.Box { w: .Fill, h: .Fill, min_w: 0.0, style: canvas_st }) { mut v =>
         // 54pt Top Channel Header
-        v.row("tl_header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 8.0, style: header_st }) { mut v =>
+        v.row("tl_header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 5.0, style: header_st }) { mut v =>
             let sigil = if room.kind is .DirectMessage { "@" } else { "#" }
             v.text("sigil", sigil, sigil_st)
-            v.text("rname", ellipsize(room.name, 18), rname_st)
-            v.row("e2ee_chip", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, gap: 4.0, style: e2ee_chip_st }) { mut v =>
+            v.text("rname", ellipsize(room.name, 14), rname_st)
+            v.row("e2ee_chip", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, gap: 3.0, style: e2ee_chip_st }) { mut v =>
                 if room.is_encrypted {
-                    v.canvas_static("lk", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
-                        paint_lock_icon(p.emerald, 10.0, mut c)
+                    v.canvas_static("lk", ui.Size { w: 9.0, h: 9.0 }) { mut c =>
+                        paint_lock_icon(p.emerald, 9.0, mut c)
                     }
                     v.text("lbl", "E2EE", e2ee_chip_txt)
                 } else {
                     v.text("lbl", "Public", e2ee_chip_txt)
                 }
             }
-            if !room.topic.is_empty() {
+            if !room.topic.is_empty() && s.active_thread_root_id is .None {
                 v.rect("hdr_vsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: div_st })
-                let max_topic: u64 = if s.show_members { 46 } else { 72 }
+                let max_topic: u64 = if right_pane_open { 16 } else { 44 }
                 v.text("rtopic", ellipsize(room.topic, max_topic), topic_st)
             }
             v.space()
+            v.row("hdr_pins_btn", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, gap: 4.0, style: hdr_pins_st }) { mut v =>
+                v.on_click(.OpenPins)
+                v.canvas_static("pin_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                    paint_pin_icon(if pin_count > 0 { p.amber } else { p.text_secondary }, 12.0, mut c)
+                }
+                if pin_count > 0 {
+                    let ps: str = ""
+                    std.text.push_u64(mut ps, pin_count)
+                    v.text("pcnt", ps, pins_cnt_st)
+                }
+            }
+            v.col("hdr_search_btn", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: hdr_icon_st }) { mut v =>
+                v.on_click(.OpenSearch)
+                v.canvas_static("srch_ico", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+                    paint_search_icon(p.text_secondary, 13.0, mut c)
+                }
+            }
+            v.col("hdr_voice_btn", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: hdr_voice_st }) { mut v =>
+                v.on_click(.JoinCall { room_id: room.room_id.clone(), with_video: false })
+                v.canvas_static("vc_ico", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+                    paint_headset_icon(if call_in_room { p.emerald } else { p.text_secondary }, 13.0, mut c)
+                }
+            }
             v.button_box("hdr_jump_btn", "Ctrl+K", .Hug, .Fixed { pt: 28.0 }, hdr_pill_st, .OpenQuickSwitcher)
             v.button_box("hdr_shield_btn", "Shield", .Hug, .Fixed { pt: 28.0 }, hdr_shield_st, .OpenSecurity)
             v.button_box("hdr_roles_btn", "Roles", .Hug, .Fixed { pt: 28.0 }, hdr_pill_st, .OpenPermissions)
@@ -523,7 +803,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                 "Members",
                 .Hug,
                 .Fixed { pt: 28.0 },
-                if s.show_members { hdr_pill_active_st } else { hdr_pill_st },
+                if s.show_members && s.active_thread_root_id is .None { hdr_pill_active_st } else { hdr_pill_st },
                 .ToggleMembers,
             )
         }
@@ -601,9 +881,38 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             color: .Some(p.emerald),
             font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
         })
+        let local_ver_st = v.style(ui.Style {
+            color: .Some(p.accent),
+            font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
+        })
         let unverified_enc_st = v.style(ui.Style {
             color: .Some(p.text_muted),
             font: ui.Font.sized(10.5, ui.FACE_REGULAR),
+        })
+        let pinned_pill_st = v.style(ui.Style {
+            bg: .Some(p.amber_tint),
+            corners: .Capsule,
+            radius: 999.0,
+            pad: ui.Insets.xy(6.0, 1.5),
+        })
+        let pinned_txt_st = v.style(ui.Style {
+            color: .Some(p.amber),
+            font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+            text_align: .Some(.Center),
+        })
+        let unread_line_st = v.style(ui.Style {
+            bg: .Some(p.coral),
+        })
+        let unread_pill_st = v.style(ui.Style {
+            bg: .Some(p.coral),
+            corners: .Capsule,
+            radius: 999.0,
+            pad: ui.Insets.xy(8.0, 2.0),
+        })
+        let unread_pill_txt = v.style(ui.Style {
+            color: .Some(p.on_accent),
+            font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+            text_align: .Some(.Center),
         })
         let reply_rail_st = v.style(ui.Style {
             bg: .Some(p.accent),
@@ -642,6 +951,15 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
 
             for i in 0..messages.len() {
                 let item = messages[i]
+                if room.unread_divider_event_id is .Some(div_ev) && div_ev == item.event_id {
+                    v.row("unread_divider", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                        v.rect("ul_l", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: unread_line_st })
+                        v.row("ul_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: unread_pill_st }) { mut v =>
+                            v.text("t", "NEW MESSAGES", unread_pill_txt)
+                        }
+                        v.rect("ul_r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: unread_line_st })
+                    }
+                }
                 let cont = if i > 0 {
                     is_grouped_continuation(messages[i - 1], item)
                 } else {
@@ -719,16 +1037,28 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                     }
                                     v.text("ts", format_timestamp(item.origin_server_ts), ts_st)
                                     if item.encrypted {
+                                        let trust = sender_trust_of(s, item)
+                                        let lk_col = match trust {
+                                            .VerifiedCrossSigned => p.emerald
+                                            .VerifiedLocal => p.accent
+                                            .Blacklisted => p.coral
+                                            .Unverified => p.text_muted
+                                        }
                                         v.row("e2e", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 3.0 }) { mut v =>
-                                            let lk_col = if item.verified_sender { p.emerald } else { p.text_muted }
                                             v.canvas_static("lk", ui.Size { w: 9.0, h: 9.0 }) { mut c =>
                                                 paint_lock_icon(lk_col, 9.0, mut c)
                                             }
-                                            if item.verified_sender {
-                                                v.text("lbl", "Verified", verified_st)
-                                            } else {
-                                                v.text("lbl", "E2EE", unverified_enc_st)
+                                            match trust {
+                                                .VerifiedCrossSigned => v.text("lbl", "Verified", verified_st)
+                                                .VerifiedLocal => v.text("lbl", "Local", local_ver_st)
+                                                .Blacklisted => v.text("lbl", "Blocked", unverified_enc_st)
+                                                .Unverified => v.text("lbl", "E2EE", unverified_enc_st)
                                             }
+                                        }
+                                    }
+                                    if item.pinned && !item.redacted {
+                                        v.row("pin_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: pinned_pill_st }) { mut v =>
+                                            v.text("pl", "Pinned", pinned_txt_st)
                                         }
                                     }
                                     if item.edited {
@@ -742,6 +1072,9 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                 }
 
                                 draw_markdown_body(item, p, mut v)
+                                if is_selected {
+                                    draw_selected_extra_actions(item, p, mut v)
+                                }
                                 draw_message_media_and_reactions(s, item, p, mut v)
                             }
                         }
@@ -765,6 +1098,9 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                     v.space()
                                     draw_message_actions(item, can_edit, can_delete, is_selected, p, mut v)
                                 }
+                            }
+                            if is_selected {
+                                draw_selected_extra_actions(item, p, mut v)
                             }
                             draw_message_media_and_reactions(s, item, p, mut v)
                         }
@@ -835,19 +1171,67 @@ priv fn draw_composer_area(
         p.accent, p.accent_hover, p.on_accent, 9.0, 14.0, 7.0, 13.0, ui.FACE_BOLD
     ))
 
+    let typing_dot_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        corners: .Circle,
+        radius: 3.5,
+    })
+    let attach_btn_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 8.0,
+    })
+    let ac_card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: 10.0,
+        pad: ui.Insets.xy(8.0, 6.0),
+    })
+    let ac_item_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        hover_bg: .Some(p.accent_tint),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+    let ac_txt_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.0, ui.FACE_MONO),
+    })
+
     let me_id = current_user_id(s)
     let can_post = room.power_levels.can_send_message(me_id)
 
     v.col("composer_outer", ui.Box { w: .Fill, gap: 6.0, style: outer_st }) { mut v =>
-        if !room.typing_users.is_empty() {
-            let t_line = "● "
-            t_line.push(std.text.join(room.typing_users.clone(), ", "))
-            if room.typing_users.len() == 1 {
-                t_line.push(" is typing…")
-            } else {
-                t_line.push(" are typing…")
+        if s.show_autocomplete && !s.autocomplete_items.is_empty() {
+            v.row("autocomplete_popup", ui.Box { w: .Fill, align: .Center, gap: 6.0, style: ac_card_st }) { mut v =>
+                let cap = if s.autocomplete_items.len() > 5 { 5 } else { s.autocomplete_items.len() }
+                for ac_i in 0..cap {
+                    let item_str = s.autocomplete_items[ac_i]
+                    v.row_at("ac_item", ac_i, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: ac_item_st }) { mut v =>
+                        v.on_click(.PickAutocomplete { item: item_str.clone() })
+                        v.text("t", ellipsize(item_str, 18), ac_txt_st)
+                    }
+                }
             }
-            v.text("typing_bar", ellipsize(t_line, 56), typing_st)
+        }
+
+        if !room.typing_users.is_empty() {
+            let t_line = std.text.join(room.typing_users.clone(), ", ")
+            if room.typing_users.len() == 1 {
+                t_line.push(" is typing...")
+            } else {
+                t_line.push(" are typing...")
+            }
+            v.row("typing_bar", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.rect("tdot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: typing_dot_st })
+                v.text("tline", ellipsize(t_line, 56), typing_st)
+            }
         }
 
         v.col("composer_card", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
@@ -892,6 +1276,12 @@ priv fn draw_composer_area(
             }
 
             v.row("composer_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.col("attach_btn", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: attach_btn_st }) { mut v =>
+                    v.on_click(.OpenAttachFile)
+                    v.canvas_static("clip_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                        paint_clip_icon(p.text_secondary, 14.0, mut c)
+                    }
+                }
                 v.row("e2ee_ind", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: lock_badge_st }) { mut v =>
                     if room.is_encrypted {
                         v.canvas_static("lk", ui.Size { w: 12.0, h: 12.0 }) { mut c =>

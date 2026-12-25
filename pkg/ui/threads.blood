@@ -1,0 +1,213 @@
+namespace plasma.ui
+
+priv fn on_thread_composer_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .ThreadComposerChanged(move ch)
+}
+
+/// Draws the collapsible 300pt Right Thread Side Panel when `s.active_thread_root_id is .Some(root_id)`.
+pub fn draw_thread_panel(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let .Some(root_id) = s.active_thread_root_id else { return }
+    let .Some(room_ix) = active_room_index(s) else { return }
+    let room = s.snapshot.rooms[room_ix]
+
+    let messages: Vec<plasma.model.TimelineItem> = match s.snapshot.messages_by_room.get_cloned(room.room_id) {
+        .Some(list) => list
+        .None => []
+    }
+
+    let root_opt: Option<plasma.model.TimelineItem> = .None
+    let replies: Vec<plasma.model.TimelineItem> = []
+    for i in 0..messages.len() {
+        let m = messages[i]
+        if m.event_id == root_id {
+            root_opt = .Some(m.clone())
+        } else if m.thread_root_id is .Some(tr) && tr == root_id {
+            replies.push(m.clone())
+        }
+    }
+
+    let panel_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+    })
+    let header_st = v.style(ui.Style {
+        pad: ui.Insets.xy(14.0, 10.0),
+    })
+    let hdr_txt_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+    })
+    let cnt_pill_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(7.0, 2.0),
+    })
+    let cnt_txt_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let close_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 7.0, 9.0, 4.0, 11.0, ui.FACE_BOLD)
+    })
+    let div_st = v.style(ui.Style {
+        bg: .Some(p.border),
+    })
+    let root_card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: 10.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let reply_card_st = v.style(ui.Style {
+        bg: .Some(p.canvas_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 9.0,
+        pad: ui.Insets.all(9.0),
+    })
+    let sender_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+    })
+    let ts_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_MONO),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+    })
+    let sec_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+    })
+    let comp_outer_st = v.style(ui.Style {
+        bg: .Some(p.rail_bg),
+        pad: ui.Insets.all(10.0),
+    })
+    let field_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 7.0),
+        radius: 8.0,
+        bg: .Some(p.input_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        hover_border: .Some(p.accent_border),
+        pressed_border: .Some(p.accent),
+        color: .Some(p.text_primary),
+        caret_ink: .Some(p.accent),
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+    })
+    let send_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 8.0, 11.0, 6.0, 12.0, ui.FACE_BOLD
+    ))
+
+    let cnt_s: str = ""
+    std.text.push_u64(mut cnt_s, replies.len())
+    let replies_hdr = cnt_s.clone()
+    if replies.len() == 1 {
+        replies_hdr.push(" REPLY")
+    } else {
+        replies_hdr.push(" REPLIES")
+    }
+
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: 34.0 },
+        font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)),
+        style: field_st,
+    }
+
+    v.col("thread_panel", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, style: panel_st }) { mut v =>
+        v.row("thread_header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 8.0, style: header_st }) { mut v =>
+            v.canvas_static("th_ico", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+                paint_thread_icon(p.accent, 13.0, mut c)
+            }
+            v.text("title", "THREAD", hdr_txt_st)
+            v.row("cnt_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: cnt_pill_st }) { mut v =>
+                v.text("n", cnt_s, cnt_txt_st)
+            }
+            v.space()
+            v.button_box("thread_close_btn", "Close", .Hug, .Fixed { pt: 26.0 }, close_btn_st, .CloseThread)
+        }
+
+        v.rect("thread_div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        v.scroll("thread_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0), gap: 10.0 }) { mut v =>
+            if root_opt is .Some(root) {
+                let av_st = v.style(ui.Style {
+                    bg: .Some(user_color(p, root.sender)),
+                    radius: 8.0,
+                    squircle: true,
+                })
+                let av_txt_st = v.style(ui.Style {
+                    color: .Some(p.on_accent),
+                    font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
+                    text_align: .Some(.Center),
+                })
+                v.col("thread_root_card", ui.Box { w: .Fill, gap: 6.0, style: root_card_st }) { mut v =>
+                    v.row("rt_head", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                        v.col("av", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: av_st }) { mut v =>
+                            let dn = if root.sender_name.is_empty() { root.sender } else { root.sender_name }
+                            v.text("ini", initials_of(dn), av_txt_st)
+                        }
+                        let rn = if root.sender_name.is_empty() { root.sender } else { root.sender_name }
+                        v.text("who", ellipsize(rn, 16), sender_st)
+                        v.space()
+                        v.text("ts", format_timestamp(root.origin_server_ts), ts_st)
+                    }
+                    v.text_box("rt_body", root.body, .Fill, .Hug, body_st)
+                }
+            }
+
+            v.row("replies_sep", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("lbl", replies_hdr, sec_lbl_st)
+                v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            }
+
+            if replies.is_empty() {
+                v.text_box("no_replies", "No replies yet. Start the thread below.", .Fill, .Hug, ts_st)
+            } else {
+                for i in 0..replies.len() {
+                    let rep = replies[i]
+                    let av_st = v.style(ui.Style {
+                        bg: .Some(user_color(p, rep.sender)),
+                        radius: 8.0,
+                        squircle: true,
+                    })
+                    let av_txt_st = v.style(ui.Style {
+                        color: .Some(p.on_accent),
+                        font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    v.col_at("thread_reply", i, ui.Box { w: .Fill, gap: 5.0, style: reply_card_st }) { mut v =>
+                        v.row("rp_head", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                            v.col("av", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: av_st }) { mut v =>
+                                let dn = if rep.sender_name.is_empty() { rep.sender } else { rep.sender_name }
+                                v.text("ini", initials_of(dn), av_txt_st)
+                            }
+                            let rn = if rep.sender_name.is_empty() { rep.sender } else { rep.sender_name }
+                            v.text("who", ellipsize(rn, 16), sender_st)
+                            v.space()
+                            v.text("ts", format_timestamp(rep.origin_server_ts), ts_st)
+                        }
+                        v.text_box("rp_body", rep.body, .Fill, .Hug, body_st)
+                    }
+                }
+            }
+        }
+
+        v.rect("thread_div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        v.col("thread_composer_outer", ui.Box { w: .Fill, style: comp_outer_st }) { mut v =>
+            v.row("thread_composer_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.text_field("thread_input", "Reply in thread...", s.thread_composer, spec, on_thread_composer_change)
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendThreadReply)
+                v.button_box("thread_send_btn", "Send", .Hug, .Fixed { pt: 34.0 }, send_btn_st, .SendThreadReply)
+            }
+        }
+    }
+}

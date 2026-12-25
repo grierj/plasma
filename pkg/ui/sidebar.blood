@@ -199,17 +199,64 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                                     }
                                     let has_unread = r.unread_count > 0 || r.highlight_count > 0
                                     let r_st = if selected { row_active_st } else { row_idle_st }
+                                    let has_voice = r.active_call_count > 0
+                                    let show_push_btn = selected || !(r.push_level is .All)
+                                    let name_max: u64 = if has_voice && show_push_btn { 9 }
+                                        else if has_voice || show_push_btn { 11 }
+                                        else { 14 }
+                                    let voice_pill_st = v.style(ui.Style {
+                                        bg: .Some(p.emerald_tint),
+                                        hover_bg: .Some(p.hover_bg),
+                                        border_w: 1.0,
+                                        border: .Some(p.emerald.with_alpha(0.40)),
+                                        corners: .Capsule,
+                                        radius: 999.0,
+                                        pad: ui.Insets.xy(6.0, 2.0),
+                                    })
+                                    let voice_cnt_st = v.style(ui.Style {
+                                        color: .Some(p.emerald),
+                                        font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
+                                        text_align: .Some(.Center),
+                                    })
+                                    let push_ink = match r.push_level {
+                                        .Muted => p.coral
+                                        .MentionsOnly => p.amber
+                                        .All => p.text_muted
+                                    }
+                                    let push_btn_st = v.style(ui.Style {
+                                        hover_bg: .Some(p.hover_bg),
+                                        radius: 6.0,
+                                    })
 
-                                    v.row_at("chan_row", r_ix, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 6.0, style: r_st }) { mut v =>
+                                    v.row_at("chan_row", r_ix, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 5.0, style: r_st }) { mut v =>
                                         v.on_click(.SelectRoom { room_id: r.room_id.clone() })
                                         v.text("sigil", "#", if selected { sigil_active_st } else { sigil_idle_st })
-                                        v.text("name", ellipsize(r.name, 14), if selected || has_unread { chan_bold_st } else { chan_read_st })
+                                        v.text("name", ellipsize(r.name, name_max), if selected || has_unread { chan_bold_st } else { chan_read_st })
                                         if r.is_encrypted {
                                             v.canvas_static("enc", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
                                                 paint_lock_icon(p.emerald, 10.0, mut c)
                                             }
                                         }
                                         v.space()
+                                        if has_voice {
+                                            let vc_str: str = ""
+                                            std.text.push_u64(mut vc_str, r.active_call_count)
+                                            v.row("voice_join_btn", ui.Box { w: .Hug, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, gap: 3.0, style: voice_pill_st }) { mut v =>
+                                                v.on_click(.JoinCall { room_id: r.room_id.clone(), with_video: false })
+                                                v.canvas_static("vmic", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+                                                    paint_mic_icon(p.emerald, 10.0, false, mut c)
+                                                }
+                                                v.text("vcnt", vc_str, voice_cnt_st)
+                                            }
+                                        }
+                                        if show_push_btn {
+                                            v.col("push_btn", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: push_btn_st }) { mut v =>
+                                                v.on_click(.CyclePushLevel { room_id: r.room_id.clone() })
+                                                v.canvas_static("p_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                                                    paint_push_icon(push_ink, 11.0, r.push_level, mut c)
+                                                }
+                                            }
+                                        }
                                         if r.highlight_count > 0 {
                                             v.row("hl_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: coral_badge_st }) { mut v =>
                                                 v.text("n", format_unread(r.highlight_count), coral_badge_txt)
@@ -295,10 +342,120 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
             }
         }
 
+        if s.snapshot.active_call is .Some(call) && call.active {
+            v.rect("sb_div_voice", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            draw_voice_connected_bar(call, p, mut v)
+        }
+
         v.rect("sb_div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
 
         // Pinned User Profile Bar (58pt)
         draw_profile_bar(s, p, mut v)
+    }
+}
+
+priv fn draw_voice_connected_bar(
+    call: plasma.model.CallSessionState,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.code_bg),
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.emerald),
+        font: ui.Font.sized(11.5, ui.FACE_BOLD),
+    })
+    let room_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_MEDIUM),
+    })
+    let cnt_pill_st = v.style(ui.Style {
+        bg: .Some(p.emerald_tint),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(6.0, 1.5),
+    })
+    let cnt_txt_st = v.style(ui.Style {
+        color: .Some(p.emerald),
+        font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let mute_st = v.style(ui.Style {
+        bg: .Some(if call.muted { p.coral_tint } else { p.elevated_bg }),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(if call.muted { p.coral } else { p.border }),
+        radius: 7.0,
+    })
+    let deaf_st = v.style(ui.Style {
+        bg: .Some(if call.deafened { p.coral_tint } else { p.elevated_bg }),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(if call.deafened { p.coral } else { p.border }),
+        radius: 7.0,
+    })
+    let vid_st = v.style(ui.Style {
+        bg: .Some(if call.video_enabled { p.emerald_tint } else { p.elevated_bg }),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(if call.video_enabled { p.emerald } else { p.border }),
+        radius: 7.0,
+    })
+    let leave_st = v.style(ui.Style {
+        bg: .Some(p.coral_tint),
+        hover_bg: .Some(p.coral),
+        border_w: 1.0,
+        border: .Some(p.coral),
+        radius: 7.0,
+    })
+
+    let p_count: str = ""
+    std.text.push_u64(mut p_count, call.participants.len())
+    let r_label = "#"
+    r_label.push(ellipsize(call.room_name, 12))
+
+    v.col("voice_bar", ui.Box { w: .Fill, gap: 6.0, style: bar_st }) { mut v =>
+        v.row("voice_top", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            v.canvas_static("sig_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                paint_signal_icon(p.emerald, 12.0, mut c)
+            }
+            v.text("status", "Voice Connected", title_st)
+            v.space()
+            v.row("part_cnt", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: cnt_pill_st }) { mut v =>
+                v.text("n", p_count, cnt_txt_st)
+            }
+        }
+
+        v.row("voice_controls", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+            v.text("room", r_label, room_st)
+            v.space()
+            v.col("call_mute_btn", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: mute_st }) { mut v =>
+                v.on_click(.ToggleCallMute)
+                v.canvas_static("ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                    paint_mic_icon(if call.muted { p.coral } else { p.text_secondary }, 12.0, call.muted, mut c)
+                }
+            }
+            v.col("call_deafen_btn", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: deaf_st }) { mut v =>
+                v.on_click(.ToggleCallDeafen)
+                v.canvas_static("ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                    paint_headset_icon(if call.deafened { p.coral } else { p.text_secondary }, 12.0, mut c)
+                }
+            }
+            v.col("call_video_btn", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: vid_st }) { mut v =>
+                v.on_click(.ToggleCallVideo)
+                v.canvas_static("ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                    paint_video_icon(if call.video_enabled { p.emerald } else { p.text_secondary }, 12.0, call.video_enabled, mut c)
+                }
+            }
+            v.col("call_leave_btn", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: leave_st }) { mut v =>
+                v.on_click(.LeaveCall)
+                v.canvas_static("ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                    paint_hangup_icon(p.coral, 11.0, mut c)
+                }
+            }
+        }
     }
 }
 

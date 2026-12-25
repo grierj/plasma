@@ -11,6 +11,20 @@ pub enum ModalKind {
     Security
     Settings
     MemberCard { user_id: str }
+    Search
+    Pins
+    Directory
+    AttachFile
+    AuditLog
+}
+
+/// Active tab inside the Roles & Permissions Studio modal.
+@derive(Copy, Eq, Hash, Show)
+pub enum RolesTab {
+    CustomRoles
+    Thresholds
+    SpaceSync
+    AuditAndKnocks
 }
 
 /// Outbound commands emitted by `plasma.ui` for the Matrix client / crypto engine bridge.
@@ -34,6 +48,28 @@ pub enum UiAction {
     CancelSas
     SendTyping { room_id: str, typing: bool }
     FetchMedia { mxc_uri: str }
+    SendReadReceipt { room_id: str, event_id: str }
+    SendThreadReply { room_id: str, thread_root_id: str, body: str }
+    PinEvent { room_id: str, event_id: str }
+    UnpinEvent { room_id: str, event_id: str }
+    SearchMessages { query: str, room_id: Option<str> }
+    SendAttachment { room_id: str, file_path: str }
+    FetchDecryptedMedia { media: plasma.model.MediaInfo }
+    BootstrapCrossSigning { password: Option<str> }
+    BackupSessions
+    RestoreRecoveryKey { recovery_key: str }
+    SaveCustomRoles { room_id: str, roles: Vec<plasma.model.CustomRole> }
+    ApplyRoleTemplate { space_id: str, template: plasma.model.SpaceRoleTemplate }
+    SetPushLevel { room_id: str, level: plasma.model.PushLevel }
+    SearchDirectory { query: str }
+    KnockRoom { room_id_or_alias: str, reason: str }
+    JoinCall { room_id: str, with_video: bool }
+    LeaveCall
+    ToggleCallMute
+    ToggleCallDeafen
+    ToggleCallVideo
+    SetSlidingSync { enabled: bool }
+    ExecuteSlash { room_id: str, command: str }
 }
 
 /// Interactive UI messages handled by `plasma.ui.on`.
@@ -66,15 +102,28 @@ pub enum PlasmaMsg {
     OpenSecurity
     OpenSettings
     OpenMemberCard { user_id: str }
+    OpenSearch
+    OpenPins
+    OpenDirectory
+    OpenAttachFile
+    OpenAuditLog
     CloseModal
     EscapePressed
     SwitcherQueryChanged(ui.FieldChange)
     SwitcherConfirmTop
     SwitcherPickRoom { room_id: str }
+    SetRolesTab { tab: RolesTab }
     PermSelectRole { role: plasma.model.RoleTier }
     PermAdjustThreshold { field: str, delta: i64 }
     PermCycleMemberRole { user_id: str, promote: bool }
     PermSave
+    CustomRoleNameChanged(ui.FieldChange)
+    AddCustomRole
+    RemoveCustomRole { role_id: str }
+    SaveCustomRoles
+    ApplySpaceRoleTemplate
+    AcceptKnock { user_id: str }
+    DismissKnock { user_id: str }
     CreateNameChanged(ui.FieldChange)
     CreateTopicChanged(ui.FieldChange)
     ToggleCreateEncrypted
@@ -84,12 +133,40 @@ pub enum PlasmaMsg {
     StartDeviceVerification { user_id: str, device_id: str }
     ConfirmSas
     CancelSas
+    BackupPassChanged(ui.FieldChange)
+    RecoveryKeyChanged(ui.FieldChange)
+    BootstrapCrossSigning
+    BackupSessions
+    RestoreRecoveryKey
+    ToggleSlidingSync
     ToggleTheme
     InviteFieldChanged(ui.FieldChange)
     SubmitInvite
     KickMember { user_id: str }
     BanMember { user_id: str }
     PromoteMember { user_id: str, level: i64 }
+    OpenThread { root_event_id: str }
+    CloseThread
+    ThreadComposerChanged(ui.FieldChange)
+    SendThreadReply
+    TogglePinEvent { event_id: str }
+    UnpinEvent { event_id: str }
+    SearchQueryChanged(ui.FieldChange)
+    SubmitSearch
+    SearchJumpToHit { room_id: str, event_id: str }
+    AttachPathChanged(ui.FieldChange)
+    SubmitAttachment
+    FetchDecryptedMedia { event_id: str }
+    CyclePushLevel { room_id: str }
+    DirectoryQueryChanged(ui.FieldChange)
+    SubmitDirectorySearch
+    JoinOrKnockDirectoryRoom { room_id: str, alias: Option<str>, join_rule: str }
+    JoinCall { room_id: str, with_video: bool }
+    LeaveCall
+    ToggleCallMute
+    ToggleCallDeafen
+    ToggleCallVideo
+    PickAutocomplete { item: str }
     DismissToast
     Logout
 }
@@ -126,6 +203,20 @@ pub struct PlasmaUiState {
     pub actions: Vec<UiAction> = []
     pub toast_text: Option<str> = .None
     pub local_echo_seq: u64 = 1
+    pub active_thread_root_id: Option<str> = .None
+    pub roles_tab: RolesTab = .CustomRoles
+    pub recovery_key_input: ui.TextField = ui.TextField {}
+    pub backup_pass_input: ui.TextField = ui.TextField {}
+    pub attach_path_field: ui.TextField = ui.TextField {}
+    pub search_query_field: ui.TextField = ui.TextField {}
+    pub directory_query_field: ui.TextField = ui.TextField {}
+    pub thread_composer: ui.TextField = ui.TextField {}
+    pub custom_role_name_field: ui.TextField = ui.TextField {}
+    pub show_autocomplete: bool = false
+    pub autocomplete_items: Vec<str> = []
+    pub typing_active: bool = false
+    pub sliding_sync_active: bool = false
+    pub last_receipt_event_id: str = ""
 }
 
 /// Stable node `ui.Id` for the login homeserver input field.
@@ -166,6 +257,36 @@ pub fn create_topic_id() -> ui.Id {
 /// Stable node `ui.Id` for the Settings quick-invite input field.
 pub fn invite_user_id() -> ui.Id {
     ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("invite_row").child("invite_input")
+}
+
+/// Stable node `ui.Id` for the Search modal query input field.
+pub fn search_query_id() -> ui.Id {
+    ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("search_bar").child("search_input")
+}
+
+/// Stable node `ui.Id` for the Room Directory query input field.
+pub fn directory_query_id() -> ui.Id {
+    ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("dir_search_bar").child("dir_input")
+}
+
+/// Stable node `ui.Id` for the Attach File modal path input field.
+pub fn attach_path_id() -> ui.Id {
+    ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("attach_group").child("attach_input")
+}
+
+/// Stable node `ui.Id` for the Thread Side Panel reply composer input field.
+pub fn thread_composer_id() -> ui.Id {
+    ui.key("plasma_root").child("workspace").child("thread_panel").child("thread_composer_outer").child("thread_composer_row").child("thread_input")
+}
+
+/// Stable node `ui.Id` for the Security modal recovery key restore input field.
+pub fn recovery_key_id() -> ui.Id {
+    ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("cross_signing_box").child("restore_row").child("recovery_input")
+}
+
+/// Stable node `ui.Id` for the Roles Studio custom role name input field.
+pub fn custom_role_name_id() -> ui.Id {
+    ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("custom_roles_body").child("add_role_row").child("custom_role_input")
 }
 
 /// Constructs a fresh login screen state pre-populated with `homeserver`.
@@ -216,6 +337,7 @@ priv fn pick_default_room_for_space(snap: plasma.model.UiSnapshot, space_id: Opt
 /// Constructs a populated demo workspace state in `mode` using `plasma.model.build_demo_workspace()`.
 pub fn PlasmaUiState.new_demo(mode: ThemeMode) -> PlasmaUiState {
     let snap = plasma.model.build_demo_workspace()
+    let sliding = snap.sync_mode == "sliding"
     let space_id: Option<str> = if snap.spaces.get_view(0) is .Some(sp) {
         .Some(sp.space_id.clone())
     } else {
@@ -234,6 +356,7 @@ pub fn PlasmaUiState.new_demo(mode: ThemeMode) -> PlasmaUiState {
         selected_room_id: move room_id,
         show_members: true,
         create_encrypted: true,
+        sliding_sync_active: sliding,
     }
 }
 
@@ -255,6 +378,7 @@ pub fn PlasmaUiState.apply_snapshot(mut s: PlasmaUiState, move snap: plasma.mode
         s.login_busy = false
         s.login_error = .None
     }
+    s.sliding_sync_active = snap.sync_mode == "sliding"
     s.snapshot = move snap
     let space_valid = match s.selected_space_id {
         .Some(sid) => for sp in s.snapshot.spaces {
@@ -366,4 +490,138 @@ pub fn active_space_index(s: PlasmaUiState) -> Option<u64> {
 /// Default room helper exposed to sibling UI files.
 pub fn default_room_for_space(snap: plasma.model.UiSnapshot, space_id: Option<str>) -> Option<str> {
     pick_default_room_for_space(snap, space_id)
+}
+
+priv fn ascii_lower_str(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn last_token_of(raw: str) -> str {
+    let n = raw.len()
+    if n == 0 { return "" }
+    let i = n
+    while i > 0 {
+        let b = raw.byte(i - 1)
+        if b == ' ' || b == '\t' || b == '\n' {
+            break
+        }
+        i -= 1
+    }
+    let slice: view str = raw[i..n]
+    slice.to_owned()
+}
+
+priv const SLASH_COMMANDS: [str; 12] = [
+    "/me", "/shrug", "/topic", "/invite", "/kick", "/ban",
+    "/nick", "/join", "/leave", "/verify", "/pin", "/search",
+]
+
+/// Computes slash-command, `@mention`, or `#channel` autocomplete suggestions for `composer_text`.
+pub fn compute_autocomplete_items(s: PlasmaUiState, composer_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if composer_text.is_empty() { return out }
+
+    let trimmed = composer_text.trim()
+    // Slash commands only at start of line before first space
+    if trimmed.starts_with("/") && !trimmed.starts_with("//") {
+        let has_space = for i in 0..trimmed.len() {
+            if trimmed.byte(i) == ' ' {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_space {
+            let needle = ascii_lower_str(trimmed)
+            for idx in 0..12u64 {
+                let cmd = SLASH_COMMANDS[idx]
+                if cmd.starts_with(needle) {
+                    out.push(cmd.clone())
+                    if out.len() >= 6 { break }
+                }
+            }
+            return out
+        }
+    }
+
+    let tok = last_token_of(composer_text)
+    if tok.starts_with("@") {
+        let needle = ascii_lower_str(tok)
+        if s.selected_room_id is .Some(rid) {
+            if s.snapshot.members_by_room.get_view(rid) is .Some(members) {
+                for i in 0..members.len() {
+                    let uid = members[i].user_id.clone()
+                    let uid_lo = ascii_lower_str(uid)
+                    let name_lo = ascii_lower_str(members[i].display_name.clone())
+                    let q_tail: str = if needle.len() > 1 {
+                        let v: view str = needle[1..]
+                        v.to_owned()
+                    } else {
+                        ""
+                    }
+                    if q_tail.is_empty() || uid_lo.contains(q_tail) || name_lo.contains(q_tail) {
+                        out.push(uid.clone())
+                        if out.len() >= 6 { break }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    if tok.starts_with("#") {
+        let needle = ascii_lower_str(tok)
+        let q_tail: str = if needle.len() > 1 {
+            let v: view str = needle[1..]
+            v.to_owned()
+        } else {
+            ""
+        }
+        for r in s.snapshot.rooms {
+            if r.kind is .Channel {
+                let r_lo = ascii_lower_str(r.name)
+                if q_tail.is_empty() || r_lo.contains(q_tail) {
+                    let entry = "#"
+                    entry.push(r.name)
+                    out.push(move entry)
+                    if out.len() >= 6 { break }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Replaces the active autocomplete token in `composer_text` with `picked`.
+pub fn apply_autocomplete_pick(composer_text: str, picked: str) -> str {
+    let trimmed = composer_text.trim()
+    if trimmed.starts_with("/") && picked.starts_with("/") {
+        let out = picked.clone()
+        out.push(" ")
+        return out
+    }
+    let n = composer_text.len()
+    let i = n
+    while i > 0 {
+        let b = composer_text.byte(i - 1)
+        if b == ' ' || b == '\t' || b == '\n' {
+            break
+        }
+        i -= 1
+    }
+    let prefix: view str = composer_text[0..i]
+    let out = prefix.to_owned()
+    out.push(picked)
+    out.push(" ")
+    out
 }

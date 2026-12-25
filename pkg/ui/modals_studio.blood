@@ -1,0 +1,1325 @@
+namespace plasma.ui
+
+priv fn on_custom_role_name_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .CustomRoleNameChanged(move ch)
+}
+
+priv fn on_recovery_key_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .RecoveryKeyChanged(move ch)
+}
+
+priv fn on_search_query_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .SearchQueryChanged(move ch)
+}
+
+priv fn on_directory_query_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .DirectoryQueryChanged(move ch)
+}
+
+priv fn on_attach_path_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .AttachPathChanged(move ch)
+}
+
+priv fn studio_header(
+    title: str,
+    subtitle: str,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(16.0, ui.FACE_BOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+    })
+    let close_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, 8.0, 9.0, 4.0, 11.5, ui.FACE_BOLD)
+    })
+    v.row("modal_header", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+        v.col("modal_titles", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+            v.text("m_title", title, title_st)
+            if !subtitle.is_empty() {
+                v.text("m_sub", subtitle, sub_st)
+            }
+        }
+        v.button_box("modal_close_btn", "Esc", .Hug, .Fixed { pt: 28.0 }, close_st, .CloseModal)
+    }
+}
+
+priv fn threshold_value_of(pl: plasma.model.PowerLevels, field: str) -> i64 {
+    if field == "send" { pl.events_default }
+    else if field == "invite" { pl.invite }
+    else if field == "kick" { pl.kick }
+    else if field == "ban" { pl.ban }
+    else if field == "redact" { pl.redact }
+    else if field == "state" { pl.state_default }
+    else { pl.event_level("m.room.power_levels", true) }
+}
+
+priv fn draw_threshold_stepper(
+    key_prefix: str,
+    label: str,
+    field: str,
+    val: i64,
+    editable: bool,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(role_color(p, plasma.model.RoleTier.from_level(val))),
+        font: ui.Font.aligned(11.5, ui.FACE_MONO, .Center),
+        text_align: .Some(.Center),
+    })
+    let step_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_primary, 6.0, 8.0, 2.0, 12.0, ui.FACE_BOLD)
+    })
+
+    let tier = plasma.model.RoleTier.from_level(val)
+    let val_str = tier.label()
+    val_str.push(" (")
+    std.text.push_i64(mut val_str, val)
+    val_str.push(")")
+
+    v.row(key_prefix, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+        v.text("lbl", label, lbl_st)
+        v.space()
+        if editable {
+            v.button_box("dec", "-", .Fixed { pt: 26.0 }, .Fixed { pt: 24.0 }, step_btn_st, .PermAdjustThreshold { field: field.clone(), delta: -25 })
+        }
+        v.text("val", val_str, val_st)
+        if editable {
+            v.button_box("inc", "+", .Fixed { pt: 26.0 }, .Fixed { pt: 24.0 }, step_btn_st, .PermAdjustThreshold { field: field.clone(), delta: 25 })
+        }
+    }
+}
+
+/// Builds the active Space's role template from the active room's custom roles and power levels.
+pub fn build_active_space_template(s: PlasmaUiState) -> Option<(str, plasma.model.SpaceRoleTemplate, Vec<plasma.model.RoomSummary>)> {
+    let .Some(rix) = active_room_index(s) else { return .None }
+    let room = s.snapshot.rooms[rix]
+    let .Some(sp_id) = room.parent_space_id.clone() else { return .None }
+    let sp_name = "Space"
+    for sp in s.snapshot.spaces {
+        if sp.space_id == sp_id {
+            sp_name = sp.name.clone()
+            break
+        }
+    }
+    let roles = if room.custom_roles.is_empty() {
+        plasma.model.default_custom_roles()
+    } else {
+        room.custom_roles.clone()
+    }
+    let pl = match s.perm_draft {
+        .Some(d) => d.clone()
+        .None => room.power_levels.clone()
+    }
+    let tpl = plasma.model.SpaceRoleTemplate {
+        id: "tpl_${sp_id}",
+        name: "${sp_name} Default Template",
+        roles,
+        power_levels: pl,
+    }
+    let siblings: Vec<plasma.model.RoomSummary> = []
+    for r in s.snapshot.rooms {
+        if r.kind is .Channel && r.parent_space_id is .Some(ps) && ps == sp_id {
+            siblings.push(r.clone())
+        }
+    }
+    .Some((sp_id, tpl, siblings))
+}
+
+/// Draws the 4-tab Discord-class Roles & Permissions Studio (`ModalKind.Permissions`).
+pub fn draw_permissions_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let .Some(room_ix) = active_room_index(s) else { return }
+    let room = s.snapshot.rooms[room_ix]
+    let draft = match s.perm_draft {
+        .Some(pl) => pl.clone()
+        .None => room.power_levels.clone()
+    }
+    let me_id = current_user_id(s)
+    let editable = room.power_levels.can_edit_power_levels(me_id)
+
+    let tab_idle_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, 8.0, 12.0, 5.0, 11.5, ui.FACE_SEMIBOLD)
+    })
+    let tab_active_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.accent),
+        ..pill_button_style(p.accent_tint, p.hover_bg, p.accent, 8.0, 12.0, 5.0, 11.5, ui.FACE_BOLD)
+    })
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 680.0 }, gap: 12.0, style: card_st }) { mut v =>
+        let sub = "Matrix m.room.power_levels & org.plasma.roles studio · #"
+        sub.push(ellipsize(room.name, 18))
+        studio_header("Roles & Permissions Studio", sub, p, mut v)
+
+        // 4-tab bar
+        v.row("roles_tab_bar", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            v.button_box("tab_custom_roles", "Custom Roles", .Hug, .Fixed { pt: 30.0 }, if s.roles_tab is .CustomRoles { tab_active_st } else { tab_idle_st }, .SetRolesTab { tab: .CustomRoles })
+            v.button_box("tab_thresholds", "Thresholds", .Hug, .Fixed { pt: 30.0 }, if s.roles_tab is .Thresholds { tab_active_st } else { tab_idle_st }, .SetRolesTab { tab: .Thresholds })
+            v.button_box("tab_space_sync", "Space Sync", .Hug, .Fixed { pt: 30.0 }, if s.roles_tab is .SpaceSync { tab_active_st } else { tab_idle_st }, .SetRolesTab { tab: .SpaceSync })
+            v.button_box("tab_audit_knocks", "Audit & Knocks", .Hug, .Fixed { pt: 30.0 }, if s.roles_tab is .AuditAndKnocks { tab_active_st } else { tab_idle_st }, .SetRolesTab { tab: .AuditAndKnocks })
+        }
+
+        match s.roles_tab {
+            .CustomRoles => draw_roles_tab_custom(s, room, editable, p, mut v)
+            .Thresholds => draw_roles_tab_thresholds(s, room, draft, editable, p, mut v)
+            .SpaceSync => draw_roles_tab_space_sync(s, editable, p, mut v)
+            .AuditAndKnocks => draw_roles_tab_audit_knocks(s, room, editable, p, mut v)
+        }
+    }
+}
+
+priv fn draw_roles_tab_custom(
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
+    editable: bool,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let input_st = modal_input_style(p, mut v)
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: 34.0 },
+        font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)),
+        style: input_st,
+    }
+    let creator_box_st = v.style(ui.Style {
+        bg: .Some(p.emerald_tint),
+        border_w: 1.0,
+        border: .Some(p.emerald.with_alpha(0.45)),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let creator_pill_st = v.style(ui.Style {
+        bg: .Some(p.emerald),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(7.0, 2.0),
+    })
+    let creator_pill_txt = v.style(ui.Style {
+        color: .Some(p.on_accent),
+        font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let creator_txt_st = v.style(ui.Style {
+        color: .Some(p.emerald),
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+    })
+    let desc_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+    })
+    let pl_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+    })
+    let rm_btn_st = v.style(pill_button_style(
+        p.coral_tint, p.hover_bg, p.coral, 6.0, 7.0, 2.0, 10.5, ui.FACE_BOLD
+    ))
+    let add_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        ..pill_button_style(p.accent_tint, p.hover_bg, p.accent, 8.0, 12.0, 6.0, 12.0, ui.FACE_BOLD)
+    })
+    let save_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 8.0, 14.0, 6.0, 12.0, ui.FACE_BOLD
+    ))
+
+    let roles = if room.custom_roles.is_empty() {
+        plasma.model.default_custom_roles()
+    } else {
+        room.custom_roles.clone()
+    }
+
+    v.col("custom_roles_body", ui.Box { w: .Fill, h: .Fixed { pt: 394.0 }, gap: 10.0 }) { mut v =>
+        if !room.power_levels.creators.is_empty() {
+            let creators_joined = std.text.join(room.power_levels.creators.clone(), ", ")
+            v.row("v12_creator_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: creator_box_st }) { mut v =>
+                v.row("v12_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: creator_pill_st }) { mut v =>
+                    v.text("t", "v12 Creator", creator_pill_txt)
+                }
+                v.text("who", ellipsize(creators_joined, 44), creator_txt_st)
+            }
+        }
+
+        v.scroll("custom_roles_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            for i in 0..roles.len() {
+                let r = roles[i]
+                let badge_ascii = role_badge_label(r.badge)
+                let r_col = color_hex(r.color_rgb, 1.0)
+                let badge_pill_st = v.style(ui.Style {
+                    bg: .Some(r_col.with_alpha(0.18)),
+                    corners: .Capsule,
+                    radius: 999.0,
+                    pad: ui.Insets.xy(6.0, 1.5),
+                })
+                let badge_txt_st = v.style(ui.Style {
+                    color: .Some(r_col),
+                    font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+                    text_align: .Some(.Center),
+                })
+                let pl_lbl = "PL "
+                std.text.push_i64(mut pl_lbl, r.power_level)
+
+                v.row_at("crole_row", i, ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+                    v.canvas_static("swatch", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                        paint_swatch_circle(r.color_rgb, 14.0, mut c)
+                    }
+                    v.col("r_meta", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                        v.row("r_top", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                            v.text("nm", ellipsize(r.name, 18), name_st)
+                            if !badge_ascii.is_empty() {
+                                v.row("bg", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: badge_pill_st }) { mut v =>
+                                    v.text("t", badge_ascii, badge_txt_st)
+                                }
+                            }
+                        }
+                        if !r.description.is_empty() {
+                            v.text("ds", ellipsize(r.description, 48), desc_st)
+                        }
+                    }
+                    v.text("pl", pl_lbl, pl_st)
+                    if editable {
+                        v.button_box("rm_role", "x", .Fixed { pt: 24.0 }, .Fixed { pt: 24.0 }, rm_btn_st, .RemoveCustomRole { role_id: r.id.clone() })
+                    }
+                }
+            }
+        }
+
+        if editable {
+            v.row("add_role_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.text_field("custom_role_input", "New custom role name (e.g. Maintainer)...", s.custom_role_name_field, spec, on_custom_role_name_change)
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .AddCustomRole)
+                v.button_box("add_role_btn", "Add Role", .Hug, .Fixed { pt: 34.0 }, add_btn_st, .AddCustomRole)
+                v.button_box("save_roles_btn", "Save Roles", .Hug, .Fixed { pt: 34.0 }, save_btn_st, .SaveCustomRoles)
+            }
+        }
+    }
+}
+
+priv fn draw_roles_tab_thresholds(
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
+    draft: plasma.model.PowerLevels,
+    editable: bool,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let sec_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+    })
+    let desc_box_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let desc_txt_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+    })
+    let primary_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 9.0, 14.0, 7.0, 12.5, ui.FACE_BOLD
+    ))
+    let cancel_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, 9.0, 12.0, 7.0, 12.5, ui.FACE_SEMIBOLD)
+    })
+
+    let presets = plasma.model.default_role_presets()
+
+    v.row("perm_cols", ui.Box { w: .Fill, h: .Fixed { pt: 348.0 }, align: .Start, gap: 16.0 }) { mut v =>
+        v.col("roles_left", ui.Box { w: .Fixed { pt: 184.0 }, h: .Fill, gap: 6.0 }) { mut v =>
+            v.text("rl_hdr", "ROLE TIERS", sec_lbl_st)
+            for i in 0..presets.len() {
+                let pr = presets[i]
+                let tier = plasma.model.RoleTier.from_level(pr.level)
+                let selected = s.perm_selected_role == tier
+                let t_col = role_color(p, tier)
+                let r_st = v.style(ui.Style {
+                    bg: .Some(if selected { p.active_bg } else { p.sidebar_bg }),
+                    hover_bg: .Some(p.hover_bg),
+                    border_w: 1.0,
+                    border: .Some(if selected { t_col } else { p.border }),
+                    radius: 8.0,
+                    pad: ui.Insets.xy(10.0, 6.0),
+                })
+                let nm_st = v.style(ui.Style {
+                    color: .Some(t_col),
+                    font: ui.Font.sized(12.5, ui.FACE_BOLD),
+                })
+                let lv_st = v.style(ui.Style {
+                    color: .Some(p.text_muted),
+                    font: ui.Font.sized(11.0, ui.FACE_MONO),
+                })
+                let lv_s: str = ""
+                std.text.push_i64(mut lv_s, pr.level)
+
+                v.row_at("role_item", i, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, style: r_st }) { mut v =>
+                    v.on_click(.PermSelectRole { role: tier })
+                    v.text("nm", pr.name, nm_st)
+                    v.space()
+                    v.text("lv", lv_s, lv_st)
+                }
+            }
+
+            let sel_desc: str = ""
+            for pr in presets {
+                if plasma.model.RoleTier.from_level(pr.level) == s.perm_selected_role {
+                    sel_desc = pr.description.clone()
+                    break
+                }
+            }
+            v.col("role_desc_box", ui.Box { w: .Fill, style: desc_box_st }) { mut v =>
+                v.text_box("desc", sel_desc, .Fill, .Hug, desc_txt_st)
+            }
+        }
+
+        v.scroll("perm_right_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            v.text("th_hdr", "ACTION POWER THRESHOLDS", sec_lbl_st)
+            draw_threshold_stepper("th_send", "Send Messages", "send", threshold_value_of(draft, "send"), editable, p, mut v)
+            draw_threshold_stepper("th_invite", "Invite Users", "invite", threshold_value_of(draft, "invite"), editable, p, mut v)
+            draw_threshold_stepper("th_kick", "Kick Members", "kick", threshold_value_of(draft, "kick"), editable, p, mut v)
+            draw_threshold_stepper("th_ban", "Ban Members", "ban", threshold_value_of(draft, "ban"), editable, p, mut v)
+            draw_threshold_stepper("th_redact", "Delete Others' Messages", "redact", threshold_value_of(draft, "redact"), editable, p, mut v)
+            draw_threshold_stepper("th_state", "Edit Room Topic & State", "state", threshold_value_of(draft, "state"), editable, p, mut v)
+            draw_threshold_stepper("th_perms", "Modify Roles & Permissions", "perms", threshold_value_of(draft, "perms"), editable, p, mut v)
+
+            v.text("mem_hdr", "MEMBER ROLE ASSIGNMENTS", sec_lbl_st)
+            let members: Vec<plasma.model.RoomMember> = match s.snapshot.members_by_room.get_cloned(room.room_id) {
+                .Some(list) => list
+                .None => []
+            }
+            let step_btn_st = v.style(ui.Style {
+                border_w: 1.0,
+                border: .Some(p.border),
+                ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_primary, 6.0, 8.0, 2.0, 11.5, ui.FACE_BOLD)
+            })
+            let mrow_st = v.style(ui.Style {
+                bg: .Some(p.sidebar_bg),
+                radius: 8.0,
+                pad: ui.Insets.xy(10.0, 5.0),
+            })
+
+            for m_i in 0..members.len() {
+                let m = members[m_i]
+                let lv = match draft.users.get_cloned(m.user_id) {
+                    .Some(u_lv) => u_lv
+                    .None => m.power_level
+                }
+                let m_tier = plasma.model.RoleTier.from_level(lv)
+                let m_col = role_color(p, m_tier)
+                let mn_st = v.style(ui.Style {
+                    color: .Some(p.text_primary),
+                    font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+                })
+                let mt_st = v.style(ui.Style {
+                    color: .Some(m_col),
+                    font: ui.Font.sized(11.5, ui.FACE_BOLD),
+                })
+                v.row_at("perm_mem", m_i, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, style: mrow_st }) { mut v =>
+                    v.text("nm", ellipsize(m.display_name, 16), mn_st)
+                    v.space()
+                    if editable {
+                        v.button_box("dem", "-", .Fixed { pt: 26.0 }, .Fixed { pt: 24.0 }, step_btn_st, .PermCycleMemberRole { user_id: m.user_id.clone(), promote: false })
+                    }
+                    v.text("tr", m_tier.label(), mt_st)
+                    if editable {
+                        v.button_box("pro", "+", .Fixed { pt: 26.0 }, .Fixed { pt: 24.0 }, step_btn_st, .PermCycleMemberRole { user_id: m.user_id.clone(), promote: true })
+                    }
+                }
+            }
+        }
+    }
+
+    v.row("perm_footer", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+        v.space()
+        v.button_box("perm_cancel", "Cancel", .Hug, .Fixed { pt: 34.0 }, cancel_btn_st, .CloseModal)
+        if editable {
+            v.button_box("perm_save_btn", "Save Permissions", .Hug, .Fixed { pt: 34.0 }, primary_btn_st, .PermSave)
+        }
+    }
+}
+
+priv fn draw_roles_tab_space_sync(
+    s: PlasmaUiState,
+    editable: bool,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 8.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+    })
+    let chg_st = v.style(ui.Style {
+        color: .Some(p.amber),
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(p.amber_tint),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(7.0, 2.0),
+    })
+    let pill_txt_st = v.style(ui.Style {
+        color: .Some(p.amber),
+        font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let ok_st = v.style(ui.Style {
+        color: .Some(p.emerald),
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+    })
+    let prop_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 9.0, 14.0, 7.0, 12.5, ui.FACE_BOLD
+    ))
+
+    v.col("space_sync_body", ui.Box { w: .Fill, h: .Fixed { pt: 394.0 }, gap: 10.0 }) { mut v =>
+        match build_active_space_template(s) {
+            .None => {
+                v.col("no_space_box", ui.Box { w: .Fill, gap: 4.0, style: box_st }) { mut v =>
+                    v.text("t", "No Parent Space", title_st)
+                    v.text_box("s", "Select a channel inside a Space to preview and propagate role templates across child channels.", .Fill, .Hug, sub_st)
+                }
+            }
+            .Some((_, tpl, siblings)) => {
+                let diffs = plasma.model.compute_space_role_diff(tpl, siblings)
+                v.col("tpl_summary", ui.Box { w: .Fill, gap: 3.0, style: box_st }) { mut v =>
+                    v.text("t", ellipsize(tpl.name, 42), title_st)
+                    let desc = "Comparing active room roles & power thresholds across "
+                    std.text.push_u64(mut desc, siblings.len())
+                    desc.push(" channels in this Space.")
+                    v.text_box("d", desc, .Fill, .Hug, sub_st)
+                }
+
+                v.scroll("space_diffs_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                    if diffs.is_empty() {
+                        v.col("in_sync_box", ui.Box { w: .Fill, gap: 4.0, style: box_st }) { mut v =>
+                            v.text("ok", "All Space channels match this role template.", ok_st)
+                            v.text_box("sub", "Adjust Thresholds or Custom Roles to preview pending channel diffs before propagating.", .Fill, .Hug, sub_st)
+                        }
+                    } else {
+                        for d_i in 0..diffs.len() {
+                            let d = diffs[d_i]
+                            let c_lbl: str = ""
+                            std.text.push_u64(mut c_lbl, d.changes.len())
+                            c_lbl.push(" diffs")
+                            v.col_at("diff_card", d_i, ui.Box { w: .Fill, gap: 5.0, style: box_st }) { mut v =>
+                                v.row("dh", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                    let rn = "#"
+                                    rn.push(ellipsize(d.room_name, 24))
+                                    v.text("rn", rn, title_st)
+                                    v.space()
+                                    v.row("dpill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: pill_st }) { mut v =>
+                                        v.text("c", c_lbl, pill_txt_st)
+                                    }
+                                }
+                                let cap = if d.changes.len() > 4 { 4 } else { d.changes.len() }
+                                for c_i in 0..cap {
+                                    v.text("chg_${c_i}", ellipsize(d.changes[c_i], 68), chg_st)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                v.row("space_sync_footer", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                    v.space()
+                    if editable {
+                        v.button_box("propagate_space_btn", "Propagate to Space", .Hug, .Fixed { pt: 34.0 }, prop_btn_st, .ApplySpaceRoleTemplate)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_roles_tab_audit_knocks(
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
+    editable: bool,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let sec_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.0, ui.FACE_BOLD),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+    })
+    let act_pill_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(7.0, 2.0),
+    })
+    let act_txt_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.aligned(9.5, ui.FACE_MONO, .Center),
+        text_align: .Some(.Center),
+    })
+    let inv_btn_st = v.style(pill_button_style(
+        p.emerald_tint, p.hover_bg, p.emerald, 7.0, 10.0, 4.0, 11.0, ui.FACE_BOLD
+    ))
+    let dis_btn_st = v.style(pill_button_style(
+        p.coral_tint, p.hover_bg, p.coral, 7.0, 10.0, 4.0, 11.0, ui.FACE_BOLD
+    ))
+
+    let audits: Vec<plasma.model.AuditLogEntry> = match s.snapshot.audit_by_room.get_cloned(room.room_id) {
+        .Some(list) => list
+        .None => []
+    }
+
+    v.scroll("audit_knocks_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 394.0 }, gap: 8.0 }) { mut v =>
+        v.text("knocks_hdr", "PENDING KNOCK REQUESTS", sec_lbl_st)
+        if room.pending_knocks.is_empty() {
+            v.text("no_knocks", "No pending knock requests for this room.", muted_st)
+        } else {
+            for k_i in 0..room.pending_knocks.len() {
+                let k = room.pending_knocks[k_i]
+                let who = if k.display_name.is_empty() { k.user_id } else { k.display_name }
+                v.row_at("knock_row", k_i, ui.Box { w: .Fill, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+                    v.col("k_meta", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                        v.text("who", ellipsize(who, 24), name_st)
+                        let rsn = if k.reason.is_empty() { k.user_id } else { k.reason }
+                        v.text("rsn", ellipsize(rsn, 46), muted_st)
+                    }
+                    if editable {
+                        v.button_box("knock_invite", "Invite", .Hug, .Fixed { pt: 26.0 }, inv_btn_st, .AcceptKnock { user_id: k.user_id.clone() })
+                        v.button_box("knock_dismiss", "Dismiss", .Hug, .Fixed { pt: 26.0 }, dis_btn_st, .DismissKnock { user_id: k.user_id.clone() })
+                    }
+                }
+            }
+        }
+
+        v.text("audit_hdr", "RECENT AUDIT LOG", sec_lbl_st)
+        if audits.is_empty() {
+            v.text("no_audits", "No audit events recorded for this room.", muted_st)
+        } else {
+            for a_i in 0..audits.len() {
+                let a = audits[a_i]
+                v.col_at("audit_row", a_i, ui.Box { w: .Fill, gap: 3.0, style: row_st }) { mut v =>
+                    v.row("a_top", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        v.row("a_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: act_pill_st }) { mut v =>
+                            v.text("t", ellipsize(a.action, 20), act_txt_st)
+                        }
+                        v.text("actor", ellipsize(a.actor, 22), name_st)
+                        v.space()
+                        v.text("ts", format_timestamp(a.ts), muted_st)
+                    }
+                    let det = if a.detail.is_empty() { a.target } else { a.detail }
+                    v.text_box("det", ellipsize(det, 76), .Fill, .Hug, muted_st)
+                }
+            }
+        }
+    }
+}
+
+/// Draws the upgraded Security & Recovery Modal (`ModalKind.Security`).
+pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 14.0,
+        pad: ui.Insets.all(16.0),
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: 0.42,
+    })
+    let box_st = v.style(ui.Style {
+        bg: .Some(p.code_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 10.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let input_st = modal_input_style(p, mut v)
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: 32.0 },
+        font: .Some(ui.Font.sized(12.0, ui.FACE_MONO)),
+        style: input_st,
+    }
+    let sec_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.0, ui.FACE_BOLD),
+    })
+    let mono_key_st = v.style(ui.Style {
+        color: .Some(p.emerald),
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+    })
+    let ok_pill_st = v.style(ui.Style {
+        bg: .Some(p.emerald_tint),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(8.0, 2.5),
+    })
+    let ok_pill_txt = v.style(ui.Style {
+        color: .Some(p.emerald),
+        font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let warn_pill_st = v.style(ui.Style {
+        bg: .Some(p.amber_tint),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(8.0, 2.5),
+    })
+    let warn_pill_txt = v.style(ui.Style {
+        color: .Some(p.amber),
+        font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let sync_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        ..pill_button_style(p.accent_tint, p.hover_bg, p.accent, 7.0, 9.0, 4.0, 10.5, ui.FACE_BOLD)
+    })
+    let act_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 7.0, 10.0, 4.0, 11.0, ui.FACE_BOLD
+    ))
+    let sub_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_primary, 7.0, 10.0, 4.0, 11.0, ui.FACE_SEMIBOLD)
+    })
+    let emoji_card_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 8.0,
+        pad: ui.Insets.xy(4.0, 5.0),
+    })
+    let emoji_tag_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.aligned(11.0, ui.FACE_MONO, .Center),
+        text_align: .Some(.Center),
+    })
+    let emoji_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.aligned(9.5, ui.FACE_SEMIBOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let dec_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.aligned(12.0, ui.FACE_MONO, .Center),
+        text_align: .Some(.Center),
+    })
+    let match_btn_st = v.style(pill_button_style(
+        p.emerald, p.accent_hover, p.on_accent, 8.0, 12.0, 5.0, 12.0, ui.FACE_BOLD
+    ))
+    let mismatch_btn_st = v.style(pill_button_style(
+        p.coral_tint, p.hover_bg, p.coral, 8.0, 12.0, 5.0, 12.0, ui.FACE_BOLD
+    ))
+    let verify_dev_btn_st = v.style(pill_button_style(
+        p.accent_tint, p.hover_bg, p.accent, 7.0, 10.0, 4.0, 10.5, ui.FACE_BOLD
+    ))
+
+    let cs = s.snapshot.cross_signing
+    let sliding_on = s.sliding_sync_active || s.snapshot.sync_mode == "sliding"
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 580.0 }, gap: 9.0, style: card_st }) { mut v =>
+        studio_header("Security, Cross-Signing & Recovery", "Olm v3 · Megolm v1 · SSSS Key Backup · SAS Verification", p, mut v)
+
+        // OS Keyring & Sync Mode bar
+        v.row("sec_status_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.row("keyring_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, style: if s.snapshot.keyring_active { ok_pill_st } else { warn_pill_st } }) { mut v =>
+                v.canvas_static("klk", ui.Size { w: 9.0, h: 9.0 }) { mut c =>
+                    paint_lock_icon(if s.snapshot.keyring_active { p.emerald } else { p.amber }, 9.0, mut c)
+                }
+                v.text("klbl", if s.snapshot.keyring_active { "OS Keyring Active" } else { "Unsealed Local Store" }, if s.snapshot.keyring_active { ok_pill_txt } else { warn_pill_txt })
+            }
+            v.row("sync_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, style: ok_pill_st }) { mut v =>
+                v.text("slbl", if sliding_on { "Sync: MSC3575" } else { "Sync: v3" }, ok_pill_txt)
+            }
+            v.space()
+            v.button_box("toggle_sync_btn", if sliding_on { "Use v3 Sync" } else { "Enable MSC3575" }, .Hug, .Fixed { pt: 26.0 }, sync_btn_st, .ToggleSlidingSync)
+        }
+
+        // Cross-Signing & Key Backup Section
+        v.col("cross_signing_box", ui.Box { w: .Fill, gap: 6.0, style: box_st }) { mut v =>
+            v.row("cs_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("cs_st", if cs.initialized { "Cross-Signing Active" } else { "Cross-Signing Inactive" }, if cs.initialized { mono_key_st } else { body_st })
+                if !cs.master_pub.is_empty() {
+                    v.text("cs_fp", ellipsize(cs.master_pub, 24), muted_st)
+                }
+                v.space()
+                v.button_box("bootstrap_cs_btn", "Bootstrap Cross-Signing", .Hug, .Fixed { pt: 26.0 }, sub_btn_st, .BootstrapCrossSigning)
+            }
+
+            v.row("backup_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                let bk_txt = if cs.backup_enabled {
+                    let s_bk = "Key Backup v"
+                    s_bk.push(if cs.backup_version.is_empty() { "1" } else { cs.backup_version })
+                    s_bk.push(" · ")
+                    std.text.push_u64(mut s_bk, cs.backed_up_count)
+                    s_bk.push(" sessions")
+                    s_bk
+                } else {
+                    "Key Backup Inactive"
+                }
+                v.text("bk_st", bk_txt, body_st)
+                v.space()
+                v.button_box("backup_now_btn", "Backup Now", .Hug, .Fixed { pt: 26.0 }, sub_btn_st, .BackupSessions)
+            }
+
+            if !cs.recovery_key_display.is_empty() {
+                let rk_line = "Recovery Key: "
+                rk_line.push(cs.recovery_key_display)
+                v.text_box("recovery_key_disp", rk_line, .Fill, .Hug, mono_key_st)
+            }
+
+            v.row("restore_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.text_field("recovery_input", "Paste 48-char recovery key...", s.recovery_key_input, spec, on_recovery_key_change)
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .RestoreRecoveryKey)
+                v.button_box("restore_key_btn", "Restore", .Hug, .Fixed { pt: 32.0 }, act_btn_st, .RestoreRecoveryKey)
+            }
+        }
+
+        // Interactive SAS Verification Section (direct child of modal_card!)
+        if s.snapshot.sas is .Some(sas) {
+            v.col("sas_box", ui.Box { w: .Fill, gap: 7.0, style: box_st }) { mut v =>
+                v.row("sas_top", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    let peer_str = "SAS: "
+                    peer_str.push(ellipsize(sas.peer_user_id, 20))
+                    peer_str.push(" (")
+                    peer_str.push(ellipsize(sas.peer_device_id, 12))
+                    peer_str.push(")")
+                    v.text("peer", peer_str, body_st)
+                    v.space()
+                    let st_txt = match sas.stage {
+                        .Verified | .Confirmed => "Verified"
+                        .Cancelled => "Cancelled"
+                        _ => "Compare Codes"
+                    }
+                    v.text("stage", st_txt, if sas.stage is .Verified | .Confirmed { mono_key_st } else { muted_st })
+                }
+
+                if !sas.emojis.is_empty() {
+                    v.row("sas_emojis_grid", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 5.0 }) { mut v =>
+                        for e_i in 0..sas.emojis.len() {
+                            let em = sas.emojis[e_i]
+                            v.col_at("em", e_i, ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 2.0, style: emoji_card_st }) { mut v =>
+                                v.text_box("tag", sas_ascii_tag(em.description), .Fill, .Hug, emoji_tag_st)
+                                v.text_box("dsc", ellipsize(em.description, 7), .Fill, .Hug, emoji_lbl_st)
+                            }
+                        }
+                    }
+                }
+
+                if sas.has_decimals {
+                    let dec_line = "Decimals:  ${sas.decimal_a}  ·  ${sas.decimal_b}  ·  ${sas.decimal_c}"
+                    v.text_box("sas_decimals", dec_line, .Fill, .Hug, dec_st)
+                }
+
+                if sas.stage is .ShowingSas | .KeyExchanged | .Accepted | .Started | .Ready {
+                    v.row("sas_btns", ui.Box { w: .Fill, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+                        v.button_box("sas_cancel_btn", "Don't Match", .Hug, .Fixed { pt: 30.0 }, mismatch_btn_st, .CancelSas)
+                        v.button_box("sas_confirm_btn", "They Match", .Hug, .Fixed { pt: 30.0 }, match_btn_st, .ConfirmSas)
+                    }
+                }
+            }
+        }
+
+        // Known Peer Devices with DeviceTrust badges
+        v.col("devices_list", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            v.text("dev_list_hdr", "SESSION DEVICES", sec_lbl_st)
+            let dev_row_st = v.style(ui.Style {
+                bg: .Some(p.sidebar_bg),
+                radius: 8.0,
+                pad: ui.Insets.xy(10.0, 5.0),
+            })
+            v.scroll("devices_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 122.0 }, gap: 5.0 }) { mut v =>
+                for d_i in 0..s.snapshot.devices.len() {
+                    let d = s.snapshot.devices[d_i]
+                    let t_col = device_trust_color(p, d.trust)
+                    let trust_pill_st = v.style(ui.Style {
+                        bg: .Some(t_col.with_alpha(0.16)),
+                        corners: .Capsule,
+                        radius: 999.0,
+                        pad: ui.Insets.xy(7.0, 2.0),
+                    })
+                    let trust_txt_st = v.style(ui.Style {
+                        color: .Some(t_col),
+                        font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    v.row_at("dev_row", d_i, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, style: dev_row_st }) { mut v =>
+                        let d_name = if d.display_name.is_empty() { d.device_id.clone() } else { d.display_name.clone() }
+                        v.text("dn", ellipsize(d_name, 16), body_st)
+                        v.text("du", ellipsize(d.user_id, 18), muted_st)
+                        v.space()
+                        v.row("trust_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: trust_pill_st }) { mut v =>
+                            v.text("tl", device_trust_label(d.trust), trust_txt_st)
+                        }
+                        if !d.verified {
+                            v.button_box(
+                                "ver_btn",
+                                "Verify",
+                                .Hug,
+                                .Fixed { pt: 24.0 },
+                                verify_dev_btn_st,
+                                .StartDeviceVerification { user_id: d.user_id.clone(), device_id: d.device_id.clone() },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws the Full-Text Search Modal (`ModalKind.Search`, `Ctrl+F`).
+pub fn draw_search_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let input_st = modal_input_style(p, mut v)
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: 36.0 },
+        font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)),
+        style: input_st,
+    }
+    let btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 8.0, 14.0, 6.0, 12.5, ui.FACE_BOLD
+    ))
+    let hit_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 9.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let room_pill_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(7.0, 2.0),
+    })
+    let room_pill_txt = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let who_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.0, ui.FACE_BOLD),
+    })
+    let snip_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+    let ts_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_MONO),
+    })
+    let empty_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center),
+        text_align: .Some(.Center),
+    })
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 560.0 }, gap: 12.0, style: card_st }) { mut v =>
+        studio_header("Search Messages", "Full-text search across encrypted & public timelines", p, mut v)
+
+        v.row("search_bar", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.text_field("search_input", "Search messages, keywords, or senders...", s.search_query_field, spec, on_search_query_change)
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitSearch)
+            v.button_box("search_submit_btn", "Search", .Hug, .Fixed { pt: 36.0 }, btn_st, .SubmitSearch)
+        }
+
+        v.scroll("search_results_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 320.0 }, gap: 8.0 }) { mut v =>
+            if s.snapshot.search_results.is_empty() {
+                v.text_box("no_results", "Type a query and press Search to find matching messages.", .Fill, .Hug, empty_st)
+            } else {
+                for i in 0..s.snapshot.search_results.len() {
+                    let hit = s.snapshot.search_results[i]
+                    let r_tag = "#"
+                    r_tag.push(ellipsize(hit.room_name, 16))
+                    v.col_at("search_hit", i, ui.Box { w: .Fill, gap: 4.0, style: hit_st }) { mut v =>
+                        v.on_click(.SearchJumpToHit { room_id: hit.room_id.clone(), event_id: hit.event_id.clone() })
+                        v.row("h_top", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                            v.row("r_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: room_pill_st }) { mut v =>
+                                v.text("rn", r_tag, room_pill_txt)
+                            }
+                            v.text("who", ellipsize(hit.sender_name, 18), who_st)
+                            v.space()
+                            v.text("ts", format_timestamp(hit.ts), ts_st)
+                        }
+                        v.text_box("snip", ellipsize(hit.snippet, 110), .Fill, .Hug, snip_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws the Pinned Messages Modal (`ModalKind.Pins`).
+pub fn draw_pins_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let .Some(room_ix) = active_room_index(s) else { return }
+    let room = s.snapshot.rooms[room_ix]
+    let messages: Vec<plasma.model.TimelineItem> = match s.snapshot.messages_by_room.get_cloned(room.room_id) {
+        .Some(list) => list
+        .None => []
+    }
+    let pinned_items: Vec<plasma.model.TimelineItem> = []
+    for m in messages {
+        if !m.redacted && (m.pinned || room.pinned_event_ids.contains(m.event_id)) {
+            pinned_items.push(m.clone())
+        }
+    }
+
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 9.0,
+        pad: ui.Insets.xy(12.0, 9.0),
+    })
+    let who_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+    })
+    let ts_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_MONO),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+    let unpin_st = v.style(pill_button_style(
+        p.coral_tint, p.hover_bg, p.coral, 7.0, 10.0, 4.0, 11.0, ui.FACE_BOLD
+    ))
+    let empty_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center),
+        text_align: .Some(.Center),
+    })
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 540.0 }, gap: 12.0, style: card_st }) { mut v =>
+        let sub = "Important messages pinned in #"
+        sub.push(ellipsize(room.name, 20))
+        studio_header("Pinned Messages", sub, p, mut v)
+
+        v.scroll("pins_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 340.0 }, gap: 8.0 }) { mut v =>
+            if pinned_items.is_empty() {
+                v.text_box("no_pins", "No pinned messages in this channel yet.", .Fill, .Hug, empty_st)
+            } else {
+                for i in 0..pinned_items.len() {
+                    let m = pinned_items[i]
+                    let who = if m.sender_name.is_empty() { m.sender } else { m.sender_name }
+                    v.col_at("pin_card", i, ui.Box { w: .Fill, gap: 6.0, style: row_st }) { mut v =>
+                        v.row("p_head", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                            v.text("who", ellipsize(who, 20), who_st)
+                            v.text("ts", format_timestamp(m.origin_server_ts), ts_st)
+                            v.space()
+                            v.button_box("unpin_btn", "Unpin", .Hug, .Fixed { pt: 24.0 }, unpin_st, .UnpinEvent { event_id: m.event_id.clone() })
+                        }
+                        v.text_box("body", ellipsize(m.body, 140), .Fill, .Hug, body_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws the Room Directory & Knock Modal (`ModalKind.Directory`).
+pub fn draw_directory_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let input_st = modal_input_style(p, mut v)
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: 36.0 },
+        font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)),
+        style: input_st,
+    }
+    let search_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 8.0, 14.0, 6.0, 12.5, ui.FACE_BOLD
+    ))
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 9.0,
+        pad: ui.Insets.xy(12.0, 9.0),
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(13.0, ui.FACE_BOLD),
+    })
+    let alias_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+    })
+    let topic_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+    })
+    let cnt_pill_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(7.0, 2.0),
+    })
+    let cnt_txt_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.aligned(10.0, ui.FACE_MONO, .Center),
+        text_align: .Some(.Center),
+    })
+    let join_btn_st = v.style(pill_button_style(
+        p.emerald_tint, p.hover_bg, p.emerald, 7.0, 12.0, 5.0, 11.5, ui.FACE_BOLD
+    ))
+    let knock_btn_st = v.style(pill_button_style(
+        p.amber_tint, p.hover_bg, p.amber, 7.0, 12.0, 5.0, 11.5, ui.FACE_BOLD
+    ))
+    let empty_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center),
+        text_align: .Some(.Center),
+    })
+
+    let q_filter = s.directory_query_field.value.trim()
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 600.0 }, gap: 12.0, style: card_st }) { mut v =>
+        studio_header("Explore Public Rooms", "Discover federated Matrix rooms or knock on restricted communities", p, mut v)
+
+        v.row("dir_search_bar", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.text_field("dir_input", "Filter public directory (e.g. blood, matrix, gpu)...", s.directory_query_field, spec, on_directory_query_change)
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitDirectorySearch)
+            v.button_box("dir_search_btn", "Search", .Hug, .Fixed { pt: 36.0 }, search_btn_st, .SubmitDirectorySearch)
+        }
+
+        v.scroll("dir_rooms_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 340.0 }, gap: 8.0 }) { mut v =>
+            let shown: u64 = 0
+            for i in 0..s.snapshot.directory_rooms.len() {
+                let d = s.snapshot.directory_rooms[i]
+                let matches = if q_filter.is_empty() {
+                    true
+                } else {
+                    let hay = d.name.clone()
+                    hay.push(" ")
+                    hay.push(d.topic)
+                    if d.canonical_alias is .Some(al) { hay.push(" "); hay.push(al) }
+                    contains_ignore_ascii_case(hay, q_filter)
+                }
+                if !matches { continue }
+                shown += 1
+
+                let mem_s: str = ""
+                std.text.push_u64(mut mem_s, d.num_joined_members)
+                mem_s.push(" members")
+                let is_knock = d.join_rule == "knock"
+
+                v.row_at("dir_room", i, ui.Box { w: .Fill, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                    v.col("d_info", ui.Box { w: .Fill, min_w: 0.0, gap: 3.0 }) { mut v =>
+                        v.row("d_top", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                            v.text("nm", ellipsize(d.name, 26), name_st)
+                            v.row("mc", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: cnt_pill_st }) { mut v =>
+                                v.text("n", mem_s, cnt_txt_st)
+                            }
+                        }
+                        if d.canonical_alias is .Some(al) {
+                            v.text("al", ellipsize(al, 36), alias_st)
+                        }
+                        if !d.topic.is_empty() {
+                            v.text_box("tp", ellipsize(d.topic, 96), .Fill, .Hug, topic_st)
+                        }
+                    }
+                    v.button_box(
+                        "dir_action_btn",
+                        if is_knock { "Knock" } else { "Join" },
+                        .Hug,
+                        .Fixed { pt: 30.0 },
+                        if is_knock { knock_btn_st } else { join_btn_st },
+                        .JoinOrKnockDirectoryRoom { room_id: d.room_id.clone(), alias: d.canonical_alias.clone(), join_rule: d.join_rule.clone() },
+                    )
+                }
+            }
+            if shown == 0 {
+                v.text_box("no_dir", "No matching public rooms found.", .Fill, .Hug, empty_st)
+            }
+        }
+    }
+}
+
+/// Draws the Attach File Modal (`ModalKind.AttachFile`).
+pub fn draw_attach_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let input_st = modal_input_style(p, mut v)
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: 38.0 },
+        font: .Some(ui.Font.sized(13.0, ui.FACE_MONO)),
+        style: input_st,
+    }
+    let lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+    })
+    let info_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 9.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let enc_txt_st = v.style(ui.Style {
+        color: .Some(p.emerald),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+    })
+    let pub_txt_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+    let primary_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 9.0, 16.0, 7.0, 12.5, ui.FACE_BOLD
+    ))
+    let cancel_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, 9.0, 12.0, 7.0, 12.5, ui.FACE_SEMIBOLD)
+    })
+
+    let is_enc = match active_room_index(s) {
+        .Some(rix) => s.snapshot.rooms[rix].is_encrypted
+        .None => false
+    }
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 480.0 }, gap: 14.0, style: card_st }) { mut v =>
+        studio_header("Attach File", "Upload media or documents to the active Matrix room", p, mut v)
+
+        v.row("attach_enc_info", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: info_st }) { mut v =>
+            v.canvas_static("lk", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                paint_lock_icon(if is_enc { p.emerald } else { p.text_muted }, 12.0, mut c)
+            }
+            if is_enc {
+                v.text("et", "File will be AES-256-CTR encrypted before upload.", enc_txt_st)
+            } else {
+                v.text("et", "Room is unencrypted; file will upload as standard mxc media.", pub_txt_st)
+            }
+        }
+
+        v.col("attach_group", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.text("lbl", "LOCAL FILE PATH", lbl_st)
+            v.text_field("attach_input", "/home/user/screenshot.png", s.attach_path_field, spec, on_attach_path_change)
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitAttachment)
+        }
+
+        v.row("attach_footer", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.space()
+            v.button_box("attach_cancel", "Cancel", .Hug, .Fixed { pt: 34.0 }, cancel_btn_st, .CloseModal)
+            v.button_box(
+                "attach_submit_btn",
+                if is_enc { "Encrypt & Send" } else { "Send" },
+                .Hug,
+                .Fixed { pt: 34.0 },
+                primary_btn_st,
+                .SubmitAttachment,
+            )
+        }
+    }
+}
+
+/// Draws the standalone Audit Log Modal (`ModalKind.AuditLog`).
+pub fn draw_audit_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let .Some(room_ix) = active_room_index(s) else { return }
+    let room = s.snapshot.rooms[room_ix]
+    let me_id = current_user_id(s)
+    let editable = room.power_levels.can_edit_power_levels(me_id)
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 580.0 }, gap: 12.0, style: card_st }) { mut v =>
+        let sub = "Moderation & state history for #"
+        sub.push(ellipsize(room.name, 20))
+        studio_header("Room Audit Log", sub, p, mut v)
+        draw_roles_tab_audit_knocks(s, room, editable, p, mut v)
+    }
+}
+
+priv fn contains_ignore_ascii_case(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let h_lo = std.bytes.Bytes.new()
+    for i in 0..haystack.len() {
+        let b = haystack.byte(i)
+        h_lo.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    let n_lo = std.bytes.Bytes.new()
+    for j in 0..needle.len() {
+        let b = needle.byte(j)
+        n_lo.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    let hs = h_lo.to_str() ?? ""
+    let ns = n_lo.to_str() ?? ""
+    hs.contains(ns)
+}
