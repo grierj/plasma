@@ -1,0 +1,279 @@
+namespace plasma.client
+
+priv fn find_room(snap: plasma.model.UiSnapshot, room_id: str) -> Option<plasma.model.RoomSummary> {
+    for room in snap.rooms {
+        if room.room_id == room_id { return .Some(room.clone()) }
+    }
+    .None
+}
+
+priv fn find_device_verified(devices: Vec<plasma.model.DeviceInfo>, user_id: str, device_id: str) -> bool {
+    for dev in devices {
+        if dev.user_id == user_id && dev.device_id == device_id {
+            return dev.verified
+        }
+    }
+    false
+}
+
+priv fn run_live_synapse_suite(
+    home: str,
+    alice_user: str,
+    alice_pass: str,
+    bob_user: str,
+    bob_pass: str,
+) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Error, std.NotFound } {
+    let dir_a = std.r#test.TempDir.with_prefix("plasma_synapse_alice_") catch {
+        e => fail Error.InvalidState { message: "temp dir alice failed: $e" }
+    }
+    defer std.r#test.TempDir.close_quiet(move dir_a)
+    let dir_b = std.r#test.TempDir.with_prefix("plasma_synapse_bob_") catch {
+        e => fail Error.InvalidState { message: "temp dir bob failed: $e" }
+    }
+    defer std.r#test.TempDir.close_quiet(move dir_b)
+    let path_a = dir_a.join("alice.db") catch {
+        e => fail Error.InvalidState { message: "join alice.db failed: $e" }
+    }
+    let path_b = dir_b.join("bob.db") catch {
+        e => fail Error.InvalidState { message: "join bob.db failed: $e" }
+    }
+
+    // 1. Discovery / Capabilities
+    let probe = plasma.matrix.MatrixClient.new(home)
+    probe.allow_insecure_local = loopback(home)
+    let vers = plasma.matrix.versions(probe) catch { err => fail Error.Matrix { err } }
+    assert !vers.is_empty()
+    let flows = plasma.matrix.login_flows(probe) catch { err => fail Error.Matrix { err } }
+    assert flows.contains("m.login.password")
+    std.sys.Stdio.write_out("[synapse] 1/11 discovery ok (${vers.len()} versions)\n") ?? ()
+
+    let (space, room, alice_user_id, alice_device_id, bob_user_id, bob_device_id, alice_fp, bob_fp, msg_count_before_restart) = {
+        let alice = PlasmaEngine.open(path_a, home)?
+        defer PlasmaEngine.close(move alice)
+        let bob = PlasmaEngine.open(path_b, home)?
+        defer PlasmaEngine.close(move bob)
+
+        // 2. Login + whoami + E2EE Key Upload
+        let alice_sess = alice.login_password(home, alice_user, alice_pass, "Plasma Alice")?
+        let bob_sess = bob.login_password(home, bob_user, bob_pass, "Plasma Bob")?
+        assert alice_sess.user_id != bob_sess.user_id
+
+        let (wa_user, wa_dev) = plasma.matrix.whoami(alice.mc) catch { err => fail Error.Matrix { err } }
+        assert wa_user == alice_sess.user_id && wa_dev == .Some(alice_sess.device_id.clone())
+        let (wb_user, wb_dev) = plasma.matrix.whoami(bob.mc) catch { err => fail Error.Matrix { err } }
+        assert wb_user == bob_sess.user_id && wb_dev == .Some(bob_sess.device_id.clone())
+
+        let alice_otks = plasma.matrix.upload_keys(mut alice.mc, .None, .None) catch { err => fail Error.Matrix { err } }
+        assert alice_otks.get_cloned("signed_curve25519") == .Some(50)
+        let bob_otks = plasma.matrix.upload_keys(mut bob.mc, .None, .None) catch { err => fail Error.Matrix { err } }
+        assert bob_otks.get_cloned("signed_curve25519") == .Some(50)
+
+        let queried_raw = plasma.matrix.query_keys(mut alice.mc, [bob_sess.user_id.clone()]) catch { err => fail Error.Matrix { err } }
+        let qdoc = document(queried_raw)?
+        let q_dev = qdoc.root().get("device_keys").get()?.get(bob_sess.user_id).get()?.get(bob_sess.device_id)
+        assert q_dev.is_some()
+        std.sys.Stdio.write_out("[synapse] 2/11 login + whoami + keys/upload + keys/query ok\n") ?? ()
+
+        // 3. Spaces + Encrypted Room + Invite + Join
+        let space = alice.create_space("Plasma Synapse HQ", "Real Synapse space")?
+        let room = alice.create_room("e2ee-lab", "End-to-end encrypted", .Some(space.clone()), true, false)?
+        alice.invite_user(room, bob_sess.user_id)?
+        bob.sync_once(0)?
+        assert bob.join_room(room)? == room
+        let bob_joined = find_room(bob.snapshot()?, room).get()?
+        assert bob_joined.is_encrypted
+        alice.sync_once(0)?
+        let alice_room = find_room(alice.snapshot()?, room).get()?
+        assert alice_room.member_count == 2
+        std.sys.Stdio.write_out("[synapse] 3/11 space + encrypted room + invite + join ok\n") ?? ()
+
+        // 4. Olm v3 + Megolm v1 E2EE Messaging (Bidirectional)
+        let msg1_text = "Hello Bob over real Synapse! **bold** and \x60code\x60"
+        let msg1_id = alice.send_message(room, msg1_text, .None)?
+        bob.sync_once(0)?
+        let bob_msgs = messages(mut bob, room)?
+        assert bob_msgs.len() == 1
+        assert bob_msgs[0].encrypted
+        assert bob_msgs[0].event_id == msg1_id
+        assert bob_msgs[0].body == msg1_text
+        assert bob_msgs[0].formatted_html.clone().get()?.contains("<strong>bold</strong>")
+
+        let bob_otks_after = plasma.matrix.upload_keys(mut bob.mc, .None, .None) catch { err => fail Error.Matrix { err } }
+        assert bob_otks_after.get_cloned("signed_curve25519") == .Some(49)
+
+        let reply_id = bob.send_message(room, "Reply from Bob on Synapse!", .Some(msg1_id.clone()))?
+        let _ = bob.edit_message(room, reply_id, "Reply from Bob on Synapse! (edited)")?
+        bob.toggle_reaction(room, msg1_id, "🔥", false, .None)?
+        alice.sync_once(0)?
+        let alice_msgs = messages(mut alice, room)?
+        assert alice_msgs.len() == 2
+        assert alice_msgs[1].encrypted && alice_msgs[1].edited
+        assert alice_msgs[1].body == "Reply from Bob on Synapse! (edited)"
+        assert alice_msgs[1].reply_to.is_some()
+        assert alice_msgs[0].reactions.len() == 1 && alice_msgs[0].reactions[0].key == "🔥"
+        assert !alice_msgs[0].reactions[0].reacted_by_me
+
+        let doomed_id = alice.send_message(room, "This message will be redacted", .None)?
+        alice.redact_message(room, doomed_id, "cleanup test")?
+        bob.sync_once(0)?
+        let bob_after_redact = messages(mut bob, room)?
+        assert bob_after_redact.len() == 3
+        assert bob_after_redact[2].redacted && bob_after_redact[2].kind == .Redacted
+        std.sys.Stdio.write_out("[synapse] 4/11 bidirectional Olm+Megolm + reply + edit + react + redact ok\n") ?? ()
+
+        // 5. Permissions (m.room.power_levels)
+        let pl = find_room(alice.snapshot()?, room).get()?.power_levels.clone()
+        pl.set_user_level(bob_sess.user_id, 50)
+        alice.update_power_levels(room, pl)?
+        bob.sync_once(0)?
+        let bob_room_pl = find_room(bob.snapshot()?, room).get()?.power_levels.clone()
+        assert bob_room_pl.role_of(bob_sess.user_id) == .Moderator
+        std.sys.Stdio.write_out("[synapse] 5/11 power_levels promotion ok\n") ?? ()
+
+        // 6. SAS Emoji & Decimal Verification over sendToDevice
+        alice.start_sas_verification(bob_sess.user_id, bob_sess.device_id)?
+        for _ in 0..4 {
+            bob.sync_once(0)?
+            alice.sync_once(0)?
+            let ls = alice.snapshot()?.sas
+            let rs = bob.snapshot()?.sas
+            if ls is .Some(l) {
+                if rs is .Some(r) {
+                    if l.stage == .ShowingSas && r.stage == .ShowingSas { break }
+                }
+            }
+        }
+        let left_sas = alice.snapshot()?.sas.get()?
+        let right_sas = bob.snapshot()?.sas.get()?
+        assert left_sas.stage == .ShowingSas && right_sas.stage == .ShowingSas
+        assert left_sas.emojis.len() == 7 && right_sas.emojis.len() == 7
+        for i in 0..7 {
+            assert left_sas.emojis[i].symbol == right_sas.emojis[i].symbol
+        }
+        assert left_sas.decimal_a == right_sas.decimal_a
+        assert left_sas.decimal_b == right_sas.decimal_b
+        assert left_sas.decimal_c == right_sas.decimal_c
+        alice.confirm_sas()?
+        bob.sync_once(0)?
+        assert !find_device_verified(bob.store.load_device_keys(alice_sess.user_id) catch { err => fail Error.Store { err } }, alice_sess.user_id, alice_sess.device_id)
+        bob.confirm_sas()?
+        alice.sync_once(0)?
+        assert alice.snapshot()?.sas.get()?.stage == .Verified
+        assert bob.snapshot()?.sas.get()?.stage == .Verified
+        assert find_device_verified(alice.store.load_device_keys(bob_sess.user_id) catch { err => fail Error.Store { err } }, bob_sess.user_id, bob_sess.device_id)
+        assert find_device_verified(bob.store.load_device_keys(alice_sess.user_id) catch { err => fail Error.Store { err } }, alice_sess.user_id, alice_sess.device_id)
+        std.sys.Stdio.write_out("[synapse] 6/11 SAS emoji+decimal verification ok\n") ?? ()
+
+        // 7. Authenticated Media Upload & Download
+        let payload: Vec<u8> = [0x50, 0x4c, 0x41, 0x53, 0x4d, 0x41, 0x00, 0xff, 0x7b, 0x42]
+        let mxc_uri = plasma.matrix.upload_media(mut alice.mc, "application/octet-stream", "plasma.bin", payload) catch { err => fail Error.Matrix { err } }
+        assert mxc_uri.starts_with("mxc://")
+        let downloaded = bob.fetch_media(mxc_uri)?
+        assert downloaded == payload
+        std.sys.Stdio.write_out("[synapse] 7/11 authenticated media upload/download ok\n") ?? ()
+
+        // 8. Pagination (load_older_messages)
+        let before_page = messages(mut bob, room)?.len()
+        bob.load_older_messages(room, 20)?
+        let after_page = messages(mut bob, room)?
+        assert after_page.len() >= before_page
+        assert after_page[0].body == msg1_text
+        std.sys.Stdio.write_out("[synapse] 8/11 pagination ok (${after_page.len()} events)\n") ?? ()
+
+        (
+            space,
+            room,
+            alice_sess.user_id,
+            alice_sess.device_id,
+            bob_sess.user_id,
+            bob_sess.device_id,
+            alice.snapshot()?.own_device_fingerprint,
+            bob.snapshot()?.own_device_fingerprint,
+            after_page.len(),
+        )
+    }
+
+    // 9. Cold Restart & SQLite Persistence (restore_session)
+    {
+        let alice = PlasmaEngine.open(path_a, home)?
+        defer PlasmaEngine.close(move alice)
+        let bob = PlasmaEngine.open(path_b, home)?
+        defer PlasmaEngine.close(move bob)
+        assert alice.restore_session()? && bob.restore_session()?
+        alice.sync_once(0)?
+        bob.sync_once(0)?
+
+        let alice_snap = alice.snapshot()?
+        let bob_snap = bob.snapshot()?
+        assert alice_snap.own_device_fingerprint == alice_fp && !alice_fp.is_empty()
+        assert bob_snap.own_device_fingerprint == bob_fp && !bob_fp.is_empty()
+        assert alice_snap.spaces[0].space_id == space
+        assert alice_snap.spaces[0].child_room_ids.contains(room)
+        assert find_room(alice_snap, room).get()?.parent_space_id == .Some(space.clone())
+        assert find_device_verified(alice_snap.devices, bob_user_id, bob_device_id)
+        assert find_device_verified(bob_snap.devices, alice_user_id, alice_device_id)
+        assert messages(mut bob, room)?.len() == msg_count_before_restart
+
+        let _ = alice.send_message(room, "Post-restart encrypted on Synapse", .None)?
+        bob.sync_once(0)?
+        let bob_after_restart = messages(mut bob, room)?
+        assert bob_after_restart.len() == msg_count_before_restart + 1
+        assert bob_after_restart[msg_count_before_restart].body == "Post-restart encrypted on Synapse"
+        std.sys.Stdio.write_out("[synapse] 9/11 cold restart + restore_session + post-restart E2EE ok\n") ?? ()
+
+        // 10. Leave & Megolm Outbound Key Rotation
+        let old_outbound = alice.store.load_outbound_group_session(room) catch { err => fail Error.Store { err } }
+        let old_sid = old_outbound.get()?.session_id.clone()
+        bob.leave_room(room)?
+        alice.sync_once(0)?
+        let cleared = alice.store.load_outbound_group_session(room) catch { err => fail Error.Store { err } }
+        assert cleared.is_none()
+        let _ = alice.send_message(room, "Only Alice now", .None)?
+        let fresh = alice.store.load_outbound_group_session(room) catch { err => fail Error.Store { err } }
+        let new_sid = fresh.get()?.session_id.clone()
+        assert new_sid != old_sid
+        std.sys.Stdio.write_out("[synapse] 10/11 leave + Megolm outbound rotation ok\n") ?? ()
+    }
+
+    // 11. Background Worker (run_worker) against Real Synapse
+    let commands = std.sync.Channel.unbounded<EngineCmd>()
+    defer std.sync.Channel.release(move commands)
+    let events = std.sync.Channel.unbounded<EngineEvent>()
+    defer std.sync.Channel.release(move events)
+    let sink = events.sink()
+    defer std.sync.Sink.release(move sink)
+    assert commands.send(.RestoreSession).is_ok()
+    assert commands.send(.SyncNow).is_ok()
+    assert commands.send(.Shutdown).is_ok()
+    run_worker(path_a, home, commands, sink)
+    let e1 = events.recv() catch { _ => fail Error.InvalidState { message: "worker e1 closed" } }
+    let e2 = events.recv() catch { _ => fail Error.InvalidState { message: "worker e2 closed" } }
+    let e3 = events.recv() catch { _ => fail Error.InvalidState { message: "worker e3 closed" } }
+    assert e1 is .Snapshot(_)
+    let synced_ok = match e2 {
+        .Snapshot(snap) => snap.connection == .Synced
+        _ => false
+    }
+    assert synced_ok
+    assert e3 is .Stopped
+    std.sys.Stdio.write_out("[synapse] 11/11 background worker ok\n") ?? ()
+}
+
+test "live Synapse end-to-end E2EE, rooms, spaces, SAS, media, permissions, and restart" {
+    assert loopback("http://127.0.0.1:18008")
+    assert loopback("http://localhost:8008")
+    assert !loopback("http://example.com:8008")
+    provide { std.sys.Host } {
+        let .Some(home) = std.sys.Env.var("PLASMA_SYNAPSE_URL") else { return }
+        if home.trim().is_empty() { return }
+        let alice_user = std.sys.Env.var("PLASMA_SYNAPSE_ALICE") ?? "alice"
+        let alice_pass = std.sys.Env.var("PLASMA_SYNAPSE_ALICE_PASS") ?? "alice-pass-123"
+        let bob_user = std.sys.Env.var("PLASMA_SYNAPSE_BOB") ?? "bob"
+        let bob_pass = std.sys.Env.var("PLASMA_SYNAPSE_BOB_PASS") ?? "bob-pass-123"
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {
+            allow_http: true, allow_private_ips: true
+        }) } {
+            run_live_synapse_suite(home.trim(), alice_user, alice_pass, bob_user, bob_pass)?
+        }
+    }
+}
