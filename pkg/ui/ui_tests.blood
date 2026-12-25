@@ -1259,3 +1259,111 @@ test "Slop Mode full layout lint audit at 1440x900 and 1280x800 reports zero fin
     let _ = w2.step_with(s2, mut sh2, ui.OutlineText {}, draw)
     assert_clean_layout(w2, s2.mode)
 }
+
+test "login password field masks bullets, maps UTF-8 edits, toggles visibility, and clears on login" {
+    let s = PlasmaUiState.new_login("https://matrix.org")
+    let w = ui.Scene.open<PlasmaMsg>(256, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert !s.login_password_visible
+
+    let u_id = login_username_id()
+    let p_id = login_password_id()
+    let toggle_id = ui.key("plasma_root")
+        .child("login_screen")
+        .child("login_card")
+        .child("pass_group")
+        .child("pass_label_row")
+        .child("toggle_pass_vis")
+    let sign_in_id = ui.key("plasma_root")
+        .child("login_screen")
+        .child("login_card")
+        .child("actions_group")
+        .child("sign_in_btn")
+
+    // Type username and multi-byte UTF-8 password while masked
+    w.input_with(mut s, .Focus { id: u_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, u_id, type_change(0, "@alice:matrix.org"), draw, on_scene)
+    w.input_with(mut s, .Focus { id: p_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, p_id, type_change(0, "p@ss🔑word"), draw, on_scene)
+    assert s.login_password.value == "p@ss🔑word"
+
+    // Masked mirror holds only bullets (9 graphemes * 3 UTF-8 bytes = 27 bytes)
+    let masked = masked_text_field(s.login_password)
+    assert masked.value == "•••••••••"
+    assert !masked.value.contains("p@ss") && !masked.value.contains("word")
+    assert masked.selection.caret == 27
+
+    // Step scene between edits so displayed_rev tracks TextField.rev (as in the live render loop)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Mid-string insertion at masked grapheme 4 ("p@ss" | "🔑word") -> byte 12
+    assert w.edit_field_with(mut s, p_id, type_change(12, "!"), draw, on_scene)
+    assert s.login_password.value == "p@ss!🔑word"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Backspace removes the inserted "!" (caret at grapheme 5 -> byte 15)
+    let bs_ch = ui.FieldChange {
+        operation: .Backspace,
+        selection: ui.FieldSelection { anchor: 15, caret: 15 },
+    }
+    assert w.edit_field_with(mut s, p_id, bs_ch, draw, on_scene)
+    assert s.login_password.value == "p@ss🔑word"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // ForwardDelete at grapheme 4 (byte 12) removes the 4-byte emoji cleanly
+    let del_ch = ui.FieldChange {
+        operation: .ForwardDelete,
+        selection: ui.FieldSelection { anchor: 12, caret: 12 },
+    }
+    assert w.edit_field_with(mut s, p_id, del_ch, draw, on_scene)
+    assert s.login_password.value == "p@ssword"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Select-All replace in masked mode (8 graphemes * 3 = 24 bytes)
+    let replace_ch = ui.FieldChange {
+        operation: .Type,
+        selection: ui.FieldSelection { anchor: 0, caret: 24 },
+        text: "secret!42",
+    }
+    assert w.edit_field_with(mut s, p_id, replace_ch, draw, on_scene)
+    assert s.login_password.value == "secret!42"
+
+    // Verify masked login screen layout at 1440x900 and 1280x800
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    let w_sm = ui.Scene.open<PlasmaMsg>(256, 1280.0, 800.0)
+    let sh_sm = ui.FakeShell {}
+    let _ = w_sm.step_with(s, mut sh_sm, ui.OutlineText {}, draw)
+    assert_clean_layout(w_sm, s.mode)
+
+    // Toggle Show / Hide visibility bumps rev and preserves password
+    let rev_before = s.login_password.rev
+    w.input_with(mut s, .Activate { id: toggle_id }, draw, on_scene)
+    assert s.login_password_visible
+    assert s.login_password.rev == rev_before + 1
+    assert s.login_password.value == "secret!42"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // SubmitLogin emits real password and resets visibility to masked
+    w.input_with(mut s, .Activate { id: sign_in_id }, draw, on_scene)
+    assert !s.login_password_visible
+    let acts = s.drain_actions()
+    assert acts.len() == 1
+    assert acts[0] is .Login { password, .. } && password == "secret!42"
+
+    // apply_snapshot with active session clears password buffer
+    let snap = plasma.model.UiSnapshot {
+        session: .Some(plasma.model.SessionInfo {
+            homeserver: "https://matrix.org",
+            user_id: "@alice:matrix.org",
+            device_id: "DEV1",
+            access_token: "tok",
+        }),
+    }
+    s.apply_snapshot(move snap)
+    assert s.logged_in
+    assert s.login_password.value.is_empty()
+    assert !s.login_password_visible
+}
