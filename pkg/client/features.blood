@@ -62,14 +62,23 @@ pub fn PlasmaEngine.unpin_event(mut e: PlasmaEngine, room_id: str, event_id: str
     save_room_meta(mut e.store, room_id, meta)?
 }
 
-priv fn sender_display_name(mut store: plasma.store.PlasmaStore, room_id: str, user_id: str) -> str needs { std.sys.Fs } fails { Error } {
-    let members = store.load_members(room_id) catch { err => fail Error.Store { err } }
-    for m in members {
-        if m.user_id == user_id && !m.display_name.is_empty() {
-            return m.display_name.clone()
+priv fn sender_display_name_cached(
+    mut store: plasma.store.PlasmaStore,
+    mut loaded_rooms: Set<str>,
+    mut name_cache: Map<str, str>,
+    room_id: str,
+    user_id: str,
+) -> str needs { std.sys.Fs } fails { Error } {
+    if !loaded_rooms.contains(room_id) {
+        let members = store.load_members(room_id) catch { err => fail Error.Store { err } }
+        for m in members {
+            if !m.display_name.is_empty() {
+                name_cache.insert("${room_id}\x00${m.user_id}", m.display_name.clone())
+            }
         }
+        let _ = loaded_rooms.insert(room_id.clone())
     }
-    user_id.clone()
+    name_cache.get_cloned("${room_id}\x00${user_id}") ?? user_id.clone()
 }
 
 pub fn PlasmaEngine.search_messages(mut e: PlasmaEngine, query: str, room_id: Option<str>) -> Vec<plasma.model.SearchHit>
@@ -77,10 +86,21 @@ pub fn PlasmaEngine.search_messages(mut e: PlasmaEngine, query: str, room_id: Op
     if e.e2ee.is_none() { fail .NotLoggedIn }
     let rooms = e.store.load_rooms() catch { err => fail Error.Store { err } }
     let room_names: Map<str, str> = Map.new()
-    for r in rooms { room_names.insert(r.room_id.clone(), r.name.clone()) }
+    let encrypted_rooms: Set<str> = Set.new()
+    let public_room_ids: Vec<str> = []
+    for r in rooms {
+        room_names.insert(r.room_id.clone(), r.name.clone())
+        if r.is_encrypted {
+            let _ = encrypted_rooms.insert(r.room_id.clone())
+        } else if r.kind != .Space {
+            public_room_ids.push(r.room_id.clone())
+        }
+    }
 
     let hits: Vec<plasma.model.SearchHit> = []
     let seen: Set<str> = Set.new()
+    let loaded_rooms: Set<str> = Set.new()
+    let name_cache: Map<str, str> = Map.new()
 
     // 1. Local decrypted search index
     let local_rows = e.store.search_local_events(query, room_id, 50) catch { err => fail Error.Store { err } }
@@ -88,7 +108,7 @@ pub fn PlasmaEngine.search_messages(mut e: PlasmaEngine, query: str, room_id: Op
         if seen.contains(row.event_id) { continue }
         let _ = seen.insert(row.event_id.clone())
         let rname = room_names.get_cloned(row.room_id) ?? row.room_id.clone()
-        let sname = sender_display_name(mut e.store, row.room_id, row.sender)?
+        let sname = sender_display_name_cached(mut e.store, mut loaded_rooms, mut name_cache, row.room_id, row.sender)?
         hits.push(plasma.model.SearchHit {
             room_id: row.room_id.clone(),
             room_name: rname,
@@ -99,31 +119,36 @@ pub fn PlasmaEngine.search_messages(mut e: PlasmaEngine, query: str, room_id: Op
         })
     }
 
-    // 2. Server-side search for unencrypted/remote events
-    let room_ids: Vec<str> = if room_id is .Some(rid) { [rid.clone()] } else { [] }
-    let srv_res = try plasma.matrix.search_events(mut e.mc, query, room_ids, 50)
-    if srv_res is .Ok(resp) {
-        for item in resp.results {
-            let eid = item.event.event_id.clone()
-            if eid.is_empty() || seen.contains(eid) { continue }
-            let _ = seen.insert(eid.clone())
-            let body = if (try document(item.event.content_json)) is .Ok(doc) {
-                value(doc.root(), "body")
-            } else {
-                ""
+    // 2. Server-side search strictly scoped to unencrypted rooms (never leak encrypted-room queries to homeserver).
+    let remote_room_ids: Vec<str> = match room_id {
+        .Some(rid) => if encrypted_rooms.contains(rid) { [] } else { [rid.clone()] }
+        .None => public_room_ids
+    }
+    if !remote_room_ids.is_empty() {
+        let srv_res = try plasma.matrix.search_events(mut e.mc, query, remote_room_ids, 50)
+        if srv_res is .Ok(resp) {
+            for item in resp.results {
+                let eid = item.event.event_id.clone()
+                if eid.is_empty() || seen.contains(eid) { continue }
+                let _ = seen.insert(eid.clone())
+                let body = if (try document(item.event.content_json)) is .Ok(doc) {
+                    value(doc.root(), "body")
+                } else {
+                    ""
+                }
+                if body.is_empty() { continue }
+                let rid = item.room_id.clone()
+                let rname = room_names.get_cloned(rid) ?? rid.clone()
+                let sname = sender_display_name_cached(mut e.store, mut loaded_rooms, mut name_cache, rid, item.event.sender)?
+                hits.push(plasma.model.SearchHit {
+                    room_id: rid,
+                    room_name: rname,
+                    event_id: eid,
+                    sender_name: sname,
+                    snippet: body,
+                    ts: item.event.origin_server_ts,
+                })
             }
-            if body.is_empty() { continue }
-            let rid = item.room_id.clone()
-            let rname = room_names.get_cloned(rid) ?? rid.clone()
-            let sname = sender_display_name(mut e.store, rid, item.event.sender)?
-            hits.push(plasma.model.SearchHit {
-                room_id: rid,
-                room_name: rname,
-                event_id: eid,
-                sender_name: sname,
-                snippet: body,
-                ts: item.event.origin_server_ts,
-            })
         }
     }
 
@@ -211,14 +236,12 @@ pub fn PlasmaEngine.apply_role_template_to_space(
     let children = space_child_rooms(mut e.store, space_id)?
     let updated: u64 = 0
     for child in children {
+        // Propagate thresholds, event overrides, and custom roles while strictly preserving
+        // each child room's existing per-user power-level assignments (matches preview).
         let merged = template.power_levels.clone()
         merged.room_version = child.room_version.clone()
         merged.creators = child.power_levels.creators.clone()
-        child.power_levels.users.for_each { uid, lv =>
-            if !merged.users.contains(uid) {
-                merged.users.insert(uid.clone(), lv)
-            }
-        }
+        merged.users = child.power_levels.users.clone()
         e.save_custom_roles(child.room_id, template.roles)?
         e.update_power_levels(child.room_id, merged)?
         updated += 1
@@ -273,11 +296,13 @@ priv fn build_voice_participants(
 ) -> Vec<plasma.model.VoiceParticipant> needs { std.sys.Fs } fails { Error } {
     let meta = load_room_meta(mut store, room_id)?
     let out: Vec<plasma.model.VoiceParticipant> = []
+    let loaded_rooms: Set<str> = Set.new()
+    let name_cache: Map<str, str> = Map.new()
     let saw_self = false
     for cm in meta.call_members {
         let is_self = cm.user_id == own_user && cm.device_id == own_device
         if is_self { saw_self = true }
-        let disp = sender_display_name(mut store, room_id, cm.user_id)?
+        let disp = sender_display_name_cached(mut store, mut loaded_rooms, mut name_cache, room_id, cm.user_id)?
         out.push(plasma.model.VoiceParticipant {
             user_id: cm.user_id.clone(),
             display_name: disp,
@@ -288,7 +313,7 @@ priv fn build_voice_participants(
         })
     }
     if !saw_self {
-        let disp = sender_display_name(mut store, room_id, own_user)?
+        let disp = sender_display_name_cached(mut store, mut loaded_rooms, mut name_cache, room_id, own_user)?
         out.push(plasma.model.VoiceParticipant {
             user_id: own_user.clone(),
             display_name: disp,

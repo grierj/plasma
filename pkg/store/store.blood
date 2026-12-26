@@ -411,6 +411,25 @@ priv fn read_rooms(st: bsqlite.Statement) -> plasma.model.RoomSummary fails { Er
     }
 }
 
+pub fn PlasmaStore.begin_tx(mut s: PlasmaStore) needs { std.sys.Fs } fails { Error } {
+    let _ = s.db.exec("BEGIN IMMEDIATE") catch { e => fail sql_error(e) }
+}
+
+pub fn PlasmaStore.commit_tx(mut s: PlasmaStore) needs { std.sys.Fs } fails { Error } {
+    let _ = s.db.exec("COMMIT") catch { e => fail sql_error(e) }
+}
+
+pub fn PlasmaStore.rollback_tx(mut s: PlasmaStore) needs { std.sys.Fs } {
+    let _ = (try s.db.exec("ROLLBACK")).ok()
+}
+
+pub fn PlasmaStore.load_room(mut s: PlasmaStore, room_id: str) -> Option<plasma.model.RoomSummary> needs { std.sys.Fs } fails { Error } {
+    let rows = query<plasma.model.RoomSummary>(mut s,
+        "SELECT room_id, name, canonical_alias, topic, avatar_mxc, kind, parent_space_id, category_name, is_encrypted, unread_count, highlight_count, prev_batch, last_activity_ts, last_message_preview, power_levels_json FROM rooms WHERE room_id=?",
+        [text(room_id)], { st => try read_rooms(st) })?
+    rows.get_cloned(0)
+}
+
 pub fn PlasmaStore.load_rooms(mut s: PlasmaStore) -> Vec<plasma.model.RoomSummary> needs { std.sys.Fs } fails { Error } {
     query<plasma.model.RoomSummary>(mut s,
         "SELECT room_id, name, canonical_alias, topic, avatar_mxc, kind, parent_space_id, category_name, is_encrypted, unread_count, highlight_count, prev_batch, last_activity_ts, last_message_preview, power_levels_json FROM rooms ORDER BY last_activity_ts DESC,room_id",
@@ -641,6 +660,26 @@ pub fn PlasmaStore.put_media(mut s: PlasmaStore, media: StoredMedia) needs { std
     ])?
 }
 
+priv fn read_media_size_row(st: bsqlite.Statement) -> (str, i64) fails { Error } {
+    (string(st, 0)?, integer(st, 1)?)
+}
+
+/// Evicts oldest media_cache entries when total cached bytes exceed `max_bytes`.
+pub fn PlasmaStore.prune_media_cache(mut s: PlasmaStore, max_bytes: i64) needs { std.sys.Fs } fails { Error } {
+    if max_bytes <= 0 { return }
+    let rows = query<(str, i64)>(mut s,
+        "SELECT mxc_uri, length(data) FROM media_cache ORDER BY fetched_ts ASC",
+        [], { st => try read_media_size_row(st) })?
+    let total: i64 = 0
+    for r in rows { total += r.1 }
+    if total <= max_bytes { return }
+    for r in rows {
+        if total <= max_bytes { break }
+        s.write("DELETE FROM media_cache WHERE mxc_uri=?", [text(r.0)])?
+        total -= r.1
+    }
+}
+
 priv fn read_media_cache(st: bsqlite.Statement) -> StoredMedia fails { Error } {
     StoredMedia {
         mxc_uri: string(st, 0)?,
@@ -686,6 +725,27 @@ pub fn PlasmaStore.delete_room(mut s: PlasmaStore, room_id: str) needs { std.sys
     s.write("DELETE FROM rooms WHERE room_id=?", [text(room_id)])?
 }
 
+/// Removes room summary and associated projection/membership/search/receipt/space rows on leave.
+pub fn PlasmaStore.delete_room_data(mut s: PlasmaStore, room_id: str) needs { std.sys.Fs } fails { Error } {
+    s.write("DELETE FROM rooms WHERE room_id=?", [text(room_id)])?
+    s.write("DELETE FROM room_members WHERE room_id=?", [text(room_id)])?
+    s.write("DELETE FROM read_receipts WHERE room_id=?", [text(room_id)])?
+    s.write("DELETE FROM room_search_index WHERE room_id=?", [text(room_id)])?
+    s.write("DELETE FROM audit_log WHERE room_id=?", [text(room_id)])?
+    s.write("DELETE FROM custom_roles WHERE room_id=?", [text(room_id)])?
+    s.write("DELETE FROM account_data WHERE scope_room_id=?", [text(room_id)])?
+    s.write("DELETE FROM space_children WHERE space_id=? OR child_id=?", [text(room_id), text(room_id)])?
+    s.write("DELETE FROM events WHERE room_id=?", [text(room_id)])?
+}
+
+pub fn PlasmaStore.delete_space_child(mut s: PlasmaStore, space_id: str, child_id: str) needs { std.sys.Fs } fails { Error } {
+    s.write("DELETE FROM space_children WHERE space_id=? AND child_id=?", [text(space_id), text(child_id)])?
+}
+
+pub fn PlasmaStore.delete_search_event(mut s: PlasmaStore, event_id: str) needs { std.sys.Fs } fails { Error } {
+    s.write("DELETE FROM room_search_index WHERE event_id=?", [text(event_id)])?
+}
+
 pub fn PlasmaStore.delete_outbound_group_session(mut s: PlasmaStore, room_id: str) needs { std.sys.Fs } fails { Error } {
     s.write("DELETE FROM outbound_group_sessions WHERE room_id=?", [text(room_id)])?
 }
@@ -696,7 +756,7 @@ pub fn PlasmaStore.set_device_verified(mut s: PlasmaStore, user_id: str, device_
 }
 
 pub fn PlasmaStore.append_event(mut s: PlasmaStore, room_id: str, event_id: str, sender: str, event_type: str, origin_server_ts: i64, raw_json: str, decrypted_json: Option<str>) needs { std.sys.Fs } fails { Error } {
-    s.write("INSERT OR IGNORE INTO events(room_id,event_id,sender,event_type,origin_server_ts,raw_json,decrypted_json) VALUES (?,?,?,?,?,?,?)",
+    s.write("INSERT INTO events(room_id,event_id,sender,event_type,origin_server_ts,raw_json,decrypted_json) VALUES (?,?,?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET origin_server_ts=CASE WHEN events.raw_json LIKE '%\"local_echo\":true%' THEN excluded.origin_server_ts ELSE events.origin_server_ts END, raw_json=CASE WHEN events.raw_json LIKE '%\"local_echo\":true%' THEN excluded.raw_json ELSE events.raw_json END, decrypted_json=COALESCE(events.decrypted_json, excluded.decrypted_json)",
         [text(room_id), text(event_id), text(sender), text(event_type), .Int(origin_server_ts), text(raw_json), optional(decrypted_json)])?
 }
 

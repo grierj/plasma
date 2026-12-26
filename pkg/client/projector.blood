@@ -34,7 +34,10 @@ priv fn render_body(mut item: plasma.model.TimelineItem, content: std.json.DocNo
 }
 
 priv fn media_info(content: std.json.DocNode) -> Option<plasma.model.MediaInfo> {
-    let media = plasma.model.MediaInfo { url: value(content, "url"), filename: value(content, "body") }
+    let explicit_name = value(content, "filename")
+    let body_name = value(content, "body")
+    let fname = if !explicit_name.is_empty() { explicit_name } else { body_name }
+    let media = plasma.model.MediaInfo { url: value(content, "url"), filename: fname }
     if content.get("file") is .Some(file) {
         media.url = value(file, "url")
         media.encrypted_file_json = .Some(file.encode())
@@ -82,31 +85,22 @@ priv fn redactions(events: Vec<plasma.store.StoredEvent>) -> Set<str> {
     ids
 }
 
-priv fn sender_verified(ev: plasma.store.StoredEvent, devices: Vec<plasma.model.DeviceInfo>) -> bool {
-    if ev.decrypted_json.is_none() { return false }
-    let .Ok(doc) = try document(ev.raw_json) else { return false }
-    let .Some(content) = doc.root().get("content") else { return false }
+priv fn event_sender_trust(ev: plasma.store.StoredEvent, device_trust_map: Map<str, plasma.model.DeviceTrust>) -> plasma.model.DeviceTrust {
+    if ev.decrypted_json.is_none() { return .Unverified }
+    let .Ok(doc) = try document(ev.raw_json) else { return .Unverified }
+    let .Some(content) = doc.root().get("content") else { return .Unverified }
     let key = value(content, "sender_key")
-    for dev in devices {
-        if dev.user_id == ev.sender && dev.curve25519_key == key && (dev.verified || dev.trust == .VerifiedCrossSigned) && !dev.blacklisted {
-            return true
-        }
-    }
-    false
-}
-
-priv fn slice_contains_str(list: [str], needle: str) -> bool {
-    for item in list {
-        if item == needle { return true }
-    }
-    false
+    if key.is_empty() { return .Unverified }
+    device_trust_map.get_cloned("${ev.sender}\x00$key") ?? .Unverified
 }
 
 priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.model.RoomMember>,
-    devices: Vec<plasma.model.DeviceInfo>, pinned: [str], receipts: [plasma.model.ReadReceipt],
+    device_trust_map: Map<str, plasma.model.DeviceTrust>, pinned: [str], receipts: [plasma.model.ReadReceipt],
     me: str) -> (Vec<plasma.model.TimelineItem>, Vec<plasma.model.ThreadSummary>) {
     events.sort_by_key { ev => ev.origin_server_ts }
     let removed = redactions(events)
+    let pinned_set: Set<str> = Set.new()
+    for pid in pinned { let _ = pinned_set.insert(pid.clone()) }
     let items: Vec<plasma.model.TimelineItem> = []
     let indexes: Map<str, u64> = Map.new()
     let member_names: Map<str, str> = Map.new()
@@ -128,11 +122,12 @@ priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.
             room_id: ev.room_id.clone(),
             event_id: ev.event_id.clone(),
             sender: ev.sender.clone(),
-            sender_name: ev.sender.clone(),
+            sender_name: member_names.get_cloned(ev.sender) ?? ev.sender.clone(),
+            sender_avatar: member_avatars.get_cloned(ev.sender),
             origin_server_ts: ev.origin_server_ts,
             encrypted: ev.event_type == "m.room.encrypted",
             redacted,
-            pinned: slice_contains_str(pinned, ev.event_id),
+            pinned: pinned_set.contains(ev.event_id),
         }
         if content.get("m.relates_to") is .Some(rel) {
             let target = value(rel, "event_id")
@@ -169,13 +164,9 @@ priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.
             item.kind = message_kind(value(content, "msgtype"))
             render_body(mut item, content)
             item.media = media_info(content)
-            item.verified_sender = sender_verified(ev, devices)
-        }
-        for member in members {
-            if member.user_id != item.sender { continue }
-            item.sender_name = member.display_name.clone()
-            item.sender_avatar = member.avatar_mxc.clone()
-            break
+            let trust = event_sender_trust(ev, device_trust_map)
+            item.sender_trust = trust
+            item.verified_sender = trust == .VerifiedCrossSigned || trust == .VerifiedLocal
         }
         indexes.insert(ev.event_id.clone(), items.len())
         items.push(item)
@@ -371,15 +362,32 @@ priv fn compute_unread_divider(
 pub fn project_snapshot(mut store: plasma.store.PlasmaStore, session: Option<plasma.model.SessionInfo>,
     connection: plasma.model.ConnectionStatus, own_fingerprint: str, typing_by_room: Map<str, Vec<str>>,
     sas: Option<plasma.model.SasVerificationState>) -> plasma.model.UiSnapshot needs { std.sys.Fs } fails { Error } {
+    let empty_presence: Map<str, (plasma.model.Presence, str)> = Map.new()
+    project_snapshot_with_presence(mut store, session, connection, own_fingerprint, typing_by_room, empty_presence, sas)?
+}
+
+pub fn project_snapshot_with_presence(
+    mut store: plasma.store.PlasmaStore,
+    session: Option<plasma.model.SessionInfo>,
+    connection: plasma.model.ConnectionStatus,
+    own_fingerprint: str,
+    typing_by_room: Map<str, Vec<str>>,
+    presence_by_user: Map<str, (plasma.model.Presence, str)>,
+    sas: Option<plasma.model.SasVerificationState>,
+) -> plasma.model.UiSnapshot needs { std.sys.Fs } fails { Error } {
     let me = if session is .Some(s) { s.user_id.clone() } else { "" }
     let devices = store.load_all_device_keys() catch { err => fail Error.Store { err } }
     let all_cs = store.load_all_cross_signing_keys() catch { err => fail Error.Store { err } }
+    let device_trust_map: Map<str, plasma.model.DeviceTrust> = Map.new()
     for dev in mut devices {
         dev.trust = compute_device_trust(mut store, all_cs, me, dev)?
         if dev.trust == .VerifiedCrossSigned { dev.verified = true }
         let by_id = std.num.parse_i64((store.get_meta("dev_seen:${dev.user_id}:${dev.device_id}") catch { err => fail Error.Store { err } }) ?? "0") ?? 0
         let by_key = std.num.parse_i64((store.get_meta("dev_key_seen:${dev.user_id}:${dev.curve25519_key}") catch { err => fail Error.Store { err } }) ?? "0") ?? 0
         dev.last_seen_ts = std.num.max(by_id, by_key)
+        if !dev.curve25519_key.is_empty() {
+            device_trust_map.insert("${dev.user_id}\x00${dev.curve25519_key}", dev.trust)
+        }
     }
     let cs_status = compute_cross_signing_status(mut store, all_cs, devices, session)?
     let direct_rooms = load_direct_room_ids(mut store)?
@@ -412,25 +420,20 @@ pub fn project_snapshot(mut store: plasma.store.PlasmaStore, session: Option<pla
         let members = store.load_members(room.room_id) catch { err => fail Error.Store { err } }
         for member in mut members {
             member.power_level = room.power_levels.effective_level(member.user_id)
-            let (pres, sm) = load_user_presence(mut store, member.user_id)?
-            member.presence = pres
-            member.status_msg = sm
+            if presence_by_user.get_cloned(member.user_id) is .Some((pres, sm)) {
+                member.presence = pres
+                member.status_msg = sm
+            }
             if member.membership == .Join { room.member_count += 1 }
         }
         if direct_rooms.contains(room.room_id) { room.kind = .DirectMessage }
         room.name = fallback_room_name(room, members, me)
         room.avatar_mxc = fallback_dm_avatar(room, members, me)
         let window = store.get_meta("window:${room.room_id}") catch { err => fail Error.Store { err } }
-        let limit = std.num.parse_u64(window ?? "200") ?? 200
+        let limit = std.num.min(std.num.parse_u64(window ?? "200") ?? 200, 1000u64)
         let events = store.load_recent_events(room.room_id, limit) catch { err => fail Error.Store { err } }
-        for ev in mut events {
-            if ev.raw_json.contains("\"local_echo\":true") {
-                let echo = store.get_meta("echo:${ev.event_id}") catch { err => fail Error.Store { err } }
-                ev.origin_server_ts = std.num.parse_i64(echo ?? "") ?? ev.origin_server_ts
-            }
-        }
         let receipts = store.load_read_receipts(room.room_id) catch { err => fail Error.Store { err } }
-        let (items, threads) = timeline(mut events, members, snap.devices, room.pinned_event_ids, receipts, me)
+        let (items, threads) = timeline(mut events, members, device_trust_map, room.pinned_event_ids, receipts, me)
         if !items.is_empty() {
             let last = items.len() - 1
             room.last_message_preview = items[last].body.clone()

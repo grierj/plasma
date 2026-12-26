@@ -29,7 +29,6 @@ priv fn live_shell(app: AppHost, mut sh: ui.app.Shell<u8, plasma.ui.PlasmaMsg>) 
         capacity: 1024u64,
     }
     sh.window_with(MAIN_WIN_ID, "Plasma", spec)
-    sh.every("engine_poll", std.time.millis(50), .Noop)
 }
 
 priv fn live_draw(_wid: u8, app: AppHost, mut v: ui.View<plasma.ui.PlasmaMsg>) {
@@ -43,6 +42,9 @@ priv fn live_update(mut app: AppHost, move msg: plasma.ui.PlasmaMsg, mut cmds: u
 priv fn drop_cmd(move _c: plasma.client.EngineCmd) {}
 priv fn drop_evt(move _e: plasma.client.EngineEvent) {}
 priv fn drop_str(move _s: str) {}
+priv fn drop_notif(move _n: plasma.platform.NotificationRequest) {}
+priv fn drop_upd_cmd(move _c: UpdateCmd) {}
+priv fn drop_upd_evt(move _e: UpdateEvent) {}
 
 priv fn drop_worker_start(move ws: WorkerStart) {
     let WorkerStart { db_path: _, homeserver: _, master_key: _, sliding_sync: _, cmd_rx, evt_tx } = ws
@@ -50,8 +52,8 @@ priv fn drop_worker_start(move ws: WorkerStart) {
     std.sync.Sink.release(move evt_tx)
 }
 
-priv fn run_diagnostics(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-    let kr = plasma.platform.load_or_create_master_key("default")
+priv fn run_diagnostics(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let kr = plasma.platform.lookup_master_key_readonly("default")
     let data_dir = resolve_data_dir(args.data_dir)
     let sync_mode = if args.sliding_sync { "sliding" } else { "v3" }
     let report = plasma.platform.collect_diagnostics(plasma.platform.DiagnosticsInput {
@@ -130,6 +132,16 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
     let evt_sink = evt_ch.sink()
     let url_ch = std.sync.Channel.unbounded<str>()
     let url_sink = url_ch.sink()
+    let notif_ch = std.sync.Channel.unbounded<plasma.platform.NotificationRequest>()
+    let notif_sink = notif_ch.sink()
+    let upd_cmd_ch = std.sync.Channel.unbounded<UpdateCmd>()
+    let upd_cmd_sink = upd_cmd_ch.sink()
+    let upd_evt_ch = std.sync.Channel.unbounded<UpdateEvent>()
+    let upd_evt_sink = upd_evt_ch.sink()
+
+    let self_exec = (try std.sys.Process.self_path()).ok() ?? ""
+    let upd_exec = self_exec.clone()
+    let upd_data_dir = data_dir.clone()
 
     let start_q = std.sync.Channel.new<WorkerStart>(1)
     let hs = args.homeserver.clone()
@@ -146,7 +158,13 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
             drop_worker_start(move item)
             std.sync.Sink.release(move cmd_sink)
             std.sync.Sink.release(move url_sink)
+            std.sync.Sink.release(move notif_sink)
+            std.sync.Sink.release(move upd_cmd_sink)
+            std.sync.Sink.release(move upd_evt_sink)
             std.sync.Channel.close_drain(move url_ch, drop_str)
+            std.sync.Channel.close_drain(move notif_ch, drop_notif)
+            std.sync.Channel.close_drain(move upd_cmd_ch, drop_upd_cmd)
+            std.sync.Channel.close_drain(move upd_evt_ch, drop_upd_evt)
             std.sync.Channel.close_drain(move evt_ch, drop_evt)
             std.sync.Channel.close_drain(move start_q, drop_worker_start)
             std.sys.Stdio.eprintln("plasma: failed to initialize worker queue")
@@ -161,12 +179,25 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
     let initial_ui = plasma.ui.PlasmaUiState.new_login(args.homeserver)
     initial_ui.mode = args.mode
     initial_ui.sliding_sync_active = args.sliding_sync
+    initial_ui.app_version = APP_VERSION
     let app = AppHost { ui: move initial_ui, width: args.width, height: args.height }
     let pending_media: Vec<PendingMedia> = []
+    let gpu_cache = GpuImageCache {}
     let notif_tracker = NotificationTracker {}
     let pending_notifs: Vec<plasma.platform.NotificationRequest> = []
     let requested_media: Set<str> = Set.new()
     let auto_loaded_rooms: Set<str> = Set.new()
+    let latest_release: Option<ReleaseInfo> = .None
+    let last_update_check_ms: i64 = 0
+    let last_scan_room_id: Option<str> = .None
+    let needs_media_scan = true
+    let last_toast_seen: Option<str> = .None
+    let toast_shown_ms: i64 = 0
+    let wants_restart = false
+
+    // Schedule startup GitHub release check once right away.
+    let _ = upd_cmd_sink.try_send(.Check { force: false })
+    last_update_check_ms = std.sys.Clock.wall().ns / 1_000_000
 
     scope {
         let url_opener = fork {
@@ -174,6 +205,35 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                 match try url_ch.recv() {
                     .Ok(url) => {
                         let _ = plasma.platform.open_external_url(url)
+                    }
+                    .Err(_) => break
+                }
+            }
+        }
+        let notif_sender = fork {
+            loop {
+                match try notif_ch.recv() {
+                    .Ok(req) => {
+                        let _ = plasma.platform.send_notification(req)
+                    }
+                    .Err(_) => break
+                }
+            }
+        }
+        let upd_worker = fork {
+            loop {
+                match try upd_cmd_ch.recv() {
+                    .Ok(.Shutdown) => break
+                    .Ok(.Check { .. }) => {
+                        let ev = check_github_latest_release(APP_VERSION, upd_exec)
+                        let _ = upd_evt_sink.try_send(move ev)
+                    }
+                    .Ok(.DownloadAndInstall { info }) => {
+                        let ev = match try download_and_install_release(info, upd_exec, upd_data_dir) {
+                            .Ok(ver) => UpdateEvent.Installed { version: ver }
+                            .Err(err) => UpdateEvent.Failed { message: err.message }
+                        }
+                        let _ = upd_evt_sink.try_send(move ev)
                     }
                     .Err(_) => break
                 }
@@ -196,24 +256,103 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
 
         let r = ui.app.Runner.open<u8, plasma.ui.PlasmaMsg>()
         defer r.close()
+        r.set_idle_wait_ms(50u64)
         loop {
             let dirty = false
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000
+
+            // Check for GitHub updates at most once every 24 hours while long-running.
+            if should_run_update_check(last_update_check_ms, now_ms, false) {
+                last_update_check_ms = now_ms
+                let _ = upd_cmd_sink.try_send(.Check { force: false })
+            }
+
             if app.ui.logged_in {
                 let scrolled_up = r.is_scrolled_up(MAIN_WIN_ID, plasma.ui.messages_scroll_id(), 80.0)
                 app.ui.timeline_scrolled_up = scrolled_up
                 if !scrolled_up && app.ui.unread_below_count > 0 {
                     app.ui.unread_below_count = 0
                     dirty = true
+                    if !app.ui.demo_mode && app.ui.selected_room_id is .Some(rid) {
+                        if app.ui.snapshot.messages_by_room.get_view(rid) is .Some(msgs) && !msgs.is_empty() {
+                            let last_ev = msgs[msgs.len() - 1].event_id.clone()
+                            if last_ev != app.ui.last_receipt_event_id {
+                                app.ui.last_receipt_event_id = last_ev.clone()
+                                let _ = cmd_sink.try_send(.SendReadReceipt { room_id: rid.clone(), event_id: last_ev })
+                            }
+                        }
+                    }
                 }
             }
+
+            // Auto-dismiss transient toasts after 4.5s.
+            if app.ui.toast_text != last_toast_seen {
+                last_toast_seen = app.ui.toast_text.clone()
+                toast_shown_ms = now_ms
+            } else if app.ui.toast_text.is_some() && now_ms - toast_shown_ms >= 4500 {
+                app.ui.toast_text = .None
+                last_toast_seen = .None
+                dirty = true
+            }
+
+            // Drain update checker events.
+            loop {
+                match upd_evt_ch.try_recv() {
+                    .Ok(.UpToDate { checked_version }) => {
+                        let was_checking = app.ui.update_status is .Checking
+                        app.ui.update_status = .UpToDate { checked_version: checked_version.clone() }
+                        if was_checking {
+                            app.ui.toast_text = .Some("Plasma v${APP_VERSION} is up to date")
+                        }
+                        dirty = true
+                    }
+                    .Ok(.Available { info, can_self_install }) => {
+                        let dismissed = match app.ui.update_status {
+                            .Available { version, dismissed: d, .. } => version == info.version && d
+                            _ => false
+                        }
+                        app.ui.update_status = .Available {
+                            version: info.version.clone(),
+                            release_url: info.release_url.clone(),
+                            can_self_install,
+                            dismissed,
+                        }
+                        latest_release = .Some(move info)
+                        dirty = true
+                    }
+                    .Ok(.Installed { version }) => {
+                        app.ui.update_status = .ReadyToRestart { version: version.clone() }
+                        app.ui.toast_text = .Some("Plasma v${version} installed — click Restart Now to apply")
+                        dirty = true
+                    }
+                    .Ok(.Failed { message }) => {
+                        let show_err = match app.ui.update_status {
+                            .Checking | .Downloading { .. } => true
+                            _ => false
+                        }
+                        if show_err {
+                            app.ui.update_status = .Failed { message: message.clone() }
+                            app.ui.toast_text = .Some("Update failed: ${message}")
+                            dirty = true
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+
+            // Drain Matrix worker events.
             loop {
                 match evt_ch.try_recv() {
                     .Ok(ev) => {
                         let is_logout = ev is .LoggedOut
                         if apply_engine_event(mut app.ui, move ev, mut pending_media, mut notif_tracker, mut pending_notifs) {
                             dirty = true
+                            needs_media_scan = true
                         }
                         if is_logout {
+                            let _ = r.with_window(MAIN_WIN_ID) { mut win =>
+                                release_all_gpu_images(mut app.ui, mut win, mut gpu_cache)
+                            }
                             requested_media.clear()
                             auto_loaded_rooms.clear()
                         }
@@ -224,17 +363,19 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
             if !pending_notifs.is_empty() {
                 let to_send = std.mem.replace(mut pending_notifs, [])
                 for req in move to_send {
-                    let _ = plasma.platform.send_notification(req)
+                    let _ = notif_sink.try_send(move req)
                 }
             }
             if !pending_media.is_empty() {
                 let _ = r.with_window(MAIN_WIN_ID) { mut win =>
-                    if upload_pending_media(mut app.ui, mut win, mut pending_media) {
+                    if upload_pending_media_cached(mut app.ui, mut win, mut pending_media, mut gpu_cache, mut requested_media) {
                         dirty = true
                     }
                 }
             }
-            if app.ui.logged_in {
+            if app.ui.logged_in && !app.ui.demo_mode && (needs_media_scan || app.ui.selected_room_id != last_scan_room_id) {
+                needs_media_scan = false
+                last_scan_room_id = app.ui.selected_room_id.clone()
                 let media_cmds = collect_missing_room_media(app.ui, mut requested_media)
                 for mcmd in move media_cmds {
                     let _ = cmd_sink.try_send(move mcmd)
@@ -255,21 +396,52 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
 
             let actions = app.ui.drain_actions()
             for act in move actions {
-                if act is .OpenExternalUrl { url } {
-                    let _ = url_sink.try_send(url.clone())
-                    continue
-                }
-                match try action_to_cmd(move act) {
-                    .Ok(.Some(cmd)) => {
-                        let _ = cmd_sink.try_send(move cmd)
+                match move act {
+                    .OpenExternalUrl { url } => {
+                        let _ = url_sink.try_send(url.clone())
                     }
-                    .Ok(.None) => {}
-                    .Err(err) => {
-                        app.ui.toast_text = .Some(err.message)
-                        r.invalidate_all()
+                    .CopyToClipboard { text } => {
+                        let _ = r.with_window(MAIN_WIN_ID) { mut win =>
+                            let _ = win.clipboard_write(text)
+                        }
+                    }
+                    .CheckForUpdate => {
+                        last_update_check_ms = std.sys.Clock.wall().ns / 1_000_000
+                        let _ = upd_cmd_sink.try_send(.Check { force: true })
+                    }
+                    .DownloadAndInstallUpdate => {
+                        if latest_release is .Some(info) {
+                            let _ = upd_cmd_sink.try_send(.DownloadAndInstall { info: info.clone() })
+                        } else {
+                            app.ui.update_status = .Failed { message: "No release info loaded yet" }
+                            r.invalidate_all()
+                        }
+                    }
+                    .RestartApp => {
+                        if spawn_detached_restart(self_exec) {
+                            wants_restart = true
+                            break
+                        } else {
+                            app.ui.toast_text = .Some("Update installed — please reopen Plasma manually")
+                            r.invalidate_all()
+                        }
+                    }
+                    other => {
+                        if app.ui.demo_mode { continue }
+                        match try action_to_cmd(move other) {
+                            .Ok(.Some(cmd)) => {
+                                let _ = cmd_sink.try_send(move cmd)
+                            }
+                            .Ok(.None) => {}
+                            .Err(err) => {
+                                app.ui.toast_text = .Some(err.message)
+                                r.invalidate_all()
+                            }
+                        }
                     }
                 }
             }
+            if wants_restart { break }
         }
 
         let _ = cmd_sink.try_send(.Shutdown)
@@ -277,10 +449,21 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
         std.sync.Sink.release(move cmd_sink)
         url_sink.close()
         std.sync.Sink.release(move url_sink)
+        notif_sink.close()
+        std.sync.Sink.release(move notif_sink)
+        let _ = upd_cmd_sink.try_send(.Shutdown)
+        upd_cmd_sink.close()
+        std.sync.Sink.release(move upd_cmd_sink)
         worker.join()
         url_opener.join()
+        notif_sender.join()
+        upd_worker.join()
+        std.sync.Sink.release(move upd_evt_sink)
     }
     std.sync.Channel.close_drain(move url_ch, drop_str)
+    std.sync.Channel.close_drain(move notif_ch, drop_notif)
+    std.sync.Channel.close_drain(move upd_cmd_ch, drop_upd_cmd)
+    std.sync.Channel.close_drain(move upd_evt_ch, drop_upd_evt)
     std.sync.Channel.close_drain(move evt_ch, drop_evt)
     std.sync.Channel.close_drain(move start_q, drop_worker_start)
     0u8

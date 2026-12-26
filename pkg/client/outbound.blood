@@ -136,12 +136,14 @@ pub fn encrypt_room_event(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClie
             fresh
         }
     }
-    // If a share fails after delivery, discard the incomplete recipient list.
-    if shared.len() < desired.len() { invalidate_outbound_session(mut store, room_id)? }
+    // Share room key per missing device; isolate single-device failures (e.g., exhausted OTKs on an
+    // abandoned device) so one broken device cannot break encrypted sending for healthy recipients.
     for dev in devices {
         if shared.contains(recipient_id(dev)) { continue }
-        share_group(mgr, mut mc, mut store, dev, group, room_id, now_ms)?
-        shared.push(recipient_id(dev))
+        let share_res = try share_group(mgr, mut mc, mut store, dev, group, room_id, now_ms)
+        if share_res is .Ok(_) {
+            shared.push(recipient_id(dev))
+        }
     }
     let cipher = group.encrypt(room_payload(room_id, event_type, content_json)) catch { err => fail crypto_error(err) }
     store.save_outbound_group_session(plasma.store.StoredOutboundGroupSession {

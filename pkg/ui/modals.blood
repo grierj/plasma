@@ -114,8 +114,9 @@ pub fn draw_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>)
     })
 
     v.col("modal_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
+        v.on_click(.CloseModal)
         v.key(ui.KeyIn.Escape, ui.Mods {}, .EscapePressed)
-        if s.modal is .Settings | .Security {
+        if s.modal is .Settings {
             v.key(ui.KeyIn.Up, ui.Mods {}, .KonamiKey { key: .Up })
             v.key(ui.KeyIn.Down, ui.Mods {}, .KonamiKey { key: .Down })
             v.key(ui.KeyIn.Left, ui.Mods {}, .KonamiKey { key: .Left })
@@ -142,6 +143,7 @@ pub fn draw_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>)
             .AuditLog => draw_audit_modal(s, p, mut v)
             .EmojiPicker { event_id } => draw_emoji_picker_modal(s, event_id, p, mut v)
             .InviteToRoom { room_id } => draw_invite_modal(s, room_id, p, mut v)
+            .ImageLightbox { mxc_uri, filename, w, h, event_id } => draw_image_lightbox_modal(s, mxc_uri, filename, w, h, event_id, p, mut v)
         }
     }
 }
@@ -221,12 +223,16 @@ priv fn draw_quick_switcher_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.V
     })
 
     let hits = rank_switcher_rooms(s, s.switcher_query.value)
+    let sel_ix = if hits.is_empty() { 0u64 } else if s.switcher_selected_ix < hits.len() { s.switcher_selected_ix } else { hits.len() - 1 }
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 500.0 }, gap: 14.0, style: card_st }) { mut v =>
+        v.on_click(.Noop)
         draw_modal_header("Quick Switcher", "Fuzzy search channels, Spaces, and Direct Messages", p, mut v)
 
         v.col("switcher_search", ui.Box { w: .Fill }) { mut v =>
             v.text_field("switcher_input", "Type a channel, person, or topic...", s.switcher_query, spec, on_switcher_change)
+            v.on_key(ui.KeyIn.Up, ui.Mods {}, .SwitcherMoveSelection { delta: -1 })
+            v.on_key(ui.KeyIn.Down, ui.Mods {}, .SwitcherMoveSelection { delta: 1 })
             v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SwitcherConfirmTop)
         }
 
@@ -244,9 +250,9 @@ priv fn draw_quick_switcher_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.V
                             }
                             n
                         }
-                        .None => "Direct Message"
+                        .None => if r.kind is .DirectMessage { "Direct Message" } else { "Room" }
                     }
-                    v.row_at("hit", idx, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 8.0, style: if idx == 0 { row_top_st } else { row_idle_st } }) { mut v =>
+                    v.row_at("hit", idx, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 8.0, style: if idx == sel_ix { row_top_st } else { row_idle_st } }) { mut v =>
                         v.on_click(.SwitcherPickRoom { room_id: r.room_id.clone() })
                         if lookup_image(s, r.avatar_mxc) is .Some(img_id) {
                             draw_clipped_avatar("r_av", 20.0, 6.0, false, user_color(p, r.room_id), p.on_accent, r.name, 9.0, .Some(img_id), mut v)
@@ -310,6 +316,7 @@ priv fn draw_create_card(s: PlasmaUiState, p: PlasmaPalette, is_space: bool, mut
     let submit_msg: PlasmaMsg = if is_space { .SubmitCreateSpace } else { .SubmitCreateRoom }
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 440.0 }, gap: 14.0, style: card_st }) { mut v =>
+        v.on_click(.Noop)
         if is_space {
             draw_modal_header("Create a Matrix Space", "Organize channels and communities in your rail", p, mut v)
         } else {
@@ -456,8 +463,9 @@ priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pl
     let ls_relax = (prefs.line_spacing - 1.35).abs() < 0.08
     let ls_loose = prefs.line_spacing >= 1.48
 
-    v.col("modal_card", ui.Box { w: .Fixed { pt: 500.0 }, gap: 11.0, style: card_st }) { mut v =>
-        draw_modal_header("Workspace Settings", "Account, typography, and link behavior", p, mut v)
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 500.0 }, gap: 10.0, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header("Workspace Settings", "Account, typography, links, and updates", p, mut v)
 
         v.row("profile_card", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: box_st }) { mut v =>
             draw_clipped_avatar("av", 44.0, 14.0, false, user_color(p, me_id), p.on_accent, me_name, 14.0, lookup_image(s, me_avatar), mut v)
@@ -526,6 +534,47 @@ priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pl
                 if prefs.clickable_urls { on_pill_st } else { off_pill_st },
                 .ToggleClickableUrls,
             )
+        }
+
+        v.row("updates_row", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: box_st }) { mut v =>
+            v.col("upd_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                v.text("t", "UPDATES · v${s.app_version}", lbl_st)
+                let upd_sub = match s.update_status {
+                    .Idle => "Checks GitHub releases at startup & daily"
+                    .Checking => "Checking GitHub for a newer release..."
+                    .UpToDate { checked_version } => "Up to date (latest v${checked_version})"
+                    .Available { version, .. } => "Plasma v${version} is ready to download"
+                    .Downloading { version } => "Downloading & verifying v${version}..."
+                    .ReadyToRestart { version } => "Plasma v${version} installed — restart to apply"
+                    .Failed { message } => ellipsize(message, 46)
+                }
+                v.text("m", upd_sub, sub_st)
+            }
+            match s.update_status {
+                .Available { release_url, can_self_install, .. } => {
+                    if can_self_install {
+                        v.button_box("settings_upd_install", "Install Update", .Hug, .Fixed { pt: 28.0 }, theme_btn_st, .InstallUpdate)
+                    } else {
+                        v.button_box("settings_upd_open", "Open Release", .Hug, .Fixed { pt: 28.0 }, theme_btn_st, .OpenExternalUrl { url: release_url.clone() })
+                    }
+                }
+                .ReadyToRestart { .. } => {
+                    v.button_box(
+                        "settings_upd_restart",
+                        "Restart Now",
+                        .Hug,
+                        .Fixed { pt: 28.0 },
+                        v.style(pill_button_style(p.emerald, p.accent_hover, on_bright_accent(), 8.0, 12.0, 5.0, 11.5, ui.FACE_BOLD)),
+                        .RestartForUpdate,
+                    )
+                }
+                .Checking | .Downloading { .. } => {
+                    v.text("busy", "Working...", sub_st)
+                }
+                _ => {
+                    v.button_box("settings_upd_check", "Check Now", .Hug, .Fixed { pt: 28.0 }, seg_idle_st, .CheckForUpdate)
+                }
+            }
         }
 
         v.row("settings_footer", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
@@ -617,6 +666,7 @@ priv fn draw_member_card(s: PlasmaUiState, target_uid: str, p: PlasmaPalette, mu
     let can_ban = room.power_levels.can_ban(me_id) && me_id != target_uid && me_level > target_level
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 396.0 }, gap: 14.0, style: card_st }) { mut v =>
+        v.on_click(.Noop)
         draw_modal_header("Member Profile", "Room role & moderation actions", p, mut v)
 
         v.row("mc_head", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
@@ -675,21 +725,30 @@ priv fn draw_member_card(s: PlasmaUiState, target_uid: str, p: PlasmaPalette, mu
     }
 }
 
-priv fn modal_lower_ascii(raw: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..raw.len() {
-        let b = raw.byte(i)
-        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
-    }
-    out.to_str() ?? ""
-}
-
 priv fn emoji_entry_matches(entry: EmojiEntry, q_lo: str) -> bool {
     if q_lo.is_empty() { return true }
     if entry.emoji == q_lo { return true }
-    if modal_lower_ascii(entry.label).contains(q_lo) { return true }
-    if modal_lower_ascii(entry.keywords).contains(q_lo) { return true }
-    modal_lower_ascii(entry.category).contains(q_lo)
+    if ascii_lower(entry.label).contains(q_lo) { return true }
+    if ascii_lower(entry.keywords).contains(q_lo) { return true }
+    ascii_lower(entry.category).contains(q_lo)
+}
+
+/// Returns the top matching emoji key for `query`, used when pressing Enter in the Emoji Picker.
+pub fn top_matching_emoji(s: PlasmaUiState, query: str) -> Option<str> {
+    let q_lo = ascii_lower(query.trim())
+    if q_lo.is_empty() {
+        if s.prefs.recent_emojis.get_view(0) is .Some(first) {
+            if !first.is_empty() { return .Some(first.to_owned()) }
+        }
+        return .Some("👍")
+    }
+    let catalog = emoji_catalog()
+    for i in 0..catalog.len() {
+        if emoji_entry_matches(catalog[i], q_lo) {
+            return .Some(catalog[i].emoji.clone())
+        }
+    }
+    .None
 }
 
 priv fn draw_emoji_cell_row(
@@ -757,7 +816,7 @@ priv fn draw_emoji_picker_modal(s: PlasmaUiState, event_id: str, p: PlasmaPalett
         text_align: .Some(.Center),
     })
 
-    let q_lo = modal_lower_ascii(s.emoji_query.value.trim())
+    let q_lo = ascii_lower(s.emoji_query.value.trim())
     let catalog = emoji_catalog()
 
     let recent_keys: Vec<str> = if s.prefs.recent_emojis.is_empty() {
@@ -784,10 +843,12 @@ priv fn draw_emoji_picker_modal(s: PlasmaUiState, event_id: str, p: PlasmaPalett
     let cats: [str; 4] = ["Reactions", "Smileys", "Celebration", "Dev & Tech"]
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 468.0 }, gap: 11.0, style: card_st }) { mut v =>
+        v.on_click(.Noop)
         draw_modal_header("Add Reaction", "Recently used at top · scroll to browse all emojis", p, mut v)
 
         v.col("emoji_search", ui.Box { w: .Fill }) { mut v =>
             v.text_field("emoji_input", "Search reactions (e.g. fire, heart, rocket)...", s.emoji_query, spec, on_emoji_query_change)
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .EmojiConfirmTop { event_id: event_id.clone() })
         }
 
         if q_lo.is_empty() && !recent_entries.is_empty() {
@@ -860,6 +921,7 @@ priv fn draw_invite_modal(s: PlasmaUiState, target_room_id: str, p: PlasmaPalett
     }
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 430.0 }, gap: 14.0, style: card_st }) { mut v =>
+        v.on_click(.Noop)
         draw_modal_header("Invite to ${ellipsize(room_label, 24)}", "Send a Matrix room invitation by user ID", p, mut v)
 
         v.text("inv_lbl", "MATRIX USER ID", lbl_st)
@@ -872,6 +934,63 @@ priv fn draw_invite_modal(s: PlasmaUiState, target_room_id: str, p: PlasmaPalett
             v.space()
             v.button_box("invite_cancel", "Cancel", .Hug, .Fixed { pt: 36.0 }, cancel_btn_st, .CloseModal)
             v.button_box("invite_submit_btn", "Send Invite", .Hug, .Fixed { pt: 36.0 }, primary_btn_st, .SubmitInvite)
+        }
+    }
+}
+
+priv fn draw_image_lightbox_modal(
+    s: PlasmaUiState,
+    mxc_uri: str,
+    filename: str,
+    w: u32,
+    h: u32,
+    event_id: str,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let card_st = modal_card_style(p, mut v)
+    let vp = v.vp()
+    let max_w = std.num.clamp<f32>(vp.w - 140.0, 280.0, 940.0)
+    let max_h = std.num.clamp<f32>(vp.h - 200.0, 200.0, 660.0)
+    let fw: f32 = if w > 0 { w.to_f32() } else { 640.0 }
+    let fh: f32 = if h > 0 { h.to_f32() } else { 420.0 }
+    let sx = if fw > max_w { max_w / fw } else { 1.0 }
+    let sy = if fh > max_h { max_h / fh } else { 1.0 }
+    let scale = std.num.min<f32>(sx, sy)
+    let disp_w = std.num.max<f32>(120.0, fw * scale)
+    let disp_h = std.num.max<f32>(90.0, fh * scale)
+    let card_w = std.num.max<f32>(disp_w + 40.0, 360.0)
+    let img_frame_st = v.style(ui.Style {
+        bg: .Some(p.code_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 10.0,
+        clip_children: true,
+    })
+    let dl_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 8.0, 14.0, 6.0, 12.0, ui.FACE_BOLD
+    ))
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+
+    let title = if filename.is_empty() { "Image Preview" } else { ellipsize(filename, 44) }
+    let dim_sub = if w > 0 && h > 0 { "${w} × ${h} px" } else { "Full-size image preview" }
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: 12.0, align: .Center, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header(title, dim_sub, p, mut v)
+        if lookup_image(s, .Some(mxc_uri.clone())) is .Some(img_id) {
+            v.col("lightbox_frame", ui.Box { w: .Fixed { pt: disp_w }, h: .Fixed { pt: disp_h }, align: .Center, justify: .Center, style: img_frame_st }) { mut v =>
+                v.image("lightbox_img", ui.Size { w: disp_w, h: disp_h }, img_id)
+            }
+        } else {
+            v.text("lightbox_missing", "Image is loading or unavailable.", sub_st)
+        }
+        v.row("lightbox_footer", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.space()
+            v.button_box("lightbox_dl_btn", "Download", .Hug, .Fixed { pt: 32.0 }, dl_btn_st, .DownloadMedia { event_id: event_id.clone() })
         }
     }
 }

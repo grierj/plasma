@@ -76,7 +76,11 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
             e.logout()?
             return [.LoggedOut]
         }
-        .SyncNow => e.sync_once(timeout)?
+        .SyncNow => {
+            if !e.sync_once_counted(timeout)? {
+                return []
+            }
+        }
         .SendMessage { room_id, body, reply_to } => { let _ = e.send_message(room_id, body, reply_to)? }
         .EditMessage { room_id, event_id, new_body } => { let _ = e.edit_message(room_id, event_id, new_body)? }
         .ToggleReaction { room_id, event_id, key, reacted_by_me, my_event_id } => {
@@ -111,7 +115,10 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
             }
             return []
         }
-        .SendTyping { room_id, typing } => e.send_typing(room_id, typing)?
+        .SendTyping { room_id, typing } => {
+            e.send_typing(room_id, typing)?
+            return []
+        }
         .SendReadReceipt { room_id, event_id } => e.send_read_receipt(room_id, event_id)?
         .SetPresence { presence, status_msg } => e.set_presence(presence, status_msg)?
         .SendThreadReply { room_id, thread_root_id, body } => { let _ = e.send_thread_reply(room_id, thread_root_id, body)? }
@@ -191,24 +198,39 @@ pub fn run_worker_with_key(
         }
     }
     let delay: u64 = 250000000
+    let last_sync_ms: i64 = 0
     while true {
+        let now = now_ms()
+        let sync_due = e.e2ee.is_some() && last_sync_ms > 0 && now - last_sync_ms >= 2000
         let timeout: u64 = 0
-        let cmd: EngineCmd = match cmd_rx.recv_timeout(delay) {
-            .Err(.Closed) => return
-            .Err(.Timeout) => {
-                if e.e2ee.is_none() { continue }
-                timeout = 1000
-                .SyncNow
+        let cmd: EngineCmd = if sync_due {
+            timeout = 1000
+            .SyncNow
+        } else {
+            match cmd_rx.recv_timeout(delay) {
+                .Err(.Closed) => return
+                .Err(.Timeout) => {
+                    if e.e2ee.is_none() { continue }
+                    timeout = 1000
+                    .SyncNow
+                }
+                .Ok(command) => command
             }
-            .Ok(command) => command
         }
         if cmd is .Shutdown { return }
+        if cmd is .SyncNow { last_sync_ms = now_ms() }
         let events = dispatch(mut e, cmd, timeout) catch {
             err => {
-                let ev = if cmd is .Login { EngineEvent.LoginFailed { message: std.text.show(err) } }
-                else { EngineEvent.Error { message: std.text.show(err) } }
-                let out_err: Vec<EngineEvent> = [ev]
-                out_err
+                if err is Error.Matrix { err: plasma.matrix.Error.Api { errcode, .. } } && errcode == "M_UNKNOWN_TOKEN" {
+                    let _ = (try e.logout()).ok()
+                    let out_tok: Vec<EngineEvent> = [.LoggedOut, .Error { message: "Session expired; please sign in again." }]
+                    out_tok
+                } else {
+                    let ev = if cmd is .Login { EngineEvent.LoginFailed { message: std.text.show(err) } }
+                    else { EngineEvent.Error { message: std.text.show(err) } }
+                    let out_err: Vec<EngineEvent> = [ev]
+                    out_err
+                }
             }
         }
         let had_err = false
@@ -216,7 +238,9 @@ pub fn run_worker_with_key(
             if event is .Error { .. } { had_err = true }
             if evt_tx.send(event).is_err() { return }
         }
-        delay = if had_err { std.num.min(delay * 2, 8000000000) } else { 250000000 }
+        if cmd is .SyncNow {
+            delay = if had_err { std.num.min(delay * 2, 8000000000) } else { 250000000 }
+        }
     }
 }
 

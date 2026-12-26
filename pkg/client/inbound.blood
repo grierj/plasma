@@ -290,7 +290,7 @@ priv fn decrypt_group(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, sav
             store.set_meta(key, event_id) catch { err => fail Error.Store { err } }
         }
     }
-    save_inbound(mgr, mut store, saved.room_id, saved.sender_key, group)?
+    // InboundGroupSession.pickle() only serializes `earliest`, which never changes during decrypt.
     .Some(plain)
 }
 
@@ -335,6 +335,13 @@ priv fn index_message_json(
     let root = doc.root()
     if value(root, "type") != "m.room.message" { return }
     let .Some(content) = root.get("content") else { return }
+    let target_id = event_id.clone()
+    if content.get("m.relates_to") is .Some(rel) {
+        if value(rel, "rel_type") == "m.replace" {
+            let orig = value(rel, "event_id")
+            if !orig.is_empty() { target_id = orig }
+        }
+    }
     let body = if content.get("m.new_content") is .Some(nc) {
         let nb = value(nc, "body")
         if nb.is_empty() { value(content, "body") } else { nb }
@@ -343,7 +350,7 @@ priv fn index_message_json(
     }
     if body.is_empty() { return }
     store.index_event_text(plasma.store.SearchIndexRow {
-        event_id: event_id.clone(),
+        event_id: target_id,
         room_id: room_id.clone(),
         sender: sender.clone(),
         body,

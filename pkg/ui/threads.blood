@@ -10,19 +10,15 @@ pub fn draw_thread_panel(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plas
     let .Some(room_ix) = active_room_index(s) else { return }
     let room = s.snapshot.rooms[room_ix]
 
-    let messages: Vec<plasma.model.TimelineItem> = match s.snapshot.messages_by_room.get_cloned(room.room_id) {
-        .Some(list) => list
-        .None => []
-    }
-
-    let root_opt: Option<plasma.model.TimelineItem> = .None
-    let replies: Vec<plasma.model.TimelineItem> = []
-    for i in 0..messages.len() {
-        let m = messages[i]
-        if m.event_id == root_id {
-            root_opt = .Some(m.clone())
-        } else if m.thread_root_id is .Some(tr) && tr == root_id {
-            replies.push(m.clone())
+    let root_ix_opt: Option<u64> = .None
+    let reply_indices: Vec<u64> = []
+    if s.snapshot.messages_by_room.get_view(room.room_id) is .Some(messages) {
+        for i in 0..messages.len() {
+            if messages[i].event_id == root_id {
+                root_ix_opt = .Some(i)
+            } else if messages[i].thread_root_id is .Some(tr) && tr == root_id {
+                reply_indices.push(i)
+            }
         }
     }
 
@@ -113,9 +109,9 @@ pub fn draw_thread_panel(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plas
     ))
 
     let cnt_s: str = ""
-    std.text.push_u64(mut cnt_s, replies.len())
+    std.text.push_u64(mut cnt_s, reply_indices.len())
     let replies_hdr = cnt_s.clone()
-    if replies.len() == 1 {
+    if reply_indices.len() == 1 {
         replies_hdr.push(" REPLY")
     } else {
         replies_hdr.push(" REPLIES")
@@ -144,58 +140,63 @@ pub fn draw_thread_panel(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plas
         v.rect("thread_div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
 
         v.scroll("thread_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0), gap: 10.0 }) { mut v =>
-            if root_opt is .Some(root) {
-                let rn = if root.sender_name.is_empty() { root.sender } else { root.sender_name }
-                v.col("thread_root_card", ui.Box { w: .Fill, gap: cm.body_gap, style: root_card_st }) { mut v =>
-                    v.row("rt_head", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                        draw_clipped_avatar("av", 24.0, 8.0, false, user_color(p, root.sender), p.on_accent, rn, 10.0, lookup_image(s, root.sender_avatar), mut v)
-                        v.text("who", ellipsize(rn, 16), sender_st)
-                        v.space()
-                        v.text("ts", format_timestamp(root.origin_server_ts), ts_st)
-                    }
-                    draw_inline_linked_text(
-                        "rt_body",
-                        split_plain_lines_with_links(root.body),
-                        root.body,
-                        !root.redacted && s.prefs.clickable_urls,
-                        246.0,
-                        body_font,
-                        body_st,
-                        link_st,
-                        mut v,
-                    )
-                }
-            }
-
-            v.row("replies_sep", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                v.text("lbl", replies_hdr, sec_lbl_st)
-                v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
-            }
-
-            if replies.is_empty() {
-                v.text_box("no_replies", "No replies yet. Start the thread below.", .Fill, .Hug, ts_st)
-            } else {
-                for i in 0..replies.len() {
-                    let rep = replies[i]
-                    let rn = if rep.sender_name.is_empty() { rep.sender } else { rep.sender_name }
-                    v.col_at("thread_reply", i, ui.Box { w: .Fill, gap: cm.body_gap, style: reply_card_st }) { mut v =>
-                        v.row("rp_head", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
-                            draw_clipped_avatar("av", 22.0, 8.0, false, user_color(p, rep.sender), p.on_accent, rn, 9.5, lookup_image(s, rep.sender_avatar), mut v)
+            if s.snapshot.messages_by_room.get_view(room.room_id) is .Some(messages) {
+                if root_ix_opt is .Some(rix) {
+                    let root = messages[rix]
+                    let rn = if root.sender_name.is_empty() { root.sender.clone() } else { root.sender_name.clone() }
+                    let r_body = if root.redacted || root.kind is .Redacted { "[Message deleted]" } else { root.body.clone() }
+                    v.col("thread_root_card", ui.Box { w: .Fill, gap: cm.body_gap, style: root_card_st }) { mut v =>
+                        v.row("rt_head", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                            draw_clipped_avatar("av", 24.0, 8.0, false, user_color(p, root.sender), p.on_accent, rn, 10.0, lookup_image(s, root.sender_avatar), mut v)
                             v.text("who", ellipsize(rn, 16), sender_st)
                             v.space()
-                            v.text("ts", format_timestamp(rep.origin_server_ts), ts_st)
+                            v.text("ts", format_timestamp(root.origin_server_ts), ts_st)
                         }
                         draw_inline_linked_text(
-                            "rp_body",
-                            split_plain_lines_with_links(rep.body),
-                            rep.body,
-                            !rep.redacted && s.prefs.clickable_urls,
-                            248.0,
+                            "rt_body",
+                            split_plain_lines_with_links(r_body),
+                            r_body,
+                            !root.redacted && s.prefs.clickable_urls,
+                            246.0,
                             body_font,
-                            body_st,
+                            if root.redacted || root.kind is .Redacted { ts_st } else { body_st },
                             link_st,
                             mut v,
                         )
+                    }
+                }
+
+                v.row("replies_sep", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("lbl", replies_hdr, sec_lbl_st)
+                    v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                }
+
+                if reply_indices.is_empty() {
+                    v.text_box("no_replies", "No replies yet. Start the thread below.", .Fill, .Hug, ts_st)
+                } else {
+                    for i in 0..reply_indices.len() {
+                        let rep = messages[reply_indices[i]]
+                        let rn = if rep.sender_name.is_empty() { rep.sender.clone() } else { rep.sender_name.clone() }
+                        let rp_body = if rep.redacted || rep.kind is .Redacted { "[Message deleted]" } else { rep.body.clone() }
+                        v.col_at("thread_reply", i, ui.Box { w: .Fill, gap: cm.body_gap, style: reply_card_st }) { mut v =>
+                            v.row("rp_head", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                                draw_clipped_avatar("av", 22.0, 8.0, false, user_color(p, rep.sender), p.on_accent, rn, 9.5, lookup_image(s, rep.sender_avatar), mut v)
+                                v.text("who", ellipsize(rn, 16), sender_st)
+                                v.space()
+                                v.text("ts", format_timestamp(rep.origin_server_ts), ts_st)
+                            }
+                            draw_inline_linked_text(
+                                "rp_body",
+                                split_plain_lines_with_links(rp_body),
+                                rp_body,
+                                !rep.redacted && s.prefs.clickable_urls,
+                                248.0,
+                                body_font,
+                                if rep.redacted || rep.kind is .Redacted { ts_st } else { body_st },
+                                link_st,
+                                mut v,
+                            )
+                        }
                     }
                 }
             }

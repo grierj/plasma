@@ -1,13 +1,14 @@
 namespace plasma.ui
 
 /// Scroll positioning intent for the main message timeline.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum TimelineScrollMode {
     Bottom
     UnreadOrBottom
     AnchorBottom
     PageUp
     PageDown
+    ToEvent { event_id: str }
 }
 
 /// Active modal overlay kind.
@@ -28,6 +29,7 @@ pub enum ModalKind {
     AuditLog
     EmojiPicker { event_id: str }
     InviteToRoom { room_id: str }
+    ImageLightbox { mxc_uri: str, filename: str, w: u32, h: u32, event_id: str }
 }
 
 /// Active floating right-click context menu for a room in the sidebar.
@@ -36,6 +38,26 @@ pub struct RoomContextMenu {
     pub room_id: str
     pub x: f32
     pub y: f32
+}
+
+/// Active floating right-click context menu for a timeline message.
+@derive(Eq, Show)
+pub struct MessageContextMenu {
+    pub event_id: str
+    pub x: f32
+    pub y: f32
+}
+
+/// In-client release update lifecycle state.
+@derive(Eq, Show)
+pub enum UpdateStatus {
+    Idle
+    Checking
+    UpToDate { checked_version: str }
+    Available { version: str, release_url: str, can_self_install: bool, dismissed: bool }
+    Downloading { version: str }
+    ReadyToRestart { version: str }
+    Failed { message: str }
 }
 
 /// Active tab inside the Roles & Permissions Studio modal.
@@ -83,6 +105,7 @@ pub enum UiAction {
     ApplyRoleTemplate { space_id: str, template: plasma.model.SpaceRoleTemplate }
     SetPushLevel { room_id: str, level: plasma.model.PushLevel }
     SearchDirectory { query: str }
+    JoinRoom { room_id_or_alias: str }
     KnockRoom { room_id_or_alias: str, reason: str }
     JoinCall { room_id: str, with_video: bool }
     LeaveCall
@@ -94,8 +117,12 @@ pub enum UiAction {
     SetSlopMode { enabled: bool }
     SaveUiPrefs { prefs: plasma.model.UiPrefs }
     OpenExternalUrl { url: str }
+    CopyToClipboard { text: str }
     DownloadMedia { media: plasma.model.MediaInfo }
     LeaveRoom { room_id: str }
+    CheckForUpdate
+    DownloadAndInstallUpdate
+    RestartApp
 }
 
 /// Interactive UI messages handled by `plasma.ui.on`.
@@ -137,6 +164,7 @@ pub enum PlasmaMsg {
     CloseModal
     EscapePressed
     SwitcherQueryChanged(ui.FieldChange)
+    SwitcherMoveSelection { delta: i64 }
     SwitcherConfirmTop
     SwitcherPickRoom { room_id: str }
     SetRolesTab { tab: RolesTab }
@@ -195,6 +223,10 @@ pub enum PlasmaMsg {
     ToggleCallDeafen
     ToggleCallVideo
     PickAutocomplete { item: str }
+    AutocompleteMoveSelection { delta: i64 }
+    AutocompleteConfirm
+    EditLastOwnMessage
+    SwitchAdjacentRoom { delta: i64 }
     JumpToLatest
     PageUpTimeline
     PageDownTimeline
@@ -206,16 +238,24 @@ pub enum PlasmaMsg {
     OpenExternalUrl { url: str }
     OpenEmojiPicker { event_id: str }
     EmojiQueryChanged(ui.FieldChange)
+    EmojiConfirmTop { event_id: str }
     PickEmojiReaction { event_id: str, emoji: str }
+    OpenImageLightbox { event_id: str }
     DownloadMedia { event_id: str }
     ToggleHideImage { event_id: str }
     OpenRoomContextMenu { room_id: str, x: f32, y: f32 }
+    OpenMessageContextMenu { event_id: str, x: f32, y: f32 }
+    CopyMessageText { event_id: str }
     CloseContextMenu
     ContextMarkRoomRead { room_id: str }
     ContextOpenInvite { room_id: str }
     ContextLeaveRoom { room_id: str }
     ToggleSecurityUser { user_id: str }
     VerifySecurityUser { user_id: str }
+    CheckForUpdate
+    InstallUpdate
+    RestartForUpdate
+    DismissUpdateBanner
     DismissToast
     Logout
     KonamiKey { key: KonamiKey }
@@ -288,9 +328,30 @@ pub struct PlasmaUiState {
     pub unread_below_count: u64 = 0
     pub force_show_jump_latest: bool = false
     pub prefs: plasma.model.UiPrefs = plasma.model.UiPrefs {}
+    pub hidden_image_set: Set<str> = Set.new()
+    pub drafts_by_room: Map<str, str> = Map.new()
     pub emoji_query: ui.TextField = ui.TextField {}
     pub room_context_menu: Option<RoomContextMenu> = .None
+    pub message_context_menu: Option<MessageContextMenu> = .None
     pub expanded_security_users: Set<str> = Set.new()
+    pub switcher_selected_ix: u64 = 0
+    pub autocomplete_selected_ix: u64 = 0
+    pub update_status: UpdateStatus = .Idle
+    pub app_version: str = "0.1.4"
+}
+
+/// Rebuilds the O(1) `hidden_image_set` cache from `s.prefs.hidden_image_events`.
+pub fn sync_hidden_image_set(mut s: PlasmaUiState) {
+    s.hidden_image_set.clear()
+    for ev_id in s.prefs.hidden_image_events {
+        let _ = s.hidden_image_set.insert(ev_id.clone())
+    }
+}
+
+/// Applies normalized UI preferences and synchronizes derived caches.
+pub fn PlasmaUiState.apply_prefs(mut s: PlasmaUiState, prefs: plasma.model.UiPrefs) {
+    s.prefs = prefs.normalized()
+    sync_hidden_image_set(mut s)
 }
 
 /// Stable node `ui.Id` for the main message timeline scroll container.
@@ -312,7 +373,7 @@ pub fn jump_latest_btn_id() -> ui.Id {
 pub fn request_timeline_scroll(mut s: PlasmaUiState, mode: TimelineScrollMode) {
     s.scroll_req_gen = s.scroll_req_gen.wrapping_add(1u64)
     if s.scroll_req_gen == 0u64 { s.scroll_req_gen = 1u64 }
-    s.scroll_req_mode = mode
+    s.scroll_req_mode = mode.clone()
 }
 
 /// Returns the room's unread divider event ID only if that event exists in the loaded room timeline.
@@ -447,6 +508,11 @@ priv fn pick_default_room_for_space(snap: plasma.model.UiSnapshot, space_id: Opt
                     return .Some(r.room_id.clone())
                 }
             }
+            for r in snap.rooms {
+                if r.kind is .Channel && r.parent_space_id is .None {
+                    return .Some(r.room_id.clone())
+                }
+            }
             if snap.rooms.get_view(0) is .Some(first) {
                 .Some(first.room_id.clone())
             } else {
@@ -556,12 +622,12 @@ pub fn PlasmaUiState.apply_snapshot(mut s: PlasmaUiState, move snap: plasma.mode
     }
     if !room_valid {
         if s.selected_space_id is .None && s.snapshot.spaces.get_view(0) is .Some(sp) {
-            let has_dm = for r in s.snapshot.rooms {
-                if r.kind is .DirectMessage { break true }
+            let has_home_room = for r in s.snapshot.rooms {
+                if r.kind is .DirectMessage || (r.kind is .Channel && r.parent_space_id is .None) { break true }
             } else {
                 false
             }
-            if !has_dm {
+            if !has_home_room {
                 s.selected_space_id = .Some(sp.space_id.clone())
             }
         }
@@ -698,19 +764,6 @@ pub fn default_room_for_space(snap: plasma.model.UiSnapshot, space_id: Option<st
     pick_default_room_for_space(snap, space_id)
 }
 
-priv fn ascii_lower_str(raw: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..raw.len() {
-        let b = raw.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.to_str() ?? raw.clone()
-}
-
 priv fn last_token_of(raw: str) -> str {
     let n = raw.len()
     if n == 0 { return "" }
@@ -747,7 +800,7 @@ pub fn compute_autocomplete_items(s: PlasmaUiState, composer_text: str) -> Vec<s
             false
         }
         if !has_space {
-            let needle = ascii_lower_str(trimmed)
+            let needle = ascii_lower(trimmed)
             for idx in 0..12u64 {
                 let cmd = SLASH_COMMANDS[idx]
                 if cmd.starts_with(needle) {
@@ -761,13 +814,13 @@ pub fn compute_autocomplete_items(s: PlasmaUiState, composer_text: str) -> Vec<s
 
     let tok = last_token_of(composer_text)
     if tok.starts_with("@") {
-        let needle = ascii_lower_str(tok)
+        let needle = ascii_lower(tok)
         if s.selected_room_id is .Some(rid) {
             if s.snapshot.members_by_room.get_view(rid) is .Some(members) {
                 for i in 0..members.len() {
                     let uid = members[i].user_id.clone()
-                    let uid_lo = ascii_lower_str(uid)
-                    let name_lo = ascii_lower_str(members[i].display_name.clone())
+                    let uid_lo = ascii_lower(uid)
+                    let name_lo = ascii_lower(members[i].display_name.clone())
                     let q_tail: str = if needle.len() > 1 {
                         let v: view str = needle[1..]
                         v.to_owned()
@@ -785,7 +838,7 @@ pub fn compute_autocomplete_items(s: PlasmaUiState, composer_text: str) -> Vec<s
     }
 
     if tok.starts_with("#") {
-        let needle = ascii_lower_str(tok)
+        let needle = ascii_lower(tok)
         let q_tail: str = if needle.len() > 1 {
             let v: view str = needle[1..]
             v.to_owned()
@@ -794,7 +847,7 @@ pub fn compute_autocomplete_items(s: PlasmaUiState, composer_text: str) -> Vec<s
         }
         for r in s.snapshot.rooms {
             if r.kind is .Channel {
-                let r_lo = ascii_lower_str(r.name)
+                let r_lo = ascii_lower(r.name)
                 if q_tail.is_empty() || r_lo.contains(q_tail) {
                     let entry = "#"
                     entry.push(r.name)

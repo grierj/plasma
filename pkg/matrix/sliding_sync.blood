@@ -2,6 +2,7 @@ namespace plasma.matrix
 
 pub struct SlidingSyncParams {
     pub pos: Option<str> = .None
+    pub to_device_since: Option<str> = .None
     pub timeout_ms: u64 = 1000
     pub timeline_limit: u64 = 20
 }
@@ -42,7 +43,14 @@ priv fn sliding_sync_body(params: SlidingSyncParams) -> str {
     w.end_object()
     w.key("extensions")
     w.begin_object()
-    for ext in ["to_device", "e2ee", "account_data", "typing", "receipts"] {
+    w.key("to_device")
+    w.begin_object()
+    w.field_bool("enabled", true)
+    if params.to_device_since is .Some(td_since) && !td_since.is_empty() {
+        w.field_str("since", td_since)
+    }
+    w.end_object()
+    for ext in ["e2ee", "account_data", "typing", "receipts"] {
         w.key(ext)
         w.begin_object()
         w.field_bool("enabled", true)
@@ -81,13 +89,17 @@ pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error 
     if n.get("extensions") is .Some(ext) {
         if ext.get("to_device") is .Some(td) {
             if td.get("events") is .Some(evs) { out.to_device = event_array(evs)? }
+            out.to_device_next_batch = string_field(td, "next_batch")
         }
         if ext.get("e2ee") is .Some(e2ee) {
             if e2ee.get("device_lists") is .Some(lists) {
                 out.device_lists_changed = strings(lists, "changed")
                 out.device_lists_left = strings(lists, "left")
             }
-            out.otks_count = key_counts(e2ee, "device_one_time_keys_count")
+            if e2ee.get("device_one_time_keys_count").is_some() {
+                out.otks_count = key_counts(e2ee, "device_one_time_keys_count")
+                out.has_otks_count = true
+            }
         }
         if ext.get("account_data") is .Some(ad) {
             if ad.get("global") is .Some(global) { out.account_data = event_array(global)? }
@@ -121,6 +133,7 @@ pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error 
             }
             let limited = if r.get("limited") is .Some(v) { v.as_bool() ?? false } else { false }
             let room_eph = ephemerals.remove(rid) ?? []
+            let has_unreads = r.get("notification_count").is_some() || r.get("highlight_count").is_some()
             out.joined.push(JoinedRoomSync {
                 room_id: rid,
                 state_events,
@@ -129,7 +142,8 @@ pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error 
                 prev_batch: string_field(r, "prev_batch"),
                 ephemeral_events: room_eph,
                 notification_count: number_field(r, "notification_count"),
-                highlight_count: number_field(r, "highlight_count")
+                highlight_count: number_field(r, "highlight_count"),
+                has_unread_counts: has_unreads,
             })
         }
     }
@@ -142,7 +156,8 @@ pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error 
             prev_batch: .None,
             ephemeral_events: evs.clone(),
             notification_count: 0,
-            highlight_count: 0
+            highlight_count: 0,
+            has_unread_counts: false,
         })
     }
     out

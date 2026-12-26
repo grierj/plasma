@@ -189,7 +189,7 @@ test "v1 to v2 live migration preserves v1 data and initializes v2 tables" {
             let s = PlasmaStore.open(path)?
             defer PlasmaStore.close(move s)
             let versions = query<i64>(mut s, "PRAGMA user_version", [], { st => try read_version(st) })?
-            assert versions.len() == 1 && versions[0] == SCHEMA_VERSION && versions[0] == 3
+            assert versions.len() == 1 && versions[0] == SCHEMA_VERSION && versions[0] == 4
             assert s.get_sync_token()? == .Some("tok_v1")
             assert s.get_meta("v1_keep")? == .Some("still_here")
             let rooms = s.load_rooms()?
@@ -500,7 +500,7 @@ test "v2 to v3 migration preserves data and orders backfilled older events chron
         let s = PlasmaStore.open(path)?
         defer PlasmaStore.close(move s)
         let versions = query<i64>(mut s, "PRAGMA user_version", [], { st => try read_version(st) })?
-        assert versions.len() == 1 && versions[0] == 3
+        assert versions.len() == 1 && versions[0] == SCHEMA_VERSION
         // Insert older backfilled events AFTER newer synced events (higher seq, lower origin_server_ts).
         s.append_event("!r:x", r"$old1", "@a:x", "m.room.message", 1000, "o1", .None)?
         s.append_event("!r:x", r"$old2", "@a:x", "m.room.message", 2000, "o2", .None)?
@@ -515,5 +515,48 @@ test "v2 to v3 migration preserves data and orders backfilled older events chron
         s.append_event("!r:x", r"$u_old", "@a:x", "m.room.encrypted", 500, "uo", .None)?
         let undec = s.load_undecrypted_events("!r:x")?
         assert undec.len() == 2 && undec[0].event_id == r"$u_old" && undec[1].event_id == r"$u_new"
+    }
+}
+
+test "local echo reconciliation, media cache LRU pruning, and room/search deletion" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_store_w1_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let s = PlasmaStore.open(td.join("w1.db")?)?
+        defer PlasmaStore.close(move s)
+
+        // Local echo is reconciled by server event with server timestamp
+        s.append_event("!r:x", r"$ev1", "@a:x", "m.room.message", 9999, r#"{"local_echo":true,"body":"hi"}"#, .None)?
+        s.append_event("!r:x", r"$ev1", "@a:x", "m.room.message", 5000, r#"{"body":"hi"}"#, .None)?
+        let loaded = s.load_recent_events("!r:x", 5)?
+        assert loaded.len() == 1 && loaded[0].origin_server_ts == 5000 && !loaded[0].raw_json.contains("local_echo")
+
+        // Search event deletion removes redacted messages from search index
+        s.index_event_text(SearchIndexRow {
+            event_id: r"$ev1",
+            room_id: "!r:x",
+            sender: "@a:x",
+            body: "secret phrase",
+            ts: 5000,
+        })?
+        assert s.search_local_events("secret", .None, 10)?.len() == 1
+        s.delete_search_event(r"$ev1")?
+        assert s.search_local_events("secret", .None, 10)?.is_empty()
+
+        // Media cache pruning evicts oldest entries to honor max_bytes
+        s.put_media(StoredMedia { mxc_uri: "mxc://x/1", content_type: "image/png", data: [1u8, 2u8, 3u8, 4u8], fetched_ts: 100 })?
+        s.put_media(StoredMedia { mxc_uri: "mxc://x/2", content_type: "image/png", data: [5u8, 6u8, 7u8, 8u8], fetched_ts: 200 })?
+        s.put_media(StoredMedia { mxc_uri: "mxc://x/3", content_type: "image/png", data: [9u8, 10u8, 11u8, 12u8], fetched_ts: 300 })?
+        s.prune_media_cache(8)?
+        assert s.get_media("mxc://x/1")?.is_none()
+        assert s.get_media("mxc://x/2")?.is_some()
+        assert s.get_media("mxc://x/3")?.is_some()
+
+        // delete_room_data removes room and events completely
+        s.upsert_room(plasma.model.RoomSummary { room_id: "!r:x", name: "Test" })?
+        assert s.load_room("!r:x")?.is_some()
+        s.delete_room_data("!r:x")?
+        assert s.load_room("!r:x")?.is_none()
+        assert s.load_recent_events("!r:x", 5)?.is_empty()
     }
 }

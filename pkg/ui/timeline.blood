@@ -820,6 +820,7 @@ priv fn is_grouped_continuation(prev: plasma.model.TimelineItem, cur: plasma.mod
     if cur.reply_to is .Some(_) { return false }
     if prev.redacted || cur.redacted { return false }
     if prev.sender != cur.sender { return false }
+    if utc_day_number(prev.origin_server_ts) != utc_day_number(cur.origin_server_ts) { return false }
     let diff = if cur.origin_server_ts >= prev.origin_server_ts {
         cur.origin_server_ts - prev.origin_server_ts
     } else {
@@ -832,24 +833,25 @@ priv fn on_composer_change(move ch: ui.FieldChange) -> PlasmaMsg {
     .ComposerChanged(move ch)
 }
 
-priv fn sender_trust_of(s: PlasmaUiState, item: plasma.model.TimelineItem) -> plasma.model.DeviceTrust {
-    let saw_cross = false
-    let saw_local = false
-    let saw_black = false
-    for d in s.snapshot.devices {
-        if d.user_id == item.sender {
-            match d.trust {
-                .VerifiedCrossSigned => saw_cross = true
-                .VerifiedLocal => saw_local = true
-                .Blacklisted => saw_black = true
-                .Unverified => {}
-            }
-        }
+priv fn sender_trust_of(item: plasma.model.TimelineItem) -> plasma.model.DeviceTrust {
+    match item.sender_trust {
+        .VerifiedCrossSigned => .VerifiedCrossSigned
+        .VerifiedLocal => .VerifiedLocal
+        .Blacklisted => .Blacklisted
+        .Unverified => if item.verified_sender { .VerifiedCrossSigned } else { .Unverified }
     }
-    if saw_black { return .Blacklisted }
-    if saw_cross { return .VerifiedCrossSigned }
-    if saw_local { return .VerifiedLocal }
-    if item.verified_sender { .VerifiedCrossSigned } else { .Unverified }
+}
+
+priv fn scaled_image_dims(w: u32, h: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+    if w == 0 || h == 0 {
+        return (std.num.min<f32>(240.0, max_w), std.num.min<f32>(160.0, max_h))
+    }
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let sx = if fw > max_w { max_w / fw } else { 1.0 }
+    let sy = if fh > max_h { max_h / fh } else { 1.0 }
+    let scale = std.num.min<f32>(sx, sy)
+    (std.num.max<f32>(48.0, fw * scale), std.num.max<f32>(48.0, fh * scale))
 }
 
 priv fn draw_message_actions(
@@ -979,7 +981,10 @@ priv fn draw_message_media_and_reactions(
 
         let is_enc_media = media.encrypted_file_json.is_some()
         let is_image_media = item.kind is .Image || media.mime.starts_with("image/")
-        let image_hidden = is_image_media && s.prefs.hidden_image_events.contains(item.event_id)
+        let image_hidden = is_image_media && (
+            s.hidden_image_set.contains(item.event_id)
+            || (s.hidden_image_set.is_empty() && s.prefs.hidden_image_events.contains(item.event_id))
+        )
         let uploaded_img = lookup_image(s, .Some(media.url.clone()))
         let fname = if media.filename.is_empty() { "attachment" } else { ellipsize(media.filename, 28) }
         let meta_desc: str = ""
@@ -1031,9 +1036,11 @@ priv fn draw_message_media_and_reactions(
         } else {
             v.col("media_box", ui.Box { w: .Hug, gap: 6.0, style: media_card_st }) { mut v =>
                 if is_image_media && uploaded_img is .Some(img_id) {
-                    let iw = if media.w > 0 && media.w <= 360 { media.w.to_f32() } else { 240.0 }
-                    let ih = if media.h > 0 && media.h <= 260 { media.h.to_f32() } else { 160.0 }
-                    v.image("inline_img", ui.Size { w: iw, h: ih }, img_id)
+                    let (iw, ih) = scaled_image_dims(media.w, media.h, 360.0, 260.0)
+                    v.col("inline_img_btn", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: ih }, style: v.style(ui.Style { radius: 8.0, clip_children: true }) }) { mut v =>
+                        v.on_click(.OpenImageLightbox { event_id: item.event_id.clone() })
+                        v.image("inline_img", ui.Size { w: iw, h: ih }, img_id)
+                    }
                 }
                 v.row("media_meta", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                     v.col("media_ico_box", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: icon_box_st }) { mut v =>
@@ -1392,7 +1399,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                     }
                     v.text("lbl", "E2EE", e2ee_chip_txt)
                 } else {
-                    v.text("lbl", "Public", e2ee_chip_txt)
+                    v.text("lbl", if room.join_rule == "public" { "Public" } else { "Unencrypted" }, e2ee_chip_txt)
                 }
             }
             if !room.topic.is_empty() && s.active_thread_root_id is .None {
@@ -1438,6 +1445,82 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
 
         v.rect("tl_div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
 
+        // Compact In-Client Update Banner (when a newer GitHub release is available or ready to restart)
+        match s.update_status {
+            .Available { version, release_url, can_self_install, dismissed } if !dismissed => {
+                let upd_bar_st = v.style(ui.Style {
+                    bg: .Some(p.accent_tint),
+                    border_w: 1.0,
+                    border: .Some(p.accent_border),
+                    pad: ui.Insets.xy(16.0, 7.0),
+                })
+                let upd_txt_st = v.style(ui.Style {
+                    color: .Some(p.text_primary),
+                    font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+                })
+                let upd_act_st = v.style(pill_button_style(
+                    p.accent, p.accent_hover, p.on_accent, 7.0, 10.0, 4.0, 11.0, ui.FACE_BOLD
+                ))
+                let upd_dis_st = v.style(ui.Style {
+                    border_w: 1.0,
+                    border: .Some(p.border),
+                    ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, 7.0, 9.0, 4.0, 11.0, ui.FACE_SEMIBOLD)
+                })
+                v.row("update_banner", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 10.0, style: upd_bar_st }) { mut v =>
+                    v.text("upd_msg", "Plasma v${version} is available (you have v${s.app_version})", upd_txt_st)
+                    v.space()
+                    if can_self_install {
+                        v.button_box("upd_install_btn", "Download & Install", .Hug, .Fixed { pt: 26.0 }, upd_act_st, .InstallUpdate)
+                    } else {
+                        v.button_box("upd_open_btn", "Open Release", .Hug, .Fixed { pt: 26.0 }, upd_act_st, .OpenExternalUrl { url: release_url.clone() })
+                    }
+                    v.button_box("upd_later_btn", "Later", .Hug, .Fixed { pt: 26.0 }, upd_dis_st, .DismissUpdateBanner)
+                }
+            }
+            .Downloading { version } => {
+                let upd_bar_st = v.style(ui.Style {
+                    bg: .Some(p.accent_tint),
+                    border_w: 1.0,
+                    border: .Some(p.accent_border),
+                    pad: ui.Insets.xy(16.0, 7.0),
+                })
+                let upd_txt_st = v.style(ui.Style {
+                    color: .Some(p.text_primary),
+                    font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+                })
+                v.row("update_banner", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 10.0, style: upd_bar_st }) { mut v =>
+                    v.text("upd_msg", "Downloading and verifying Plasma v${version}...", upd_txt_st)
+                }
+            }
+            .ReadyToRestart { version } => {
+                let upd_bar_st = v.style(ui.Style {
+                    bg: .Some(p.emerald_tint),
+                    border_w: 1.0,
+                    border: .Some(p.emerald.with_alpha(0.55)),
+                    pad: ui.Insets.xy(16.0, 7.0),
+                })
+                let upd_txt_st = v.style(ui.Style {
+                    color: .Some(p.emerald),
+                    font: ui.Font.sized(12.0, ui.FACE_BOLD),
+                })
+                let upd_rst_st = v.style(pill_button_style(
+                    p.emerald, p.accent_hover, on_bright_accent(), 7.0, 11.0, 4.0, 11.0, ui.FACE_BOLD
+                ))
+                let upd_dis_st = v.style(ui.Style {
+                    border_w: 1.0,
+                    border: .Some(p.border),
+                    ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, 7.0, 9.0, 4.0, 11.0, ui.FACE_SEMIBOLD)
+                })
+                v.row("update_banner", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 10.0, style: upd_bar_st }) { mut v =>
+                    v.text("upd_msg", "Plasma v${version} installed — restart to apply update", upd_txt_st)
+                    v.space()
+                    v.button_box("upd_restart_btn", "Restart Now", .Hug, .Fixed { pt: 26.0 }, upd_rst_st, .RestartForUpdate)
+                    v.button_box("upd_later_btn", "Later", .Hug, .Fixed { pt: 26.0 }, upd_dis_st, .DismissUpdateBanner)
+                }
+            }
+            _ => {}
+        }
+
         // Prominent Verification Banner when an interactive SAS verification is active or requested
         if s.snapshot.sas is .Some(sas) {
             if sas.stage is .Requested | .Ready | .Started | .Accepted | .KeyExchanged | .ShowingSas {
@@ -1452,7 +1535,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                     font: ui.Font.sized(12.0, ui.FACE_BOLD),
                 })
                 let b_open_st = v.style(pill_button_style(
-                    p.amber, p.accent_hover, p.on_accent, 7.0, 10.0, 4.0, 11.0, ui.FACE_BOLD
+                    p.amber, p.accent_hover, on_bright_accent(), 7.0, 10.0, 4.0, 11.0, ui.FACE_BOLD
                 ))
                 let b_cancel_st = v.style(ui.Style {
                     border_w: 1.0,
@@ -1476,11 +1559,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             }
         }
 
-        // Scrollable Grouped Message Feed
-        let messages: Vec<plasma.model.TimelineItem> = match s.snapshot.messages_by_room.get_cloned(room.room_id) {
-            .Some(list) => list
-            .None => []
-        }
+        // Scrollable Grouped Message Feed (borrowed via get_view to avoid cloning every frame)
 
         let welcome_card_st = v.style(ui.Style {
             bg: .Some(p.elevated_bg),
@@ -1594,10 +1673,20 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         })
 
         let scroll_id = messages_scroll_id()
-        let effective_divider: Option<str> = match s.active_unread_divider_id {
-            .Some(id) => .Some(id.clone())
-            .None => room.unread_divider_event_id.clone()
-        }
+        let effective_divider: Option<str> = s.active_unread_divider_id.clone()
+        let date_pill_st = v.style(ui.Style {
+            bg: .Some(p.elevated_bg),
+            border_w: 1.0,
+            border: .Some(p.border),
+            corners: .Capsule,
+            radius: 999.0,
+            pad: ui.Insets.xy(10.0, 2.0),
+        })
+        let date_pill_txt = v.style(ui.Style {
+            color: .Some(p.text_muted),
+            font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center),
+            text_align: .Some(.Center),
+        })
         let scroll_target: ui.ScrollTarget = match s.scroll_req_mode {
             .Bottom => ui.ScrollTarget.Bottom
             .UnreadOrBottom => if effective_divider.is_some() {
@@ -1608,6 +1697,23 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             .AnchorBottom => ui.ScrollTarget.AnchorBottom
             .PageUp => ui.ScrollTarget.PageDelta { pages: -0.85 }
             .PageDown => ui.ScrollTarget.PageDelta { pages: 0.85 }
+            .ToEvent { event_id } => {
+                let target_node: Option<ui.Id> = .None
+                if s.snapshot.messages_by_room.get_view(room.room_id) is .Some(msgs) {
+                    for mi in 0..msgs.len() {
+                        if msgs[mi].event_id == event_id {
+                            let is_cont = mi > 0 && is_grouped_continuation(msgs[mi - 1], msgs[mi])
+                            let key_nm = if is_cont { "msg_cont" } else { "msg_group" }
+                            target_node = .Some(scroll_id.child(key_nm).index(mi))
+                            break
+                        }
+                    }
+                }
+                match target_node {
+                    .Some(node) => ui.ScrollTarget.NodeTop { node, margin_top: 28.0, fallback_bottom: true }
+                    .None => ui.ScrollTarget.Bottom
+                }
+            }
         }
         v.scroll_request(scroll_id, s.scroll_req_gen, scroll_target)
         v.scroll_sticky_bottom(scroll_id, 64.0)
@@ -1641,8 +1747,23 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                     v.button_box("load_older_btn", "Load Older", .Hug, .Fixed { pt: 28.0 }, older_btn_st, .LoadOlder)
                 }
 
+                if s.snapshot.messages_by_room.get_view(room.room_id) is .Some(messages) {
                 for i in 0..messages.len() {
                     let item = messages[i]
+                    let cur_day = utc_day_number(item.origin_server_ts)
+                    let prev_day = if i > 0 { utc_day_number(messages[i - 1].origin_server_ts) } else { 0i64 }
+                    if cur_day > 0 && cur_day != prev_day {
+                        let date_lbl = format_date_header(item.origin_server_ts)
+                        if !date_lbl.is_empty() {
+                            v.row_at("date_divider", i, ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                                v.rect("dl_l", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                                v.row("dl_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: date_pill_st }) { mut v =>
+                                    v.text("t", date_lbl, date_pill_txt)
+                                }
+                                v.rect("dl_r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            }
+                        }
+                    }
                     if effective_divider is .Some(div_ev) && div_ev == item.event_id {
                         v.row("unread_divider", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v =>
                             v.rect("ul_l", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: unread_line_st })
@@ -1683,9 +1804,20 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                         text_align: .Some(.Center),
                     })
                     let disp = if item.sender_name.is_empty() { item.sender } else { item.sender_name }
+                    let ctx_ev_id = item.event_id.clone()
 
                     v.col_at("msg_group", i, ui.Box { w: .Fill, min_w: 0.0, gap: cm.group_gap, style: if is_selected { msg_head_sel_st } else { msg_head_idle_st } }) { mut v =>
                         v.on_click(.SelectMessage { event_id: item.event_id.clone() })
+                        v.on_input { move ev =>
+                            match ev.kind {
+                                .Down { button: .Right, .. } => .Send(.OpenMessageContextMenu {
+                                    event_id: ctx_ev_id.clone(),
+                                    x: ev.rect.x + ev.x,
+                                    y: ev.rect.y + ev.y,
+                                })
+                                _ => .Pass
+                            }
+                        }
 
                         // Optional Quote / Reply Reference Bar (3pt Plasma Indigo left stripe)
                         if item.reply_to is .Some(rep) {
@@ -1713,7 +1845,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                     }
                                     v.text("ts", format_timestamp(item.origin_server_ts), ts_st)
                                     if item.encrypted {
-                                        let trust = sender_trust_of(s, item)
+                                        let trust = sender_trust_of(item)
                                         let lk_col = match trust {
                                             .VerifiedCrossSigned => p.emerald
                                             .VerifiedLocal => p.accent
@@ -1760,8 +1892,19 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                     }
                 } else {
                     // Compact Continuation Row
+                    let ctx_ev_id = item.event_id.clone()
                     v.row_at("msg_cont", i, ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: cm.avatar_gap, style: if is_selected { msg_cont_sel_st } else { msg_cont_idle_st } }) { mut v =>
                         v.on_click(.SelectMessage { event_id: item.event_id.clone() })
+                        v.on_input { move ev =>
+                            match ev.kind {
+                                .Down { button: .Right, .. } => .Send(.OpenMessageContextMenu {
+                                    event_id: ctx_ev_id.clone(),
+                                    x: ev.rect.x + ev.x,
+                                    y: ev.rect.y + ev.y,
+                                })
+                                _ => .Pass
+                            }
+                        }
 
                         v.col("gutter", ui.Box { w: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
                             v.text("ts", format_timestamp(item.origin_server_ts), ts_gutter_st)
@@ -1788,6 +1931,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                         }
                     }
                 }
+            }
             }
             }
 
@@ -1940,6 +2084,14 @@ priv fn draw_composer_area(
         radius: 7.0,
         pad: ui.Insets.xy(10.0, 4.0),
     })
+    let ac_item_sel_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
     let ac_txt_st = v.style(ui.Style {
         color: .Some(p.text_primary),
         font: ui.Font.sized(12.0, ui.FACE_MONO),
@@ -1952,9 +2104,10 @@ priv fn draw_composer_area(
         if s.show_autocomplete && !s.autocomplete_items.is_empty() {
             v.row("autocomplete_popup", ui.Box { w: .Fill, align: .Center, gap: 6.0, style: ac_card_st }) { mut v =>
                 let cap = if s.autocomplete_items.len() > 5 { 5 } else { s.autocomplete_items.len() }
+                let sel_ix = if s.autocomplete_selected_ix < cap { s.autocomplete_selected_ix } else { 0u64 }
                 for ac_i in 0..cap {
                     let item_str = s.autocomplete_items[ac_i]
-                    v.row_at("ac_item", ac_i, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: ac_item_st }) { mut v =>
+                    v.row_at("ac_item", ac_i, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: if ac_i == sel_ix { ac_item_sel_st } else { ac_item_st } }) { mut v =>
                         v.on_click(.PickAutocomplete { item: item_str.clone() })
                         v.text("t", ellipsize(item_str, 18), ac_txt_st)
                     }
@@ -2050,7 +2203,17 @@ priv fn draw_composer_area(
                     }
                 }
                 v.text_field("composer_input", placeholder, s.composer, spec, on_composer_change)
-                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendComposer)
+                if s.show_autocomplete && !s.autocomplete_items.is_empty() {
+                    v.on_key(ui.KeyIn.Tab, ui.Mods {}, .AutocompleteConfirm)
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .AutocompleteConfirm)
+                    v.on_key(ui.KeyIn.Up, ui.Mods {}, .AutocompleteMoveSelection { delta: -1 })
+                    v.on_key(ui.KeyIn.Down, ui.Mods {}, .AutocompleteMoveSelection { delta: 1 })
+                } else {
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendComposer)
+                    if s.composer.value.is_empty() && s.editing_event_id.is_none() {
+                        v.on_key(ui.KeyIn.Up, ui.Mods {}, .EditLastOwnMessage)
+                    }
+                }
                 if s.mode is .Slop {
                     let model_btn_st = v.style(ui.Style {
                         border_w: 1.0,

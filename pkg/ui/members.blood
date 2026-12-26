@@ -60,20 +60,51 @@ pub fn draw_members(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
         color: .Some(p.text_muted),
         font: ui.Font.sized(10.5, ui.FACE_REGULAR),
     })
+    let dot_online_st = v.style(ui.Style {
+        bg: .Some(p.emerald),
+        border_w: 1.5,
+        border: .Some(p.sidebar_bg),
+        corners: .Circle,
+        radius: 4.5,
+    })
+    let dot_away_st = v.style(ui.Style {
+        bg: .Some(p.amber),
+        border_w: 1.5,
+        border: .Some(p.sidebar_bg),
+        corners: .Circle,
+        radius: 4.5,
+    })
+    let dot_offline_st = v.style(ui.Style {
+        bg: .Some(p.role_muted),
+        border_w: 1.5,
+        border: .Some(p.sidebar_bg),
+        corners: .Circle,
+        radius: 4.5,
+    })
 
     let room_opt = active_room_index(s)
-    let members: Vec<plasma.model.RoomMember> = match s.selected_room_id {
-        .Some(rid) => match s.snapshot.members_by_room.get_cloned(rid) {
-            .Some(list) => list
-            .None => []
-        }
-        .None => []
-    }
-
+    let buckets: [Vec<u64>; 6] = [[], [], [], [], [], []]
     let joined_count: u64 = 0
-    for m in members {
-        if m.membership is .Join | .Invite {
-            joined_count += 1
+    if s.selected_room_id is .Some(rid) {
+        if s.snapshot.members_by_room.get_view(rid) is .Some(members) {
+            for m_ix in 0..members.len() {
+                let m = members[m_ix]
+                if !(m.membership is .Join | .Invite) { continue }
+                joined_count += 1
+                let lv = match room_opt {
+                    .Some(rix) => effective_member_level(s.snapshot.rooms[rix], m)
+                    .None => m.power_level
+                }
+                let b_ix: u64 = match plasma.model.RoleTier.from_level(lv) {
+                    .Owner => 0
+                    .Admin => 1
+                    .Moderator => 2
+                    .Trusted => 3
+                    .Member => 4
+                    .Muted => 5
+                }
+                buckets[b_ix].push(m_ix)
+            }
         }
     }
 
@@ -102,108 +133,98 @@ pub fn draw_members(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
         v.rect("members_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
 
         v.scroll("members_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(12.0, 10.0), gap: 12.0 }) { mut v =>
-            for t_ix in 0..6u64 {
-                let tier = ROLE_ORDER[t_ix]
-                let tier_indices: Vec<u64> = []
-                for m_ix in 0..members.len() {
-                    let m = members[m_ix]
-                    if !(m.membership is .Join | .Invite) { continue }
-                    let lv = match room_opt {
-                        .Some(rix) => effective_member_level(s.snapshot.rooms[rix], m)
-                        .None => m.power_level
-                    }
-                    if plasma.model.RoleTier.from_level(lv) == tier {
-                        tier_indices.push(m_ix)
-                    }
-                }
+            if s.selected_room_id is .Some(rid) {
+                if s.snapshot.members_by_room.get_view(rid) is .Some(members) {
+                    for t_ix in 0..6u64 {
+                        let tier = ROLE_ORDER[t_ix]
+                        let tier_len = buckets[t_ix].len()
+                        if tier_len == 0 { continue }
 
-                if tier_indices.len() > 0 {
-                    let t_col = role_color(p, tier)
-                    let sec_hdr_st = v.style(ui.Style {
-                        color: .Some(t_col),
-                        font: ui.Font.sized(10.5, ui.FACE_BOLD),
-                    })
-                    let name_st = v.style(ui.Style {
-                        color: .Some(t_col),
-                        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
-                    })
-                    let tag = short_role_tag(tier)
-                    let tag_pill_st = v.style(ui.Style {
-                        bg: .Some(t_col.with_alpha(0.16)),
-                        corners: .Capsule,
-                        radius: 999.0,
-                        pad: ui.Insets.xy(5.0, 1.0),
-                    })
-                    let tag_txt_st = v.style(ui.Style {
-                        color: .Some(t_col),
-                        font: ui.Font.aligned(9.0, ui.FACE_BOLD, .Center),
-                        text_align: .Some(.Center),
-                    })
+                        let t_col = role_color(p, tier)
+                        let sec_hdr_st = v.style(ui.Style {
+                            color: .Some(t_col),
+                            font: ui.Font.sized(10.5, ui.FACE_BOLD),
+                        })
+                        let name_st = v.style(ui.Style {
+                            color: .Some(t_col),
+                            font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+                        })
+                        let tag = short_role_tag(tier)
+                        let tag_pill_st = v.style(ui.Style {
+                            bg: .Some(t_col.with_alpha(0.16)),
+                            corners: .Capsule,
+                            radius: 999.0,
+                            pad: ui.Insets.xy(5.0, 1.0),
+                        })
+                        let tag_txt_st = v.style(ui.Style {
+                            color: .Some(t_col),
+                            font: ui.Font.aligned(9.0, ui.FACE_BOLD, .Center),
+                            text_align: .Some(.Center),
+                        })
 
-                    let hdr_label = tier.section_label()
-                    hdr_label.push(" — ")
-                    std.text.push_u64(mut hdr_label, tier_indices.len())
+                        let hdr_label = tier.section_label()
+                        hdr_label.push(" — ")
+                        std.text.push_u64(mut hdr_label, tier_len)
 
-                    v.col_at("tier_sec", t_ix, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                        v.text("sec_hdr", hdr_label, sec_hdr_st)
+                        v.col_at("tier_sec", t_ix, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            v.text("sec_hdr", hdr_label, sec_hdr_st)
 
-                        for k in 0..tier_indices.len() {
-                            let m = members[tier_indices[k]]
-                            let dot_st = v.style(ui.Style {
-                                bg: .Some(presence_color(p, m.presence)),
-                                border_w: 1.5,
-                                border: .Some(p.sidebar_bg),
-                                corners: .Circle,
-                                radius: 4.5,
-                            })
-                            let sub_line = if !m.status_msg.is_empty() {
-                                ellipsize(m.status_msg, 26)
-                            } else {
-                                ellipsize(m.user_id, 24)
-                            }
-
-                            let row_h: f32 = if s.mode is .Slop { 46.0 } else { 42.0 }
-                            v.row_at("mem_row", k, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .Center, gap: 8.0, style: member_row_st }) { mut v =>
-                                v.on_click(.OpenMemberCard { user_id: m.user_id.clone() })
-                                v.stack("av_wrap", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
-                                    draw_clipped_avatar("av", 30.0, 9.0, false, user_color(p, m.user_id), p.on_accent, m.display_name, 11.0, lookup_image(s, m.avatar_mxc), mut v)
-                                    v.col("dot_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
-                                        v.rect("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_st })
-                                    }
+                            for k in 0..tier_len {
+                                let m = members[buckets[t_ix][k]]
+                                let dot_st = match m.presence {
+                                    .Online => dot_online_st
+                                    .Unavailable => dot_away_st
+                                    .Offline => dot_offline_st
                                 }
-                                v.col("meta", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
-                                    v.row("top", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
-                                        v.text("name", ellipsize(m.display_name, 12), name_st)
-                                        if !tag.is_empty() {
-                                            v.row("role_tag", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: tag_pill_st }) { mut v =>
-                                                v.text("t", tag, tag_txt_st)
-                                            }
+                                let sub_line = if !m.status_msg.is_empty() {
+                                    ellipsize(m.status_msg, 26)
+                                } else {
+                                    ellipsize(m.user_id, 24)
+                                }
+
+                                let row_h: f32 = if s.mode is .Slop { 46.0 } else { 42.0 }
+                                v.row_at("mem_row", k, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .Center, gap: 8.0, style: member_row_st }) { mut v =>
+                                    v.on_click(.OpenMemberCard { user_id: m.user_id.clone() })
+                                    v.stack("av_wrap", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+                                        draw_clipped_avatar("av", 30.0, 9.0, false, user_color(p, m.user_id), p.on_accent, m.display_name, 11.0, lookup_image(s, m.avatar_mxc), mut v)
+                                        v.col("dot_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                                            v.rect("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_st })
                                         }
                                     }
-                                    if s.mode is .Slop {
-                                        let (al_lbl, al_rgb) = slop_alignment_tag(m.user_id)
-                                        let al_col = color_hex(al_rgb, 1.0)
-                                        let al_pill_st = v.style(ui.Style {
-                                            bg: .Some(al_col.with_alpha(0.18)),
-                                            border_w: 1.0,
-                                            border: .Some(al_col.with_alpha(0.45)),
-                                            corners: .Capsule,
-                                            radius: 999.0,
-                                            pad: ui.Insets.xy(6.0, 1.0),
-                                        })
-                                        let al_txt_st = v.style(ui.Style {
-                                            color: .Some(al_col),
-                                            font: ui.Font.aligned(8.5, ui.FACE_BOLD, .Center),
-                                            text_align: .Some(.Center),
-                                        })
-                                        v.row("slop_sub", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
-                                            v.row("align_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: al_pill_st }) { mut v =>
-                                                v.text("t", al_lbl, al_txt_st)
+                                    v.col("meta", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                                        v.row("top", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                                            v.text("name", ellipsize(m.display_name, 12), name_st)
+                                            if !tag.is_empty() {
+                                                v.row("role_tag", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: tag_pill_st }) { mut v =>
+                                                    v.text("t", tag, tag_txt_st)
+                                                }
                                             }
-                                            v.text("sub", ellipsize(m.user_id, 12), sub_st)
                                         }
-                                    } else {
-                                        v.text("sub", sub_line, sub_st)
+                                        if s.mode is .Slop {
+                                            let (al_lbl, al_rgb) = slop_alignment_tag(m.user_id)
+                                            let al_col = color_hex(al_rgb, 1.0)
+                                            let al_pill_st = v.style(ui.Style {
+                                                bg: .Some(al_col.with_alpha(0.18)),
+                                                border_w: 1.0,
+                                                border: .Some(al_col.with_alpha(0.45)),
+                                                corners: .Capsule,
+                                                radius: 999.0,
+                                                pad: ui.Insets.xy(6.0, 1.0),
+                                            })
+                                            let al_txt_st = v.style(ui.Style {
+                                                color: .Some(al_col),
+                                                font: ui.Font.aligned(8.5, ui.FACE_BOLD, .Center),
+                                                text_align: .Some(.Center),
+                                            })
+                                            v.row("slop_sub", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                                                v.row("align_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: al_pill_st }) { mut v =>
+                                                    v.text("t", al_lbl, al_txt_st)
+                                                }
+                                                v.text("sub", ellipsize(m.user_id, 12), sub_st)
+                                            }
+                                        } else {
+                                            v.text("sub", sub_line, sub_st)
+                                        }
                                     }
                                 }
                             }

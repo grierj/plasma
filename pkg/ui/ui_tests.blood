@@ -2078,3 +2078,102 @@ test "Security modal rolls up sessions per user, sorts by last activity, expands
     let sv_acts = s.drain_actions()
     assert sv_acts.len() == 1 && sv_acts[0] is .StartSelfVerification
 }
+
+test "per-room drafts, ResetTextPrefs preservation, top-level Home rooms, and live-mode Security honesty" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+
+    // Type a draft in #general, switch to #e2ee-dev, confirm typing stop + draft saved & restored
+    on(mut s, .ComposerChanged(type_change(0, "unsent draft text")), mut cmds)
+    let _ = s.drain_actions()
+    on(mut s, .SelectRoom { room_id: "!hq_e2ee:plasma.chat" }, mut cmds)
+    assert s.composer.value == ""
+    assert s.drafts_by_room.get_cloned("!hq_general:plasma.chat") == .Some("unsent draft text")
+    let sw_acts = s.drain_actions()
+    let saw_stop_typing = for a in sw_acts {
+        if a is .SendTyping { room_id, typing } && room_id == "!hq_general:plasma.chat" && !typing { break true }
+    } else {
+        false
+    }
+    assert saw_stop_typing
+    on(mut s, .SelectRoom { room_id: "!hq_general:plasma.chat" }, mut cmds)
+    assert s.composer.value == "unsent draft text"
+
+    // ResetTextPrefs resets typography without erasing recent emojis or hidden images
+    s.apply_prefs(plasma.model.UiPrefs {
+        message_font_size: 18.0,
+        density: "compact",
+        line_spacing: 1.55,
+        clickable_urls: false,
+        recent_emojis: ["🚀", "🔥"],
+        hidden_image_events: [r"$img_hide_1"],
+    })
+    on(mut s, .ResetTextPrefs, mut cmds)
+    assert s.prefs.message_font_size == 13.5 && s.prefs.density == "normal" && !s.prefs.clickable_urls
+    assert s.prefs.recent_emojis.len() == 2 && s.prefs.recent_emojis[0] == "🚀"
+    assert s.prefs.hidden_image_events.contains(r"$img_hide_1")
+    assert s.hidden_image_set.contains(r"$img_hide_1")
+
+    // Public directory Join emits JoinRoom (not KnockRoom) for non-knock rooms
+    let _ = s.drain_actions()
+    on(mut s, .JoinOrKnockDirectoryRoom { room_id: "!pub:x", alias: .Some("#pub:x"), join_rule: "public" }, mut cmds)
+    let j_acts = s.drain_actions()
+    assert j_acts.len() == 1 && j_acts[0] is .JoinRoom { room_id_or_alias } && room_id_or_alias == "#pub:x"
+
+    // Live-mode Security must NOT fabricate recovery keys or backup counts before engine confirms
+    let live = PlasmaUiState.new_demo(.Dark)
+    live.demo_mode = false
+    live.snapshot.cross_signing = plasma.model.CrossSigningStatus {}
+    on(mut live, .BootstrapCrossSigning, mut cmds)
+    assert !live.snapshot.cross_signing.initialized && live.snapshot.cross_signing.recovery_key_display.is_empty()
+    on(mut live, .BackupSessions, mut cmds)
+    assert !live.snapshot.cross_signing.backup_enabled && live.snapshot.cross_signing.backed_up_count == 0
+}
+
+test "message context menu, Quick Switcher arrow nav, top-level ROOMS, and update banner audit cleanly" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    // Add a standalone Space-less Channel room to verify Home view renders ROOMS cleanly
+    s.snapshot.rooms.push(plasma.model.RoomSummary {
+        room_id: "!standalone:matrix.org",
+        name: "matrix-hq",
+        kind: .Channel,
+        parent_space_id: .None,
+        is_encrypted: true,
+    })
+    s.update_status = .Available {
+        version: "0.1.5",
+        release_url: "https://github.com/grierj/plasma/releases/tag/v0.1.5",
+        can_self_install: true,
+        dismissed: false,
+    }
+
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Switch to Home view -> standalone room appears under ROOMS section
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .SelectHome, mut cmds)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Message context menu copy text emits CopyToClipboard
+    on(mut s, .SelectRoom { room_id: "!hq_general:plasma.chat" }, mut cmds)
+    let _ = s.drain_actions()
+    on(mut s, .OpenMessageContextMenu { event_id: r"$ev_hq_2", x: 520.0, y: 280.0 }, mut cmds)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    on(mut s, .CopyMessageText { event_id: r"$ev_hq_2" }, mut cmds)
+    let cp_acts = s.drain_actions()
+    assert cp_acts.len() == 1 && cp_acts[0] is .CopyToClipboard { text } && !text.is_empty()
+
+    // Quick Switcher arrow movement picks second result on Enter
+    on(mut s, .OpenQuickSwitcher, mut cmds)
+    let hits = rank_switcher_rooms(s, "")
+    assert hits.len() >= 2
+    on(mut s, .SwitcherMoveSelection { delta: 1 }, mut cmds)
+    assert s.switcher_selected_ix == 1
+    on(mut s, .SwitcherConfirmTop, mut cmds)
+    assert s.selected_room_id == .Some(s.snapshot.rooms[hits[1]].room_id.clone())
+}

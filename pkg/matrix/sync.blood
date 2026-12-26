@@ -27,6 +27,7 @@ pub struct JoinedRoomSync {
     pub ephemeral_events: Vec<RawMatrixEvent>
     pub notification_count: u64
     pub highlight_count: u64
+    pub has_unread_counts: bool = false
     pub account_data_events: Vec<RawMatrixEvent> = []
 }
 
@@ -51,6 +52,8 @@ pub struct SyncResponse {
     pub device_lists_changed: Vec<str>
     pub device_lists_left: Vec<str>
     pub otks_count: Map<str, u64>
+    pub has_otks_count: bool = false
+    pub to_device_next_batch: Option<str> = .None
     pub presence_events: Vec<RawMatrixEvent> = []
     pub knocked: Vec<InvitedRoomSync> = []
 }
@@ -146,6 +149,7 @@ priv fn parse_joined(room_id: str, room: std.json.DocNode) -> JoinedRoomSync fai
     if room.get("unread_notifications") is .Some(unread) {
         joined.notification_count = number_field(unread, "notification_count")
         joined.highlight_count = number_field(unread, "highlight_count")
+        joined.has_unread_counts = true
     }
     joined
 }
@@ -171,6 +175,7 @@ pub fn parse_sync_response(raw_json: str) -> SyncResponse fails { Error } {
         to_device: event_section(n, "to_device")?,
         device_lists_changed: [], device_lists_left: [],
         otks_count: key_counts(n, "device_one_time_keys_count"),
+        has_otks_count: n.get("device_one_time_keys_count").is_some(),
         presence_events: event_section(n, "presence")?,
         knocked: []
     }
@@ -215,13 +220,14 @@ pub fn parse_sync_response(raw_json: str) -> SyncResponse fails { Error } {
 }
 
 pub fn sync(mut c: MatrixClient, params: SyncParams) -> SyncResponse needs { http.Client } fails { Error } {
-    if params.timeout_ms > std.u64.MAX - 30000 {
+    let is_initial = params.since.is_none()
+    let max_add: u64 = if is_initial { 90000 } else { 30000 }
+    if params.timeout_ms > std.u64.MAX - max_add {
         fail Error.Http { message: "Sync timeout exceeds the HTTP timeout range" }
     }
     let query = "timeout=${params.timeout_ms}&set_presence=${component(params.set_presence)}"
     if params.since is .Some(since) { query.push("&since=${component(since)}") }
     if params.filter is .Some(filter) { query.push("&filter=${component(filter)}") }
-    let is_initial = params.since.is_none()
     let timeout = if is_initial {
         http.ClientTimeout {
             headers_ms: params.timeout_ms + 45000,

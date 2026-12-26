@@ -46,6 +46,20 @@ priv fn send_content(mut e: PlasmaEngine, room_id: str, kind: str, content: str)
     let plain: Option<str> = .None
     let event = ""
     if room.is_encrypted {
+        // Ensure full joined membership is loaded before first encrypted send (lazy-load safety).
+        let mem_complete = e.store.get_meta("members_complete:$room_id") catch { err => fail Error.Store { err } }
+        if mem_complete != .Some("1") {
+            if (try plasma.matrix.get_members(mut e.mc, room_id)) is .Ok(mem_evs) {
+                let r_meta = load_room_meta(mut e.store, room_id)?
+                let r_copy = room.clone()
+                for mev in mem_evs {
+                    if mev.event_type == "m.room.member" {
+                        apply_state(mut e.store, mut r_copy, mut r_meta, mev)?
+                    }
+                }
+                e.store.set_meta("members_complete:$room_id", "1") catch { err => fail Error.Store { err } }
+            }
+        }
         let members = e.store.load_members(room_id) catch { err => fail Error.Store { err } }
         let users: Vec<str> = []
         for member in members {
@@ -111,7 +125,8 @@ pub fn PlasmaEngine.send_attachment(mut e: PlasmaEngine, req: AttachmentUpload) 
         let key = secret()?
         let iv = iv16()?
         let att = plasma.crypto.encrypt_attachment(req.data, key, iv)
-        let mxc_uri = plasma.matrix.upload_media(mut e.mc, "application/octet-stream", req.filename, att.ciphertext) catch {
+        // Use opaque upload name so plaintext attachment filenames are not leaked in URL query params.
+        let mxc_uri = plasma.matrix.upload_media(mut e.mc, "application/octet-stream", "file", att.ciphertext) catch {
             err => fail Error.Matrix { err }
         }
         let file_json = plasma.crypto.encode_encrypted_file_json(mxc_uri, att)
@@ -126,7 +141,7 @@ pub fn PlasmaEngine.send_attachment(mut e: PlasmaEngine, req: AttachmentUpload) 
 }
 
 pub fn PlasmaEngine.edit_message(mut e: PlasmaEngine, room_id: str, event_id: str, new_body: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
-    let fields = text_fields("* $new_body")
+    let fields = "\"msgtype\":\"m.text\",\"body\":${q("* $new_body")}"
     fields.push(",\"m.new_content\":{${text_fields(new_body)}}")
     fields.push(",\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":${q(event_id)}}")
     send_content(mut e, room_id, "m.room.message", "{$fields}")?
@@ -149,6 +164,7 @@ pub fn PlasmaEngine.redact_message(mut e: PlasmaEngine, room_id: str, event_id: 
     let id = plasma.matrix.redact_event(mut e.mc, room_id, event_id, reason) catch { err => fail Error.Matrix { err } }
     let ts = now_ms()
     let content = "{\"redacts\":${q(event_id)},\"reason\":${q(reason)}}"
+    e.store.delete_search_event(event_id) catch { err => fail Error.Store { err } }
     confirmed(mut e.store, mgr, room_id, id, ts, "m.room.redaction", content, .None)?
     e.store.append_audit_entry(plasma.model.AuditLogEntry {
         event_id: id,
@@ -212,6 +228,8 @@ pub fn PlasmaEngine.join_room(mut e: PlasmaEngine, room_id_or_alias: str) -> str
     sync_meta_into_room(mut room, meta)
     save_room_meta(mut e.store, id, meta)?
     e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+    e.store.delete_meta("history_start:$id") catch { err => fail Error.Store { err } }
+    e.store.set_meta("members_complete:$id", "1") catch { err => fail Error.Store { err } }
     id
 }
 
@@ -226,16 +244,28 @@ pub fn PlasmaEngine.invite_user(mut e: PlasmaEngine, room_id: str, user_id: str)
     plasma.matrix.invite_user(mut e.mc, room_id, user_id) catch { err => fail Error.Matrix { err } }
 }
 
+priv fn existing_member_profile(mut store: plasma.store.PlasmaStore, room_id: str, user_id: str) -> (str, Option<str>) needs { std.sys.Fs } fails { Error } {
+    let members = store.load_members(room_id) catch { err => fail Error.Store { err } }
+    for m in members {
+        if m.user_id == user_id {
+            return (m.display_name.clone(), m.avatar_mxc.clone())
+        }
+    }
+    ("", .None)
+}
+
 pub fn PlasmaEngine.kick_user(mut e: PlasmaEngine, room_id: str, user_id: str, reason: str) needs { http.Client, std.sys.Fs } fails { Error } {
     if e.e2ee.is_none() { fail .NotLoggedIn }
     plasma.matrix.kick_user(mut e.mc, room_id, user_id, reason) catch { err => fail Error.Matrix { err } }
-    membership(mut e.store, room_id, user_id, .Leave, "", .None, 0)?
+    let (prev_name, prev_av) = existing_member_profile(mut e.store, room_id, user_id)?
+    membership(mut e.store, room_id, user_id, .Leave, prev_name, prev_av, 0)?
 }
 
 pub fn PlasmaEngine.ban_user(mut e: PlasmaEngine, room_id: str, user_id: str, reason: str) needs { http.Client, std.sys.Fs } fails { Error } {
     if e.e2ee.is_none() { fail .NotLoggedIn }
     plasma.matrix.ban_user(mut e.mc, room_id, user_id, reason) catch { err => fail Error.Matrix { err } }
-    membership(mut e.store, room_id, user_id, .Ban, "", .None, 0)?
+    let (prev_name, prev_av) = existing_member_profile(mut e.store, room_id, user_id)?
+    membership(mut e.store, room_id, user_id, .Ban, prev_name, prev_av, 0)?
 }
 
 pub fn PlasmaEngine.update_power_levels(mut e: PlasmaEngine, room_id: str, pl: plasma.model.PowerLevels) needs { http.Client, std.sys.Fs } fails { Error } {

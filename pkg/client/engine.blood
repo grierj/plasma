@@ -7,6 +7,7 @@ pub linear struct PlasmaEngine {
     pub sync_token: Option<str> = .None
     pub connection: plasma.model.ConnectionStatus = .Disconnected
     pub typing_by_room: Map<str, Vec<str>> = Map.new()
+    pub presence_by_user: Map<str, (plasma.model.Presence, str)> = Map.new()
     pub master_key: Option<[u8; 32]> = .None
     pub keyring_active: bool = false
     pub sliding_sync_enabled: bool = false
@@ -15,12 +16,13 @@ pub linear struct PlasmaEngine {
     pub directory_rooms: Vec<plasma.model.PublicRoomEntry> = []
     pub active_call: Option<plasma.model.CallSessionState> = .None
     priv sliding_pos: Option<str> = .None
+    priv sliding_to_device_since: Option<str> = .None
     priv recovery_key_display: str = ""
 }
 
 priv fn loopback(home: str) -> bool {
     let .Ok(url) = try std.url.parse(home) else { return false }
-    url.scheme == "http" && (url.host == "127.0.0.1" || url.host == "localhost")
+    url.scheme == "http" && (url.host == "127.0.0.1" || url.host == "localhost" || url.host == "[::1]" || url.host == "::1")
 }
 
 priv fn client(home: str) -> plasma.matrix.MatrixClient {
@@ -55,6 +57,7 @@ pub fn PlasmaEngine.close(move e: PlasmaEngine) needs { std.sys.Fs } {
         sync_token,
         connection,
         typing_by_room,
+        presence_by_user,
         master_key,
         keyring_active,
         sliding_sync_enabled,
@@ -63,6 +66,7 @@ pub fn PlasmaEngine.close(move e: PlasmaEngine) needs { std.sys.Fs } {
         directory_rooms,
         active_call,
         sliding_pos,
+        sliding_to_device_since,
         recovery_key_display,
     } = move e
     plasma.store.PlasmaStore.close(move store)
@@ -98,6 +102,7 @@ pub fn PlasmaEngine.save_ui_prefs(mut e: PlasmaEngine, prefs: plasma.model.UiPre
 priv fn activate(mut e: PlasmaEngine, session: plasma.model.SessionInfo) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
     let mc = plasma.matrix.MatrixClient.from_session(session)
     mc.allow_insecure_local = loopback(session.homeserver)
+    mc.txn_salt = std.enc.hex_str(random_bytes(8)?)
     let mgr = E2eeManager.open_with_key(mut e.store, session.user_id, session.device_id, e.master_key)?
     ensure_keys_uploaded(mut mgr, mut mc, mut e.store, 50)?
     // Best-effort refresh of own profile (display name & avatar MXC).
@@ -133,6 +138,7 @@ priv fn activate(mut e: PlasmaEngine, session: plasma.model.SessionInfo) needs {
     }
     e.sync_token = e.store.get_sync_token() catch { err => fail Error.Store { err } }
     e.sliding_pos = e.store.get_meta("sliding_pos") catch { err => fail Error.Store { err } }
+    e.sliding_to_device_since = e.store.get_meta("sliding_to_device_since") catch { err => fail Error.Store { err } }
     e.mc = mc
     e.e2ee = .Some(mgr)
     e.connection = .Syncing
@@ -152,6 +158,7 @@ pub fn PlasmaEngine.login_password(mut e: PlasmaEngine, homeserver: str, usernam
     e.store.set_meta("store_user", session.user_id) catch { err => fail Error.Store { err } }
     e.store.delete_meta("sync_token") catch { err => fail Error.Store { err } }
     e.store.delete_meta("sliding_pos") catch { err => fail Error.Store { err } }
+    e.store.delete_meta("sliding_to_device_since") catch { err => fail Error.Store { err } }
     e.store.save_session(session) catch { err => fail Error.Store { err } }
     activate(mut e, session)?
     session
@@ -165,14 +172,20 @@ pub fn PlasmaEngine.restore_session(mut e: PlasmaEngine) -> bool needs { http.Cl
 }
 
 pub fn PlasmaEngine.logout(mut e: PlasmaEngine) needs { http.Client, std.sys.Fs } fails { Error } {
-    if e.e2ee.is_some() { plasma.matrix.logout(mut e.mc) catch { err => fail Error.Matrix { err } } }
+    // Always clear local session even if remote revocation fails while offline.
+    if e.e2ee.is_some() {
+        let _ = (try plasma.matrix.logout(mut e.mc)).ok()
+    }
     e.store.clear_session() catch { err => fail Error.Store { err } }
     e.store.delete_meta("sliding_pos") catch { err => fail Error.Store { err } }
+    e.store.delete_meta("sliding_to_device_since") catch { err => fail Error.Store { err } }
     e.e2ee = .None
     e.sync_token = .None
     e.sliding_pos = .None
+    e.sliding_to_device_since = .None
     e.connection = .Disconnected
     e.typing_by_room = Map.new()
+    e.presence_by_user = Map.new()
     e.last_search_results = []
     e.directory_rooms = []
     e.active_call = .None
@@ -188,7 +201,7 @@ pub fn PlasmaEngine.snapshot(mut e: PlasmaEngine) -> plasma.model.UiSnapshot nee
         }
     }
     let session = e.store.load_session() catch { err => fail Error.Store { err } }
-    let snap = project_snapshot(mut e.store, session, e.connection, own_fingerprint(mgr), e.typing_by_room, mgr.sas_state)?
+    let snap = project_snapshot_with_presence(mut e.store, session, e.connection, own_fingerprint(mgr), e.typing_by_room, e.presence_by_user, mgr.sas_state)?
     snap.search_results = e.last_search_results.clone()
     snap.directory_rooms = e.directory_rooms.clone()
     snap.active_call = e.active_call.clone()
@@ -200,6 +213,8 @@ pub fn PlasmaEngine.snapshot(mut e: PlasmaEngine) -> plasma.model.UiSnapshot nee
     snap
 }
 
+priv const MEDIA_CACHE_MAX_BYTES: i64 = 128 * 1024 * 1024
+
 pub fn PlasmaEngine.fetch_media(mut e: PlasmaEngine, mxc_uri: str) -> Vec<u8>
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
     if e.e2ee.is_none() { fail .NotLoggedIn }
@@ -209,6 +224,7 @@ pub fn PlasmaEngine.fetch_media(mut e: PlasmaEngine, mxc_uri: str) -> Vec<u8>
     e.store.put_media(plasma.store.StoredMedia {
         mxc_uri: mxc_uri.clone(), data: data.clone(), content_type: "application/octet-stream", fetched_ts: now_ms()
     }) catch { err => fail Error.Store { err } }
+    let _ = (try e.store.prune_media_cache(MEDIA_CACHE_MAX_BYTES)).ok()
     data
 }
 
@@ -224,21 +240,36 @@ pub fn PlasmaEngine.fetch_avatar(mut e: PlasmaEngine, mxc_uri: str) -> Vec<u8>
     e.store.put_media(plasma.store.StoredMedia {
         mxc_uri: cache_key, data: data.clone(), content_type: "image/png", fetched_ts: now_ms()
     }) catch { err => fail Error.Store { err } }
+    let _ = (try e.store.prune_media_cache(MEDIA_CACHE_MAX_BYTES)).ok()
     data
 }
 
 pub fn PlasmaEngine.fetch_decrypted_media(mut e: PlasmaEngine, media: plasma.model.MediaInfo) -> Vec<u8>
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
-    let raw = e.fetch_media(media.url)?
+    if e.e2ee.is_none() { fail .NotLoggedIn }
     if media.encrypted_file_json is .Some(enc_json) {
         let (_, key_b64url, iv_b64, sha256_b64) = plasma.crypto.decode_encrypted_file_json(enc_json) catch {
             err => fail crypto_error(err)
         }
-        return plasma.crypto.decrypt_attachment(raw, key_b64url, iv_b64, sha256_b64) catch {
+        // Check cache first; if cached ciphertext fails integrity check, re-download fresh bytes.
+        let cached = e.store.get_media(media.url) catch { err => fail Error.Store { err } }
+        if cached is .Some(cm) {
+            if (try plasma.crypto.decrypt_attachment(cm.data, key_b64url, iv_b64, sha256_b64)) is .Ok(plain) {
+                return plain
+            }
+        }
+        let raw = plasma.matrix.download_media(mut e.mc, media.url) catch { err => fail Error.Matrix { err } }
+        let plain = plasma.crypto.decrypt_attachment(raw, key_b64url, iv_b64, sha256_b64) catch {
             err => fail crypto_error(err)
         }
+        // Cache ciphertext only AFTER SHA-256 + AES-CTR decryption succeeds.
+        e.store.put_media(plasma.store.StoredMedia {
+            mxc_uri: media.url.clone(), data: raw, content_type: "application/octet-stream", fetched_ts: now_ms()
+        }) catch { err => fail Error.Store { err } }
+        let _ = (try e.store.prune_media_cache(MEDIA_CACHE_MAX_BYTES)).ok()
+        return plain
     }
-    raw
+    e.fetch_media(media.url)?
 }
 
 priv fn sanitize_download_filename(raw: str, mime: str) -> str {

@@ -31,18 +31,15 @@ pub fn PlasmaEngine.backup_inbound_sessions(mut e: PlasmaEngine) -> u64
     let backup_key = plasma.crypto.BackupKey.new(backup_secret)
     let backup_pub = backup_key.public_key_bytes()
 
-    let version_opt = e.store.get_meta("backup_version") catch { err => fail Error.Store { err } }
-    let version = match version_opt {
-        .Some(v) if !v.is_empty() => v
-        _ => {
-            let info_opt = plasma.matrix.get_key_backup_version(e.mc, .None) catch { err => fail Error.Matrix { err } }
-            let .Some(info) = info_opt else {
-                fail Error.InvalidState { message: "No active key backup version on server" }
-            }
-            e.store.set_meta("backup_version", info.version) catch { err => fail Error.Store { err } }
-            info.version
-        }
+    let info_opt = plasma.matrix.get_key_backup_version(e.mc, .None) catch { err => fail Error.Matrix { err } }
+    let .Some(info) = info_opt else {
+        fail Error.InvalidState { message: "No active key backup version on server" }
     }
+    if !backup_version_pubkey_matches(info, backup_key) {
+        fail Error.InvalidState { message: "Server key backup version changed; restore with your recovery key before backing up." }
+    }
+    let version = info.version.clone()
+    e.store.set_meta("backup_version", version) catch { err => fail Error.Store { err } }
 
     let sessions = e.store.load_all_inbound_group_sessions() catch { err => fail Error.Store { err } }
     if sessions.is_empty() {
@@ -78,11 +75,21 @@ pub fn PlasmaEngine.backup_inbound_sessions(mut e: PlasmaEngine) -> u64
         let eph = secret()?
         let enc = plasma.crypto.encrypt_backup_session(backup_pub, eph, inner_w.finish()) catch { err => fail crypto_error(err) }
 
+        let sender_is_verified = row.sender_key == mgr.account.identity_curve25519_b64()
+        if !sender_is_verified {
+            for dev in devices {
+                if dev.curve25519_key == row.sender_key && (dev.verified || dev.trust == .VerifiedCrossSigned) && !dev.blacklisted {
+                    sender_is_verified = true
+                    break
+                }
+            }
+        }
+
         let sess_w = std.json.Writer.new()
         sess_w.begin_object()
         sess_w.field_u64("first_message_index", first_idx.to_u64())
         sess_w.field_u64("forwarded_count", 0)
-        sess_w.field_bool("is_verified", true)
+        sess_w.field_bool("is_verified", sender_is_verified)
         sess_w.key("session_data")
         sess_w.begin_object()
         sess_w.field_str("ephemeral", enc.ephemeral)
@@ -237,8 +244,9 @@ pub fn PlasmaEngine.restore_from_recovery_key(mut e: PlasmaEngine, recovery_key:
     let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
     defer { e.e2ee = .Some(move mgr) }
 
-    let input = recovery_key.trim()
-    if input.is_empty() {
+    let raw_input = recovery_key.clone()
+    let trimmed = recovery_key.trim()
+    if trimmed.is_empty() {
         fail Error.InvalidState { message: "Recovery key or passphrase is empty" }
     }
 
@@ -256,9 +264,9 @@ pub fn PlasmaEngine.restore_from_recovery_key(mut e: PlasmaEngine, recovery_key:
         .None
     }
 
-    // 2. Decode as Base58 recovery key, or derive via m.pbkdf2 security passphrase metadata.
+    // 2. Decode as Base58 recovery key (trimmed), or derive via m.pbkdf2 security passphrase (preserving exact whitespace).
     let decoded_as_rk = false
-    let ssss_key: [u8; 32] = match try plasma.crypto.decode_recovery_key(input) {
+    let ssss_key: [u8; 32] = match try plasma.crypto.decode_recovery_key(trimmed) {
         .Ok(k) => {
             decoded_as_rk = true
             k
@@ -276,7 +284,7 @@ pub fn PlasmaEngine.restore_from_recovery_key(mut e: PlasmaEngine, recovery_key:
                                 500000
                             }
                             if !salt.is_empty() && iters_u64 > 0 && iters_u64 <= 2000000 {
-                                let pk = plasma.crypto.derive_key_from_passphrase(input, salt, iters_u64.to_u32()) catch {
+                                let pk = plasma.crypto.derive_key_from_passphrase(raw_input, salt, iters_u64.to_u32()) catch {
                                     err => fail crypto_error(err)
                                 }
                                 derived = .Some(pk)
@@ -319,15 +327,18 @@ pub fn PlasmaEngine.restore_from_recovery_key(mut e: PlasmaEngine, recovery_key:
 
     // 4. Decrypt SSSS secrets (resilient to missing optional secrets or alternate key IDs).
     let backup_secret_opt: Option<[u8; 32]> = .None
+    let recovered_msk_pub: Option<str> = .None
     if !standalone_backup_match {
         if fetch_and_decrypt_ssss_secret_any(e.mc, ssss_key, key_id, SECRET_MSK)? is .Some(msk_seed) {
             let n_msk = nonce12()?
             e.store.save_secret_sealed(SECRET_MSK, msk_seed, e.master_key, n_msk) catch { err => fail Error.Store { err } }
             let msk = plasma.crypto.CrossSigningKeyPair.from_seed(msk_seed)
+            let msk_b64 = msk.public_b64()
+            recovered_msk_pub = .Some(msk_b64.clone())
             e.store.upsert_cross_signing_key(plasma.store.StoredCrossSigningKey {
                 user_id: mgr.user_id.clone(),
                 usage: "master",
-                pubkey: msk.public_b64(),
+                pubkey: msk_b64,
                 raw_json: build_master_json_from_pair(msk, mgr.user_id),
                 verified: true,
             }) catch { err => fail Error.Store { err } }
@@ -347,11 +358,22 @@ pub fn PlasmaEngine.restore_from_recovery_key(mut e: PlasmaEngine, recovery_key:
             e.store.save_secret_sealed(SECRET_BACKUP, bk_seed, e.master_key, n_bk) catch { err => fail Error.Store { err } }
             backup_secret_opt = .Some(bk_seed)
         }
-        // Pull public cross-signing keys for own user from server so trust verification works immediately.
-        let _ = try query_and_store_devices(mut mgr, mut e.mc, mut e.store, [mgr.user_id.clone()])
-        let own_cs = e.store.load_cross_signing_keys(mgr.user_id) catch { err => fail Error.Store { err } }
-        for k in own_cs {
-            e.store.set_cross_signing_verified(mgr.user_id, k.usage, true) catch { err => fail Error.Store { err } }
+        // Pull public cross-signing keys for own user from server, verifying strictly against the recovered master key.
+        let _ = (try query_and_store_devices(mut mgr, mut e.mc, mut e.store, [mgr.user_id.clone()])).ok()
+        if recovered_msk_pub is .Some(expected_mk) {
+            if decode_pub32(expected_mk) is .Some(mk_bytes) {
+                let own_cs = e.store.load_cross_signing_keys(mgr.user_id) catch { err => fail Error.Store { err } }
+                for k in own_cs {
+                    let is_trusted = if k.usage == "master" {
+                        strip_b64_pad(k.pubkey) == strip_b64_pad(expected_mk)
+                    } else {
+                        plasma.crypto.verify_json(k.raw_json, mgr.user_id, "ed25519:$expected_mk", mk_bytes)
+                    }
+                    if is_trusted {
+                        e.store.set_cross_signing_verified(mgr.user_id, k.usage, true) catch { err => fail Error.Store { err } }
+                    }
+                }
+            }
         }
     }
 
@@ -362,7 +384,7 @@ pub fn PlasmaEngine.restore_from_recovery_key(mut e: PlasmaEngine, recovery_key:
     }
     let restored = restore_backup_with_key(mut mgr, mut e.mc, mut e.store, backup_key)?
     if decoded_as_rk {
-        e.recovery_key_display = input
+        e.recovery_key_display = trimmed
     }
     restored
 }

@@ -409,5 +409,69 @@ test "UiPrefsLoaded, AvatarReady, SaveUiPrefs, OpenExternalUrl, and settings mod
 
         let leave_cmd = action_to_cmd(.LeaveRoom { room_id: "!hq_general:plasma.chat" })?
         assert leave_cmd is .Some(.LeaveRoom { room_id }) && room_id == "!hq_general:plasma.chat"
+
+        let join_cmd = action_to_cmd(.JoinRoom { room_id_or_alias: "#blood:matrix.org" })?
+        assert join_cmd is .Some(.JoinRoom { room_id_or_alias }) && room_id_or_alias == "#blood:matrix.org"
     }
+}
+
+test "auto-updater semver comparison, 24h throttle, GitHub JSON parsing, URL allowlist, and SHA-256 verification" {
+    assert parse_semver("v0.1.5") == .Some((0u64, 1u64, 5u64))
+    assert parse_semver("1.2.3") == .Some((1u64, 2u64, 3u64))
+    assert parse_semver("v0.1.5-rc1").is_none()
+    assert is_newer_version("v0.1.5", "0.1.4")
+    assert is_newer_version("0.2.0", "0.1.9")
+    assert !is_newer_version("v0.1.4", "0.1.4")
+    assert !is_newer_version("v0.1.3", "0.1.4")
+
+    // Startup & 24-hour cadence throttling
+    assert should_run_update_check(0, 1000, false)
+    assert !should_run_update_check(1000, 1000 + 3600_000, false)
+    assert should_run_update_check(1000, 1000 + 3600_000, true)
+    assert should_run_update_check(1000, 1000 + UPDATE_CHECK_INTERVAL_MS, false)
+
+    // Trusted vs untrusted download URLs
+    assert is_trusted_download_url("https://github.com/grierj/plasma/releases/download/v0.1.5/plasma-v0.1.5-linux-x86_64.tar.gz")
+    assert !is_trusted_download_url("http://github.com/grierj/plasma/releases/download/v0.1.5/plasma.tar.gz")
+    assert !is_trusted_download_url("https://evil.example/plasma-v0.1.5-linux-x86_64.tar.gz")
+
+    let valid_json = r#"{"tag_name":"v0.1.5","html_url":"https://github.com/grierj/plasma/releases/tag/v0.1.5","assets":[{"name":"plasma-v0.1.5-linux-x86_64.tar.gz","browser_download_url":"https://github.com/grierj/plasma/releases/download/v0.1.5/plasma-v0.1.5-linux-x86_64.tar.gz"},{"name":"SHA256SUMS","browser_download_url":"https://github.com/grierj/plasma/releases/download/v0.1.5/SHA256SUMS"}]}"#
+    let info = parse_github_release_json(valid_json).get()?
+    assert info.version == "0.1.5"
+    assert info.tarball_name == "plasma-v0.1.5-linux-x86_64.tar.gz"
+
+    // Untrusted asset host must be rejected
+    let evil_json = r#"{"tag_name":"v0.1.5","html_url":"https://github.com/grierj/plasma/releases/tag/v0.1.5","assets":[{"name":"plasma-v0.1.5-linux-x86_64.tar.gz","browser_download_url":"https://evil.example/plasma-v0.1.5-linux-x86_64.tar.gz"},{"name":"SHA256SUMS","browser_download_url":"https://github.com/grierj/plasma/releases/download/v0.1.5/SHA256SUMS"}]}"#
+    assert parse_github_release_json(evil_json).is_none()
+
+    // SHA-256 checksum parsing & constant-time verification ("abc")
+    let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  plasma-v0.1.5-linux-x86_64.tar.gz\n"
+    let expected = parse_sha256sum_for_file(sums, "plasma-v0.1.5-linux-x86_64.tar.gz").get()?
+    assert verify_sha256_bytes(b"abc", expected)
+    assert !verify_sha256_bytes(b"abd", expected)
+}
+
+test "downsample_rgba_max_dim preserves aspect ratio and active room suppresses desktop notifications" {
+    let px: Vec<u8> = Vec.with_capacity<u8>(8 * 4 * 4)
+    for _ in 0..(8u64 * 4u64) {
+        px.push(42u8); px.push(84u8); px.push(126u8); px.push(255u8)
+    }
+    let (small, sw, sh) = downsample_rgba_max_dim(px.view_of(), 8, 4, 4)
+    assert sw == 4 && sh == 2 && small.len() == 32 && small[0] == 42u8
+
+    let tracker = NotificationTracker {}
+    let out: Vec<plasma.platform.NotificationRequest> = []
+    let snap1 = plasma.model.build_demo_workspace()
+    collect_snapshot_notifications(mut tracker, snap1, mut out, .Some("!hq_general:plasma.chat"))
+    assert out.is_empty()
+
+    let snap2 = plasma.model.build_demo_workspace()
+    for r in mut snap2.rooms {
+        if r.room_id == "!hq_general:plasma.chat" || r.room_id == "!hq_e2ee:plasma.chat" {
+            r.unread_count += 1
+        }
+    }
+    // Active room (!hq_general) is suppressed; background room (!hq_e2ee) notifies.
+    collect_snapshot_notifications(mut tracker, snap2, mut out, .Some("!hq_general:plasma.chat"))
+    assert out.len() == 1 && out[0].room_name == "e2ee-dev"
 }

@@ -1,0 +1,469 @@
+namespace plasma
+
+pub const UPDATE_CHECK_INTERVAL_MS: i64 = 86_400_000
+pub const GITHUB_LATEST_RELEASE_URL: str = "https://api.github.com/repos/grierj/plasma/releases/latest"
+
+priv const ALLOWED_DOWNLOAD_PREFIX: str = "https://github.com/grierj/plasma/releases/download/"
+priv const ALLOWED_RELEASE_PAGE_PREFIX: str = "https://github.com/grierj/plasma/releases/"
+priv const MAX_RELEASE_TARBALL_BYTES: u64 = 128 * 1024 * 1024
+priv const UPDATE_CMD_TIMEOUT_NS: u64 = 30_000_000_000
+
+@derive(Eq, Show)
+pub struct ReleaseInfo {
+    pub version: str
+    pub tag_name: str
+    pub release_url: str
+    pub tarball_url: str
+    pub tarball_name: str
+    pub checksums_url: str
+}
+
+pub enum UpdateCmd {
+    Check { force: bool }
+    DownloadAndInstall { info: ReleaseInfo }
+    Shutdown
+}
+
+pub enum UpdateEvent {
+    UpToDate { checked_version: str }
+    Available { info: ReleaseInfo, can_self_install: bool }
+    Installed { version: str }
+    Failed { message: str }
+}
+
+priv fn parse_u64_ascii(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let val: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if val > 1844674407370955160 { return .None }
+        val = val * 10 + d
+    }
+    .Some(val)
+}
+
+/// Parses a `vMAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH` release tag into `(major, minor, patch)`.
+/// Returns `.None` for malformed strings or pre-release suffixes (e.g. `-rc1`).
+pub fn parse_semver(raw: str) -> Option<(u64, u64, u64)> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let core: str = if t.starts_with("v") || t.starts_with("V") {
+        let v: view str = t[1..]
+        v.to_owned()
+    } else {
+        t
+    }
+    let dot1 = core.find(".") catch { NotFound => return .None }
+    let rest_v: view str = core[(dot1 + 1)..]
+    let rest = rest_v.to_owned()
+    let dot2_rel = rest.find(".") catch { NotFound => return .None }
+    let dot2 = dot1 + 1 + dot2_rel
+    let p1 = {
+        let p1_v: view str = core[0..dot1]
+        p1_v.to_owned()
+    }
+    let p2 = {
+        let p2_v: view str = core[(dot1 + 1)..dot2]
+        p2_v.to_owned()
+    }
+    let p3 = {
+        let p3_v: view str = core[(dot2 + 1)..]
+        p3_v.to_owned()
+    }
+    let maj = parse_u64_ascii(p1)?
+    let min = parse_u64_ascii(p2)?
+    let pat = parse_u64_ascii(p3)?
+    .Some((maj, min, pat))
+}
+
+/// Returns `true` strictly when `latest` represents a higher semantic version than `current`.
+pub fn is_newer_version(latest: str, current: str) -> bool {
+    let .Some((l_maj, l_min, l_pat)) = parse_semver(latest) else { return false }
+    let .Some((c_maj, c_min, c_pat)) = parse_semver(current) else { return false }
+    if l_maj != c_maj { return l_maj > c_maj }
+    if l_min != c_min { return l_min > c_min }
+    l_pat > c_pat
+}
+
+/// Returns `true` when an automatic or manual update check should execute.
+pub fn should_run_update_check(last_check_ms: i64, now_ms: i64, force: bool) -> bool {
+    if force || last_check_ms <= 0 { return true }
+    if now_ms < last_check_ms { return true }
+    (now_ms - last_check_ms) >= UPDATE_CHECK_INTERVAL_MS
+}
+
+priv fn has_clean_url_chars(url: str) -> bool {
+    if url.is_empty() { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b >= 127u8 { return false }
+    }
+    true
+}
+
+/// Validates that a release asset URL belongs strictly to `grierj/plasma` GitHub release downloads over HTTPS.
+pub fn is_trusted_download_url(url: str) -> bool {
+    let t = url.trim()
+    has_clean_url_chars(t) && t.starts_with(ALLOWED_DOWNLOAD_PREFIX) && t.len() > ALLOWED_DOWNLOAD_PREFIX.len()
+}
+
+priv fn is_trusted_redirect_url(url: str) -> bool {
+    let t = url.trim()
+    if !has_clean_url_chars(t) || !t.starts_with("https://") { return false }
+    t.starts_with("https://github.com/grierj/plasma/")
+        || t.starts_with("https://objects.githubusercontent.com/")
+        || t.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+priv fn strip_leading_v(tag: str) -> str {
+    let t = tag.trim()
+    if t.starts_with("v") || t.starts_with("V") {
+        let v: view str = t[1..]
+        v.to_owned()
+    } else {
+        t
+    }
+}
+
+@derive(std.Json)
+priv struct GithubReleaseAsset {
+    name: str = ""
+    browser_download_url: str = ""
+}
+
+@derive(std.Json)
+priv struct GithubLatestRelease {
+    tag_name: str = ""
+    html_url: str = ""
+    assets: Vec<GithubReleaseAsset> = []
+}
+
+/// Parses a GitHub `/releases/latest` JSON payload into a verified `ReleaseInfo`.
+pub fn parse_github_release_json(body: str) -> Option<ReleaseInfo> {
+    let doc = (try std.json.decode<GithubLatestRelease>(body)).ok()?
+    let tag_name = doc.tag_name
+    if parse_semver(tag_name).is_none() { return .None }
+    let version = strip_leading_v(tag_name)
+    let raw_html = doc.html_url
+    let release_url = if has_clean_url_chars(raw_html) && raw_html.starts_with(ALLOWED_RELEASE_PAGE_PREFIX) {
+        raw_html
+    } else {
+        "https://github.com/grierj/plasma/releases/tag/${tag_name}"
+    }
+
+    let tarball_url = ""
+    let tarball_name = ""
+    let checksums_url = ""
+    for a in doc.assets {
+        if !is_trusted_download_url(a.browser_download_url) { continue }
+        if a.name == "SHA256SUMS" {
+            checksums_url = a.browser_download_url.clone()
+        } else if a.name.ends_with("-linux-x86_64.tar.gz") && a.name.starts_with("plasma-") {
+            tarball_name = a.name.clone()
+            tarball_url = a.browser_download_url.clone()
+        }
+    }
+    if tarball_url.is_empty() || checksums_url.is_empty() {
+        return .None
+    }
+    .Some(ReleaseInfo {
+        version,
+        tag_name,
+        release_url,
+        tarball_url,
+        tarball_name,
+        checksums_url,
+    })
+}
+
+priv fn is_hex_64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn lower_hex(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Extracts the expected lowercase 64-hex SHA-256 digest for `filename` from a `SHA256SUMS` file.
+pub fn parse_sha256sum_for_file(checksums_text: str, filename: str) -> Option<str> {
+    let target = filename.trim()
+    if target.is_empty() { return .None }
+    let n = checksums_text.len()
+    let line_start: u64 = 0
+    while line_start < n {
+        let line_end = line_start
+        while line_end < n && checksums_text.byte(line_end) != '\n' {
+            line_end += 1
+        }
+        let line_v: view str = checksums_text[line_start..line_end]
+        let line = line_v.to_owned().trim()
+        line_start = line_end + 1
+        if line.len() < 66 { continue }
+        let hash_v: view str = line[0..64]
+        let hash_s = hash_v.to_owned()
+        if !is_hex_64(hash_s) { continue }
+        let sep = line.byte(64)
+        if sep != ' ' && sep != '\t' { continue }
+        let rest_v: view str = line[65..]
+        let fname = rest_v.to_owned().trim()
+        if fname.starts_with("*") {
+            let nv: view str = fname[1..]
+            fname = nv.to_owned()
+        }
+        if fname.starts_with("./") {
+            let nv: view str = fname[2..]
+            fname = nv.to_owned()
+        }
+        if fname == target {
+            return .Some(lower_hex(hash_s))
+        }
+    }
+    .None
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(10u8 + (b - 'a')) }
+    else if b >= 'A' && b <= 'F' { .Some(10u8 + (b - 'A')) }
+    else { .None }
+}
+
+/// Verifies `data` against a 64-character hex SHA-256 digest in constant time.
+pub fn verify_sha256_bytes(data: [u8], expected_hex: str) -> bool {
+    let clean = expected_hex.trim()
+    if clean.len() != 64 { return false }
+    let expected: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        let .Some(hi) = hex_nibble(clean.byte(i * 2)) else { return false }
+        let .Some(lo) = hex_nibble(clean.byte(i * 2 + 1)) else { return false }
+        expected[i] = (hi << 4) | lo
+    }
+    let actual = std.crypto.sha256(data)
+    std.crypto.ct_eq(actual, expected)
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let p = (try std.path.parent(path)).ok() ?? ""
+    if p.is_empty() { "." } else { p }
+}
+
+/// Probes whether the current executable's directory is user-writable for atomic self-updates.
+pub fn can_self_install_path(exec_path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let clean = exec_path.trim()
+    if clean.is_empty() || !clean.starts_with("/") { return false }
+    let dir = parent_dir_of(clean)
+    if dir.is_empty() || dir == "/" { return false }
+    let probe = std.path.join(dir, ".plasma-upd-probe-${std.sys.Process.pid()}")
+    let wrote = try {
+        std.sys.Fs.write(probe, [1u8])?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if wrote {
+        let _ = try std.sys.Fs.remove(probe)
+    }
+    wrote
+}
+
+priv fn http_get_github(
+    url: str,
+    accept: str,
+    max_bytes: u64,
+    timeout_ms: u64,
+    allow_redirects: bool,
+) -> Vec<u8> needs { http.Client } fails { BridgeError } {
+    let cur_url = url.clone()
+    let hops: u64 = 0
+    while hops <= 5 {
+        let req = http.ClientRequest.new(.Get, cur_url)
+        req.timeout = http.ClientTimeout { connect_ms: 10000, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+        req.max_response_bytes = max_bytes
+        req.headers.set("User-Agent", "plasma/${APP_VERSION}") catch {
+            _ => fail BridgeError { message: "Invalid User-Agent header" }
+        }
+        if !accept.is_empty() {
+            req.headers.set("Accept", accept) catch {
+                _ => fail BridgeError { message: "Invalid Accept header" }
+            }
+        }
+        let res = http.Client.execute(req) catch {
+            e => fail BridgeError { message: "Update request failed: ${e.describe()}" }
+        }
+        if allow_redirects && (res.status == 301 || res.status == 302 || res.status == 303 || res.status == 307 || res.status == 308) {
+            let .Some(loc) = res.headers.get("location") else {
+                fail BridgeError { message: "Redirect missing Location header" }
+            }
+            if !is_trusted_redirect_url(loc) {
+                fail BridgeError { message: "Refusing untrusted update redirect URL" }
+            }
+            cur_url = loc.trim()
+            hops += 1
+            continue
+        }
+        if res.status < 200 || res.status >= 300 {
+            fail BridgeError { message: "GitHub returned HTTP ${res.status}" }
+        }
+        return res.body
+    }
+    fail BridgeError { message: "Too many redirects while fetching release" }
+}
+
+/// Checks GitHub `/releases/latest` for a newer Plasma release.
+pub fn check_github_latest_release(current_version: str, exec_path: str) -> UpdateEvent needs { http.Client, std.sys.Fs, std.sys.Process } {
+    let bytes = http_get_github(
+        GITHUB_LATEST_RELEASE_URL,
+        "application/vnd.github+json",
+        1024 * 1024,
+        15000,
+        false,
+    ) catch {
+        err => return .Failed { message: err.message }
+    }
+    let body = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return .Failed { message: "Invalid UTF-8 in GitHub release response" }
+    }
+    let .Some(info) = parse_github_release_json(body) else {
+        return .Failed { message: "No Linux x86_64 release asset found" }
+    }
+    if is_newer_version(info.version, current_version) {
+        let writable = can_self_install_path(exec_path)
+        .Available { info, can_self_install: writable }
+    } else {
+        .UpToDate { checked_version: info.version }
+    }
+}
+
+priv fn run_cmd_ok(prog: str, args: Vec<str>, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    !out.timed_out && match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+priv fn install_binary_atomic(src_path: str, dest_path: str, pid: u32) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = parent_dir_of(dest_path)
+    let leaf = (try std.path.file_name(dest_path)).ok() ?? "plasma"
+    let staged = std.path.join(dir, ".${leaf}.update.${pid}")
+    let data = std.sys.Fs.read(src_path) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.write(staged, data) catch { std.sys.IoError { .. } => return false }
+    if !run_cmd_ok("chmod", ["0755", staged.clone()], UPDATE_CMD_TIMEOUT_NS) {
+        let _ = try std.sys.Fs.remove(staged)
+        return false
+    }
+    std.sys.Fs.rename(staged, dest_path) catch {
+        std.sys.IoError { .. } => {
+            let _ = try std.sys.Fs.remove(staged)
+            return false
+        }
+    }
+    true
+}
+
+/// Downloads, SHA-256 verifies, extracts, and atomically installs `info` over `exec_path`.
+pub fn download_and_install_release(
+    info: ReleaseInfo,
+    exec_path: str,
+    data_dir: str,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Process } fails { BridgeError } {
+    if !is_trusted_download_url(info.tarball_url) || !is_trusted_download_url(info.checksums_url) {
+        fail BridgeError { message: "Untrusted release download URL" }
+    }
+    if !can_self_install_path(exec_path) {
+        fail BridgeError { message: "Install directory is not writable; open the release page to update manually" }
+    }
+
+    let sums_bytes = http_get_github(info.checksums_url, "", 256 * 1024, 15000, true)?
+    let sums_text = std.text.from_utf8(sums_bytes) catch {
+        std.Malformed { .. } => fail BridgeError { message: "SHA256SUMS is not valid UTF-8" }
+    }
+    let .Some(expected_hash) = parse_sha256sum_for_file(sums_text, info.tarball_name) else {
+        fail BridgeError { message: "SHA256SUMS does not contain ${info.tarball_name}" }
+    }
+
+    let tar_bytes = http_get_github(info.tarball_url, "application/octet-stream", MAX_RELEASE_TARBALL_BYTES, 90000, true)?
+    if !verify_sha256_bytes(tar_bytes.view_of(), expected_hash) {
+        fail BridgeError { message: "SHA-256 verification failed for ${info.tarball_name}" }
+    }
+
+    let pid = std.sys.Process.pid()
+    let stage_dir = std.path.join(std.path.join(data_dir, "updates"), "stage-${pid}")
+    let _ = try std.sys.Fs.remove_tree(stage_dir)
+    std.sys.Fs.make_dir_all(stage_dir) catch {
+        e => fail BridgeError { message: "Failed to create update staging dir: $e" }
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+
+    let tar_path = std.path.join(stage_dir, info.tarball_name)
+    std.sys.Fs.write(tar_path, tar_bytes) catch {
+        e => fail BridgeError { message: "Failed to write release archive: $e" }
+    }
+    if !run_cmd_ok("tar", ["-xzf", tar_path, "-C", stage_dir.clone(), "--no-same-owner"], UPDATE_CMD_TIMEOUT_NS) {
+        fail BridgeError { message: "Failed to extract release archive" }
+    }
+
+    let top_dir = std.path.join(stage_dir, "plasma-v${info.version}-linux-x86_64")
+    let candidate_bin = std.path.join(std.path.join(top_dir, "bin"), "plasma")
+    let fallback_bin = std.path.join(std.path.join(stage_dir, "bin"), "plasma")
+    let new_bin = if (std.sys.Fs.exists(candidate_bin) catch { std.sys.IoError { .. } => false }) {
+        candidate_bin
+    } else if (std.sys.Fs.exists(fallback_bin) catch { std.sys.IoError { .. } => false }) {
+        fallback_bin
+    } else {
+        fail BridgeError { message: "Release archive did not contain bin/plasma" }
+    }
+
+    if !install_binary_atomic(new_bin, exec_path, pid) {
+        fail BridgeError { message: "Failed to atomically replace ${exec_path}" }
+    }
+
+    // Update bundled sibling ../lib/libwgpu_native.so when present in the archive and writable.
+    let candidate_lib = std.path.join(std.path.join(top_dir, "lib"), "libwgpu_native.so")
+    let has_new_lib = std.sys.Fs.exists(candidate_lib) catch { std.sys.IoError { .. } => false }
+    if has_new_lib {
+        let bin_dir = parent_dir_of(exec_path)
+        let prefix_dir = parent_dir_of(bin_dir)
+        let target_lib_dir = std.path.join(prefix_dir, "lib")
+        let target_lib = std.path.join(target_lib_dir, "libwgpu_native.so")
+        let lib_dir_exists = std.sys.Fs.exists(target_lib_dir) catch { std.sys.IoError { .. } => false }
+        if lib_dir_exists || (try std.sys.Fs.make_dir_all(target_lib_dir)).is_ok() {
+            let _ = install_binary_atomic(candidate_lib, target_lib, pid)
+        }
+    }
+
+    info.version.clone()
+}
+
+/// Spawns a detached relaunch of `exec_path` after a short 0.3s delay so the current instance can exit cleanly.
+pub fn spawn_detached_restart(exec_path: str) -> bool needs { std.sys.Process } {
+    let clean = exec_path.trim()
+    if clean.is_empty() { return false }
+    run_cmd_ok(
+        "sh",
+        ["-c", "nohup sh -c 'sleep 0.3 && exec \"$1\"' _ \"$1\" </dev/null >/dev/null 2>&1 &", "_", clean],
+        5_000_000_000,
+    )
+}

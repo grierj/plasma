@@ -51,7 +51,7 @@ priv fn studio_header(
 }
 
 priv fn threshold_value_of(pl: plasma.model.PowerLevels, field: str) -> i64 {
-    if field == "send" { pl.events_default }
+    if field == "send" { pl.event_level("m.room.message", false) }
     else if field == "invite" { pl.invite }
     else if field == "kick" { pl.kick }
     else if field == "ban" { pl.ban }
@@ -168,6 +168,7 @@ pub fn draw_permissions_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.Vie
     })
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 680.0 }, gap: 12.0, style: card_st }) { mut v =>
+        v.on_click(.Noop)
         let sub = "Matrix m.room.power_levels & org.plasma.roles studio · #"
         sub.push(ellipsize(room.name, 18))
         studio_header("Roles & Permissions Studio", sub, p, mut v)
@@ -420,10 +421,8 @@ priv fn draw_roles_tab_thresholds(
             draw_threshold_stepper("th_perms", "Modify Roles & Permissions", "perms", threshold_value_of(draft, "perms"), editable, p, mut v)
 
             v.text("mem_hdr", "MEMBER ROLE ASSIGNMENTS", sec_lbl_st)
-            let members: Vec<plasma.model.RoomMember> = match s.snapshot.members_by_room.get_cloned(room.room_id) {
-                .Some(list) => list
-                .None => []
-            }
+            let me_id = current_user_id(s)
+            let me_lv = room.power_levels.effective_level(me_id)
             let step_btn_st = v.style(ui.Style {
                 border_w: 1.0,
                 border: .Some(p.border),
@@ -435,12 +434,14 @@ priv fn draw_roles_tab_thresholds(
                 pad: ui.Insets.xy(10.0, 5.0),
             })
 
+            if s.snapshot.members_by_room.get_view(room.room_id) is .Some(members) {
             for m_i in 0..members.len() {
                 let m = members[m_i]
                 let lv = match draft.users.get_cloned(m.user_id) {
                     .Some(u_lv) => u_lv
                     .None => m.power_level
                 }
+                let can_edit_target = editable && m.user_id != me_id && lv < me_lv
                 let m_tier = plasma.model.RoleTier.from_level(lv)
                 let m_col = role_color(p, m_tier)
                 let mn_st = v.style(ui.Style {
@@ -454,14 +455,15 @@ priv fn draw_roles_tab_thresholds(
                 v.row_at("perm_mem", m_i, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, style: mrow_st }) { mut v =>
                     v.text("nm", ellipsize(m.display_name, 16), mn_st)
                     v.space()
-                    if editable {
+                    if can_edit_target {
                         v.button_box("dem", "-", .Fixed { pt: 26.0 }, .Fixed { pt: 24.0 }, step_btn_st, .PermCycleMemberRole { user_id: m.user_id.clone(), promote: false })
                     }
                     v.text("tr", m_tier.label(), mt_st)
-                    if editable {
+                    if can_edit_target {
                         v.button_box("pro", "+", .Fixed { pt: 26.0 }, .Fixed { pt: 24.0 }, step_btn_st, .PermCycleMemberRole { user_id: m.user_id.clone(), promote: true })
                     }
                 }
+            }
             }
         }
     }
@@ -623,11 +625,6 @@ priv fn draw_roles_tab_audit_knocks(
         p.coral_tint, p.hover_bg, p.coral, 7.0, 10.0, 4.0, 11.0, ui.FACE_BOLD
     ))
 
-    let audits: Vec<plasma.model.AuditLogEntry> = match s.snapshot.audit_by_room.get_cloned(room.room_id) {
-        .Some(list) => list
-        .None => []
-    }
-
     v.scroll("audit_knocks_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 394.0 }, gap: 8.0 }) { mut v =>
         v.text("knocks_hdr", "PENDING KNOCK REQUESTS", sec_lbl_st)
         if room.pending_knocks.is_empty() {
@@ -651,9 +648,13 @@ priv fn draw_roles_tab_audit_knocks(
         }
 
         v.text("audit_hdr", "RECENT AUDIT LOG", sec_lbl_st)
-        if audits.is_empty() {
+        let has_audits = match s.snapshot.audit_by_room.get_view(room.room_id) {
+            .Some(list) => !list.is_empty()
+            .None => false
+        }
+        if !has_audits {
             v.text("no_audits", "No audit events recorded for this room.", muted_st)
-        } else {
+        } else if s.snapshot.audit_by_room.get_view(room.room_id) is .Some(audits) {
             for a_i in 0..audits.len() {
                 let a = audits[a_i]
                 v.col_at("audit_row", a_i, ui.Box { w: .Fill, gap: 3.0, style: row_st }) { mut v =>
@@ -665,7 +666,7 @@ priv fn draw_roles_tab_audit_knocks(
                         v.space()
                         v.text("ts", format_timestamp(a.ts), muted_st)
                     }
-                    let det = if a.detail.is_empty() { a.target } else { a.detail }
+                    let det = if a.detail.is_empty() { a.target.clone() } else { a.detail.clone() }
                     v.text_box("det", ellipsize(det, 76), .Fill, .Hug, muted_st)
                 }
             }
@@ -897,7 +898,7 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
         text_align: .Some(.Center),
     })
     let match_btn_st = v.style(pill_button_style(
-        p.emerald, p.accent_hover, p.on_accent, 8.0, 12.0, 5.0, 12.0, ui.FACE_BOLD
+        p.emerald, p.accent_hover, on_bright_accent(), 8.0, 12.0, 5.0, 12.0, ui.FACE_BOLD
     ))
     let mismatch_btn_st = v.style(pill_button_style(
         p.coral_tint, p.hover_bg, p.coral, 8.0, 12.0, 5.0, 12.0, ui.FACE_BOLD
@@ -916,6 +917,7 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
     let user_groups = group_security_devices(s)
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 680.0 }, gap: 9.0, style: card_st }) { mut v =>
+        v.on_click(.Noop)
         studio_header("Security, Cross-Signing & Recovery", "Olm v3 · Megolm v1 · SSSS Key Backup · SAS Verification", p, mut v)
 
         // OS Keyring & Sync Mode bar
@@ -1217,6 +1219,7 @@ pub fn draw_search_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plas
     })
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 560.0 }, gap: 12.0, style: card_st }) { mut v =>
+        v.on_click(.Noop)
         studio_header("Search Messages", "Full-text search across encrypted & public timelines", p, mut v)
 
         v.row("search_bar", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
@@ -1256,14 +1259,12 @@ pub fn draw_pins_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plasma
     let card_st = modal_card_style(p, mut v)
     let .Some(room_ix) = active_room_index(s) else { return }
     let room = s.snapshot.rooms[room_ix]
-    let messages: Vec<plasma.model.TimelineItem> = match s.snapshot.messages_by_room.get_cloned(room.room_id) {
-        .Some(list) => list
-        .None => []
-    }
-    let pinned_items: Vec<plasma.model.TimelineItem> = []
-    for m in messages {
-        if !m.redacted && (m.pinned || room.pinned_event_ids.contains(m.event_id)) {
-            pinned_items.push(m.clone())
+    let pinned_indices: Vec<u64> = []
+    if s.snapshot.messages_by_room.get_view(room.room_id) is .Some(messages) {
+        for i in 0..messages.len() {
+            if !messages[i].redacted && (messages[i].pinned || room.pinned_event_ids.contains(messages[i].event_id)) {
+                pinned_indices.push(i)
+            }
         }
     }
 
@@ -1296,17 +1297,18 @@ pub fn draw_pins_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plasma
     })
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 540.0 }, gap: 12.0, style: card_st }) { mut v =>
+        v.on_click(.Noop)
         let sub = "Important messages pinned in #"
         sub.push(ellipsize(room.name, 20))
         studio_header("Pinned Messages", sub, p, mut v)
 
         v.scroll("pins_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 340.0 }, gap: 8.0 }) { mut v =>
-            if pinned_items.is_empty() {
+            if pinned_indices.is_empty() {
                 v.text_box("no_pins", "No pinned messages in this channel yet.", .Fill, .Hug, empty_st)
-            } else {
-                for i in 0..pinned_items.len() {
-                    let m = pinned_items[i]
-                    let who = if m.sender_name.is_empty() { m.sender } else { m.sender_name }
+            } else if s.snapshot.messages_by_room.get_view(room.room_id) is .Some(messages) {
+                for i in 0..pinned_indices.len() {
+                    let m = messages[pinned_indices[i]]
+                    let who = if m.sender_name.is_empty() { m.sender.clone() } else { m.sender_name.clone() }
                     v.col_at("pin_card", i, ui.Box { w: .Fill, gap: 6.0, style: row_st }) { mut v =>
                         v.row("p_head", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                             v.text("who", ellipsize(who, 20), who_st)
@@ -1380,6 +1382,7 @@ pub fn draw_directory_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
     let q_filter = s.directory_query_field.value.trim()
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 600.0 }, gap: 12.0, style: card_st }) { mut v =>
+        v.on_click(.Noop)
         studio_header("Explore Public Rooms", "Discover federated Matrix rooms or knock on restricted communities", p, mut v)
 
         v.row("dir_search_bar", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
@@ -1485,6 +1488,7 @@ pub fn draw_attach_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plas
     }
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 480.0 }, gap: 14.0, style: card_st }) { mut v =>
+        v.on_click(.Noop)
         studio_header("Attach File", "Upload media or documents to the active Matrix room", p, mut v)
 
         v.row("attach_enc_info", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: info_st }) { mut v =>
@@ -1528,6 +1532,7 @@ pub fn draw_audit_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plasm
     let editable = room.power_levels.can_edit_power_levels(me_id)
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 580.0 }, gap: 12.0, style: card_st }) { mut v =>
+        v.on_click(.Noop)
         let sub = "Moderation & state history for #"
         sub.push(ellipsize(room.name, 20))
         studio_header("Room Audit Log", sub, p, mut v)
@@ -1537,17 +1542,5 @@ pub fn draw_audit_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plasm
 
 priv fn contains_ignore_ascii_case(haystack: str, needle: str) -> bool {
     if needle.is_empty() { return true }
-    let h_lo = std.bytes.Bytes.new()
-    for i in 0..haystack.len() {
-        let b = haystack.byte(i)
-        h_lo.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
-    }
-    let n_lo = std.bytes.Bytes.new()
-    for j in 0..needle.len() {
-        let b = needle.byte(j)
-        n_lo.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
-    }
-    let hs = h_lo.to_str() ?? ""
-    let ns = n_lo.to_str() ?? ""
-    hs.contains(ns)
+    ascii_lower(haystack).contains(ascii_lower(needle))
 }

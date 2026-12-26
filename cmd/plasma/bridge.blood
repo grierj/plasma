@@ -164,6 +164,7 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .ApplyRoleTemplate { space_id, template } => .Some(.ApplyRoleTemplate { space_id, template })
         .SetPushLevel { room_id, level } => .Some(.SetPushLevel { room_id, level })
         .SearchDirectory { query } => .Some(.SearchDirectory { query })
+        .JoinRoom { room_id_or_alias } => .Some(.JoinRoom { room_id_or_alias })
         .KnockRoom { room_id_or_alias, reason } => .Some(.KnockRoom { room_id_or_alias, reason })
         .JoinCall { room_id, with_video } => .Some(.JoinCall { room_id, with_video })
         .LeaveCall => .Some(.LeaveCall)
@@ -175,8 +176,12 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .SetSlopMode { enabled } => .Some(.SetVibeSynergy { enabled })
         .SaveUiPrefs { prefs } => .Some(.SaveUiPrefs { prefs })
         .OpenExternalUrl { .. } => .None
+        .CopyToClipboard { .. } => .None
         .DownloadMedia { media } => .Some(.DownloadMedia { media, dest_dir: resolve_downloads_dir() })
         .LeaveRoom { room_id } => .Some(.LeaveRoom { room_id })
+        .CheckForUpdate => .None
+        .DownloadAndInstallUpdate => .None
+        .RestartApp => .None
     }
 }
 
@@ -218,6 +223,7 @@ pub fn collect_snapshot_notifications(
     mut tracker: NotificationTracker,
     snap: plasma.model.UiSnapshot,
     mut out: Vec<plasma.platform.NotificationRequest>,
+    active_room_id: Option<str> = .None,
 ) {
     let next_unread: Map<str, u64> = Map.new()
     let next_highlight: Map<str, u64> = Map.new()
@@ -235,6 +241,11 @@ pub fn collect_snapshot_notifications(
 
     let own_user_id = if snap.session is .Some(sess) { sess.user_id.clone() } else { "" }
     for room in snap.rooms {
+        let is_active = match active_room_id {
+            .Some(arid) => arid == room.room_id
+            .None => false
+        }
+        if is_active { continue }
         let prev_unread = tracker.unread_by_room.get_cloned(room.room_id) ?? 0u64
         let prev_highlight = tracker.highlight_by_room.get_cloned(room.room_id) ?? 0u64
         let gained_unread = room.unread_count > prev_unread
@@ -269,7 +280,8 @@ pub fn apply_engine_event(
 ) -> bool {
     match move ev {
         .Snapshot(snap) => {
-            collect_snapshot_notifications(mut notif_tracker, snap, mut pending_notifs)
+            if s.demo_mode { return false }
+            collect_snapshot_notifications(mut notif_tracker, snap, mut pending_notifs, s.selected_room_id.clone())
             let has_session = snap.session.is_some()
             if has_session {
                 s.logged_in = true
@@ -302,7 +314,7 @@ pub fn apply_engine_event(
             true
         }
         .UiPrefsLoaded { prefs } => {
-            s.prefs = prefs.normalized()
+            s.apply_prefs(prefs)
             true
         }
         .VibeSynergy { enabled } => {
@@ -319,12 +331,17 @@ pub fn apply_engine_event(
             let pre_slop = s.pre_slop_mode
             let prefs = s.prefs.clone()
             let hs = s.login_homeserver.value.clone()
+            let upd = s.update_status.clone()
+            let ver = s.app_version.clone()
             let fresh = plasma.ui.PlasmaUiState.new_login(hs)
             fresh.mode = mode
             fresh.pre_slop_mode = pre_slop
-            fresh.prefs = move prefs
+            fresh.apply_prefs(prefs)
+            fresh.update_status = move upd
+            fresh.app_version = move ver
             s = move fresh
             notif_tracker = NotificationTracker {}
+            pending_notifs.clear()
             true
         }
         .Stopped => false
@@ -340,6 +357,10 @@ pub fn collect_missing_room_media(
     let .Some(msgs) = s.snapshot.messages_by_room.get_view(rid) else { return out }
     for i in 0..msgs.len() {
         let item = msgs[i]
+        if item.redacted || item.kind is .Redacted { continue }
+        if s.hidden_image_set.contains(item.event_id) || s.prefs.hidden_image_events.contains(item.event_id) {
+            continue
+        }
         if item.media is .Some(media) {
             let is_image = item.kind == .Image || media.mime.starts_with("image/")
             if is_image && !media.url.is_empty() && !s.image_ids.contains(media.url) && !requested_uris.contains(media.url) {
@@ -377,6 +398,7 @@ pub fn collect_missing_avatars(
         maybe_queue_avatar(s, sess.avatar_mxc, mut requested_uris, max_batch, mut out)
     }
     for sp in s.snapshot.spaces {
+        if out.len() >= max_batch { return out }
         maybe_queue_avatar(s, sp.avatar_mxc, mut requested_uris, max_batch, mut out)
     }
     if s.selected_room_id is .Some(rid) {
@@ -386,21 +408,26 @@ pub fn collect_missing_avatars(
                 break
             }
         }
+        if out.len() >= max_batch { return out }
         if s.snapshot.messages_by_room.get_view(rid) is .Some(msgs) {
             for i in 0..msgs.len() {
+                if out.len() >= max_batch { return out }
                 maybe_queue_avatar(s, msgs[i].sender_avatar, mut requested_uris, max_batch, mut out)
                 for rr in msgs[i].read_by {
+                    if out.len() >= max_batch { return out }
                     maybe_queue_avatar(s, rr.avatar_mxc, mut requested_uris, max_batch, mut out)
                 }
             }
         }
         if s.snapshot.members_by_room.get_view(rid) is .Some(members) {
             for i in 0..members.len() {
+                if out.len() >= max_batch { return out }
                 maybe_queue_avatar(s, members[i].avatar_mxc, mut requested_uris, max_batch, mut out)
             }
         }
     }
     for r in s.snapshot.rooms {
+        if out.len() >= max_batch { return out }
         maybe_queue_avatar(s, r.avatar_mxc, mut requested_uris, max_batch, mut out)
     }
     out
@@ -524,6 +551,17 @@ pub fn apply_render_modal(mut state: plasma.ui.PlasmaUiState, modal_name: str) {
             let rid = state.selected_room_id.clone() ?? "!hq_general:plasma.chat"
             state.room_context_menu = .Some(plasma.ui.RoomContextMenu { room_id: rid, x: 160.0, y: 210.0 })
         }
+        "msg-menu" => {
+            state.message_context_menu = .Some(plasma.ui.MessageContextMenu { event_id: r"$ev_hq_2", x: 520.0, y: 280.0 })
+        }
+        "update-banner" => {
+            state.update_status = .Available {
+                version: "0.1.5",
+                release_url: "https://github.com/grierj/plasma/releases/tag/v0.1.5",
+                can_self_install: true,
+                dismissed: false,
+            }
+        }
         "security-expanded" => {
             state.snapshot.sas = .None
             let _ = state.expanded_security_users.insert("@grier:plasma.chat")
@@ -553,28 +591,152 @@ pub fn apply_render_modal(mut state: plasma.ui.PlasmaUiState, modal_name: str) {
     }
 }
 
-pub fn upload_pending_media(
+priv const MAX_GPU_IMAGES: u64 = 192
+priv const MAX_GPU_IMAGE_BYTES: u64 = 96 * 1024 * 1024
+priv const MAX_INLINE_IMAGE_DIM: u64 = 1600
+
+pub struct GpuImageEntry {
+    pub mxc_uri: str
+    pub id: ui.ImageId
+    pub bytes: u64
+    pub is_avatar: bool
+}
+
+/// Bounded FIFO/LRU GPU texture registry staying safely below wgpu_linux.c's 256-slot cap.
+pub struct GpuImageCache {
+    pub entries: Vec<GpuImageEntry> = []
+    pub total_bytes: u64 = 0
+}
+
+/// Downsamples an oversized RGBA image so its longer edge is at most `max_dim` pixels.
+pub fn downsample_rgba_max_dim(pixels: [u8], w: u64, h: u64, max_dim: u64) -> (Vec<u8>, u64, u64) {
+    if w == 0 || h == 0 || (w <= max_dim && h <= max_dim) || max_dim == 0 {
+        let copy: Vec<u8> = []
+        for b in pixels { copy.push(b) }
+        return (copy, w, h)
+    }
+    let expected = w * h * 4
+    if pixels.len() < expected {
+        let copy: Vec<u8> = []
+        for b in pixels { copy.push(b) }
+        return (copy, w, h)
+    }
+    let (nw, nh): (u64, u64) = if w >= h {
+        (max_dim, std.num.max<u64>(1, (h * max_dim) / w))
+    } else {
+        (std.num.max<u64>(1, (w * max_dim) / h), max_dim)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(nw * nh * 4)
+    for dy in 0..nh {
+        let sy = (dy * h) / nh
+        for dx in 0..nw {
+            let sx = (dx * w) / nw
+            let off = (sy * w + sx) * 4
+            out.push(pixels[off])
+            out.push(pixels[off + 1])
+            out.push(pixels[off + 2])
+            out.push(pixels[off + 3])
+        }
+    }
+    (out, nw, nh)
+}
+
+priv fn evict_gpu_cache_if_needed(
+    mut s: plasma.ui.PlasmaUiState,
+    mut sh: ui.Window,
+    mut cache: GpuImageCache,
+    mut requested_media: Set<str>,
+    incoming_bytes: u64,
+) needs { ui.WindowHost } {
+    while !cache.entries.is_empty()
+        && (cache.entries.len() >= MAX_GPU_IMAGES || (cache.total_bytes + incoming_bytes) > MAX_GPU_IMAGE_BYTES)
+    {
+        // Prefer evicting the oldest non-avatar image first so sidebar/chat avatars stay crisp.
+        let evict_ix: u64 = 0
+        for i in 0..cache.entries.len() {
+            if !cache.entries[i].is_avatar {
+                evict_ix = i
+                break
+            }
+        }
+        let evicted = cache.entries[evict_ix].clone()
+        let next_entries: Vec<GpuImageEntry> = []
+        for i in 0..cache.entries.len() {
+            if i != evict_ix {
+                next_entries.push(cache.entries[i].clone())
+            }
+        }
+        cache.entries = move next_entries
+        if cache.total_bytes >= evicted.bytes {
+            cache.total_bytes -= evicted.bytes
+        } else {
+            cache.total_bytes = 0
+        }
+        sh.release_image(evicted.id)
+        let _ = s.image_ids.remove(evicted.mxc_uri)
+        let _ = requested_media.remove(evicted.mxc_uri)
+    }
+}
+
+/// Releases all uploaded GPU textures owned by `cache` (e.g. on logout).
+pub fn release_all_gpu_images(
+    mut s: plasma.ui.PlasmaUiState,
+    mut sh: ui.Window,
+    mut cache: GpuImageCache,
+) needs { ui.WindowHost } {
+    for i in 0..cache.entries.len() {
+        sh.release_image(cache.entries[i].id)
+    }
+    cache.entries.clear()
+    cache.total_bytes = 0
+    s.image_ids.clear()
+}
+
+pub fn upload_pending_media_cached(
     mut s: plasma.ui.PlasmaUiState,
     mut sh: ui.Window,
     mut pending_media: Vec<PendingMedia>,
+    mut cache: GpuImageCache,
+    mut requested_media: Set<str>,
 ) -> bool needs { ui.WindowHost } {
     let uploaded_any = false
     while (try pending_media.pop()).ok() is .Some(item) {
+        if s.image_ids.contains(item.mxc_uri) { continue }
         let decoded = try image.decode(item.data.view_of(), image.Caps.default())
         if move decoded is .Ok(img) {
             if img.w > 0 && img.h > 0 {
-                let id = if item.is_avatar && img.w != img.h {
+                let (upload_px, uw, uh): (Vec<u8>, u64, u64) = if item.is_avatar {
                     let (sq_pixels, sq_w, sq_h) = crop_square_rgba(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
-                    sh.upload_image(sq_pixels.view_of(), sq_w, sq_h)
+                    downsample_rgba_max_dim(sq_pixels.view_of(), sq_w, sq_h, 256)
                 } else {
-                    sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+                    downsample_rgba_max_dim(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64(), MAX_INLINE_IMAGE_DIM)
                 }
+                let bytes = uw * uh * 4
+                evict_gpu_cache_if_needed(mut s, mut sh, mut cache, mut requested_media, bytes)
+                let id = sh.upload_image(upload_px.view_of(), uw, uh)
                 if !id.is_none() {
                     s.set_image(item.mxc_uri, id)
+                    cache.entries.push(GpuImageEntry {
+                        mxc_uri: item.mxc_uri,
+                        id,
+                        bytes,
+                        is_avatar: item.is_avatar,
+                    })
+                    cache.total_bytes += bytes
                     uploaded_any = true
                 }
             }
         }
     }
     uploaded_any
+}
+
+pub fn upload_pending_media(
+    mut s: plasma.ui.PlasmaUiState,
+    mut sh: ui.Window,
+    mut pending_media: Vec<PendingMedia>,
+) -> bool needs { ui.WindowHost } {
+    let dummy_cache = GpuImageCache {}
+    let dummy_req: Set<str> = Set.new()
+    upload_pending_media_cached(mut s, mut sh, mut pending_media, mut dummy_cache, mut dummy_req)
 }

@@ -7,7 +7,7 @@ pub enum Error {
     Corrupt { message: str }
 }
 
-pub const SCHEMA_VERSION: i64 = 3
+pub const SCHEMA_VERSION: i64 = 4
 
 priv const MIGRATION_1: str = """
 BEGIN IMMEDIATE;
@@ -100,6 +100,15 @@ PRAGMA user_version = 3;
 COMMIT;
 """
 
+priv const MIGRATION_4: str = """
+BEGIN IMMEDIATE;
+CREATE INDEX IF NOT EXISTS idx_events_pending ON events(room_id, origin_server_ts, seq) WHERE event_type = 'm.room.encrypted' AND decrypted_json IS NULL;
+CREATE INDEX IF NOT EXISTS idx_receipts_room_order ON read_receipts(room_id, ts DESC, user_id ASC);
+CREATE INDEX IF NOT EXISTS idx_audit_room_order ON audit_log(room_id, ts DESC, event_id DESC);
+PRAGMA user_version = 4;
+COMMIT;
+"""
+
 priv fn exec_migration(mut s: PlasmaStore, sql: str) needs { std.sys.Fs } fails { Error } {
     let _ = s.db.exec(sql) catch {
         e => {
@@ -125,6 +134,9 @@ priv fn migrate(mut s: PlasmaStore) needs { std.sys.Fs } fails { Error } {
     }
     if versions[0] < 3 {
         exec_migration(mut s, MIGRATION_3)?
+    }
+    if versions[0] < 4 {
+        exec_migration(mut s, MIGRATION_4)?
     }
 }
 

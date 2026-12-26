@@ -140,10 +140,21 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
         font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
         text_align: .Some(.Center),
     })
+    let draft_pill_st = v.style(ui.Style {
+        bg: .Some(p.amber_tint),
+        corners: .Capsule,
+        radius: 999.0,
+        pad: ui.Insets.xy(5.0, 1.0),
+    })
+    let draft_pill_txt = v.style(ui.Style {
+        color: .Some(p.amber),
+        font: ui.Font.aligned(8.5, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
 
     let (space_title, space_topic) = match active_space_index(s) {
         .Some(ix) => (s.snapshot.spaces[ix].name.clone(), s.snapshot.spaces[ix].topic.clone())
-        .None => ("Direct Messages", "Private end-to-end encrypted chats")
+        .None => ("Home & Messages", "Direct messages and rooms")
     }
 
     v.col("sidebar", ui.Box { w: .Fixed { pt: 248.0 }, h: .Fill, style: sb_st }) { mut v =>
@@ -215,12 +226,13 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                 let categories = collect_space_categories(s.snapshot.rooms, sid)
                 for c_ix in 0..categories.len() {
                     let cat_name = categories[c_ix]
-                    let is_collapsed = s.collapsed_categories.contains(cat_name)
+                    let cat_key = "${sid}:${cat_name}"
+                    let is_collapsed = s.collapsed_categories.contains(cat_key) || s.collapsed_categories.contains(cat_name)
                     let cat_label = ellipsize(cat_name, 20)
 
                     v.col_at("cat_block", c_ix, ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                         v.row("cat_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, gap: 5.0, style: cat_row_st }) { mut v =>
-                            v.on_click(.ToggleCategory { category: cat_name.clone() })
+                            v.on_click(.ToggleCategory { category: cat_key })
                             v.canvas_static("chev", ui.Size { w: 9.0, h: 9.0 }) { mut c =>
                                 paint_chevron_icon(p.text_muted, 9.0, is_collapsed, mut c)
                             }
@@ -237,11 +249,15 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                                         .None => false
                                     }
                                     let has_unread = r.unread_count > 0 || r.highlight_count > 0
+                                    let has_draft = !selected && match s.drafts_by_room.get_view(r.room_id) {
+                                        .Some(d) => !d.trim().is_empty()
+                                        .None => false
+                                    }
                                     let r_st = if selected { row_active_st } else { row_idle_st }
                                     let has_voice = r.active_call_count > 0
                                     let show_push_btn = selected || !(r.push_level is .All)
                                     let name_max: u64 = if has_voice && show_push_btn { 9 }
-                                        else if has_voice || show_push_btn { 11 }
+                                        else if has_voice || show_push_btn || has_draft { 11 }
                                         else { 14 }
                                     let voice_pill_st = v.style(ui.Style {
                                         bg: .Some(p.emerald_tint),
@@ -293,6 +309,11 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                                             }
                                         }
                                         v.space()
+                                        if has_draft {
+                                            v.row("draft_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: draft_pill_st }) { mut v =>
+                                                v.text("t", "Draft", draft_pill_txt)
+                                            }
+                                        }
                                         if has_voice {
                                             let vc_str: str = ""
                                             std.text.push_u64(mut vc_str, r.active_call_count)
@@ -310,6 +331,84 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                                                 v.canvas_static("p_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
                                                     paint_push_icon(push_ink, 11.0, r.push_level, mut c)
                                                 }
+                                            }
+                                        }
+                                        if r.highlight_count > 0 {
+                                            v.row("hl_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: coral_badge_st }) { mut v =>
+                                                v.text("n", format_unread(r.highlight_count), coral_badge_txt)
+                                            }
+                                        } else if r.unread_count > 0 {
+                                            v.row("un_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: unread_badge_st }) { mut v =>
+                                                v.text("n", format_unread(r.unread_count), unread_badge_txt)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Home view: show top-level Rooms not belonging to any Space so standalone Matrix rooms are reachable!
+                let has_top_rooms = for r in s.snapshot.rooms {
+                    if r.kind is .Channel && r.parent_space_id is .None { break true }
+                } else {
+                    false
+                }
+                if has_top_rooms {
+                    let rooms_cat_key = "HOME:ROOMS"
+                    let rooms_collapsed = s.collapsed_categories.contains(rooms_cat_key)
+                    v.col("home_rooms_section", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.row("rooms_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, gap: 5.0, style: cat_row_st }) { mut v =>
+                            v.on_click(.ToggleCategory { category: rooms_cat_key })
+                            v.canvas_static("chev", ui.Size { w: 9.0, h: 9.0 }) { mut c =>
+                                paint_chevron_icon(p.text_muted, 9.0, rooms_collapsed, mut c)
+                            }
+                            v.text("lbl", "ROOMS", cat_txt_st)
+                        }
+                        if !rooms_collapsed {
+                            for r_ix in 0..s.snapshot.rooms.len() {
+                                let r = s.snapshot.rooms[r_ix]
+                                if r.kind is .Channel && r.parent_space_id is .None {
+                                    let selected = match s.selected_room_id {
+                                        .Some(sel_id) => sel_id == r.room_id
+                                        .None => false
+                                    }
+                                    let has_unread = r.unread_count > 0 || r.highlight_count > 0
+                                    let has_draft = !selected && match s.drafts_by_room.get_view(r.room_id) {
+                                        .Some(d) => !d.trim().is_empty()
+                                        .None => false
+                                    }
+                                    let r_st = if selected { row_active_st } else { row_idle_st }
+                                    let chan_img = lookup_image(s, r.avatar_mxc)
+                                    let ctx_rid = r.room_id.clone()
+                                    v.row_at("home_room_row", r_ix, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 6.0, style: r_st }) { mut v =>
+                                        v.on_click(.SelectRoom { room_id: r.room_id.clone() })
+                                        v.on_input { move ev =>
+                                            match ev.kind {
+                                                .Down { button: .Right, .. } => .Send(.OpenRoomContextMenu {
+                                                    room_id: ctx_rid.clone(),
+                                                    x: ev.rect.x + ev.x,
+                                                    y: ev.rect.y + ev.y,
+                                                })
+                                                _ => .Pass
+                                            }
+                                        }
+                                        if chan_img is .Some(img_id) {
+                                            draw_clipped_avatar("room_av", 18.0, 5.0, false, user_color(p, r.room_id), p.on_accent, r.name, 8.5, .Some(img_id), mut v)
+                                        } else {
+                                            v.text("sigil", "#", if selected { sigil_active_st } else { sigil_idle_st })
+                                        }
+                                        v.text("name", ellipsize(r.name, if has_draft { 11 } else { 14 }), if selected || has_unread { chan_bold_st } else { chan_read_st })
+                                        if r.is_encrypted {
+                                            v.canvas_static("enc", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+                                                paint_lock_icon(p.emerald, 10.0, mut c)
+                                            }
+                                        }
+                                        v.space()
+                                        if has_draft {
+                                            v.row("draft_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: draft_pill_st }) { mut v =>
+                                                v.text("t", "Draft", draft_pill_txt)
                                             }
                                         }
                                         if r.highlight_count > 0 {
@@ -350,6 +449,10 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                                 .None => false
                             }
                             let has_unread = r.unread_count > 0 || r.highlight_count > 0
+                            let has_draft = !selected && match s.drafts_by_room.get_view(r.room_id) {
+                                .Some(d) => !d.trim().is_empty()
+                                .None => false
+                            }
                             let r_st = if selected { row_active_st } else { row_idle_st }
                             let av_bg = user_color(p, r.room_id)
                             let dm_img = lookup_image(s, r.avatar_mxc)
@@ -375,8 +478,13 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                                 }
                                 draw_clipped_avatar("av", 22.0, 7.0, false, av_bg, p.on_accent, r.name, 9.5, dm_img, mut v)
                                 v.rect("pres_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
-                                v.text("name", ellipsize(r.name, 13), if selected || has_unread { chan_bold_st } else { chan_read_st })
+                                v.text("name", ellipsize(r.name, if has_draft { 10 } else { 13 }), if selected || has_unread { chan_bold_st } else { chan_read_st })
                                 v.space()
+                                if has_draft {
+                                    v.row("draft_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: draft_pill_st }) { mut v =>
+                                        v.text("t", "Draft", draft_pill_txt)
+                                    }
+                                }
                                 if r.highlight_count > 0 {
                                     v.row("hl", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: coral_badge_st }) { mut v =>
                                         v.text("n", format_unread(r.highlight_count), coral_badge_txt)
@@ -471,7 +579,8 @@ priv fn draw_voice_connected_bar(
     })
     let leave_st = v.style(ui.Style {
         bg: .Some(p.coral_tint),
-        hover_bg: .Some(p.coral),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
         border_w: 1.0,
         border: .Some(p.coral),
         radius: 7.0,
@@ -588,10 +697,22 @@ priv fn draw_profile_bar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plas
                 paint_theme_icon(p.text_secondary, 14.0, p.mode, mut c)
             }
         }
-        v.col("profile_settings_btn", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: icon_sq_st }) { mut v =>
+        let update_badge = match s.update_status {
+            .Available { .. } | .ReadyToRestart { .. } => true
+            _ => false
+        }
+        let settings_sq_st = v.style(ui.Style {
+            bg: .Some(if update_badge { p.accent_tint } else { p.elevated_bg }),
+            hover_bg: .Some(p.hover_bg),
+            pressed_bg: .Some(p.active_bg),
+            border_w: if update_badge { 1.0 } else { 0.0 },
+            border: if update_badge { .Some(p.accent_border) } else { .None },
+            radius: 7.0,
+        })
+        v.col("profile_settings_btn", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: settings_sq_st }) { mut v =>
             v.on_click(.OpenSettings)
             v.canvas_static("ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
-                paint_gear_icon(p.text_secondary, 14.0, mut c)
+                paint_gear_icon(if update_badge { p.accent } else { p.text_secondary }, 14.0, mut c)
             }
         }
     }

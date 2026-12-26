@@ -123,15 +123,10 @@ priv fn load_user_presence(mut store: plasma.store.PlasmaStore, user_id: str) ->
 }
 
 priv fn lookup_room(mut store: plasma.store.PlasmaStore, id: str) -> Option<plasma.model.RoomSummary> needs { std.sys.Fs } fails { Error } {
-    let rooms = store.load_rooms() catch { err => fail Error.Store { err } }
-    for room in rooms {
-        if room.room_id == id {
-            let found = room.clone()
-            hydrate_room(mut store, mut found)?
-            return .Some(found)
-        }
-    }
-    .None
+    let found_opt = store.load_room(id) catch { err => fail Error.Store { err } }
+    let .Some(found) = found_opt else { return .None }
+    hydrate_room(mut store, mut found)?
+    .Some(found)
 }
 
 priv fn summary(mut store: plasma.store.PlasmaStore, id: str) -> plasma.model.RoomSummary needs { std.sys.Fs } fails { Error } {
@@ -207,7 +202,7 @@ priv fn update_call_members(mut members: Vec<StoredCallMember>, state_key: str, 
 priv fn apply_state(mut store: plasma.store.PlasmaStore, mut room: plasma.model.RoomSummary,
     mut meta: StoredRoomMeta, ev: plasma.matrix.RawMatrixEvent) needs { std.sys.Fs } fails { Error } {
     let .Some(key) = ev.state_key else { return }
-    let doc = document(ev.content_json)?
+    let .Ok(doc) = try document(ev.content_json) else { return }
     let n = doc.root()
     match ev.event_type {
         "m.room.create" => {
@@ -326,10 +321,21 @@ priv fn apply_state(mut store: plasma.store.PlasmaStore, mut room: plasma.model.
         }
         "m.space.child" => {
             let suggested = if n.get("suggested") is .Some(flag) { flag.as_bool() ?? false } else { false }
-            if n.get("via").is_some() {
+            let has_via = match n.get("via") {
+                .Some(v) => if v.is_array() {
+                    let it = v.elems()
+                    it.next(v).is_some()
+                } else {
+                    false
+                }
+                .None => false
+            }
+            if has_via {
                 store.upsert_space_child(plasma.store.SpaceChildRow {
                     space_id: room.room_id.clone(), child_id: key.clone(), sort_order: value(n, "order"), suggested
                 }) catch { err => fail Error.Store { err } }
+            } else {
+                store.delete_space_child(room.room_id, key) catch { err => fail Error.Store { err } }
             }
         }
         "m.space.parent" => { if n.get("via").is_some() { room.parent_space_id = .Some(key.clone()) } }
@@ -341,16 +347,17 @@ priv fn append_remote(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, roo
     if ev.event_id.is_empty() { return }
     let plain: Option<str> = .None
     if ev.event_type == "m.room.encrypted" {
-        let doc = document(ev.content_json)?
-        let sk = value(doc.root(), "sender_key")
-        if !sk.is_empty() && !ev.sender.is_empty() && ev.origin_server_ts > 0 {
-            let seen_k = "dev_key_seen:${ev.sender}:$sk"
-            let prev_ts = std.num.parse_i64((store.get_meta(seen_k) catch { err => fail Error.Store { err } }) ?? "0") ?? 0
-            if ev.origin_server_ts > prev_ts {
-                store.set_meta(seen_k, "${ev.origin_server_ts}") catch { err => fail Error.Store { err } }
+        if (try document(ev.content_json)) is .Ok(doc) {
+            let sk = value(doc.root(), "sender_key")
+            if !sk.is_empty() && !ev.sender.is_empty() && ev.origin_server_ts > 0 {
+                let seen_k = "dev_key_seen:${ev.sender}:$sk"
+                let prev_ts = std.num.parse_i64((store.get_meta(seen_k) catch { err => fail Error.Store { err } }) ?? "0") ?? 0
+                if ev.origin_server_ts > prev_ts {
+                    store.set_meta(seen_k, "${ev.origin_server_ts}") catch { err => fail Error.Store { err } }
+                }
             }
+            plain = decrypt_content(mgr, mut store, room, ev.sender, ev.event_id, doc.root())?
         }
-        plain = decrypt_content(mgr, mut store, room, ev.sender, ev.event_id, doc.root())?
     }
     store.append_event(room, ev.event_id, ev.sender, ev.event_type, ev.origin_server_ts, ev.raw_json, plain) catch { err => fail Error.Store { err } }
     if plain is .Some(dec) {
@@ -359,11 +366,14 @@ priv fn append_remote(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, roo
         index_message_json(mut store, room, ev.event_id, ev.sender, ev.origin_server_ts, ev.raw_json)?
     } else if ev.event_type == "m.room.redaction" {
         let target = ev.redacts.clone() ?? ""
+        if !target.is_empty() {
+            store.delete_search_event(target) catch { err => fail Error.Store { err } }
+        }
         let reason = if (try document(ev.content_json)) is .Ok(d) { value(d.root(), "reason") } else { "" }
         record_audit(mut store, room, ev, "redaction", target, reason)?
     }
     let local = store.get_meta("echo:${ev.event_id}") catch { err => fail Error.Store { err } }
-    if local.is_some() { store.set_meta("echo:${ev.event_id}", "${ev.origin_server_ts}") catch { err => fail Error.Store { err } } }
+    if local.is_some() { store.delete_meta("echo:${ev.event_id}") catch { err => fail Error.Store { err } } }
 }
 
 priv fn apply_join(mut e: PlasmaEngine, mgr: E2eeManager, update: plasma.matrix.JoinedRoomSync) needs { std.sys.Fs } fails { Error } {
@@ -406,16 +416,24 @@ priv fn apply_join(mut e: PlasmaEngine, mgr: E2eeManager, update: plasma.matrix.
     }
     sync_meta_into_room(mut room, meta)
     save_room_meta(mut e.store, update.room_id, meta)?
-    room.unread_count = update.notification_count
-    room.highlight_count = update.highlight_count
+    if update.has_unread_counts {
+        room.unread_count = update.notification_count
+        room.highlight_count = update.highlight_count
+    }
+    if update.timeline_limited {
+        e.store.delete_meta("history_start:${update.room_id}") catch { err => fail Error.Store { err } }
+    }
     if room.prev_batch_token.is_none() || update.timeline_limited { room.prev_batch_token = update.prev_batch.clone() }
     e.store.upsert_room(room) catch { err => fail Error.Store { err } }
 }
 
 priv fn forget_room(mut e: PlasmaEngine, id: str) needs { std.sys.Fs } fails { Error } {
     invalidate_outbound_session(mut e.store, id)?
-    e.store.delete_room(id) catch { err => fail Error.Store { err } }
+    e.store.delete_room_data(id) catch { err => fail Error.Store { err } }
     e.store.delete_meta("room_meta:$id") catch { err => fail Error.Store { err } }
+    e.store.delete_meta("history_start:$id") catch { err => fail Error.Store { err } }
+    e.store.delete_meta("members_complete:$id") catch { err => fail Error.Store { err } }
+    e.store.delete_meta("window:$id") catch { err => fail Error.Store { err } }
     let _ = e.typing_by_room.remove(id)
 }
 
@@ -424,6 +442,7 @@ priv fn fetch_sync_response(mut e: PlasmaEngine, timeout_ms: u64) -> (plasma.mat
     if e.sliding_sync_enabled && e.sync_mode == "sliding" {
         let params = plasma.matrix.SlidingSyncParams {
             pos: e.sliding_pos.clone(),
+            to_device_since: e.sliding_to_device_since.clone(),
             timeout_ms,
             timeline_limit: 50,
         }
@@ -436,12 +455,13 @@ priv fn fetch_sync_response(mut e: PlasmaEngine, timeout_ms: u64) -> (plasma.mat
                         e.sliding_pos = .None
                         let retry = plasma.matrix.sliding_sync(mut e.mc, plasma.matrix.SlidingSyncParams {
                             pos: .None,
+                            to_device_since: e.sliding_to_device_since.clone(),
                             timeout_ms,
                             timeline_limit: 50,
                         }) catch { err2 => fail Error.Matrix { err: err2 } }
                         return (retry, true)
                     }
-                    if status == 404 || errcode == "M_UNRECOGNIZED" || errcode == "M_UNKNOWN" {
+                    if status == 404 || errcode == "M_UNRECOGNIZED" {
                         e.sync_mode = "v3"
                     } else {
                         fail Error.Matrix { err }
@@ -462,20 +482,36 @@ priv fn fetch_sync_response(mut e: PlasmaEngine, timeout_ms: u64) -> (plasma.mat
     (resp, false)
 }
 
-pub fn PlasmaEngine.sync_once(mut e: PlasmaEngine, timeout_ms: u64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
-    let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
-    defer { e.e2ee = .Some(move mgr) }
-    let (response, used_sliding) = fetch_sync_response(mut e, timeout_ms) catch {
-        err => {
-            let n = if e.connection is .Reconnecting { attempt, .. } { attempt + 1 } else { 1u64 }
-            e.connection = .Reconnecting { attempt: n, error: std.text.show(err) }
-            fail err
-        }
-    }
+priv fn apply_sync_response_inner(
+    mut e: PlasmaEngine,
+    mut mgr: E2eeManager,
+    response: plasma.matrix.SyncResponse,
+    used_sliding: bool,
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let was_initial = if used_sliding { e.sliding_pos.is_none() } else { e.sync_token.is_none() }
+    let prev_synced = e.connection == .Synced
+    let changed = was_initial || !prev_synced
+        || !response.joined.is_empty()
+        || !response.invited.is_empty()
+        || !response.knocked.is_empty()
+        || !response.left.is_empty()
+        || !response.to_device.is_empty()
+        || !response.account_data.is_empty()
+        || !response.presence_events.is_empty()
+        || !response.device_lists_changed.is_empty()
+        || !response.device_lists_left.is_empty()
+
     query_and_store_devices(mut mgr, mut e.mc, mut e.store, response.device_lists_changed)?
     for user in response.device_lists_left { e.store.set_meta("active:$user", "[]") catch { err => fail Error.Store { err } } }
     let received = process_to_device(mut mgr, mut e.mc, mut e.store, response.to_device, now_ms())?
-    replenish_otks_if_needed(mut mgr, mut e.mc, mut e.store, response.otks_count)?
+    if response.has_otks_count {
+        replenish_otks_if_needed(mut mgr, mut e.mc, mut e.store, response.otks_count)?
+    }
+
+    // Batch all local SQLite writes for this sync tick into one atomic WAL transaction.
+    e.store.begin_tx() catch { err => fail Error.Store { err } }
+    let tx_ok = false
+    defer { if !tx_ok { e.store.rollback_tx() } }
 
     for ad in response.account_data {
         if !ad.event_type.is_empty() {
@@ -488,7 +524,7 @@ pub fn PlasmaEngine.sync_once(mut e: PlasmaEngine, timeout_ms: u64) needs { http
             if (try document(pev.content_json)) is .Ok(pdoc) {
                 let pr = presence_from_str(value(pdoc.root(), "presence"))
                 let sm = value(pdoc.root(), "status_msg")
-                save_user_presence(mut e.store, pev.sender, pr, sm)?
+                e.presence_by_user.insert(pev.sender.clone(), (pr, sm))
             }
         }
     }
@@ -516,16 +552,57 @@ pub fn PlasmaEngine.sync_once(mut e: PlasmaEngine, timeout_ms: u64) needs { http
         let rooms = e.store.load_rooms() catch { err => fail Error.Store { err } }
         for room in rooms { retry_undecrypted_events(mut mgr, mut e.store, room.room_id)? }
     }
-    refresh_active_call_participants(mut e)?
 
     if used_sliding {
         e.store.set_meta("sliding_pos", response.next_batch) catch { err => fail Error.Store { err } }
-        e.sliding_pos = .Some(response.next_batch.clone())
+        if response.to_device_next_batch is .Some(td_nb) && !td_nb.is_empty() {
+            e.store.set_meta("sliding_to_device_since", td_nb) catch { err => fail Error.Store { err } }
+        }
     } else {
         e.store.set_sync_token(response.next_batch) catch { err => fail Error.Store { err } }
+    }
+
+    e.store.commit_tx() catch { err => fail Error.Store { err } }
+    tx_ok = true
+
+    if used_sliding {
+        e.sliding_pos = .Some(response.next_batch.clone())
+        if response.to_device_next_batch is .Some(td_nb) && !td_nb.is_empty() {
+            e.sliding_to_device_since = .Some(td_nb.clone())
+        }
+    } else {
         e.sync_token = .Some(response.next_batch.clone())
     }
     e.connection = .Synced
+    changed
+}
+
+/// Runs one sync tick and returns `true` if any UI-visible state changed (so idle empty syncs skip snapshot rebuilds).
+pub fn PlasmaEngine.sync_once_counted(mut e: PlasmaEngine, timeout_ms: u64) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let changed = false
+    {
+        let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
+        defer { e.e2ee = .Some(move mgr) }
+        let (response, used_sliding) = fetch_sync_response(mut e, timeout_ms) catch {
+            err => {
+                if err is Error.Matrix { err: plasma.matrix.Error.Api { errcode, .. } } && errcode == "M_UNKNOWN_TOKEN" {
+                    e.connection = .Disconnected
+                    fail err
+                }
+                let n = if e.connection is .Reconnecting { attempt, .. } { attempt + 1 } else { 1u64 }
+                e.connection = .Reconnecting { attempt: n, error: std.text.show(err) }
+                fail err
+            }
+        }
+        changed = apply_sync_response_inner(mut e, mut mgr, response, used_sliding)?
+    }
+    // Called AFTER `e.e2ee` is restored so remote call participants actually refresh.
+    refresh_active_call_participants(mut e)?
+    changed
+}
+
+pub fn PlasmaEngine.sync_once(mut e: PlasmaEngine, timeout_ms: u64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let _ = e.sync_once_counted(timeout_ms)?
 }
 
 pub fn PlasmaEngine.load_older_messages_counted(mut e: PlasmaEngine, room_id: str, limit: u64) -> u64 needs { http.Client, std.sys.Fs } fails { Error } {
@@ -547,23 +624,51 @@ pub fn PlasmaEngine.load_older_messages_counted(mut e: PlasmaEngine, room_id: st
     }
     let visible_added: u64 = 0
     let total_fetched: u64 = 0
-    let next_token: Option<str> = .None
+    let next_token: Option<str> = room.prev_batch_token.clone()
     let enc_changed = false
     for _ in 0..4 {
         let page = plasma.matrix.get_messages(mut e.mc, room_id, token, true, limit) catch { err => fail Error.Matrix { err } }
+        let page_done = match page.end.clone() {
+            .None => true
+            .Some(end_tok) => end_tok.is_empty() || end_tok == token
+        }
         if page.chunk.is_empty() {
-            e.store.set_meta("history_start:$room_id", "1") catch { err => fail Error.Store { err } }
-            next_token = .None
-            break
+            if page_done {
+                e.store.set_meta("history_start:$room_id", "1") catch { err => fail Error.Store { err } }
+                next_token = .None
+                break
+            }
+            if page.end is .Some(end_tok) {
+                token = end_tok.clone()
+                next_token = .Some(end_tok)
+                room.prev_batch_token = next_token.clone()
+                e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+            }
+            continue
         }
         total_fetched += page.chunk.len()
+        e.store.begin_tx() catch { err => fail Error.Store { err } }
+        let page_tx_ok = false
+        defer { if !page_tx_ok { e.store.rollback_tx() } }
         for offset in 0..page.chunk.len() {
             let index = page.chunk.len() - 1 - offset
             let ev = page.chunk[index].clone()
             let sk_opt = ev.state_key.clone()
             if sk_opt is .Some(sk) {
+                // Keep historical member profiles strictly as .Leave so backfill never resurrects
+                // former members into current .Join E2EE recipient lists or rotates active Megolm keys.
                 if ev.event_type == "m.room.member" && !known_members.contains(sk) {
-                    apply_state(mut e.store, mut room, mut meta, ev)?
+                    if (try document(ev.content_json)) is .Ok(mdoc) {
+                        let disp = value(mdoc.root(), "displayname")
+                        let av = field(mdoc.root(), "avatar_url")
+                        e.store.upsert_member(room_id, plasma.model.RoomMember {
+                            user_id: sk.clone(),
+                            display_name: if disp.is_empty() { sk.clone() } else { disp },
+                            avatar_mxc: av,
+                            membership: .Leave,
+                            power_level: 0,
+                        }) catch { err => fail Error.Store { err } }
+                    }
                     let _ = known_members.insert(sk)
                 } else if ev.event_type == "m.room.encryption" && !room.is_encrypted {
                     apply_state(mut e.store, mut room, mut meta, ev)?
@@ -576,36 +681,30 @@ pub fn PlasmaEngine.load_older_messages_counted(mut e: PlasmaEngine, room_id: st
                 }
             }
         }
-        match page.end.clone() {
-            .None => {
-                e.store.set_meta("history_start:$room_id", "1") catch { err => fail Error.Store { err } }
-                next_token = .None
-                break
-            }
-            .Some(end_tok) if end_tok.is_empty() || end_tok == token => {
-                e.store.set_meta("history_start:$room_id", "1") catch { err => fail Error.Store { err } }
-                next_token = .None
-                break
-            }
-            .Some(end_tok) => {
-                token = end_tok.clone()
-                next_token = .Some(end_tok)
-            }
+        if page_done {
+            e.store.set_meta("history_start:$room_id", "1") catch { err => fail Error.Store { err } }
+            next_token = .None
+        } else if page.end is .Some(end_tok) {
+            token = end_tok.clone()
+            next_token = .Some(end_tok)
         }
-        if visible_added >= 15 { break }
+        room.prev_batch_token = next_token.clone()
+        if enc_changed {
+            sync_meta_into_room(mut room, meta)
+            save_room_meta(mut e.store, room_id, meta)?
+        }
+        e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+        e.store.commit_tx() catch { err => fail Error.Store { err } }
+        page_tx_ok = true
+        if page_done || visible_added >= 15 { break }
     }
     if total_fetched > 0 {
         let window = e.store.get_meta("window:$room_id") catch { err => fail Error.Store { err } }
         let size = std.num.parse_u64(window ?? "200") ?? 200
         let grow = if total_fetched > limit { total_fetched } else { limit }
-        e.store.set_meta("window:$room_id", "${size + grow}") catch { err => fail Error.Store { err } }
+        let capped = std.num.min(size + grow, 1000u64)
+        e.store.set_meta("window:$room_id", "$capped") catch { err => fail Error.Store { err } }
     }
-    if enc_changed {
-        sync_meta_into_room(mut room, meta)
-        save_room_meta(mut e.store, room_id, meta)?
-    }
-    room.prev_batch_token = next_token
-    e.store.upsert_room(room) catch { err => fail Error.Store { err } }
     visible_added
 }
 
