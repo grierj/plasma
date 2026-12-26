@@ -69,14 +69,31 @@ test "formal proof: PowerLevels authorization monotonicity and JSON round-trip e
         if !pl.can_redact(uid) && stricter.can_redact(uid) { return false }
         if !pl.can_invite(uid) && stricter.can_invite(uid) { return false }
 
-        // Serialization round-trip preserves EVERY authorization predicate
+        // Serialization round-trip preserves EVERY authorization predicate & role tier
         let .Ok(decoded) = try PowerLevels.from_json(pl.to_json()) else { return false }
         decoded.creators = pl.creators.clone()
         decoded.room_version = pl.room_version.clone()
         let users: [str; 3] = ["@alice:x", "@bob:x", "@creator:x"]
         for u in users {
-            if pl.effective_level(u) != decoded.effective_level(u) { return false }
+            let eff = pl.effective_level(u)
+            let want_tier: RoleTier = if eff >= 100 {
+                .Owner
+            } else if eff >= 75 {
+                .Admin
+            } else if eff >= 50 {
+                .Moderator
+            } else if eff >= 25 {
+                .Trusted
+            } else if eff >= 0 {
+                .Member
+            } else {
+                .Muted
+            }
+            if pl.role_of(u) != want_tier { return false }
+            if eff != decoded.effective_level(u) { return false }
+            if pl.role_of(u) != decoded.role_of(u) { return false }
             if pl.can_send_message(u) != decoded.can_send_message(u) { return false }
+            if pl.can_change_state(u, "m.room.name") != decoded.can_change_state(u, "m.room.name") { return false }
             if pl.can_redact(u) != decoded.can_redact(u) { return false }
             if pl.can_kick(u) != decoded.can_kick(u) { return false }
             if pl.can_ban(u) != decoded.can_ban(u) { return false }
@@ -85,10 +102,15 @@ test "formal proof: PowerLevels authorization monotonicity and JSON round-trip e
             if pl.can_notify_room(u) != decoded.can_notify_room(u) { return false }
         }
 
-        // Room v12 wire safety: `to_json_wire()` MUST NOT include any creator in `users`
-        if pl.room_version == "12" && pl.is_creator("@creator:x") {
+        // Room v12 wire safety (MSC4289): `to_json_wire()` strips creators in v12, retains them in v11
+        if pl.is_creator("@creator:x") {
             let .Ok(wire_dec) = try PowerLevels.from_json(pl.to_json_wire()) else { return false }
-            if wire_dec.users.contains("@creator:x") { return false }
+            if pl.room_version == "12" {
+                if pl.effective_level("@creator:x") < 100 || pl.role_of("@creator:x") != .Owner { return false }
+                if wire_dec.users.contains("@creator:x") { return false }
+            } else {
+                if pl.users.get_cloned("@creator:x") != wire_dec.users.get_cloned("@creator:x") { return false }
+            }
             // Non-creator users must still be preserved verbatim on wire
             if pl.users.get_cloned("@alice:x") != wire_dec.users.get_cloned("@alice:x") { return false }
             if pl.users.get_cloned("@bob:x") != wire_dec.users.get_cloned("@bob:x") { return false }
