@@ -273,6 +273,24 @@ test "Global and per-room account data CRUD with 404 handling" {
         assert room_ad.contains(r"$e1")
         let synced = sync(mut a, SyncParams {})?
         assert find_event(synced.account_data, "m.direct")?.content_json.contains("@bob:matrix.test")
+        assert find_event(synced.joined[0].account_data_events, "m.fully_read")?.content_json.contains(r"$e1")
+    }
+}
+
+test "set_read_markers persists m.fully_read and m.read in sync response" {
+    let hs = MockHomeserver.new("matrix.test")
+    defer MockHomeserver.close(move hs)
+    provide { MockMatrixHttp(hs) } {
+        let a = signed_in("alice")?
+        let room = create_room(mut a, CreateRoomRequest { name: "Markers", enable_encryption: false })?
+        let m1 = send_message(mut a, room, "first", .None, "m.text", .None, .None)?
+        let _ = send_message(mut a, room, "second", .None, "m.text", .None, .None)?
+        set_read_markers(mut a, room, m1, .Some(m1.clone()))?
+        let synced = sync(mut a, SyncParams {})?
+        assert find_event(synced.joined[0].account_data_events, "m.fully_read")?.content_json.contains(m1)
+        assert find_event(synced.joined[0].ephemeral_events, "m.receipt")?.content_json.contains(m1)
+        let .Some(room_ad) = get_room_account_data(a, room, "m.fully_read")? else { assert false }
+        assert room_ad.contains(m1)
     }
 }
 

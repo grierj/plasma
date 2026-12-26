@@ -1,5 +1,15 @@
 namespace plasma.ui
 
+/// Scroll positioning intent for the main message timeline.
+@derive(Copy, Eq, Show)
+pub enum TimelineScrollMode {
+    Bottom
+    UnreadOrBottom
+    AnchorBottom
+    PageUp
+    PageDown
+}
+
 /// Active modal overlay kind.
 @derive(Eq, Show)
 pub enum ModalKind {
@@ -171,6 +181,9 @@ pub enum PlasmaMsg {
     ToggleCallDeafen
     ToggleCallVideo
     PickAutocomplete { item: str }
+    JumpToLatest
+    PageUpTimeline
+    PageDownTimeline
     DismissToast
     Logout
     KonamiKey { key: KonamiKey }
@@ -236,6 +249,55 @@ pub struct PlasmaUiState {
     pub slop_hero_collapsed: bool = false
     pub slop_model_idx: u8 = 0u8
     pub last_auto_opened_sas_txn: str = ""
+    pub scroll_req_gen: u64 = 1u64
+    pub scroll_req_mode: TimelineScrollMode = .UnreadOrBottom
+    pub active_unread_divider_id: Option<str> = .None
+    pub timeline_scrolled_up: bool = false
+    pub unread_below_count: u64 = 0
+    pub force_show_jump_latest: bool = false
+}
+
+/// Stable node `ui.Id` for the main message timeline scroll container.
+pub fn messages_scroll_id() -> ui.Id {
+    ui.key("plasma_root").child("workspace").child("timeline").child("timeline_feed_stack").child("messages_scroll")
+}
+
+/// Stable node `ui.Id` for the unread divider banner inside the timeline.
+pub fn unread_divider_id() -> ui.Id {
+    messages_scroll_id().child("unread_divider")
+}
+
+/// Stable node `ui.Id` for the floating Jump to Latest button.
+pub fn jump_latest_btn_id() -> ui.Id {
+    ui.key("plasma_root").child("workspace").child("timeline").child("timeline_feed_stack").child("jump_latest_layer").child("jump_latest_btn")
+}
+
+/// Queues a one-shot timeline scroll action processed after the next layout pass.
+pub fn request_timeline_scroll(mut s: PlasmaUiState, mode: TimelineScrollMode) {
+    s.scroll_req_gen = s.scroll_req_gen.wrapping_add(1u64)
+    if s.scroll_req_gen == 0u64 { s.scroll_req_gen = 1u64 }
+    s.scroll_req_mode = mode
+}
+
+/// Returns the room's unread divider event ID only if that event exists in the loaded room timeline.
+pub fn valid_unread_divider_for_room(snap: plasma.model.UiSnapshot, room_id: str) -> Option<str> {
+    let div_opt: Option<str> = .None
+    for r in snap.rooms {
+        if r.room_id == room_id {
+            div_opt = r.unread_divider_event_id.clone()
+            break
+        }
+    }
+    let .Some(div_ev) = div_opt else { return .None }
+    if div_ev.is_empty() { return .None }
+    if snap.messages_by_room.get_view(room_id) is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if msgs[i].event_id == div_ev {
+                return .Some(div_ev)
+            }
+        }
+    }
+    .None
 }
 
 /// Stable node `ui.Id` for the login homeserver input field.
@@ -363,6 +425,10 @@ pub fn PlasmaUiState.new_demo(mode: ThemeMode) -> PlasmaUiState {
         .None
     }
     let room_id = pick_default_room_for_space(snap, space_id)
+    let active_div: Option<str> = match room_id {
+        .Some(rid) => valid_unread_divider_for_room(snap, rid)
+        .None => .None
+    }
     let hs = ui.TextField {}
     hs.set("https://plasma.chat")
     PlasmaUiState {
@@ -376,6 +442,9 @@ pub fn PlasmaUiState.new_demo(mode: ThemeMode) -> PlasmaUiState {
         show_members: true,
         create_encrypted: true,
         sliding_sync_active: sliding,
+        scroll_req_gen: 1u64,
+        scroll_req_mode: if active_div.is_some() { .UnreadOrBottom } else { .Bottom },
+        active_unread_divider_id: move active_div,
     }
 }
 
@@ -392,6 +461,19 @@ pub fn drain_actions(mut s: PlasmaUiState) -> Vec<UiAction> {
 /// Applies an updated engine `UiSnapshot`, transitioning out of the login spinner when a session arrives
 /// and preserving valid active Space/Room selections.
 pub fn PlasmaUiState.apply_snapshot(mut s: PlasmaUiState, move snap: plasma.model.UiSnapshot) {
+    let prev_rid = s.selected_room_id.clone()
+    let prev_count: u64 = 0
+    let prev_first_id = ""
+    let prev_last_id = ""
+    if prev_rid is .Some(prid) {
+        if s.snapshot.messages_by_room.get_view(prid) is .Some(pmsgs) {
+            prev_count = pmsgs.len()
+            if prev_count > 0 {
+                prev_first_id = pmsgs[0].event_id.clone()
+                prev_last_id = pmsgs[prev_count - 1].event_id.clone()
+            }
+        }
+    }
     if snap.session is .Some(_) {
         s.logged_in = true
         s.login_busy = false
@@ -443,6 +525,61 @@ pub fn PlasmaUiState.apply_snapshot(mut s: PlasmaUiState, move snap: plasma.mode
             }
         }
         s.selected_room_id = pick_default_room_for_space(s.snapshot, s.selected_space_id)
+    }
+    let next_rid = s.selected_room_id.clone()
+    let new_count: u64 = 0
+    let new_first_id = ""
+    let new_last_id = ""
+    let room_divider: Option<str> = .None
+    if next_rid is .Some(nrid) {
+        room_divider = valid_unread_divider_for_room(s.snapshot, nrid)
+        if s.snapshot.messages_by_room.get_view(nrid) is .Some(nmsgs) {
+            new_count = nmsgs.len()
+            if new_count > 0 {
+                new_first_id = nmsgs[0].event_id.clone()
+                new_last_id = nmsgs[new_count - 1].event_id.clone()
+            }
+        }
+    }
+    if prev_rid != next_rid {
+        s.active_unread_divider_id = room_divider.clone()
+        s.unread_below_count = 0
+        s.timeline_scrolled_up = false
+        request_timeline_scroll(mut s, if room_divider.is_some() { .UnreadOrBottom } else { .Bottom })
+    } else if prev_count == 0 && new_count > 0 {
+        if s.active_unread_divider_id.is_none() {
+            s.active_unread_divider_id = room_divider.clone()
+        }
+        s.unread_below_count = 0
+        request_timeline_scroll(mut s, if s.active_unread_divider_id.is_some() { .UnreadOrBottom } else { .Bottom })
+    } else if prev_count > 0 && new_count > prev_count && new_first_id != prev_first_id && new_last_id == prev_last_id {
+        request_timeline_scroll(mut s, .AnchorBottom)
+    } else if prev_count > 0 && !new_last_id.is_empty() && new_last_id != prev_last_id {
+        if s.timeline_scrolled_up {
+            if next_rid is .Some(nrid) {
+                let me_id = current_user_id(s)
+                if s.snapshot.messages_by_room.get_view(nrid) is .Some(nmsgs) {
+                    let prev_idx: Option<u64> = .None
+                    for i in 0..nmsgs.len() {
+                        if nmsgs[i].event_id == prev_last_id {
+                            prev_idx = .Some(i)
+                            break
+                        }
+                    }
+                    let added_tail: u64 = 0
+                    if prev_idx is .Some(pi) {
+                        for j in (pi + 1)..nmsgs.len() {
+                            if nmsgs[j].sender != me_id && !nmsgs[j].redacted {
+                                added_tail += 1
+                            }
+                        }
+                    } else if new_count > prev_count {
+                        added_tail = new_count - prev_count
+                    }
+                    s.unread_below_count += added_tail
+                }
+            }
+        }
     }
 }
 

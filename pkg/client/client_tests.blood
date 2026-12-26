@@ -850,3 +850,33 @@ test "load_older_messages_counted falls back when prev_batch is None and walks s
         }
     }
 }
+
+test "unread_divider_event_id tracks m.fully_read and clears when read to latest" {
+    provide { std.sys.Host } {
+        let dir_a = std.r#test.TempDir.with_prefix("plasma_div_a_")?
+        defer std.r#test.TempDir.close_quiet(move dir_a)
+        let dir_b = std.r#test.TempDir.with_prefix("plasma_div_b_")?
+        defer std.r#test.TempDir.close_quiet(move dir_b)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir_a.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(dir_b.join("bob.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let (_, room) = setup(mut alice, mut bob, HOME)?
+            let m1 = alice.send_message(room, "msg 1", .None)?
+            bob.sync_once(0)?
+            bob.send_read_receipt(room, m1)?
+            let m2 = alice.send_message(room, "msg 2", .None)?
+            let m3 = alice.send_message(room, "msg 3", .None)?
+            bob.sync_once(0)?
+            let snap1 = bob.snapshot()?
+            assert snap1.rooms[0].unread_divider_event_id == .Some(m2.clone())
+            bob.send_read_receipt(room, m3)?
+            let snap2 = bob.snapshot()?
+            assert snap2.rooms[0].unread_divider_event_id.is_none()
+            assert snap2.rooms[0].unread_count == 0
+        }
+    }
+}

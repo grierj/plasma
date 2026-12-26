@@ -276,6 +276,72 @@ priv fn fallback_room_name(room: plasma.model.RoomSummary, members: [plasma.mode
     room.room_id.clone()
 }
 
+priv fn compute_unread_divider(
+    mut store: plasma.store.PlasmaStore,
+    room_id: str,
+    items: [plasma.model.TimelineItem],
+    receipts: [plasma.model.ReadReceipt],
+    unread_count: u64,
+    me: str,
+) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    if items.len == 0 { return .None }
+    let read_idx: Option<u64> = .None
+    let fr_opt = store.get_account_data(room_id, "m.fully_read") catch { err => fail Error.Store { err } }
+    if fr_opt is .Some(raw) {
+        if (try document(raw)) is .Ok(doc) {
+            let fr_ev = value(doc.root(), "event_id")
+            if !fr_ev.is_empty() {
+                for i in 0..items.len {
+                    if items[i].event_id == fr_ev {
+                        read_idx = .Some(i)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if read_idx.is_none() && !me.is_empty() {
+        let best_idx: Option<u64> = .None
+        for r in receipts {
+            if r.user_id != me { continue }
+            for i in 0..items.len {
+                if items[i].event_id == r.event_id {
+                    if best_idx is .Some(bi) {
+                        if i > bi { best_idx = .Some(i) }
+                    } else {
+                        best_idx = .Some(i)
+                    }
+                    break
+                }
+            }
+        }
+        read_idx = best_idx
+    }
+    if read_idx is .Some(idx) {
+        for j in (idx + 1)..items.len {
+            if items[j].sender != me && !items[j].redacted {
+                return .Some(items[j].event_id.clone())
+            }
+        }
+        return .None
+    }
+    if unread_count > 0 {
+        let seen: u64 = 0
+        let first_unread: Option<str> = .None
+        let k = items.len
+        while k > 0 {
+            k -= 1
+            if items[k].sender != me && !items[k].redacted {
+                first_unread = .Some(items[k].event_id.clone())
+                seen += 1
+                if seen >= unread_count { break }
+            }
+        }
+        return first_unread
+    }
+    .None
+}
+
 pub fn project_snapshot(mut store: plasma.store.PlasmaStore, session: Option<plasma.model.SessionInfo>,
     connection: plasma.model.ConnectionStatus, own_fingerprint: str, typing_by_room: Map<str, Vec<str>>,
     sas: Option<plasma.model.SasVerificationState>) -> plasma.model.UiSnapshot needs { std.sys.Fs } fails { Error } {
@@ -340,6 +406,7 @@ pub fn project_snapshot(mut store: plasma.store.PlasmaStore, session: Option<pla
             room.last_message_preview = items[last].body.clone()
             room.last_activity_ts = std.num.max(room.last_activity_ts, items[last].origin_server_ts)
         }
+        room.unread_divider_event_id = compute_unread_divider(mut store, room.room_id, items.view_of(), receipts.view_of(), room.unread_count, me)?
         room.typing_users = typing_by_room.get_cloned(room.room_id) ?? []
         let audit = store.load_audit_entries(room.room_id, 100) catch { err => fail Error.Store { err } }
         snap.messages_by_room.insert(room.room_id.clone(), items)

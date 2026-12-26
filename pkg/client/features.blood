@@ -10,11 +10,19 @@ pub fn PlasmaEngine.send_read_receipt(mut e: PlasmaEngine, room_id: str, event_i
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
     let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
     plasma.matrix.send_read_receipt(mut e.mc, room_id, event_id) catch { err => fail Error.Matrix { err } }
+    let _ = try plasma.matrix.set_read_markers(mut e.mc, room_id, event_id, .Some(event_id.clone()))
     e.store.upsert_read_receipt(room_id, plasma.model.ReadReceipt {
         user_id: mgr.user_id.clone(),
         event_id: event_id.clone(),
         ts: now_ms(),
     }) catch { err => fail Error.Store { err } }
+    let ad_json = "{\"event_id\":${std.json.encode(event_id)}}"
+    e.store.set_account_data(room_id, "m.fully_read", ad_json) catch { err => fail Error.Store { err } }
+    if lookup_room(mut e.store, room_id)? is .Some(room) {
+        room.unread_count = 0
+        room.highlight_count = 0
+        e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+    }
 }
 
 pub fn PlasmaEngine.set_presence(mut e: PlasmaEngine, presence: plasma.model.Presence, status_msg: str)

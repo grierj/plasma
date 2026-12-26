@@ -9,6 +9,10 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
         v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenQuickSwitcher)
         v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .OpenSearch)
         v.key(ui.KeyIn.Char { ch: 'm' }, ui.Mods { cmd: true }, .ToggleMembers)
+        if s.modal is .None {
+            v.key(ui.KeyIn.PageUp, ui.Mods {}, .PageUpTimeline)
+            v.key(ui.KeyIn.PageDown, ui.Mods {}, .PageDownTimeline)
+        }
     }
     v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true, shift: true }, .ToggleTheme)
 
@@ -149,6 +153,10 @@ priv fn activate_room(mut s: PlasmaUiState, room_id: str, sync_space: bool, mut 
     s.selected_event_id = .None
     s.show_autocomplete = false
     s.autocomplete_items = []
+    s.active_unread_divider_id = valid_unread_divider_for_room(s.snapshot, room_id)
+    s.unread_below_count = 0
+    s.timeline_scrolled_up = false
+    request_timeline_scroll(mut s, if s.active_unread_divider_id.is_some() { .UnreadOrBottom } else { .Bottom })
     clear_room_unreads(mut s, room_id)
     s.actions.push(.SelectRoom { room_id: room_id.clone() })
     if latest_event_id_in_room(s, room_id) is .Some(last_ev) {
@@ -330,6 +338,12 @@ priv fn append_local_message(
             break
         }
     }
+    if thread_root.is_none() {
+        s.active_unread_divider_id = .None
+        s.unread_below_count = 0
+        s.timeline_scrolled_up = false
+        request_timeline_scroll(mut s, .Bottom)
+    }
     local_ev_id
 }
 
@@ -509,7 +523,12 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 .None
             }
             s.selected_room_id = default_room_for_space(snap, s.selected_space_id)
+            s.active_unread_divider_id = match s.selected_room_id {
+                .Some(rid) => valid_unread_divider_for_room(snap, rid)
+                .None => .None
+            }
             s.apply_snapshot(move snap)
+            request_timeline_scroll(mut s, if s.active_unread_divider_id.is_some() { .UnreadOrBottom } else { .Bottom })
             cmds.focus(composer_field_id())
         }
 
@@ -1580,6 +1599,28 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             } else {
                 s.toast_text = .Some("Demo buffering in 8K Quantum HDR... synergy at 114%.")
             }
+        }
+        .JumpToLatest => {
+            s.active_unread_divider_id = .None
+            s.unread_below_count = 0
+            s.timeline_scrolled_up = false
+            s.force_show_jump_latest = false
+            request_timeline_scroll(mut s, .Bottom)
+            if s.selected_room_id is .Some(rid) {
+                if latest_event_id_in_room(s, rid) is .Some(last_ev) {
+                    if last_ev != s.last_receipt_event_id {
+                        s.last_receipt_event_id = last_ev.clone()
+                        s.actions.push(.SendReadReceipt { room_id: rid.clone(), event_id: last_ev })
+                    }
+                }
+            }
+            cmds.focus(composer_field_id())
+        }
+        .PageUpTimeline => {
+            request_timeline_scroll(mut s, .PageUp)
+        }
+        .PageDownTimeline => {
+            request_timeline_scroll(mut s, .PageDown)
         }
         .Logout => {
             s.actions.push(.Logout)

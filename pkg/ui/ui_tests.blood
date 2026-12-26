@@ -299,12 +299,13 @@ test "reply, edit, toggle reaction, and redact message flows" {
     let w = ui.Scene.open<PlasmaMsg>(512, 1440.0, 900.0)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Room opens at the bottom; page up so message 0's header and actions are visible.
+    w.input_with(mut s, .Key { key: .PageUp, mods: ui.Mods {} }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
     // 1. Toggle existing reaction 🔥 on message 0 ($ev_hq_1)
-    let rx_btn = ui.key("plasma_root")
-        .child("workspace")
-        .child("timeline")
-        .child("messages_scroll")
+    let rx_btn = messages_scroll_id()
         .child("msg_group").index(0)
         .child("head_row")
         .child("body_col")
@@ -319,10 +320,7 @@ test "reply, edit, toggle reaction, and redact message flows" {
         && reacted_by_me
 
     // 2. Start Reply on message 0 ($ev_hq_1), type reply, send
-    let reply_btn = ui.key("plasma_root")
-        .child("workspace")
-        .child("timeline")
-        .child("messages_scroll")
+    let reply_btn = messages_scroll_id()
         .child("msg_group").index(0)
         .child("head_row")
         .child("body_col")
@@ -346,10 +344,7 @@ test "reply, edit, toggle reaction, and redact message flows" {
     assert s.reply_to is .None
 
     // 3. Select own message ($ev_hq_5 at index 4), click Edit, save updated body
-    let own_msg_card = ui.key("plasma_root")
-        .child("workspace")
-        .child("timeline")
-        .child("messages_scroll")
+    let own_msg_card = messages_scroll_id()
         .child("msg_group").index(4)
     w.input_with(mut s, .Activate { id: own_msg_card }, draw, on_scene)
     assert s.selected_event_id == .Some(r"$ev_hq_5")
@@ -871,10 +866,7 @@ test "Thread Side Panel open, reply, close, and layout audit at 1440x900 and 128
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
     // Click "2 replies" pill on message 3 ($ev_hq_4)
-    let th_pill = ui.key("plasma_root")
-        .child("workspace")
-        .child("timeline")
-        .child("messages_scroll")
+    let th_pill = messages_scroll_id()
         .child("msg_group").index(3)
         .child("head_row")
         .child("body_col")
@@ -1009,7 +1001,7 @@ test "Light Alabaster and Dark Obsidian full audits at 1440x900 and 1280x800 wit
         .child("chan_row").index(2)
     w_l2.input_with(mut s_light, .Activate { id: e2ee_row }, draw, on_scene)
     let _ = w_l2.step_with(s_light, mut sh_l2, ui.OutlineText {}, draw)
-    assert w_l2.rect_of(ui.key("plasma_root").child("workspace").child("timeline").child("messages_scroll").child("unread_divider")) is .Some(_)
+    assert w_l2.rect_of(unread_divider_id()) is .Some(_)
     assert_clean_layout(w_l2, s_light.mode)
 
     // Also audit unread divider in Dark mode at 1280x800
@@ -1211,10 +1203,12 @@ test "Slop Mode 5 draft transformer chips, model selector cycle, and hero collap
     assert slop_model_label(s.slop_model_idx) == "Plasma-5 Ultra Thinking"
 
     // 7. Hero CTA toast & collapse toggle ("Hide 2.0" -> "Show 2.0")
-    let cta_btn = ui.key("plasma_root")
-        .child("workspace")
-        .child("timeline")
-        .child("messages_scroll")
+    // Scroll to the top of the timeline so the hero card is inside the viewport.
+    for _ in 0..3 {
+        w.input_with(mut s, .Key { key: .PageUp, mods: ui.Mods {} }, draw, on_scene)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    let cta_btn = messages_scroll_id()
         .child("slop_hero_section")
         .child("slop_hero_card")
         .child("hero_ctas")
@@ -1222,10 +1216,7 @@ test "Slop Mode 5 draft transformer chips, model selector cycle, and hero collap
     w.input_with(mut s, .Activate { id: cta_btn }, draw, on_scene)
     assert s.toast_text is .Some(tt) && tt.contains("10,000+ rooms aligned")
 
-    let hide_btn = ui.key("plasma_root")
-        .child("workspace")
-        .child("timeline")
-        .child("messages_scroll")
+    let hide_btn = messages_scroll_id()
         .child("slop_hero_section")
         .child("slop_hero_card")
         .child("slop_hero_top")
@@ -1435,4 +1426,235 @@ test "StartSelfVerification, vector SAS emojis, verification banner, and auto-op
     let _ = w_big.step_with(s, mut sh_big, ui.OutlineText {}, draw)
     assert_clean_layout(w_big, s.mode)
     let _ = p_dark
+}
+
+priv fn make_test_msg(room_id: str, idx: u64, sender: str, sender_name: str, body: str) -> plasma.model.TimelineItem {
+    let eid = r"$scroll_ev_"
+    std.text.push_u64(mut eid, idx)
+    plasma.model.TimelineItem {
+        event_id: move eid,
+        room_id: room_id.clone(),
+        sender: sender.clone(),
+        sender_name: sender_name.clone(),
+        origin_server_ts: 1735080000000 + (idx.to_i64() * 600000),
+        kind: .Text,
+        body: body.clone(),
+        encrypted: true,
+        verified_sender: true,
+    }
+}
+
+priv fn demo_with_long_room(unread_at_idx: Option<u64>) -> PlasmaUiState {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let rid = "!hq_general:plasma.chat"
+    let msgs: Vec<plasma.model.TimelineItem> = []
+    for i in 0..25u64 {
+        let sender = if (i % 2) == 0 { "@aria:plasma.chat" } else { "@devon:plasma.chat" }
+        let name = if (i % 2) == 0 { "Aria Chen" } else { "Devon Park" }
+        msgs.push(make_test_msg(rid, i, sender, name, "Historical message number ${i} with enough text to test scrolling cleanly."))
+    }
+    s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
+    let div_ev: Option<str> = match unread_at_idx {
+        .Some(idx) => {
+            let d = r"$scroll_ev_"
+            std.text.push_u64(mut d, idx)
+            .Some(move d)
+        }
+        .None => .None
+    }
+    for rix in 0..s.snapshot.rooms.len() {
+        if s.snapshot.rooms[rix].room_id == rid {
+            s.snapshot.rooms[rix].unread_divider_event_id = div_ev.clone()
+            s.snapshot.rooms[rix].unread_count = if unread_at_idx is .Some(idx) { 25 - idx } else { 0 }
+            break
+        }
+    }
+    s.active_unread_divider_id = div_ev.clone()
+    s.scroll_req_gen = 1u64
+    s.scroll_req_mode = if div_ev.is_some() { .UnreadOrBottom } else { .Bottom }
+    s
+}
+
+test "timeline opens at bottom when read and at unread divider when unread" {
+    // 1. Read room opens pinned at the bottom with no Jump to Latest button.
+    let s_read = demo_with_long_room(.None)
+    let w_read = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh_read = ui.FakeShell {}
+    let _ = w_read.step_with(s_read, mut sh_read, ui.OutlineText {}, draw)
+    let _ = w_read.step_with(s_read, mut sh_read, ui.OutlineText {}, draw)
+    let sid = messages_scroll_id()
+    let max_read = w_read.scroll_max_of(sid)
+    assert max_read > 300.0
+    assert w_read.scroll_of(sid) == max_read
+    assert w_read.rect_of(jump_latest_btn_id()).is_none()
+    assert_clean_layout(w_read, s_read.mode)
+
+    // 2. Unread room opens near the unread divider banner and reveals the floating Jump to Latest button.
+    let s_unread = demo_with_long_room(.Some(5))
+    let w_unread = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh_unread = ui.FakeShell {}
+    let _ = w_unread.step_with(s_unread, mut sh_unread, ui.OutlineText {}, draw)
+    let _ = w_unread.step_with(s_unread, mut sh_unread, ui.OutlineText {}, draw)
+    let max_unread = w_unread.scroll_max_of(sid)
+    let off_unread = w_unread.scroll_of(sid)
+    assert max_unread > 300.0
+    assert off_unread > 0.0 && off_unread < max_unread - 80.0
+    let .Some(div_r) = w_unread.rect_of(unread_divider_id()) else { assert false }
+    let .Some(sc_r) = w_unread.rect_of(sid) else { assert false }
+    assert div_r.y >= sc_r.y - 4.0 && div_r.y <= sc_r.y + 80.0
+    assert w_unread.rect_of(jump_latest_btn_id()).is_some()
+    assert_clean_layout(w_unread, s_unread.mode)
+}
+
+test "timeline auto-scrolls at bottom, preserves scroll when up, supports wheel + JumpToLatest + LoadOlder" {
+    let s = demo_with_long_room(.None)
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let sid = messages_scroll_id()
+    let rid = "!hq_general:plasma.chat"
+    let most0 = w.scroll_max_of(sid)
+    assert most0 > 300.0 && w.scroll_of(sid) == most0
+
+    // 1. Incoming message while at bottom auto-scrolls to follow bottom.
+    let snap1 = s.snapshot.clone()
+    let list1 = snap1.messages_by_room.get_cloned(rid) ?? []
+    list1.push(make_test_msg(rid, 25, "@aria:plasma.chat", "Aria Chen", "Fresh incoming message while at bottom"))
+    snap1.messages_by_room.insert(rid.clone(), move list1)
+    s.apply_snapshot(move snap1)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let most1 = w.scroll_max_of(sid)
+    assert most1 > most0
+    assert w.scroll_of(sid) == most1
+    assert w.rect_of(jump_latest_btn_id()).is_none()
+
+    // 2. Scroll up with mouse wheel inside message viewport; floating chevron appears (Dark & Light clean).
+    let .Some(sc_r) = w.rect_of(sid) else { assert false }
+    let wx = sc_r.x + sc_r.w * 0.5
+    let wy = sc_r.y + sc_r.h * 0.5
+    w.input_with(mut s, .Wheel { x: wx, y: wy, dx: 0.0, dy: -600.0 }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let scrolled_off = w.scroll_of(sid)
+    assert scrolled_off < most1 - 80.0
+    assert w.rect_of(jump_latest_btn_id()).is_some()
+    assert_clean_layout(w, s.mode)
+    s.mode = .Light
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    s.mode = .Dark
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // 3. Incoming message while scrolled up does NOT yank viewport and increments unread_below_count.
+    s.timeline_scrolled_up = w.is_scrolled_up(sid, 80.0)
+    assert s.timeline_scrolled_up
+    let snap2 = s.snapshot.clone()
+    let list2 = snap2.messages_by_room.get_cloned(rid) ?? []
+    list2.push(make_test_msg(rid, 26, "@devon:plasma.chat", "Devon Park", "Message arriving while reading history"))
+    snap2.messages_by_room.insert(rid.clone(), move list2)
+    s.apply_snapshot(move snap2)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let most2 = w.scroll_max_of(sid)
+    assert most2 > most1
+    assert w.scroll_of(sid) == scrolled_off
+    assert s.unread_below_count == 1
+    assert_clean_layout(w, s.mode)
+
+    // 4. LoadOlder prepending older messages preserves reading position (+delta_most).
+    let snap3 = s.snapshot.clone()
+    let old_batch: Vec<plasma.model.TimelineItem> = []
+    for i in 0..8u64 {
+        let sender = if (i % 2) == 0 { "@aria:plasma.chat" } else { "@devon:plasma.chat" }
+        let name = if (i % 2) == 0 { "Aria Chen" } else { "Devon Park" }
+        let oeid = r"$older_ev_"
+        std.text.push_u64(mut oeid, i)
+        old_batch.push(plasma.model.TimelineItem {
+            event_id: move oeid,
+            room_id: rid.clone(),
+            sender: sender.clone(),
+            sender_name: name.clone(),
+            origin_server_ts: 1735070000000 + (i.to_i64() * 600000),
+            kind: .Text,
+            body: "Older backfilled message ${i}",
+            encrypted: true,
+        })
+    }
+    let existing3 = snap3.messages_by_room.get_cloned(rid) ?? []
+    for m in existing3 { old_batch.push(m.clone()) }
+    snap3.messages_by_room.insert(rid.clone(), move old_batch)
+    s.apply_snapshot(move snap3)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let most3 = w.scroll_max_of(sid)
+    let delta_most = most3 - most2
+    assert delta_most > 100.0
+    let diff = w.scroll_of(sid) - (scrolled_off + delta_most)
+    assert diff > -1.0 && diff < 1.0
+
+    // 5. Clicking floating Jump to Latest button skips straight to bottom and clears badge/button.
+    w.input_with(mut s, .Activate { id: jump_latest_btn_id() }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.scroll_of(sid) == most3
+    assert s.unread_below_count == 0
+    assert w.rect_of(jump_latest_btn_id()).is_none()
+}
+
+test "PageUp and PageDown scroll the message timeline while composer is focused and SendComposer jumps to bottom" {
+    let s = demo_with_long_room(.None)
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let sid = messages_scroll_id()
+    let most = w.scroll_max_of(sid)
+    let .Some(sc_r) = w.rect_of(sid) else { assert false }
+    assert most > sc_r.h
+
+    // Focus composer and verify typing + PageUp both work seamlessly.
+    let comp_id = composer_field_id()
+    w.input_with(mut s, .Focus { id: comp_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, comp_id, type_change(0, "draft while paging"), draw, on_scene)
+    assert s.composer.value == "draft while paging"
+
+    w.input_with(mut s, .Key { key: .PageUp, mods: ui.Mods {} }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let after_pgup = w.scroll_of(sid)
+    let expected_step = sc_r.h * 0.85
+    let actual_step = most - after_pgup
+    assert actual_step > expected_step - 2.0 && actual_step < expected_step + 2.0
+    assert w.rect_of(jump_latest_btn_id()).is_some()
+
+    // Repeated PageUp clamps cleanly at 0.0.
+    for _ in 0..8 {
+        w.input_with(mut s, .Key { key: .PageUp, mods: ui.Mods {} }, draw, on_scene)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    assert w.scroll_of(sid) == 0.0
+
+    // PageDown moves down toward latest, and repeated PageDown returns cleanly to bottom & hides button.
+    w.input_with(mut s, .Key { key: .PageDown, mods: ui.Mods {} }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.scroll_of(sid) > expected_step - 2.0
+    for _ in 0..8 {
+        w.input_with(mut s, .Key { key: .PageDown, mods: ui.Mods {} }, draw, on_scene)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.scroll_of(sid) == most
+    assert w.rect_of(jump_latest_btn_id()).is_none()
+
+    // PageUp again, then press Enter to send draft -> jumps straight to bottom!
+    w.input_with(mut s, .Key { key: .PageUp, mods: ui.Mods {} }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.scroll_of(sid) < most - 80.0
+    w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods {} }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.scroll_of(sid) == w.scroll_max_of(sid)
 }

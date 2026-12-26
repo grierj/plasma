@@ -227,6 +227,8 @@ pub struct Scene<Msg> {
     priv has_staged_backup: bool = false
     priv staged_measure_dropped: bool = false
     priv drag_cleared_leave_target: Option<ui.engine.InputTarget> = .None
+    priv last_scroll_ranges: Vec<ui.engine.ScrollRange> = []
+    priv applied_scroll_gens: Vec<ui.engine.ScrollGen> = []
 }
 
 /// A window of `vw` by `vh` with room for `cap` live nodes (and `cap` simultaneous ghosts);
@@ -399,6 +401,160 @@ pub fn Scene.rect_of<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Rect> {
 @budget(max_heap_allocs: 0)
 pub fn Scene.scroll_of<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> f32 {
     w.eph.scroll_of(id)
+}
+
+/// Returns the maximum vertical scroll offset (in logical points) recorded for `id` after layout.
+@budget(max_heap_allocs: 0)
+pub fn Scene.scroll_max_of<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> f32 {
+    for r in w.last_scroll_ranges {
+        if r.key == id.bits { return r.most }
+    }
+    0.0
+}
+
+/// Returns whether scroll container `id` is currently more than `threshold` pt above its bottom.
+@budget(max_heap_allocs: 0)
+pub fn Scene.is_scrolled_up<Msg>(w: ui.Scene<Msg>, id: ui.Id, threshold: f32) -> bool {
+    let thr = ui.nonneg_f32(threshold)
+    for r in w.last_scroll_ranges {
+        if r.key == id.bits {
+            return r.most > thr && ui.nonneg_f32(r.most - w.eph.scroll_of(id)) > thr
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_scroll_range(ranges: Vec<ui.engine.ScrollRange>, id: ui.Id) -> Option<ui.engine.ScrollRange> {
+    for r in ranges {
+        if r.key == id.bits { return .Some(r) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn view_scroll_watch_stale<Msg>(v: ui.View<Msg>, eph: ui.engine.Ephemera, ranges: Vec<ui.engine.ScrollRange>) -> bool {
+    for sw in v.scroll_watches {
+        let now_away = match find_scroll_range(ranges, sw.id) {
+            .Some(r) => r.most > sw.threshold && ui.nonneg_f32(r.most - eph.scroll_of(sw.id)) > sw.threshold
+            .None => false
+        }
+        if now_away != sw.away { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scene_scroll_watch_stale<Msg>(w: ui.Scene<Msg>) -> bool {
+    if w.staged {
+        view_scroll_watch_stale(w.draft, w.eph, w.last_scroll_ranges)
+    } else {
+        view_scroll_watch_stale(w.slab.v, w.eph, w.last_scroll_ranges)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn applied_scroll_gen<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> u64 {
+    for g in w.applied_scroll_gens {
+        if g.key == id.bits { return g.gen }
+    }
+    0u64
+}
+
+priv fn set_applied_scroll_gen<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, gen: u64) {
+    for i in 0..w.applied_scroll_gens.len() {
+        if w.applied_scroll_gens[i].key == id.bits {
+            w.applied_scroll_gens[i].gen = gen
+            return
+        }
+    }
+    w.applied_scroll_gens.push(ui.engine.ScrollGen { key: id.bits, gen })
+}
+
+priv fn refresh_scroll_ranges<Msg>(mut w: ui.Scene<Msg>) {
+    w.last_scroll_ranges.clear()
+    for i in 0..w.slab.v.decl.len() {
+        if w.slab.v.decl.kind[i] is ui.engine.Kind.Scroll {
+            w.last_scroll_ranges.push(ui.engine.laid_scroll_range(w.slab.v.decl, w.slab.laid, i, w.slab.v.decl.id[i]))
+        }
+    }
+}
+
+priv fn apply_scroll_policies<Msg>(mut w: ui.Scene<Msg>) -> bool {
+    if w.slab.v.decl.scroll_reqs.is_empty() && w.slab.v.decl.scroll_stickies.is_empty() {
+        return false
+    }
+    let moved = false
+    let handled: Vec<ui.Id> = []
+    for ri in 0..w.slab.v.decl.scroll_reqs.len() {
+        let req = w.slab.v.decl.scroll_reqs[ri]
+        if req.gen == 0u64 || applied_scroll_gen(w, req.id) == req.gen { continue }
+        let .Some(s_ix_u32) = w.slab.v.decl.find(req.id) else { continue }
+        let s_ix = s_ix_u32.to_u64()
+        if !(w.slab.v.decl.kind[s_ix] is ui.engine.Kind.Scroll) { continue }
+        let range = ui.engine.laid_scroll_range(w.slab.v.decl, w.slab.laid, s_ix, req.id)
+        if !(range.height > 0.0) { continue }
+        let target_y: Option<f32> = match req.target {
+            .Offset { y } => {
+                let yy = if std.f32.is_finite(y) { y } else { 0.0 }
+                .Some(ui.engine.clamp(yy, range.most))
+            }
+            .Bottom => .Some(range.most)
+            .NodeTop { node, margin_top, fallback_bottom } => {
+                if w.slab.v.decl.find(node) is .Some(n_ix_u32) {
+                    let n_ix = n_ix_u32.to_u64()
+                    let sr = w.slab.laid.target[s_ix]
+                    let bw = ui.nonneg_f32(w.slab.v.decl.style_of(s_ix).border_w)
+                    let (sy0, _) = ui.engine.inset_span(sr.y, sr.h, bw)
+                    let mt = if std.f32.is_finite(margin_top) { ui.nonneg_f32(margin_top) } else { 0.0 }
+                    let desired = w.slab.laid.target[n_ix].y - sy0 - mt
+                    .Some(ui.engine.clamp(desired, range.most))
+                } else if fallback_bottom {
+                    .Some(range.most)
+                } else {
+                    .None
+                }
+            }
+            .AnchorBottom => {
+                if find_scroll_range(w.last_scroll_ranges, req.id) is .Some(prev) && range.most > prev.most {
+                    let cur = w.eph.scroll_of(req.id)
+                    .Some(ui.engine.clamp(cur + (range.most - prev.most), range.most))
+                } else {
+                    .None
+                }
+            }
+            .PageDelta { pages } => {
+                let dy = if std.f32.is_finite(pages) { pages * range.height } else { 0.0 }
+                .Some(ui.engine.clamp(w.eph.scroll_of(req.id) + dy, range.most))
+            }
+        }
+        set_applied_scroll_gen(mut w, req.id, req.gen)
+        handled.push(req.id)
+        if target_y is .Some(y) {
+            if w.eph.scroll_to_offset(req.id, y, range.most, w.now_ns) {
+                moved = true
+            }
+        }
+    }
+    for si in 0..w.slab.v.decl.scroll_stickies.len() {
+        let st = w.slab.v.decl.scroll_stickies[si]
+        if handled.contains(st.id) { continue }
+        let .Some(s_ix_u32) = w.slab.v.decl.find(st.id) else { continue }
+        let s_ix = s_ix_u32.to_u64()
+        if !(w.slab.v.decl.kind[s_ix] is ui.engine.Kind.Scroll) { continue }
+        let range = ui.engine.laid_scroll_range(w.slab.v.decl, w.slab.laid, s_ix, st.id)
+        if find_scroll_range(w.last_scroll_ranges, st.id) is .Some(prev) {
+            if prev.height > 0.0 && range.most > prev.most {
+                let cur = w.eph.scroll_of(st.id)
+                if ui.nonneg_f32(prev.most - cur) <= st.threshold {
+                    if w.eph.scroll_to_offset(st.id, range.most, range.most, w.now_ns) {
+                        moved = true
+                    }
+                }
+            }
+        }
+    }
+    moved
 }
 
 /// Returns the scene's current viewport size in logical points.
@@ -618,6 +774,7 @@ priv fn prepare_build_view<Msg>(mut w: Scene<Msg>) -> bool {
     w.staged_measure_dropped = false
     if w.staged && !measure_dropped && w.draft.now_ns == w.now_ns && w.draft.vw == w.slab.v.vw && w.draft.vh == w.slab.v.vh
         && (!w.draft.reads_hover || w.draft.hovered == w.eph.hover)
+        && !view_scroll_watch_stale(w.draft, w.eph, w.last_scroll_ranges)
         && !w.draft.measure_stale() && !(w.draft.springs.moving && w.draft.springs.pref != w.motion.pref) {
         swap_draw_target(mut w)
         w.staged = false
@@ -637,6 +794,7 @@ priv fn prepare_build_view<Msg>(mut w: Scene<Msg>) -> bool {
         w.slab.v.clear_simple_field_rollback()
         w.slab.v.purge_retired_simple_fields(w.authority, w.routing.window)
         w.slab.v.begin_with_hover(w.eph.hover)
+        w.slab.v.seed_scroll_states(w.eph, w.last_scroll_ranges.view_of())
         w.slab.v.window = w.routing.window
         w.slab.v.now_ns = w.now_ns
         true
@@ -693,6 +851,7 @@ fn begin_draft<Msg>(mut w: Scene<Msg>) {
     w.draft.purge_retired_simple_fields(w.authority, w.routing.window)
     w.draft.begin()
     w.draft.seed_hover(w.slab.v.decl, w.eph.hover)
+    w.draft.seed_scroll_states(w.eph, w.last_scroll_ranges.view_of())
     w.draft.window = w.routing.window
     w.draft.vw = w.slab.v.vw
     w.draft.vh = w.slab.v.vh
@@ -782,6 +941,7 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bo
     w.draft.begin()
     w.draft.is_probe = true
     w.draft.seed_hover(w.slab.v.decl, w.eph.hover)
+    w.draft.seed_scroll_states(w.eph, w.last_scroll_ranges.view_of())
     let can_prune = !target.is_none()
     if w.has_staged_backup {
         let backed = move w.probe_view
@@ -792,6 +952,7 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bo
                     let stale = (w.pending is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open })
                         || (w.pending is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
                         || (pv.reads_hover && pv.hovered != w.eph.hover)
+                        || view_scroll_watch_stale(pv, w.eph, w.last_scroll_ranges)
                         || (pv.reads_viewport && (pv.vw != w.slab.v.vw || pv.vh != w.slab.v.vh))
                     if !stale {
                         w.draft.seed_probe(pv.decl, target, include_self)
@@ -804,6 +965,7 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bo
     } else if can_prune {
         let stale = (w.pending is ui.engine.FrameKind.Rebuild { cause: _ })
             || (w.slab.v.reads_hover && w.slab.v.hovered != w.eph.hover)
+            || view_scroll_watch_stale(w.slab.v, w.eph, w.last_scroll_ranges)
         if !stale {
             w.draft.seed_probe(w.slab.v.decl, target, include_self)
         }
@@ -1027,6 +1189,10 @@ fn step_begin<Msg, S: ui.engine.Backend>(mut w: ui.Scene<Msg>, mut shell: S) -> 
     }
     if hover_stale {
         kind = kind.join(ui.engine.FrameKind.Rebuild { cause: hover_cause(w) })
+        hover_only = false
+    }
+    if scene_scroll_watch_stale(w) {
+        kind = kind.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
         hover_only = false
     }
     w.slab.ran.clear()
@@ -1278,6 +1444,7 @@ priv fn can_reuse_shown_pose<Msg>(
         && w.eph.press == w.last_commit_press
         && w.eph.pointer_focus == w.last_commit_pointer_focus
         && (!w.slab.v.reads_hover || w.eph.hover == w.slab.v.hovered)
+        && !view_scroll_watch_stale(w.slab.v, w.eph, w.last_scroll_ranges)
         && !w.eph.cancel_ime
         && w.eph.caret is .None
         && w.eph.selection is .None
@@ -1325,7 +1492,12 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             ui.engine.place_frame_with(w.slab.v.decl, w.slab.v.vw, w.slab.v.vh, text,
                 w.motion, w.now_ns, mut w.slab.sizes, mut w.slab.laid)
         }
+        if apply_scroll_policies(mut w) { w.scroll_moved = true }
         if w.eph.fit_scrolls(w.slab.v.decl, w.slab.laid, w.now_ns) { w.scroll_moved = true }
+        refresh_scroll_ranges(mut w)
+        if view_scroll_watch_stale(w.slab.v, w.eph, w.last_scroll_ranges) {
+            w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
+        }
         w.slab.ran.push(ui.engine.Phase.Layout)
     }
     w.surfaces_dirty = false
@@ -3968,6 +4140,9 @@ fn on_wheel<Msg>(mut w: Scene<Msg>, x: f32, y: f32, dy: f32) -> ui.engine.FrameK
         cursor = idx
     }
     if moved { w.scroll_moved = true }
+    if moved && scene_scroll_watch_stale(w) {
+        return ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    }
     paint_if(moved)
 }
 
@@ -3979,6 +4154,9 @@ fn on_pan<Msg>(mut w: Scene<Msg>, x: f32, y: f32, dy: f32) -> ui.engine.FrameKin
     let .Some(s) = w.scroll_range(x, y) else { return .Idle }
     let moved = w.eph.pan(ui.Id { bits: s.key }, dy, s.most, s.height, w.now_ns, w.motion.spring(.Scroll))
     if moved { w.scroll_moved = true }
+    if moved && scene_scroll_watch_stale(w) {
+        return ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    }
     paint_if(moved)
 }
 

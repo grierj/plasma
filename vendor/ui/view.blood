@@ -47,6 +47,10 @@ pub struct View<Msg> {
     priv last_closed: u32 = ui.NO_NODE
     /// Strict ancestor `Id`s of `hovered` in the prior committed `Decl` (nearest parent first).
     priv hover_trail: Vec<ui.Id> = []
+    /// Snapshot of scroll container offsets/ranges from the previous committed frame.
+    priv scroll_states: Vec<ui.engine.ScrollState> = []
+    /// Scroll-away threshold watches registered during this draw via `View.is_scrolled_up`.
+    scroll_watches: Vec<ui.engine.ScrollWatch> = []
     /// Target ancestor `Id`s (plus the target itself for `on_drag`) allowed during a pruned probe draw.
     priv probe_trail: Vec<ui.Id> = []
     /// Active pruning mode while `is_probe` is true; always `.Off` on normal draws.
@@ -183,6 +187,8 @@ pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.next_ord.push(0u32)
     v.scopes.clear()
     v.hover_trail.clear()
+    v.scroll_states.clear()
+    v.scroll_watches.clear()
     v.hovered = ui.Id.none()
     v.reads_viewport = false
     v.reads_hover = false
@@ -286,6 +292,49 @@ priv fn fill_hover_trail(d: ui.engine.Decl, hover: ui.Id, mut trail: Vec<ui.Id>)
 fn View.seed_hover<Msg>(mut v: ui.View<Msg>, prior: ui.engine.Decl, hover: ui.Id) {
     v.hovered = hover
     fill_hover_trail(prior, hover, mut v.hover_trail)
+}
+
+/// Internal to `pkg/ui`: seeds previous frame scroll offsets and ranges for `View.is_scrolled_up`.
+fn View.seed_scroll_states<Msg>(mut v: ui.View<Msg>, eph: ui.engine.Ephemera, ranges: [ui.engine.ScrollRange]) {
+    v.scroll_states.clear()
+    for r in ranges {
+        let id = ui.Id { bits: r.key }
+        v.scroll_states.push(ui.engine.ScrollState {
+            id,
+            offset: eph.scroll_of(id),
+            height: r.height,
+            most: r.most,
+        })
+    }
+}
+
+/// Requests a one-shot post-layout scroll move for `id` keyed by monotonic nonzero `gen`.
+pub fn View.scroll_request<Msg>(mut v: ui.View<Msg>, id: ui.Id, gen: u64, target: ui.ScrollTarget) {
+    if !id.is_none() && gen != 0u64 {
+        v.decl.scroll_reqs.push(ui.engine.ScrollRequest { id, gen, target })
+    }
+}
+
+/// Keeps scroll container `id` pinned to the bottom when new content grows while within `threshold` pt of bottom.
+pub fn View.scroll_sticky_bottom<Msg>(mut v: ui.View<Msg>, id: ui.Id, threshold: f32) {
+    if !id.is_none() {
+        v.decl.scroll_stickies.push(ui.engine.ScrollSticky { id, threshold: ui.nonneg_f32(threshold) })
+    }
+}
+
+/// Returns whether scroll container `id` was scrolled more than `threshold` pt above its bottom
+/// on the previous committed frame, and registers a watch so crossing that threshold rebuilds.
+pub fn View.is_scrolled_up<Msg>(mut v: ui.View<Msg>, id: ui.Id, threshold: f32) -> bool {
+    let thr = ui.nonneg_f32(threshold)
+    let away = false
+    for st in v.scroll_states {
+        if st.id == id {
+            away = st.most > thr && ui.nonneg_f32(st.most - st.offset) > thr
+            break
+        }
+    }
+    v.scroll_watches.push(ui.engine.ScrollWatch { id, threshold: thr, away })
+    away
 }
 
 /// Internal to `pkg/ui`: seeds the pruned probe ancestor trail from `prior` for `target`.
@@ -1156,6 +1205,8 @@ priv fn scope_enter<Msg, Child>(mut v: ui.View<Msg>, key: str, start_open: u64, 
         msg_floor
         last_closed: ui.NO_NODE
         hover_trail: std.mem.replace(mut v.hover_trail, [])
+        scroll_states: std.mem.replace(mut v.scroll_states, [])
+        scroll_watches: []
         probe_trail: if take_probe_trail { std.mem.replace(mut v.probe_trail, []) } else { [] }
         probe_prune: child_probe_prune
         probe_target_seen: false
@@ -1208,6 +1259,10 @@ priv fn scope_restore_buffers<Msg, Child>(
         v.input_request = std.mem.replace(mut child.input_request, .None)
     }
     v.hover_trail = std.mem.replace(mut child.hover_trail, [])
+    v.scroll_states = std.mem.replace(mut child.scroll_states, [])
+    for sw in child.scroll_watches {
+        v.scroll_watches.push(sw)
+    }
     if v.probe_prune is .Active && !had_reply {
         v.probe_trail = std.mem.replace(mut child.probe_trail, [])
     }

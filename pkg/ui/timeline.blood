@@ -965,43 +965,65 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             font: ui.Font.sized(11.5, ui.FACE_REGULAR),
         })
 
-        v.scroll("messages_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 2.0 }) { mut v =>
-            if s.mode is .Slop {
-                draw_slop_hero_section(s, p, mut v)
+        let scroll_id = messages_scroll_id()
+        let effective_divider: Option<str> = match s.active_unread_divider_id {
+            .Some(id) => .Some(id.clone())
+            .None => room.unread_divider_event_id.clone()
+        }
+        let scroll_target: ui.ScrollTarget = match s.scroll_req_mode {
+            .Bottom => ui.ScrollTarget.Bottom
+            .UnreadOrBottom => if effective_divider.is_some() {
+                ui.ScrollTarget.NodeTop { node: unread_divider_id(), margin_top: 20.0, fallback_bottom: true }
+            } else {
+                ui.ScrollTarget.Bottom
             }
+            .AnchorBottom => ui.ScrollTarget.AnchorBottom
+            .PageUp => ui.ScrollTarget.PageDelta { pages: -0.85 }
+            .PageDown => ui.ScrollTarget.PageDelta { pages: 0.85 }
+        }
+        v.scroll_request(scroll_id, s.scroll_req_gen, scroll_target)
+        v.scroll_sticky_bottom(scroll_id, 64.0)
+        let scrolled_up = v.is_scrolled_up(scroll_id, 80.0)
+        let show_jump_latest = (scrolled_up || s.force_show_jump_latest) && s.modal is .None
 
-            // Room welcome card + Load older history trigger
-            v.row("welcome_card", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: welcome_card_st }) { mut v =>
-                v.col("welcome_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 3.0 }) { mut v =>
-                    let w_head = if room.kind is .DirectMessage {
-                        room.name.clone()
-                    } else {
-                        let s_out = "Welcome to #"
-                        s_out.push(room.name)
-                        s_out
-                    }
-                    v.text("wt", ellipsize(w_head, 36), welcome_title_st)
-                    let w_desc = if room.is_encrypted {
-                        "Messages here are end-to-end encrypted with Olm v3 / Megolm v1."
-                    } else {
-                        "Start of visible Matrix room timeline."
-                    }
-                    v.text_box("ws", w_desc, .Fill, .Hug, welcome_sub_st)
+        v.stack("timeline_feed_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("messages_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 2.0 }) { mut v =>
+                if s.mode is .Slop {
+                    draw_slop_hero_section(s, p, mut v)
                 }
-                v.button_box("load_older_btn", "Load Older", .Hug, .Fixed { pt: 28.0 }, older_btn_st, .LoadOlder)
-            }
 
-            for i in 0..messages.len() {
-                let item = messages[i]
-                if room.unread_divider_event_id is .Some(div_ev) && div_ev == item.event_id {
-                    v.row("unread_divider", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v =>
-                        v.rect("ul_l", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: unread_line_st })
-                        v.row("ul_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: unread_pill_st }) { mut v =>
-                            v.text("t", "NEW MESSAGES", unread_pill_txt)
+                // Room welcome card + Load older history trigger
+                v.row("welcome_card", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: welcome_card_st }) { mut v =>
+                    v.col("welcome_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 3.0 }) { mut v =>
+                        let w_head = if room.kind is .DirectMessage {
+                            room.name.clone()
+                        } else {
+                            let s_out = "Welcome to #"
+                            s_out.push(room.name)
+                            s_out
                         }
-                        v.rect("ul_r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: unread_line_st })
+                        v.text("wt", ellipsize(w_head, 36), welcome_title_st)
+                        let w_desc = if room.is_encrypted {
+                            "Messages here are end-to-end encrypted with Olm v3 / Megolm v1."
+                        } else {
+                            "Start of visible Matrix room timeline."
+                        }
+                        v.text_box("ws", w_desc, .Fill, .Hug, welcome_sub_st)
                     }
+                    v.button_box("load_older_btn", "Load Older", .Hug, .Fixed { pt: 28.0 }, older_btn_st, .LoadOlder)
                 }
+
+                for i in 0..messages.len() {
+                    let item = messages[i]
+                    if effective_divider is .Some(div_ev) && div_ev == item.event_id {
+                        v.row("unread_divider", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                            v.rect("ul_l", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: unread_line_st })
+                            v.row("ul_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: unread_pill_st }) { mut v =>
+                                v.text("t", "NEW MESSAGES", unread_pill_txt)
+                            }
+                            v.rect("ul_r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: unread_line_st })
+                        }
+                    }
                 let cont = if i > 0 {
                     is_grouped_continuation(messages[i - 1], item)
                 } else {
@@ -1151,6 +1173,64 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                 draw_selected_extra_actions(item, p, mut v)
                             }
                             draw_message_media_and_reactions(s, item, p, mut v)
+                        }
+                    }
+                }
+            }
+            }
+
+            if show_jump_latest {
+                v.col("jump_latest_layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: v.style(ui.Style {
+                    pad: ui.Insets { left: 16.0, top: 12.0, right: 20.0, bottom: 12.0, specified: true },
+                }) }) { mut v =>
+                    if s.unread_below_count > 0 {
+                        let jump_btn_st = v.style(ui.Style {
+                            overlay: true,
+                            blocks_input: false,
+                            bg: .Some(p.accent),
+                            hover_bg: .Some(p.accent_hover),
+                            pressed_bg: .Some(p.accent_hover),
+                            border_w: 1.0,
+                            border: .Some(p.on_accent.with_alpha(0.25)),
+                            corners: .Capsule,
+                            radius: 999.0,
+                            pad: ui.Insets.xy(13.0, 8.0),
+                            shadow_blur: 14.0,
+                            shadow_dy: 4.0,
+                            shadow_alpha: 0.32,
+                        })
+                        let jump_txt_st = v.style(ui.Style {
+                            color: .Some(p.on_accent),
+                            font: ui.Font.aligned(11.5, ui.FACE_BOLD, .Center),
+                            text_align: .Some(.Center),
+                        })
+                        v.row("jump_latest_btn", ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, align: .Center, gap: 6.0, style: jump_btn_st }) { mut v =>
+                            v.on_click(.JumpToLatest)
+                            v.canvas_static("chev", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                                paint_down_chevron_icon(p.on_accent, 14.0, mut c)
+                            }
+                            v.text("lbl", "${format_unread(s.unread_below_count)} new", jump_txt_st)
+                        }
+                    } else {
+                        let jump_btn_st = v.style(ui.Style {
+                            overlay: true,
+                            blocks_input: false,
+                            bg: .Some(p.elevated_bg),
+                            hover_bg: .Some(p.hover_bg),
+                            pressed_bg: .Some(p.active_bg),
+                            border_w: 1.0,
+                            border: .Some(p.accent_border),
+                            corners: .Capsule,
+                            radius: 999.0,
+                            shadow_blur: 14.0,
+                            shadow_dy: 4.0,
+                            shadow_alpha: 0.32,
+                        })
+                        v.row("jump_latest_btn", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: jump_btn_st }) { mut v =>
+                            v.on_click(.JumpToLatest)
+                            v.canvas_static("chev", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+                                paint_down_chevron_icon(p.text_primary, 16.0, mut c)
+                            }
                         }
                     }
                 }

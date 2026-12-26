@@ -1,6 +1,17 @@
 namespace plasma.matrix
 
-priv fn sync_room(room: MockRoom, user: str, since: u64, membership_kind: str) -> Option<str> {
+priv fn room_account_data_events_json(s: MockState, user: str, room_id: str) -> str {
+    let items: Vec<str> = []
+    let map_key = "$user\n$room_id"
+    if s.room_account_data.get_view(map_key) is .Some(table) {
+        table.for_each { kind, content =>
+            items.push("{\"type\":${quote(kind)},\"content\":$content}")
+        }
+    }
+    list_json(items)
+}
+
+priv fn sync_room(room: MockRoom, user: str, since: u64, membership_kind: str, room_ad_json: str) -> Option<str> {
     let .Some(member) = room.state.get_view(state_id("m.room.member", user)) else { return .None }
     if membership_kind == "invite" {
         if member.seq <= since { return .None }
@@ -36,6 +47,7 @@ priv fn sync_room(room: MockRoom, user: str, since: u64, membership_kind: str) -
     if since > 0 && state == "[]" && timeline.is_empty() && ephemeral.is_empty() { return .None }
     let out = "{\"state\":{\"events\":$state},\"timeline\":{\"events\":${list_json(timeline)},\"limited\":false,\"prev_batch\":\"$start\"}"
     out.push(",\"ephemeral\":{\"events\":${list_json(ephemeral)}}")
+    out.push(",\"account_data\":{\"events\":$room_ad_json}")
     out.push(",\"unread_notifications\":{\"notification_count\":$unread,\"highlight_count\":0}}")
     .Some(out)
 }
@@ -74,7 +86,8 @@ priv fn mock_sync(mut s: MockState, user: str, device: str, query: str) -> str {
     let knock: Vec<str> = []
     for room in s.rooms.values_view() {
         let .Some(kind) = room.members.get_cloned(user) else { continue }
-        let .Some(data) = sync_room(room, user, since, kind) else { continue }
+        let room_ad = if kind == "join" { room_account_data_events_json(s, user, room.id) } else { "[]" }
+        let .Some(data) = sync_room(room, user, since, kind, room_ad) else { continue }
         let field = pair_json(room.id, data)
         if kind == "join" { join.push(field) }
         else if kind == "invite" { invite.push(field) }

@@ -202,6 +202,27 @@ priv fn route(mut s: MockState, method: http.Method, p: Vec<str>, query: str, au
     if ((action == "join" || action == "knock") && p.len() == 5) || (action == "rooms" && p.len() >= 6) {
         let id = s.aliases.get_cloned(p[4]) ?? p[4].clone()
         let .Some(index) = s.rooms.index_of_opt(id) else { return problem(404, "M_NOT_FOUND", "Unknown room") }
+        if method == .Post && action == "rooms" && p.len() == 6 && p[5] == "read_markers" {
+            let fully_read = string_field(n, "m.fully_read")
+            let read_ev = string_field(n, "m.read")
+            let next_seq = s.seq + 1
+            let joined = false
+            {
+                let rooms = s.rooms.values_view_mut()
+                joined = apply_mock_read_marker(mut rooms[index], user, read_ev, next_seq)
+            }
+            if !joined { return problem(403, "M_FORBIDDEN", "Not joined") }
+            if fully_read is .Some(fid) {
+                if !fid.is_empty() {
+                    let map_key = "$user\n$id"
+                    let table = s.room_account_data.remove(map_key) ?? Map.new()
+                    table.insert("m.fully_read", string_object("event_id", fid))
+                    s.room_account_data.insert(map_key, table)
+                }
+            }
+            s.seq = next_seq
+            return reply(200, "{}")
+        }
         let rooms = s.rooms.values_view_mut()
         let (status, response) = room_request(mut rooms[index], user, method, p, query, n, s.seq + 1)
         if status == 200 && method != .Get { s.seq += 1 }
@@ -211,6 +232,21 @@ priv fn route(mut s: MockState, method: http.Method, p: Vec<str>, query: str, au
         return reply(status, response)
     }
     problem(404, "M_UNRECOGNIZED", "Unsupported endpoint")
+}
+
+priv fn apply_mock_read_marker(mut room: MockRoom, user: str, read_ev: Option<str>, next_seq: u64) -> bool {
+    let member = room.members.get_cloned(user) ?? ""
+    if member != "join" { return false }
+    if read_ev is .Some(rid) {
+        if !rid.is_empty() {
+            let receipt = "{${quote(rid)}:{\"m.read\":{${quote(user)}:{\"ts\":$next_seq}}}}"
+            room.ephemeral.push((next_seq, "{\"type\":\"m.receipt\",\"content\":$receipt}"))
+            for e in room.timeline {
+                if e.id == rid { room.receipts.insert(user.clone(), e.seq) }
+            }
+        }
+    }
+    true
 }
 
 priv fn get_media(s: MockState, p: Vec<str>, at: u64) -> (u16, str, Vec<u8>) {
