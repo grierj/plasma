@@ -1221,6 +1221,12 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 if (bp->detail == 1) {
                     push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state),
                                bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+                } else if (bp->detail == 3) {
+                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | (1u << 16),
+                               bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+                } else if (bp->detail == 2) {
+                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | (2u << 16),
+                               bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
                 } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
                     ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = x11_pointer_mods(s, bp->state),
                                                  .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });

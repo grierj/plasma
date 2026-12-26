@@ -1827,3 +1827,238 @@ test "Uploaded user and room avatars render cleanly across rail, sidebar, header
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
 }
+
+test "Emoji picker modal replaces +1, filters catalog, promotes recently used, and persists UiPrefs" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Clicking the latest visible message's React button opens the emoji reaction picker modal
+    let rid = s.selected_room_id.clone() ?? "!hq_general:plasma.chat"
+    let last_ix = (s.snapshot.messages_by_room.get_view(rid).get()?).len() - 1
+    let react_btn = messages_scroll_id()
+        .child("msg_group").index(last_ix)
+        .child("head_row")
+        .child("body_col")
+        .child("meta_bar")
+        .child("msg_actions")
+        .child("act_react")
+    assert w.rect_of(react_btn).is_some()
+    w.input_with(mut s, .Activate { id: react_btn }, draw, on_scene)
+    assert s.modal is .EmojiPicker { .. }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Filter the catalog for "rocket"
+    let q_id = emoji_query_id()
+    w.input_with(mut s, .Focus { id: q_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, q_id, type_change(0, "rocket"), draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Pick rocket reaction -> closes modal, promotes rocket to front of recent_emojis, saves UiPrefs & emits ToggleReaction
+    let dummy_cmds = ui.Cmds.new<PlasmaMsg>()
+    let target_ev = match s.modal {
+        .EmojiPicker { event_id } => event_id.clone()
+        _ => r"$ev_hq_1"
+    }
+    on(mut s, .PickEmojiReaction { event_id: target_ev.clone(), emoji: "🚀" }, mut dummy_cmds)
+    assert s.modal == .None
+    assert !s.prefs.recent_emojis.is_empty() && s.prefs.recent_emojis[0] == "🚀"
+    let acts = s.drain_actions()
+    let saw_prefs = false
+    let saw_rx = false
+    for a in acts {
+        if a is .SaveUiPrefs { prefs } && !prefs.recent_emojis.is_empty() && prefs.recent_emojis[0] == "🚀" {
+            saw_prefs = true
+        }
+        if a is .ToggleReaction { event_id, key, .. } && event_id == target_ev && key == "🚀" {
+            saw_rx = true
+        }
+    }
+    assert saw_prefs && saw_rx
+}
+
+test "Media attachments offer Download and images offer Hide/Show toggle with clean layout" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let rid = s.selected_room_id.clone() ?? "!hq_general:plasma.chat"
+    let fake_img = ui.ImageId { raw: 77u32 }
+    s.set_image("mxc://plasma.chat/pic1", fake_img)
+    if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
+        msgs.push(plasma.model.TimelineItem {
+            event_id: r"$ev_img_dl",
+            room_id: rid.clone(),
+            sender: "@aria:matrix.org",
+            sender_name: "Aria Chen",
+            origin_server_ts: 1735089990000,
+            kind: .Image,
+            body: "diagram.png",
+            media: .Some(plasma.model.MediaInfo {
+                url: "mxc://plasma.chat/pic1",
+                mime: "image/png",
+                size: 24576,
+                filename: "diagram.png",
+            }),
+        })
+        s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
+    }
+
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let msg_idx = (s.snapshot.messages_by_room.get_view(rid).get()?).len() - 1
+    let card = messages_scroll_id()
+        .child("msg_group").index(msg_idx)
+        .child("head_row")
+        .child("body_col")
+        .child("media_box")
+
+    // Download button emits UiAction.DownloadMedia
+    let dl_btn = card.child("media_meta").child("dl_media_btn")
+    assert w.rect_of(dl_btn).is_some()
+    w.input_with(mut s, .Activate { id: dl_btn }, draw, on_scene)
+    let dl_acts = s.drain_actions()
+    assert dl_acts.len() == 1 && dl_acts[0] is .DownloadMedia { media } && media.filename == "diagram.png"
+
+    // Hide button hides image and persists event_id in hidden_image_events
+    let hide_btn = card.child("media_meta").child("hide_img_btn")
+    assert w.rect_of(hide_btn).is_some()
+    w.input_with(mut s, .Activate { id: hide_btn }, draw, on_scene)
+    assert s.prefs.hidden_image_events.contains(r"$ev_img_dl")
+    let hide_acts = s.drain_actions()
+    assert hide_acts.len() == 1 && hide_acts[0] is .SaveUiPrefs { .. }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Collapsed hidden state provides Show button that restores the image
+    let show_btn = card.child("show_img_btn")
+    assert w.rect_of(show_btn).is_some()
+    w.input_with(mut s, .Activate { id: show_btn }, draw, on_scene)
+    assert !s.prefs.hidden_image_events.contains(r"$ev_img_dl")
+}
+
+test "Room right-click context menu supports Mark all read, Invite to room, and Leave room" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let target_rid = "!hq_e2ee:plasma.chat"
+    for r in mut s.snapshot.rooms {
+        if r.room_id == target_rid {
+            r.unread_count = 4
+            break
+        }
+    }
+
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Open room context menu and verify clean layout
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .OpenRoomContextMenu { room_id: target_rid.clone(), x: 160.0, y: 210.0 }, mut cmds)
+    assert s.room_context_menu.is_some()
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // 1. Mark all read clears unread count and sends read receipt
+    let ctx_card = ui.key("plasma_root").child("ctx_menu_layer").child("ctx_menu_card")
+    w.input_with(mut s, .Activate { id: ctx_card.child("ctx_mark_read") }, draw, on_scene)
+    assert s.room_context_menu.is_none()
+    let unread_after: u64 = 99
+    for r in s.snapshot.rooms {
+        if r.room_id == target_rid { unread_after = r.unread_count }
+    }
+    assert unread_after == 0
+    let mark_acts = s.drain_actions()
+    assert mark_acts.len() == 1 && mark_acts[0] is .SendReadReceipt { room_id, .. } && room_id == target_rid
+
+    // 2. Invite to room opens dedicated InviteToRoom modal targeting that room (not Settings)
+    on(mut s, .OpenRoomContextMenu { room_id: target_rid.clone(), x: 160.0, y: 210.0 }, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: ctx_card.child("ctx_invite") }, draw, on_scene)
+    assert s.modal == .InviteToRoom { room_id: target_rid.clone() }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let inv_id = invite_user_id()
+    w.input_with(mut s, .Focus { id: inv_id }, draw, on_scene)
+    assert w.edit_field_with(mut s, inv_id, type_change(0, "@newbie:matrix.org"), draw, on_scene)
+    let inv_submit = ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("invite_footer").child("invite_submit_btn")
+    w.input_with(mut s, .Activate { id: inv_submit }, draw, on_scene)
+    assert s.modal == .None
+    let inv_acts = s.drain_actions()
+    assert inv_acts.len() == 1 && inv_acts[0] is .InviteMember { room_id, user_id }
+        && room_id == target_rid && user_id == "@newbie:matrix.org"
+
+    // 3. Leave room removes the room locally and emits UiAction.LeaveRoom
+    on(mut s, .OpenRoomContextMenu { room_id: target_rid.clone(), x: 160.0, y: 210.0 }, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: ctx_card.child("ctx_leave") }, draw, on_scene)
+    assert s.room_context_menu.is_none()
+    let still_present = for r in s.snapshot.rooms {
+        if r.room_id == target_rid { break true }
+    } else {
+        false
+    }
+    assert !still_present
+    let leave_acts = s.drain_actions()
+    assert leave_acts.len() == 1 && leave_acts[0] is .LeaveRoom { room_id } && room_id == target_rid
+}
+
+test "Security modal rolls up sessions per user, sorts by last activity, expands, and verifies each user" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Open Security modal via profile bar E2E button
+    let e2e_btn = ui.key("plasma_root").child("workspace").child("sidebar").child("profile_bar").child("profile_e2ee_btn")
+    w.input_with(mut s, .Activate { id: e2e_btn }, draw, on_scene)
+    assert s.modal == .Security
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Verify devices scroll area is tall enough to show ~9-10 collapsed users
+    let scroll_id = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("devices_list")
+        .child("devices_scroll")
+    let scroll_rect = w.rect_of(scroll_id).get()?
+    assert scroll_rect.h >= 340.0
+
+    // Click user group 0 (own account) to expand its sessions sorted by last activity
+    let grp0_hdr = scroll_id.child("sec_user_grp").index(0).child("user_hdr")
+    w.input_with(mut s, .Activate { id: grp0_hdr }, draw, on_scene)
+    assert s.expanded_security_users.contains("@grier:plasma.chat")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Verify most recent device row (PLASMA01LIN, newer last_seen_ts) appears above older device (GRIERPHN02)
+    let dev0 = scroll_id.child("sec_user_grp").index(0).child("user_sessions").child("dev_row").index(0)
+    let dev1 = scroll_id.child("sec_user_grp").index(0).child("user_sessions").child("dev_row").index(1)
+    let r0 = w.rect_of(dev0).get()?
+    let r1 = w.rect_of(dev1).get()?
+    assert r0.y < r1.y
+
+    // VerifySecurityUser on a peer user with multiple devices picks their most recently active unverified device (KIRAMOB03 > KIRAWEB01)
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .VerifySecurityUser { user_id: "@kira:matrix.org" }, mut cmds)
+    let v_acts = s.drain_actions()
+    assert v_acts.len() == 1 && v_acts[0] is .StartVerification { user_id, device_id }
+        && user_id == "@kira:matrix.org" && device_id == "KIRAMOB03"
+
+    // VerifySecurityUser on own user triggers StartSelfVerification
+    on(mut s, .VerifySecurityUser { user_id: "@grier:plasma.chat" }, mut cmds)
+    let sv_acts = s.drain_actions()
+    assert sv_acts.len() == 1 && sv_acts[0] is .StartSelfVerification
+}

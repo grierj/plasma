@@ -673,6 +673,133 @@ priv fn draw_roles_tab_audit_knocks(
     }
 }
 
+priv struct SecurityUserGroup {
+    user_id: str
+    display_name: str
+    avatar_mxc: Option<str>
+    devices: Vec<plasma.model.DeviceInfo>
+    verified_count: u64
+    most_recent_ts: i64
+    is_me: bool
+}
+
+priv fn resolve_security_user_profile(s: PlasmaUiState, uid: str) -> (str, Option<str>) {
+    if s.snapshot.session is .Some(sess) && sess.user_id == uid {
+        let nm = if sess.display_name.is_empty() { uid.clone() } else { sess.display_name.clone() }
+        return (nm, sess.avatar_mxc.clone())
+    }
+    for r in s.snapshot.rooms {
+        if s.snapshot.members_by_room.get_view(r.room_id) is .Some(members) {
+            for i in 0..members.len() {
+                if members[i].user_id == uid {
+                    let nm = if members[i].display_name.is_empty() { uid.clone() } else { members[i].display_name.clone() }
+                    return (nm, members[i].avatar_mxc.clone())
+                }
+            }
+        }
+    }
+    (uid.clone(), .None)
+}
+
+priv fn device_comes_before(a: plasma.model.DeviceInfo, b: plasma.model.DeviceInfo) -> bool {
+    if a.last_seen_ts != b.last_seen_ts {
+        return a.last_seen_ts > b.last_seen_ts
+    }
+    a.device_id < b.device_id
+}
+
+priv fn group_comes_before(a: SecurityUserGroup, b: SecurityUserGroup) -> bool {
+    if a.is_me != b.is_me {
+        return a.is_me
+    }
+    if a.most_recent_ts != b.most_recent_ts {
+        return a.most_recent_ts > b.most_recent_ts
+    }
+    a.user_id < b.user_id
+}
+
+/// Groups session devices under each user, with each user's sessions sorted by last activity (most recent first).
+priv fn group_security_devices(s: PlasmaUiState) -> Vec<SecurityUserGroup> {
+    let me_id = current_user_id(s)
+    let groups: Vec<SecurityUserGroup> = []
+    for d in s.snapshot.devices {
+        let found_ix: Option<u64> = .None
+        for gi in 0..groups.len() {
+            if groups[gi].user_id == d.user_id {
+                found_ix = .Some(gi)
+                break
+            }
+        }
+        if found_ix is .Some(gi) {
+            groups[gi].devices.push(d.clone())
+            if d.verified {
+                groups[gi].verified_count += 1
+            }
+            if d.last_seen_ts > groups[gi].most_recent_ts {
+                groups[gi].most_recent_ts = d.last_seen_ts
+            }
+        } else {
+            let (dname, av) = resolve_security_user_profile(s, d.user_id)
+            groups.push(SecurityUserGroup {
+                user_id: d.user_id.clone(),
+                display_name: dname,
+                avatar_mxc: av,
+                devices: [d.clone()],
+                verified_count: if d.verified { 1 } else { 0 },
+                most_recent_ts: d.last_seen_ts,
+                is_me: d.user_id == me_id,
+            })
+        }
+    }
+
+    // Sort each user's devices by last_seen_ts descending, then device_id ascending.
+    for grp in mut groups {
+        let devs = std.mem.replace(mut grp.devices, [])
+        let sorted_devs: Vec<plasma.model.DeviceInfo> = []
+        for idx in 0..devs.len() {
+            let cur = devs[idx].clone()
+            let pos = sorted_devs.len()
+            for j in 0..sorted_devs.len() {
+                if device_comes_before(cur, sorted_devs[j]) {
+                    pos = j
+                    break
+                }
+            }
+            sorted_devs.push(move cur)
+            let k = sorted_devs.len() - 1
+            while k > pos {
+                let tmp = sorted_devs[k].clone()
+                sorted_devs[k] = sorted_devs[k - 1].clone()
+                sorted_devs[k - 1] = move tmp
+                k -= 1
+            }
+        }
+        grp.devices = move sorted_devs
+    }
+
+    // Sort user groups: current user first, then most_recent_ts descending, then user_id ascending.
+    let sorted_groups: Vec<SecurityUserGroup> = []
+    for idx in 0..groups.len() {
+        let cur = groups[idx].clone()
+        let pos = sorted_groups.len()
+        for j in 0..sorted_groups.len() {
+            if group_comes_before(cur, sorted_groups[j]) {
+                pos = j
+                break
+            }
+        }
+        sorted_groups.push(move cur)
+        let k = sorted_groups.len() - 1
+        while k > pos {
+            let tmp = sorted_groups[k].clone()
+            sorted_groups[k] = sorted_groups[k - 1].clone()
+            sorted_groups[k - 1] = move tmp
+            k -= 1
+        }
+    }
+    sorted_groups
+}
+
 /// Draws the upgraded Security & Recovery Modal (`ModalKind.Security`).
 pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
     let card_st = v.style(ui.Style {
@@ -778,11 +905,17 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
     let verify_dev_btn_st = v.style(pill_button_style(
         p.accent_tint, p.hover_bg, p.accent, 7.0, 10.0, 4.0, 10.5, ui.FACE_BOLD
     ))
+    let verify_subtle_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 7.0, 10.0, 4.0, 10.5, ui.FACE_SEMIBOLD)
+    })
 
     let cs = s.snapshot.cross_signing
     let sliding_on = s.sliding_sync_active || s.snapshot.sync_mode == "sliding"
+    let user_groups = group_security_devices(s)
 
-    v.col("modal_card", ui.Box { w: .Fixed { pt: 620.0 }, gap: 9.0, style: card_st }) { mut v =>
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 680.0 }, gap: 9.0, style: card_st }) { mut v =>
         studio_header("Security, Cross-Signing & Recovery", "Olm v3 · Megolm v1 · SSSS Key Backup · SAS Verification", p, mut v)
 
         // OS Keyring & Sync Mode bar
@@ -898,46 +1031,133 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
             }
         }
 
-        // Known Peer Devices with DeviceTrust badges
-        v.col("devices_list", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
-            v.text("dev_list_hdr", "SESSION DEVICES", sec_lbl_st)
-            let dev_row_st = v.style(ui.Style {
+        // Users & Sessions rolled up by user, expandable and sorted by last activity
+        v.col("devices_list", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.row("dev_list_hdr_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                let hdr_txt = "USERS & SESSIONS ("
+                std.text.push_u64(mut hdr_txt, user_groups.len())
+                hdr_txt.push(" users · ")
+                std.text.push_u64(mut hdr_txt, s.snapshot.devices.len())
+                hdr_txt.push(" devices)")
+                v.text("dev_list_hdr", hdr_txt, sec_lbl_st)
+                v.space()
+                v.text("dev_sort_hint", "Click a user to expand · sorted by last activity", muted_st)
+            }
+            let user_row_st = v.style(ui.Style {
                 bg: .Some(p.sidebar_bg),
+                hover_bg: .Some(p.hover_bg),
+                border_w: 1.0,
+                border: .Some(p.border),
                 radius: 8.0,
-                pad: ui.Insets.xy(10.0, 5.0),
+                pad: ui.Insets.xy(10.0, 4.0),
             })
-            v.scroll("devices_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 122.0 }, gap: 5.0 }) { mut v =>
-                for d_i in 0..s.snapshot.devices.len() {
-                    let d = s.snapshot.devices[d_i]
-                    let t_col = device_trust_color(p, d.trust)
-                    let trust_pill_st = v.style(ui.Style {
-                        bg: .Some(t_col.with_alpha(0.16)),
-                        corners: .Capsule,
-                        radius: 999.0,
-                        pad: ui.Insets.xy(7.0, 2.0),
-                    })
-                    let trust_txt_st = v.style(ui.Style {
-                        color: .Some(t_col),
-                        font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
-                        text_align: .Some(.Center),
-                    })
-                    v.row_at("dev_row", d_i, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, style: dev_row_st }) { mut v =>
-                        let d_name = if d.display_name.is_empty() { d.device_id.clone() } else { d.display_name.clone() }
-                        v.text("dn", ellipsize(d_name, 16), body_st)
-                        v.text("du", ellipsize(d.user_id, 18), muted_st)
-                        v.space()
-                        v.row("trust_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: trust_pill_st }) { mut v =>
-                            v.text("tl", device_trust_label(d.trust), trust_txt_st)
+            let sessions_indent_st = v.style(ui.Style {
+                pad: ui.Insets { top: 0.0, right: 0.0, bottom: 2.0, left: 24.0 },
+            })
+            let dev_row_st = v.style(ui.Style {
+                bg: .Some(p.code_bg),
+                border_w: 1.0,
+                border: .Some(p.border),
+                radius: 7.0,
+                pad: ui.Insets.xy(10.0, 4.0),
+            })
+            let scroll_h: f32 = if s.snapshot.sas is .Some(_) { 196.0 } else { 376.0 }
+            v.scroll("devices_scroll", ui.Box { w: .Fill, h: .Fixed { pt: scroll_h }, gap: 5.0 }) { mut v =>
+                if user_groups.is_empty() {
+                    v.text("no_devices", "No session devices discovered yet.", muted_st)
+                } else {
+                    for u_i in 0..user_groups.len() {
+                        let g = user_groups[u_i]
+                        let is_exp = s.expanded_security_users.contains(g.user_id)
+                        let all_verified = g.verified_count == g.devices.len() && !g.devices.is_empty()
+                        let count_txt = ""
+                        std.text.push_u64(mut count_txt, g.verified_count)
+                        count_txt.push("/")
+                        std.text.push_u64(mut count_txt, g.devices.len())
+                        count_txt.push(" verified")
+                        let title_lbl = if g.is_me {
+                            "${ellipsize(g.display_name, 16)} (You)"
+                        } else {
+                            ellipsize(g.display_name, 20)
                         }
-                        if !d.verified {
-                            v.button_box(
-                                "ver_btn",
-                                "Verify",
-                                .Hug,
-                                .Fixed { pt: 24.0 },
-                                verify_dev_btn_st,
-                                .StartDeviceVerification { user_id: d.user_id.clone(), device_id: d.device_id.clone() },
-                            )
+                        v.col_at("sec_user_grp", u_i, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            v.row("user_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, style: user_row_st }) { mut v =>
+                                v.on_click(.ToggleSecurityUser { user_id: g.user_id.clone() })
+                                v.canvas_static("chev", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+                                    paint_chevron_icon(p.text_muted, 10.0, !is_exp, mut c)
+                                }
+                                draw_clipped_avatar(
+                                    "u_av",
+                                    22.0,
+                                    11.0,
+                                    true,
+                                    user_color(p, g.user_id),
+                                    p.on_accent,
+                                    g.display_name,
+                                    9.5,
+                                    lookup_image(s, g.avatar_mxc),
+                                    mut v,
+                                )
+                                v.text("unm", title_lbl, body_st)
+                                if g.display_name != g.user_id {
+                                    v.text("uid", ellipsize(g.user_id, 20), muted_st)
+                                }
+                                v.space()
+                                if g.most_recent_ts > 0 {
+                                    v.text("useen", format_last_seen(g.most_recent_ts), muted_st)
+                                }
+                                v.row("vc_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: if all_verified { ok_pill_st } else { warn_pill_st } }) { mut v =>
+                                    v.text("vc", count_txt, if all_verified { ok_pill_txt } else { warn_pill_txt })
+                                }
+                                v.button_box(
+                                    "verify_user_btn",
+                                    "Verify User",
+                                    .Hug,
+                                    .Fixed { pt: 24.0 },
+                                    if all_verified { verify_subtle_btn_st } else { verify_dev_btn_st },
+                                    .VerifySecurityUser { user_id: g.user_id.clone() },
+                                )
+                            }
+
+                            if is_exp {
+                                v.col("user_sessions", ui.Box { w: .Fill, gap: 4.0, style: sessions_indent_st }) { mut v =>
+                                    for d_i in 0..g.devices.len() {
+                                        let d = g.devices[d_i]
+                                        let t_col = device_trust_color(p, d.trust)
+                                        let trust_pill_st = v.style(ui.Style {
+                                            bg: .Some(t_col.with_alpha(0.16)),
+                                            corners: .Capsule,
+                                            radius: 999.0,
+                                            pad: ui.Insets.xy(7.0, 2.0),
+                                        })
+                                        let trust_txt_st = v.style(ui.Style {
+                                            color: .Some(t_col),
+                                            font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+                                            text_align: .Some(.Center),
+                                        })
+                                        v.row_at("dev_row", d_i, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, style: dev_row_st }) { mut v =>
+                                            let d_name = if d.display_name.is_empty() { d.device_id.clone() } else { d.display_name.clone() }
+                                            v.text("dn", ellipsize(d_name, 26), body_st)
+                                            v.text("did", ellipsize(d.device_id, 14), muted_st)
+                                            v.space()
+                                            v.text("dseen", format_last_seen(d.last_seen_ts), muted_st)
+                                            v.row("trust_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: trust_pill_st }) { mut v =>
+                                                v.text("tl", device_trust_label(d.trust), trust_txt_st)
+                                            }
+                                            if !d.verified {
+                                                v.button_box(
+                                                    "ver_btn",
+                                                    "Verify",
+                                                    .Hug,
+                                                    .Fixed { pt: 24.0 },
+                                                    verify_dev_btn_st,
+                                                    .StartDeviceVerification { user_id: d.user_id.clone(), device_id: d.device_id.clone() },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

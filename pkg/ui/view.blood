@@ -27,7 +27,8 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
     v.key(ui.KeyIn.Char { ch: 'A' }, ui.Mods { opt: true, shift: true }, .KonamiKey { key: .A })
 
     let has_escape_target = s.modal is .None
-        && (s.active_thread_root_id is .Some(_)
+        && (s.room_context_menu is .Some(_)
+            || s.active_thread_root_id is .Some(_)
             || s.show_autocomplete
             || s.reply_to is .Some(_)
             || s.editing_event_id is .Some(_)
@@ -61,6 +62,8 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
 
             if !(s.modal is .None) {
                 draw_modal(s, p, mut v)
+            } else if s.room_context_menu is .Some(menu) {
+                draw_room_context_menu(s, menu, p, mut v)
             } else if s.toast_text is .Some(toast) {
                 let toast_wrap_st = v.style(ui.Style {
                     pad: ui.Insets.all(20.0),
@@ -90,6 +93,98 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
                         v.button_box("dismiss_toast", "x", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }, dismiss_st, .DismissToast)
                     }
                 }
+            }
+        }
+    }
+}
+
+priv fn draw_room_context_menu(s: PlasmaUiState, menu: RoomContextMenu, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let vp = v.vp()
+    let menu_w: f32 = 212.0
+    let menu_h: f32 = 160.0
+    let left = std.num.clamp<f32>(menu.x, 8.0, std.num.max<f32>(8.0, vp.w - menu_w - 8.0))
+    let top = std.num.clamp<f32>(menu.y, 8.0, std.num.max<f32>(8.0, vp.h - menu_h - 8.0))
+
+    let backdrop_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        pad: ui.Insets { top, right: 0.0, bottom: 0.0, left },
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 10.0,
+        pad: ui.Insets.all(6.0),
+        shadow_blur: 22.0,
+        shadow_dy: 8.0,
+        shadow_alpha: 0.42,
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+    })
+    let hdr_box_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let item_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let danger_item_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.coral_tint),
+        pressed_bg: .Some(p.coral_tint),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let item_txt_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+    })
+    let danger_txt_st = v.style(ui.Style {
+        color: .Some(p.coral),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+    })
+    let div_st = v.style(ui.Style {
+        bg: .Some(p.border),
+    })
+
+    let room_label = ellipsize(menu.room_id, 22)
+    for r in s.snapshot.rooms {
+        if r.room_id == menu.room_id {
+            let prefix = if r.kind is .DirectMessage { "@" } else { "#" }
+            room_label = ellipsize("${prefix}${r.name}", 24)
+            break
+        }
+    }
+
+    v.col("ctx_menu_layer", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, style: backdrop_st }) { mut v =>
+        v.on_click(.CloseContextMenu)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseContextMenu)
+        v.col("ctx_menu_card", ui.Box { w: .Fixed { pt: menu_w }, gap: 3.0, style: card_st }) { mut v =>
+            v.on_click(.Noop)
+            v.row("ctx_hdr", ui.Box { w: .Fill, align: .Center, style: hdr_box_st }) { mut v =>
+                v.text("rname", room_label, hdr_st)
+            }
+            v.rect("ctx_div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            v.row("ctx_mark_read", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.ContextMarkRoomRead { room_id: menu.room_id.clone() })
+                v.text("lbl", "Mark all read", item_txt_st)
+            }
+            v.row("ctx_invite", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.ContextOpenInvite { room_id: menu.room_id.clone() })
+                v.text("lbl", "Invite to room", item_txt_st)
+            }
+            v.rect("ctx_div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            v.row("ctx_leave", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, style: danger_item_st }) { mut v =>
+                v.on_click(.ContextLeaveRoom { room_id: menu.room_id.clone() })
+                v.text("lbl", "Leave room", danger_txt_st)
             }
         }
     }
@@ -147,6 +242,7 @@ priv fn activate_room(mut s: PlasmaUiState, room_id: str, sync_space: bool, mut 
         }
     }
     s.selected_room_id = .Some(room_id.clone())
+    s.room_context_menu = .None
     s.active_thread_root_id = .None
     s.reply_to = .None
     s.editing_event_id = .None
@@ -459,6 +555,68 @@ priv const CUSTOM_ROLE_PALETTE: [u32; 6] = [
     0x6c72ff, 0x2dc770, 0xf0b232, 0xe05d44, 0x14b8a6, 0xec4899,
 ]
 
+priv fn toggle_reaction_local(mut s: PlasmaUiState, event_id: str, key: str) {
+    let .Some(rid) = s.selected_room_id.clone() else { return }
+    if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if msgs[i].event_id == event_id && !msgs[i].redacted {
+                let found_rx = false
+                let was_mine = false
+                let prior_ev: Option<str> = .None
+                let next_rxs: Vec<plasma.model.ReactionCount> = []
+
+                for r_i in 0..msgs[i].reactions.len() {
+                    let rx = msgs[i].reactions[r_i].clone()
+                    if rx.key == key {
+                        found_rx = true
+                        was_mine = rx.reacted_by_me
+                        prior_ev = rx.my_event_id.clone()
+                        if rx.reacted_by_me {
+                            if rx.count > 1 {
+                                next_rxs.push(plasma.model.ReactionCount {
+                                    key: rx.key,
+                                    count: rx.count - 1,
+                                    reacted_by_me: false,
+                                    my_event_id: .None,
+                                })
+                            }
+                        } else {
+                            next_rxs.push(plasma.model.ReactionCount {
+                                key: rx.key,
+                                count: rx.count + 1,
+                                reacted_by_me: true,
+                                my_event_id: .None,
+                            })
+                        }
+                    } else {
+                        next_rxs.push(move rx)
+                    }
+                }
+
+                if !found_rx {
+                    next_rxs.push(plasma.model.ReactionCount {
+                        key: key.clone(),
+                        count: 1,
+                        reacted_by_me: true,
+                        my_event_id: .None,
+                    })
+                }
+
+                msgs[i].reactions = move next_rxs
+                s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
+                s.actions.push(.ToggleReaction {
+                    room_id: rid,
+                    event_id: event_id.clone(),
+                    key: key.clone(),
+                    reacted_by_me: was_mine,
+                    my_event_id: prior_ev,
+                })
+                return
+            }
+        }
+    }
+}
+
 priv fn toggle_slop_mode(mut s: PlasmaUiState) {
     if s.mode is .Slop {
         s.mode = if s.pre_slop_mode is .Slop { .Dark } else { s.pre_slop_mode }
@@ -744,65 +902,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.reply_to = .None
         }
         .ToggleReaction { event_id, key } | .QuickReact { event_id, key } => {
-            let .Some(rid) = s.selected_room_id.clone() else { return }
-            if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
-                for i in 0..msgs.len() {
-                    if msgs[i].event_id == event_id && !msgs[i].redacted {
-                        let found_rx = false
-                        let was_mine = false
-                        let prior_ev: Option<str> = .None
-                        let next_rxs: Vec<plasma.model.ReactionCount> = []
-
-                        for r_i in 0..msgs[i].reactions.len() {
-                            let rx = msgs[i].reactions[r_i].clone()
-                            if rx.key == key {
-                                found_rx = true
-                                was_mine = rx.reacted_by_me
-                                prior_ev = rx.my_event_id.clone()
-                                if rx.reacted_by_me {
-                                    if rx.count > 1 {
-                                        next_rxs.push(plasma.model.ReactionCount {
-                                            key: rx.key,
-                                            count: rx.count - 1,
-                                            reacted_by_me: false,
-                                            my_event_id: .None,
-                                        })
-                                    }
-                                } else {
-                                    next_rxs.push(plasma.model.ReactionCount {
-                                        key: rx.key,
-                                        count: rx.count + 1,
-                                        reacted_by_me: true,
-                                        my_event_id: .None,
-                                    })
-                                }
-                            } else {
-                                next_rxs.push(move rx)
-                            }
-                        }
-
-                        if !found_rx {
-                            next_rxs.push(plasma.model.ReactionCount {
-                                key: key.clone(),
-                                count: 1,
-                                reacted_by_me: true,
-                                my_event_id: .None,
-                            })
-                        }
-
-                        msgs[i].reactions = move next_rxs
-                        s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
-                        s.actions.push(.ToggleReaction {
-                            room_id: rid,
-                            event_id,
-                            key,
-                            reacted_by_me: was_mine,
-                            my_event_id: prior_ev,
-                        })
-                        return
-                    }
-                }
-            }
+            toggle_reaction_local(mut s, event_id, key)
         }
         .RedactMessage { event_id } => {
             let .Some(rid) = s.selected_room_id.clone() else { return }
@@ -899,6 +999,8 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             if !(s.modal is .None) {
                 s.modal = .None
                 s.perm_draft = .None
+            } else if s.room_context_menu is .Some(_) {
+                s.room_context_menu = .None
             } else if s.active_thread_root_id is .Some(_) {
                 s.active_thread_root_id = .None
                 s.thread_composer.set("")
@@ -1325,7 +1427,11 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         .SubmitInvite => {
             let uid = s.invite_user_field.value.trim()
             if uid.is_empty() { return }
-            if s.selected_room_id is .Some(rid) {
+            let target_rid: Option<str> = match s.modal {
+                .InviteToRoom { room_id } => .Some(room_id.clone())
+                _ => s.selected_room_id.clone()
+            }
+            if target_rid is .Some(rid) {
                 s.actions.push(.InviteMember { room_id: rid.clone(), user_id: uid.clone() })
                 s.invite_user_field.set("")
                 s.toast_text = .Some("Invited ${uid}")
@@ -1662,6 +1768,197 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 s.actions.push(.OpenExternalUrl { url: url.trim() })
             }
         }
+        .OpenEmojiPicker { event_id } => {
+            s.room_context_menu = .None
+            s.emoji_query.set("")
+            s.modal = .EmojiPicker { event_id }
+            cmds.focus(emoji_query_id())
+        }
+        .EmojiQueryChanged(ch) => {
+            let _ = s.emoji_query.apply_change(ch)
+        }
+        .PickEmojiReaction { event_id, emoji } => {
+            s.modal = .None
+            let next_recent: Vec<str> = [emoji.clone()]
+            let seed: Vec<str> = if s.prefs.recent_emojis.is_empty() {
+                default_recent_emojis()
+            } else {
+                s.prefs.recent_emojis.clone()
+            }
+            for e in seed {
+                if e != emoji && !e.is_empty() && next_recent.len() < 12 {
+                    next_recent.push(e.clone())
+                }
+            }
+            let next_prefs = s.prefs.normalized()
+            next_prefs.recent_emojis = move next_recent
+            s.prefs = next_prefs.normalized()
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+            toggle_reaction_local(mut s, event_id, emoji)
+        }
+        .DownloadMedia { event_id } => {
+            if s.selected_room_id is .Some(rid) {
+                if s.snapshot.messages_by_room.get_view(rid) is .Some(msgs) {
+                    for i in 0..msgs.len() {
+                        if msgs[i].event_id == event_id && msgs[i].media is .Some(m) {
+                            let fname = if m.filename.is_empty() { "attachment" } else { m.filename.clone() }
+                            s.actions.push(.DownloadMedia { media: m.clone() })
+                            s.toast_text = .Some("Downloading ${ellipsize(fname, 36)}...")
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        .ToggleHideImage { event_id } => {
+            let next_prefs = s.prefs.normalized()
+            if next_prefs.hidden_image_events.contains(event_id) {
+                let kept: Vec<str> = []
+                for id in next_prefs.hidden_image_events {
+                    if id != event_id {
+                        kept.push(id.clone())
+                    }
+                }
+                next_prefs.hidden_image_events = move kept
+            } else {
+                next_prefs.hidden_image_events.push(event_id)
+            }
+            s.prefs = next_prefs.normalized()
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+        }
+        .OpenRoomContextMenu { room_id, x, y } => {
+            s.room_context_menu = .Some(RoomContextMenu { room_id, x, y })
+        }
+        .CloseContextMenu => {
+            s.room_context_menu = .None
+        }
+        .ContextMarkRoomRead { room_id } => {
+            s.room_context_menu = .None
+            clear_room_unreads(mut s, room_id)
+            for i in 0..s.snapshot.rooms.len() {
+                if s.snapshot.rooms[i].room_id == room_id {
+                    s.snapshot.rooms[i].unread_divider_event_id = .None
+                    break
+                }
+            }
+            if s.selected_room_id is .Some(cur) && cur == room_id {
+                s.active_unread_divider_id = .None
+                s.unread_below_count = 0
+            }
+            if latest_event_id_in_room(s, room_id) is .Some(last_ev) {
+                s.actions.push(.SendReadReceipt { room_id: room_id.clone(), event_id: last_ev })
+            }
+            s.toast_text = .Some("Marked room as read")
+        }
+        .ContextOpenInvite { room_id } => {
+            s.room_context_menu = .None
+            s.invite_user_field.set("")
+            s.modal = .InviteToRoom { room_id }
+            cmds.focus(invite_user_id())
+        }
+        .ContextLeaveRoom { room_id } => {
+            s.room_context_menu = .None
+            let r_label = room_id.clone()
+            let kept_rooms: Vec<plasma.model.RoomSummary> = []
+            for r in s.snapshot.rooms {
+                if r.room_id == room_id {
+                    let prefix = if r.kind is .DirectMessage { "@" } else { "#" }
+                    r_label = "${prefix}${r.name}"
+                } else {
+                    kept_rooms.push(r.clone())
+                }
+            }
+            s.snapshot.rooms = move kept_rooms
+            for sp in mut s.snapshot.spaces {
+                let old_children = std.mem.replace(mut sp.child_room_ids, [])
+                let kept_children: Vec<str> = []
+                for cid in old_children {
+                    if cid != room_id {
+                        kept_children.push(cid.clone())
+                    }
+                }
+                sp.child_room_ids = move kept_children
+            }
+            let _ = s.snapshot.messages_by_room.remove(room_id)
+            let _ = s.snapshot.members_by_room.remove(room_id)
+            let _ = s.snapshot.threads_by_room.remove(room_id)
+            s.actions.push(.LeaveRoom { room_id: room_id.clone() })
+            if s.selected_room_id is .Some(cur) && cur == room_id {
+                let fallback: Option<str> = match default_room_for_space(s.snapshot, s.selected_space_id) {
+                    .Some(rid) => .Some(rid)
+                    .None => if s.snapshot.rooms.get_view(0) is .Some(first) {
+                        .Some(first.room_id.clone())
+                    } else {
+                        .None
+                    }
+                }
+                s.selected_room_id = fallback
+                s.active_thread_root_id = .None
+                s.reply_to = .None
+                s.editing_event_id = .None
+                s.selected_event_id = .None
+                s.active_unread_divider_id = .None
+            }
+            s.toast_text = .Some("Left ${ellipsize(r_label, 28)}")
+        }
+        .ToggleSecurityUser { user_id } => {
+            if s.expanded_security_users.contains(user_id) {
+                let _ = s.expanded_security_users.remove(user_id)
+            } else {
+                let _ = s.expanded_security_users.insert(user_id)
+            }
+        }
+        .VerifySecurityUser { user_id } => {
+            if user_id == current_user_id(s) {
+                s.snapshot.sas = .Some(plasma.model.SasVerificationState {
+                    txn_id: "sas_self_req",
+                    peer_user_id: user_id,
+                    peer_device_id: "*",
+                    stage: .Requested,
+                })
+                s.toast_text = .Some("Sending verification request to your other devices...")
+                s.actions.push(.StartSelfVerification)
+            } else {
+                let best_unver: Option<plasma.model.DeviceInfo> = .None
+                let best_any: Option<plasma.model.DeviceInfo> = .None
+                for d in s.snapshot.devices {
+                    if d.user_id != user_id { continue }
+                    let better_any = match best_any {
+                        .Some(cur) => d.last_seen_ts > cur.last_seen_ts
+                        .None => true
+                    }
+                    if better_any {
+                        best_any = .Some(d.clone())
+                    }
+                    if !d.verified {
+                        let better_unver = match best_unver {
+                            .Some(cur) => d.last_seen_ts > cur.last_seen_ts
+                            .None => true
+                        }
+                        if better_unver {
+                            best_unver = .Some(d.clone())
+                        }
+                    }
+                }
+                let chosen: Option<plasma.model.DeviceInfo> = match best_unver {
+                    .Some(d) => .Some(move d)
+                    .None => best_any
+                }
+                if chosen is .Some(dev) {
+                    let _ = s.expanded_security_users.insert(user_id.clone())
+                    s.snapshot.sas = .Some(plasma.model.SasVerificationState {
+                        txn_id: "sas_req",
+                        peer_user_id: user_id.clone(),
+                        peer_device_id: dev.device_id.clone(),
+                        stage: .Requested,
+                    })
+                    s.actions.push(.StartVerification { user_id: user_id.clone(), device_id: dev.device_id })
+                    s.toast_text = .Some("Verifying ${ellipsize(user_id, 24)}...")
+                } else {
+                    s.toast_text = .Some("No devices found for ${ellipsize(user_id, 24)}")
+                }
+            }
+        }
         .Logout => {
             s.actions.push(.Logout)
             s.logged_in = false
@@ -1670,6 +1967,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.login_password.set("")
             s.login_password_visible = false
             s.modal = .None
+            s.room_context_menu = .None
             s.perm_draft = .None
             s.active_thread_root_id = .None
             s.reply_to = .None

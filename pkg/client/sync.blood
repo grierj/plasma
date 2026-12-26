@@ -342,6 +342,14 @@ priv fn append_remote(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, roo
     let plain: Option<str> = .None
     if ev.event_type == "m.room.encrypted" {
         let doc = document(ev.content_json)?
+        let sk = value(doc.root(), "sender_key")
+        if !sk.is_empty() && !ev.sender.is_empty() && ev.origin_server_ts > 0 {
+            let seen_k = "dev_key_seen:${ev.sender}:$sk"
+            let prev_ts = std.num.parse_i64((store.get_meta(seen_k) catch { err => fail Error.Store { err } }) ?? "0") ?? 0
+            if ev.origin_server_ts > prev_ts {
+                store.set_meta(seen_k, "${ev.origin_server_ts}") catch { err => fail Error.Store { err } }
+            }
+        }
         plain = decrypt_content(mgr, mut store, room, ev.sender, ev.event_id, doc.root())?
     }
     store.append_event(room, ev.event_id, ev.sender, ev.event_type, ev.origin_server_ts, ev.raw_json, plain) catch { err => fail Error.Store { err } }

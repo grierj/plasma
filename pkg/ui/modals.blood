@@ -67,6 +67,10 @@ priv fn on_invite_change(move ch: ui.FieldChange) -> PlasmaMsg {
     .InviteFieldChanged(move ch)
 }
 
+priv fn on_emoji_query_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .EmojiQueryChanged(move ch)
+}
+
 priv fn draw_modal_header(
     title: str,
     subtitle: str,
@@ -136,6 +140,8 @@ pub fn draw_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>)
             .Directory => draw_directory_modal(s, p, mut v)
             .AttachFile => draw_attach_modal(s, p, mut v)
             .AuditLog => draw_audit_modal(s, p, mut v)
+            .EmojiPicker { event_id } => draw_emoji_picker_modal(s, event_id, p, mut v)
+            .InviteToRoom { room_id } => draw_invite_modal(s, room_id, p, mut v)
         }
     }
 }
@@ -373,7 +379,6 @@ priv fn draw_create_card(s: PlasmaUiState, p: PlasmaPalette, is_space: bool, mut
 
 priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
     let card_st = modal_card_style(p, mut v)
-    let input_st = modal_input_style(p, mut v)
     let box_st = v.style(ui.Style {
         bg: .Some(p.sidebar_bg),
         border_w: 1.0,
@@ -428,9 +433,6 @@ priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pl
     let theme_btn_st = v.style(pill_button_style(
         p.accent_tint, p.hover_bg, p.accent, 8.0, 12.0, 5.0, 11.5, ui.FACE_BOLD
     ))
-    let invite_btn_st = v.style(pill_button_style(
-        p.accent, p.accent_hover, p.on_accent, 8.0, 14.0, 7.0, 12.5, ui.FACE_BOLD
-    ))
     let logout_btn_st = v.style(pill_button_style(
         p.coral_tint, p.hover_bg, p.coral, 9.0, 14.0, 7.0, 12.5, ui.FACE_BOLD
     ))
@@ -449,20 +451,13 @@ priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pl
     }
     let prefs = s.prefs.normalized()
 
-    let spec = ui.FieldSpec {
-        w: .Fill,
-        h: .Fixed { pt: 36.0 },
-        font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)),
-        style: input_st,
-    }
-
     let ls_tight = (prefs.line_spacing - 1.0).abs() < 0.05
     let ls_norm = (prefs.line_spacing - 1.15).abs() < 0.08
     let ls_relax = (prefs.line_spacing - 1.35).abs() < 0.08
     let ls_loose = prefs.line_spacing >= 1.48
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 500.0 }, gap: 11.0, style: card_st }) { mut v =>
-        draw_modal_header("Workspace Settings", "Account, typography, links, and room invite", p, mut v)
+        draw_modal_header("Workspace Settings", "Account, typography, and link behavior", p, mut v)
 
         v.row("profile_card", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: box_st }) { mut v =>
             draw_clipped_avatar("av", 44.0, 14.0, false, user_color(p, me_id), p.on_accent, me_name, 14.0, lookup_image(s, me_avatar), mut v)
@@ -531,15 +526,6 @@ priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pl
                 if prefs.clickable_urls { on_pill_st } else { off_pill_st },
                 .ToggleClickableUrls,
             )
-        }
-
-        v.col("invite_section", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
-            v.text("inv_lbl", "INVITE USER TO ACTIVE ROOM", lbl_st)
-            v.row("invite_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                v.text_field("invite_input", "@friend:matrix.org", s.invite_user_field, spec, on_invite_change)
-                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitInvite)
-                v.button_box("invite_submit_btn", "Invite", .Hug, .Fixed { pt: 36.0 }, invite_btn_st, .SubmitInvite)
-            }
         }
 
         v.row("settings_footer", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
@@ -685,6 +671,207 @@ priv fn draw_member_card(s: PlasmaUiState, target_uid: str, p: PlasmaPalette, mu
                     v.button_box("ban_btn", "Ban Member", .Hug, .Fixed { pt: 32.0 }, danger_btn_st, .BanMember { user_id: target_uid.clone() })
                 }
             }
+        }
+    }
+}
+
+priv fn modal_lower_ascii(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn emoji_entry_matches(entry: EmojiEntry, q_lo: str) -> bool {
+    if q_lo.is_empty() { return true }
+    if entry.emoji == q_lo { return true }
+    if modal_lower_ascii(entry.label).contains(q_lo) { return true }
+    if modal_lower_ascii(entry.keywords).contains(q_lo) { return true }
+    modal_lower_ascii(entry.category).contains(q_lo)
+}
+
+priv fn draw_emoji_cell_row(
+    key: str,
+    row_ix: u64,
+    items: Vec<EmojiEntry>,
+    start_ix: u64,
+    event_id: str,
+    cell_st: ui.StyleId,
+    lbl_st: ui.StyleId,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    v.row_at(key, row_ix, ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+        for col_i in 0..4u64 {
+            let idx = start_ix + col_i
+            if idx < items.len() {
+                let entry = items[idx]
+                let dot_st = v.style(ui.Style {
+                    bg: .Some(color_hex(entry.rgb, 1.0)),
+                    corners: .Circle,
+                    radius: 4.5,
+                })
+                v.row_at("ecell", col_i, ui.Box { w: .Fill, min_w: 0.0, h: .Fixed { pt: 32.0 }, align: .Center, gap: 6.0, style: cell_st }) { mut v =>
+                    v.on_click(.PickEmojiReaction { event_id: event_id.clone(), emoji: entry.emoji.clone() })
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_st })
+                    v.text("lbl", entry.label, lbl_st)
+                }
+            } else {
+                v.row_at("epad", col_i, ui.Box { w: .Fill, min_w: 0.0, h: .Fixed { pt: 32.0 } }) { mut _ => {} }
+            }
+        }
+    }
+}
+
+priv fn draw_emoji_picker_modal(s: PlasmaUiState, event_id: str, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let input_st = modal_input_style(p, mut v)
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: 36.0 },
+        font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)),
+        style: input_st,
+    }
+    let sec_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+    })
+    let cell_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        hover_border: .Some(p.accent_border),
+        radius: 8.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let cell_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+    })
+    let empty_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center),
+        text_align: .Some(.Center),
+    })
+
+    let q_lo = modal_lower_ascii(s.emoji_query.value.trim())
+    let catalog = emoji_catalog()
+
+    let recent_keys: Vec<str> = if s.prefs.recent_emojis.is_empty() {
+        default_recent_emojis()
+    } else {
+        s.prefs.recent_emojis.clone()
+    }
+    let recent_entries: Vec<EmojiEntry> = []
+    for k in recent_keys {
+        if recent_entries.len() >= 8 { break }
+        if find_emoji_entry(k) is .Some(e) {
+            recent_entries.push(move e)
+        } else if !k.is_empty() {
+            recent_entries.push(EmojiEntry {
+                emoji: k.clone(),
+                label: ellipsize(k, 8),
+                keywords: "",
+                category: "Recent",
+                rgb: 0x6c72ff,
+            })
+        }
+    }
+
+    let cats: [str; 4] = ["Reactions", "Smileys", "Celebration", "Dev & Tech"]
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 452.0 }, gap: 11.0, style: card_st }) { mut v =>
+        draw_modal_header("Add Reaction", "Recently used at top · scroll to browse all emojis", p, mut v)
+
+        v.col("emoji_search", ui.Box { w: .Fill }) { mut v =>
+            v.text_field("emoji_input", "Search reactions (e.g. fire, heart, rocket)...", s.emoji_query, spec, on_emoji_query_change)
+        }
+
+        if q_lo.is_empty() && !recent_entries.is_empty() {
+            v.col("recent_section", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                v.text("rec_lbl", "RECENTLY USED", sec_lbl_st)
+                let r_rows = (recent_entries.len() + 3) / 4
+                for r_i in 0..r_rows {
+                    draw_emoji_cell_row("rec_row", r_i, recent_entries, r_i * 4, event_id, cell_st, cell_lbl_st, mut v)
+                }
+            }
+        }
+
+        v.scroll("emoji_catalog_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 260.0 }, gap: 10.0 }) { mut v =>
+            let any_hit = false
+            for c_i in 0..4u64 {
+                let cat_name = cats[c_i]
+                let matched: Vec<EmojiEntry> = []
+                for idx in 0..catalog.len() {
+                    if catalog[idx].category == cat_name && emoji_entry_matches(catalog[idx], q_lo) {
+                        matched.push(catalog[idx].clone())
+                    }
+                }
+                if !matched.is_empty() {
+                    any_hit = true
+                    v.col_at("ecat", c_i, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("cat_lbl", cat_name, sec_lbl_st)
+                        let n_rows = (matched.len() + 3) / 4
+                        for r_i in 0..n_rows {
+                            draw_emoji_cell_row("crow", r_i, matched, r_i * 4, event_id, cell_st, cell_lbl_st, mut v)
+                        }
+                    }
+                }
+            }
+            if !any_hit {
+                v.text_box("no_emoji_hits", "No matching emojis found", .Fill, .Hug, empty_st)
+            }
+        }
+    }
+}
+
+priv fn draw_invite_modal(s: PlasmaUiState, target_room_id: str, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let input_st = modal_input_style(p, mut v)
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: 38.0 },
+        font: .Some(ui.Font.sized(13.5, ui.FACE_REGULAR)),
+        style: input_st,
+    }
+    let lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_BOLD),
+    })
+    let primary_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 9.0, 16.0, 7.0, 12.5, ui.FACE_BOLD
+    ))
+    let cancel_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, 9.0, 12.0, 7.0, 12.5, ui.FACE_SEMIBOLD)
+    })
+
+    let room_label = target_room_id.clone()
+    for r in s.snapshot.rooms {
+        if r.room_id == target_room_id {
+            let prefix = if r.kind is .DirectMessage { "@" } else { "#" }
+            room_label = "${prefix}${r.name}"
+            break
+        }
+    }
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 430.0 }, gap: 14.0, style: card_st }) { mut v =>
+        draw_modal_header("Invite to ${ellipsize(room_label, 24)}", "Send a Matrix room invitation by user ID", p, mut v)
+
+        v.text("inv_lbl", "MATRIX USER ID", lbl_st)
+        v.row("invite_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.text_field("invite_input", "@friend:matrix.org", s.invite_user_field, spec, on_invite_change)
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitInvite)
+        }
+
+        v.row("invite_footer", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.space()
+            v.button_box("invite_cancel", "Cancel", .Hug, .Fixed { pt: 36.0 }, cancel_btn_st, .CloseModal)
+            v.button_box("invite_submit_btn", "Send Invite", .Hug, .Fixed { pt: 36.0 }, primary_btn_st, .SubmitInvite)
         }
     }
 }

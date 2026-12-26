@@ -953,3 +953,67 @@ test "fetch_avatar caches thumbnail/fallback media and DM rooms inherit peer ava
         }
     }
 }
+
+test "download_media_to_dir writes media files and resolves filename collisions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_dl_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let _ = alice.login_password(HOME, "alice", "a", "A")?
+            let payload: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x01u8, 0x02u8, 0x03u8]
+            let mxc = plasma.matrix.upload_media(mut alice.mc, "image/png", "cat.png", payload)?
+            let media = plasma.model.MediaInfo {
+                url: mxc,
+                mime: "image/png",
+                size: payload.len(),
+                filename: "../nested/cat.png",
+            }
+            let out_dir = dir.join("downloads")?
+            let saved1 = alice.download_media_to_dir(media, out_dir)?
+            assert saved1.ends_with("cat.png")
+            assert std.sys.Fs.read(saved1)? == payload
+
+            // Downloading a second time avoids clobbering the existing file
+            let saved2 = alice.download_media_to_dir(media, out_dir)?
+            assert saved2 != saved1
+            assert saved2.ends_with("cat (1).png")
+            assert std.sys.Fs.read(saved2)? == payload
+        }
+    }
+}
+
+test "projector hydrates DeviceInfo.last_seen_ts from kv_meta activity timestamps" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_dev_seen_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let _ = alice.login_password(HOME, "alice", "a", "A")?
+            alice.store.upsert_device_key(plasma.model.DeviceInfo {
+                user_id: "@bob:matrix.test",
+                device_id: "BOBDEV1",
+                display_name: "Bob Phone",
+                curve25519_key: "bob_curve_key_1",
+                ed25519_key: "bob_ed_key_1",
+                verified: false,
+                trust: .Unverified,
+            }, "{}")?
+            alice.store.set_meta("dev_key_seen:@bob:matrix.test:bob_curve_key_1", "1735081900000")?
+            let snap = alice.snapshot()?
+            let found_ts: i64 = 0
+            for d in snap.devices {
+                if d.user_id == "@bob:matrix.test" && d.device_id == "BOBDEV1" {
+                    found_ts = d.last_seen_ts
+                }
+            }
+            assert found_ts == 1735081900000
+        }
+    }
+}

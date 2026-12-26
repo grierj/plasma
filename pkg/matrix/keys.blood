@@ -45,3 +45,33 @@ pub fn send_to_device(mut c: MatrixClient, event_type: str, txn_id: str, message
     let path = "/_matrix/client/v3/sendToDevice/${component(event_type)}/${component(txn_id)}"
     let _ = request_json(mut c, .Put, path, "", .Some(wrap_json("messages", messages_json)?))?
 }
+
+pub struct AccountDevice {
+    pub device_id: str
+    pub display_name: str = ""
+    pub last_seen_ts: i64 = 0
+    pub last_seen_ip: str = ""
+}
+
+pub fn get_my_devices(mut c: MatrixClient) -> Vec<AccountDevice> needs { http.Client } fails { Error } {
+    let raw = request_json(mut c, .Get, "/_matrix/client/v3/devices", "", .None)?
+    let doc = document(raw)?
+    let out: Vec<AccountDevice> = []
+    let .Some(arr) = doc.root().get("devices") else { return out }
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        let dev_id = if el.get("device_id") is .Some(n) { n.as_str() ?? "" } else { "" }
+        if dev_id.is_empty() { continue }
+        let disp = if el.get("display_name") is .Some(n) { n.as_str() ?? "" } else { "" }
+        let ip = if el.get("last_seen_ip") is .Some(n) { n.as_str() ?? "" } else { "" }
+        let seen: i64 = if el.get("last_seen_ts") is .Some(ts_n) { ts_n.as_i64() ?? 0 } else { 0 }
+        out.push(AccountDevice {
+            device_id: dev_id,
+            display_name: disp,
+            last_seen_ts: seen,
+            last_seen_ip: ip,
+        })
+    }
+    out
+}

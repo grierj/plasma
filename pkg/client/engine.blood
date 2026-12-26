@@ -116,8 +116,15 @@ priv fn activate(mut e: PlasmaEngine, session: plasma.model.SessionInfo) needs {
             let _ = try e.store.save_session(updated)
         }
     }
-    // Best-effort refresh of own devices, cross-signing keys, and server backup metadata.
+    // Best-effort refresh of own devices, cross-signing keys, last_seen_ts, and server backup metadata.
     let _ = try query_and_store_devices(mut mgr, mut mc, mut e.store, [session.user_id.clone()])
+    if (try plasma.matrix.get_my_devices(mut mc)) is .Ok(my_devs) {
+        for md in my_devs {
+            if md.last_seen_ts > 0 {
+                let _ = (try e.store.set_meta("dev_seen:${session.user_id}:${md.device_id}", "${md.last_seen_ts}")).ok()
+            }
+        }
+    }
     if (try plasma.matrix.get_key_backup_version(mc, .None)) is .Ok(.Some(ver_info)) {
         if !ver_info.version.is_empty() {
             let _ = try e.store.set_meta("backup_version", ver_info.version)
@@ -232,6 +239,80 @@ pub fn PlasmaEngine.fetch_decrypted_media(mut e: PlasmaEngine, media: plasma.mod
         }
     }
     raw
+}
+
+priv fn sanitize_download_filename(raw: str, mime: str) -> str {
+    let trimmed = raw.trim()
+    let base = (try std.path.file_name(trimmed)).ok() ?? trimmed.clone()
+    let clean = std.bytes.Bytes.new()
+    for i in 0..base.len() {
+        let b = base.byte(i)
+        if b < 32u8 || b == 127u8 || b == '/' || b == '\\' {
+            clean.push_byte('_')
+        } else {
+            clean.push_byte(b)
+        }
+    }
+    let name = clean.to_str() ?? ""
+    if name.is_empty() || name == "." || name == ".." {
+        name = "plasma-download"
+    }
+    if !name.contains(".") {
+        let ext = match mime {
+            "image/png" => ".png"
+            "image/jpeg" => ".jpg"
+            "image/webp" => ".webp"
+            "image/gif" => ".gif"
+            "audio/mpeg" => ".mp3"
+            "audio/ogg" => ".ogg"
+            "audio/wav" => ".wav"
+            "video/mp4" => ".mp4"
+            "video/webm" => ".webm"
+            "application/pdf" => ".pdf"
+            "text/plain" => ".txt"
+            _ => ""
+        }
+        name.push(ext)
+    }
+    name
+}
+
+priv fn split_stem_ext(filename: str) -> (str, str) {
+    let n = filename.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if filename.byte(i) == '.' && i > 0 {
+            let s: view str = filename[0..i]
+            let e: view str = filename[i..n]
+            return (s.to_owned(), e.to_owned())
+        }
+    }
+    (filename.clone(), "")
+}
+
+pub fn PlasmaEngine.download_media_to_dir(mut e: PlasmaEngine, media: plasma.model.MediaInfo, dest_dir: str) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let data = e.fetch_decrypted_media(media)?
+    let dir = dest_dir.trim()
+    if dir.is_empty() {
+        fail Error.InvalidState { message: "Download directory is empty" }
+    }
+    std.sys.Fs.make_dir_all(dir) catch {
+        err => fail Error.InvalidState { message: "Failed to create '$dir': $err" }
+    }
+    let fname = sanitize_download_filename(media.filename, media.mime)
+    let (stem, ext) = split_stem_ext(fname)
+    let target = std.path.join(dir, fname)
+    let seq: u64 = 1
+    while (std.sys.Fs.exists(target) catch { std.sys.IoError { .. } => false }) && seq < 1000 {
+        target = std.path.join(dir, "$stem ($seq)$ext")
+        seq += 1
+    }
+    std.sys.Fs.write(target, data) catch {
+        err => fail Error.InvalidState { message: "Failed to save '$target': $err" }
+    }
+    target
 }
 
 pub fn PlasmaEngine.request_room_key(mut e: PlasmaEngine, room_id: str, sender_key: str, session_id: str)

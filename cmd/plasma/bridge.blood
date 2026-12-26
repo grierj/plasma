@@ -34,6 +34,18 @@ pub fn resolve_data_dir(override_dir: Option<str>) -> str needs { std.sys.Env } 
     ".plasma-data"
 }
 
+pub fn resolve_downloads_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DOWNLOAD_DIR") is .Some(d) {
+        if !d.trim().is_empty() { return d.trim() }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            return std.path.join(home.trim(), "Downloads")
+        }
+    }
+    ".plasma-downloads"
+}
+
 priv fn ascii_lower(raw: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..raw.len() {
@@ -103,7 +115,7 @@ priv fn build_attachment_upload(move room_id: str, file_path: str) -> plasma.cli
     }
 }
 
-pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.EngineCmd> needs { std.sys.Fs } fails { BridgeError } {
+pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.EngineCmd> needs { std.sys.Env, std.sys.Fs } fails { BridgeError } {
     match move act {
         .Login { homeserver, username, password } =>
             .Some(.Login { homeserver, username, password })
@@ -163,6 +175,8 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .SetSlopMode { enabled } => .Some(.SetVibeSynergy { enabled })
         .SaveUiPrefs { prefs } => .Some(.SaveUiPrefs { prefs })
         .OpenExternalUrl { .. } => .None
+        .DownloadMedia { media } => .Some(.DownloadMedia { media, dest_dir: resolve_downloads_dir() })
+        .LeaveRoom { room_id } => .Some(.LeaveRoom { room_id })
     }
 }
 
@@ -498,6 +512,23 @@ pub fn apply_render_modal(mut state: plasma.ui.PlasmaUiState, modal_name: str) {
         }
         "settings" => {
             state.modal = .Settings
+        }
+        "emoji" | "emoji-picker" => {
+            state.modal = .EmojiPicker { event_id: r"$ev_hq_2" }
+        }
+        "invite" => {
+            let rid = state.selected_room_id.clone() ?? "!hq_general:plasma.chat"
+            state.modal = .InviteToRoom { room_id: rid }
+        }
+        "room-menu" => {
+            let rid = state.selected_room_id.clone() ?? "!hq_general:plasma.chat"
+            state.room_context_menu = .Some(plasma.ui.RoomContextMenu { room_id: rid, x: 160.0, y: 210.0 })
+        }
+        "security-expanded" => {
+            state.snapshot.sas = .None
+            let _ = state.expanded_security_users.insert("@grier:plasma.chat")
+            let _ = state.expanded_security_users.insert("@kira:matrix.org")
+            state.modal = .Security
         }
         "thread" => {
             if state.selected_room_id is .Some(rid) {
