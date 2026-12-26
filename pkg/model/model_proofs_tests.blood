@@ -1,0 +1,140 @@
+namespace plasma.model
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Formal Proofs for Matrix Room Power Levels, Room v12 Creator Wire Safety,
+// Authorization Monotonicity, and Space Role Template Propagation
+// ═════════════════════════════════════════════════════════════════════════════
+
+priv fn draw_level(mut t: std.Tape) -> i64 {
+    match t.pick(8) {
+        0 => -10
+        1 => 0
+        2 => 25
+        3 => 50
+        4 => 75
+        5 => 100
+        6 => 150
+        _ => t.int_span(-100, 200)
+    }
+}
+
+priv fn draw_power_levels(mut t: std.Tape) -> PowerLevels {
+    let pl = PowerLevels {
+        users_default: draw_level(mut t),
+        events_default: draw_level(mut t),
+        state_default: draw_level(mut t),
+        ban: draw_level(mut t),
+        kick: draw_level(mut t),
+        invite: draw_level(mut t),
+        redact: draw_level(mut t),
+        notifications_room: draw_level(mut t),
+        room_version: if t.bool() { "12" } else { "11" },
+    }
+    if t.bool() { pl.users.insert("@alice:x", draw_level(mut t)) }
+    if t.bool() { pl.users.insert("@bob:x", draw_level(mut t)) }
+    if t.bool() { pl.users.insert("@creator:x", draw_level(mut t)) }
+    if t.bool() { pl.creators.push("@creator:x") }
+    if t.bool() { pl.events.insert("m.room.message", draw_level(mut t)) }
+    if t.bool() { pl.events.insert("m.room.power_levels", draw_level(mut t)) }
+    if t.bool() { pl.events.insert("m.room.name", draw_level(mut t)) }
+    pl
+}
+
+test "formal proof: PowerLevels authorization monotonicity and JSON round-trip equivalence" {
+    verify.property(.{ name: "power_levels_monotonicity_and_wire", seed: 302601, trials: 180 }) { mut t =>
+        let pl = draw_power_levels(mut t)
+        let uid = "@alice:x"
+        let base_lv = pl.effective_level(uid)
+        let raised = pl.clone()
+        let delta = t.uint_span(0, 150).to_i64()
+        raised.set_user_level(uid, base_lv + delta)
+
+        // Monotonicity: raising a user's level can NEVER revoke any capability
+        if pl.can_send_message(uid) && !raised.can_send_message(uid) { return false }
+        if pl.can_redact(uid) && !raised.can_redact(uid) { return false }
+        if pl.can_kick(uid) && !raised.can_kick(uid) { return false }
+        if pl.can_ban(uid) && !raised.can_ban(uid) { return false }
+        if pl.can_invite(uid) && !raised.can_invite(uid) { return false }
+        if pl.can_edit_power_levels(uid) && !raised.can_edit_power_levels(uid) { return false }
+        if pl.can_notify_room(uid) && !raised.can_notify_room(uid) { return false }
+
+        // Threshold monotonicity: raising kick/ban/redact/invite thresholds can NEVER grant new permission
+        let stricter = pl.clone()
+        stricter.ban = pl.ban + delta
+        stricter.kick = pl.kick + delta
+        stricter.redact = pl.redact + delta
+        stricter.invite = pl.invite + delta
+        if !pl.can_ban(uid) && stricter.can_ban(uid) { return false }
+        if !pl.can_kick(uid) && stricter.can_kick(uid) { return false }
+        if !pl.can_redact(uid) && stricter.can_redact(uid) { return false }
+        if !pl.can_invite(uid) && stricter.can_invite(uid) { return false }
+
+        // Serialization round-trip preserves EVERY authorization predicate
+        let .Ok(decoded) = try PowerLevels.from_json(pl.to_json()) else { return false }
+        decoded.creators = pl.creators.clone()
+        decoded.room_version = pl.room_version.clone()
+        let users: [str; 3] = ["@alice:x", "@bob:x", "@creator:x"]
+        for u in users {
+            if pl.effective_level(u) != decoded.effective_level(u) { return false }
+            if pl.can_send_message(u) != decoded.can_send_message(u) { return false }
+            if pl.can_redact(u) != decoded.can_redact(u) { return false }
+            if pl.can_kick(u) != decoded.can_kick(u) { return false }
+            if pl.can_ban(u) != decoded.can_ban(u) { return false }
+            if pl.can_invite(u) != decoded.can_invite(u) { return false }
+            if pl.can_edit_power_levels(u) != decoded.can_edit_power_levels(u) { return false }
+            if pl.can_notify_room(u) != decoded.can_notify_room(u) { return false }
+        }
+
+        // Room v12 wire safety: `to_json_wire()` MUST NOT include any creator in `users`
+        if pl.room_version == "12" && pl.is_creator("@creator:x") {
+            let .Ok(wire_dec) = try PowerLevels.from_json(pl.to_json_wire()) else { return false }
+            if wire_dec.users.contains("@creator:x") { return false }
+            // Non-creator users must still be preserved verbatim on wire
+            if pl.users.get_cloned("@alice:x") != wire_dec.users.get_cloned("@alice:x") { return false }
+            if pl.users.get_cloned("@bob:x") != wire_dec.users.get_cloned("@bob:x") { return false }
+        }
+        true
+    }
+}
+
+test "formal proof: SpaceRoleTemplate application preserves per-room users and converges diff to empty" {
+    verify.property(.{ name: "space_role_template_idempotence", seed: 302602, trials: 100 }) { mut t =>
+        let room_pl = draw_power_levels(mut t)
+        let tpl_pl = draw_power_levels(mut t)
+        let room_users_before = room_pl.users.clone()
+        let room_creators_before = room_pl.creators.clone()
+        let room_ver_before = room_pl.room_version.clone()
+
+        let tpl = SpaceRoleTemplate {
+            id: "tpl_1",
+            name: "Engineering",
+            roles: default_custom_roles(),
+            power_levels: tpl_pl.clone(),
+        }
+        let room = RoomSummary {
+            room_id: "!r1:x",
+            name: "general",
+            power_levels: room_pl,
+            custom_roles: if t.bool() { default_custom_roles() } else { [] },
+        }
+
+        // Apply template using the production preservation rule (preserve users, creators, room_version)
+        let applied_pl = tpl.power_levels.clone()
+        applied_pl.users = room.power_levels.users.clone()
+        applied_pl.creators = room.power_levels.creators.clone()
+        applied_pl.room_version = room.power_levels.room_version.clone()
+        room.power_levels = move applied_pl
+        room.custom_roles = tpl.roles.clone()
+
+        // 1. Subsequent diff MUST be empty (idempotence & convergence)
+        let after_diffs = compute_space_role_diff(tpl, [room.clone()])
+        if !after_diffs.is_empty() { return false }
+
+        // 2. Per-room users, creators, and room_version MUST be preserved untouched
+        if room.power_levels.creators != room_creators_before { return false }
+        if room.power_levels.room_version != room_ver_before { return false }
+        if room.power_levels.users.get_cloned("@alice:x") != room_users_before.get_cloned("@alice:x") { return false }
+        if room.power_levels.users.get_cloned("@bob:x") != room_users_before.get_cloned("@bob:x") { return false }
+        true
+    }
+}

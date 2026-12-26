@@ -1,0 +1,168 @@
+namespace plasma.platform
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 1. Keyring Master-Key Non-Overwrite & Read-Only Diagnostics Formal Proof
+//    (`Model` + `explore` + `verify.breaks`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct KeyringProtoState {
+    stored_key: u8            // 0 = none, 1 = original key, 2 = freshly generated key
+    backend_healthy: bool
+    backend_corrupt: bool
+    overwrote_existing: bool
+    diag_mutated: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum KeyringAct {
+    StartupNormal { env_mode: u8 }     // 0 = unset, 1 = valid env hex, 2 = malformed env hex
+    RunDiagnostics { env_mode: u8 }
+    ToggleDaemonHealth
+    CorruptStoredEntry
+}
+
+@derive(Copy)
+priv struct KeyringProtoModel {
+    bug_overwrite_on_unavailable: bool = false
+    bug_diagnostics_creates_key: bool = false
+}
+
+impl verify.Named<KeyringAct> for KeyringProtoModel {
+    fn action_name(_m: Self, a: KeyringAct) -> str {
+        match a {
+            .StartupNormal { env_mode } => "startup_env_${env_mode}"
+            .RunDiagnostics { env_mode } => "diagnostics_env_${env_mode}"
+            .ToggleDaemonHealth => "toggle_daemon"
+            .CorruptStoredEntry => "corrupt_entry"
+        }
+    }
+}
+
+impl verify.Model<KeyringProtoState, KeyringAct> for KeyringProtoModel {
+    fn init(_m: Self, mut out: Vec<KeyringProtoState>) {
+        // Explore both fresh installs (stored_key == 0) AND existing users with a sealed DB (stored_key == 1)
+        out.push(KeyringProtoState {
+            stored_key: 0u8,
+            backend_healthy: true,
+            backend_corrupt: false,
+            overwrote_existing: false,
+            diag_mutated: false,
+        })
+        out.push(KeyringProtoState {
+            stored_key: 1u8,
+            backend_healthy: true,
+            backend_corrupt: false,
+            overwrote_existing: false,
+            diag_mutated: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: KeyringProtoState, mut out: Vec<KeyringAct>) {
+        out.push(.StartupNormal { env_mode: 0u8 })
+        out.push(.StartupNormal { env_mode: 1u8 })
+        out.push(.StartupNormal { env_mode: 2u8 })
+        out.push(.RunDiagnostics { env_mode: 0u8 })
+        out.push(.RunDiagnostics { env_mode: 2u8 })
+        out.push(.ToggleDaemonHealth)
+        out.push(.CorruptStoredEntry)
+    }
+
+    fn step(m: Self, s: KeyringProtoState, a: KeyringAct) -> Option<KeyringProtoState> {
+        let next = s
+        match a {
+            .ToggleDaemonHealth => {
+                next.backend_healthy = !s.backend_healthy
+                .Some(next)
+            }
+            .CorruptStoredEntry => {
+                if s.stored_key == 0u8 || s.backend_corrupt { return .None }
+                next.backend_corrupt = true
+                .Some(next)
+            }
+            .RunDiagnostics { env_mode } => {
+                // Read-only lookup must NEVER write to the OS keyring
+                if m.bug_diagnostics_creates_key && env_mode == 0u8 && s.backend_healthy && s.stored_key == 0u8 {
+                    next.stored_key = 2u8
+                    next.diag_mutated = true
+                }
+                .Some(next)
+            }
+            .StartupNormal { env_mode } => {
+                // Any env override (valid OR malformed) short-circuits before touching OS keyring
+                if env_mode != 0u8 { return .Some(s) }
+                if !s.backend_healthy {
+                    // Unavailable / timed-out / locked daemon: MUST NOT create/overwrite!
+                    if m.bug_overwrite_on_unavailable {
+                        if s.stored_key != 0u8 { next.overwrote_existing = true }
+                        next.stored_key = 2u8
+                    }
+                    return .Some(next)
+                }
+                if s.backend_corrupt {
+                    // Corrupt stored entry: MUST NOT silently overwrite!
+                    return .Some(s)
+                }
+                if s.stored_key == 0u8 {
+                    // Confirmed Missing -> safe to generate and store a fresh key
+                    next.stored_key = 2u8
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: KeyringProtoState, mut broken: Vec<verify.FailureId>) {
+        if s.overwrote_existing {
+            broken.push(verify.FailureId.invariant("keyring_preserve", .Custom("overwrote_existing_master_key")))
+        }
+        if s.diag_mutated {
+            broken.push(verify.FailureId.invariant("keyring_readonly", .Custom("diagnostics_mutated_keyring")))
+        }
+    }
+}
+
+test "formal proof: OS keyring never overwrites existing master key and diagnostics stays read-only" {
+    let sp = verify.spec<KeyringProtoModel, KeyringProtoState, KeyringAct>(KeyringProtoModel {})
+    let space = sp.explore(.{ name: "keyring_master_key_safety", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 8
+
+    let m_unavail = verify.spec<KeyringProtoModel, KeyringProtoState, KeyringAct>(KeyringProtoModel { bug_overwrite_on_unavailable: true })
+        .try_explore(.{ name: "keyring_mut_unavail" }).verdict
+    let m_diag = verify.spec<KeyringProtoModel, KeyringProtoState, KeyringAct>(KeyringProtoModel { bug_diagnostics_creates_key: true })
+        .try_explore(.{ name: "keyring_mut_diag" }).verdict
+    verify.assert_all_break([
+        verify.breaks("overwrite_on_unavailable", m_unavail, op: .Some("keyring_preserve"), kind: .Some(.Custom("overwrote_existing_master_key"))),
+        verify.breaks("diagnostics_mutates_keyring", m_diag, op: .Some("keyring_readonly"), kind: .Some(.Custom("diagnostics_mutated_keyring"))),
+    ])
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2. Property Proofs for Notification Formatting & External URL Validation
+// ═════════════════════════════════════════════════════════════════════════════
+
+test "formal proof: format_notification enforces single-line UTF-8 bounds and is_http_url rejects unsafe targets" {
+    verify.property(.{ name: "notification_and_url_safety", seed: 402601, trials: 150 }) { mut t =>
+        let room = t.utf8(160)
+        let sender = t.utf8(160)
+        let body = t.utf8(300)
+        let (title, clean_body) = format_notification(NotificationRequest {
+            room_name: room,
+            sender_name: sender,
+            body,
+        })
+        if title.len() > 96 || clean_body.len() > 180 { return false }
+        if title.contains("\n") || title.contains("\r") || clean_body.contains("\n") || clean_body.contains("\r") {
+            return false
+        }
+        // Dangerous schemes or control characters must NEVER be accepted by is_http_url
+        let tail = t.ascii(24)
+        if is_http_url("file://$tail") || is_http_url("javascript:$tail") || is_http_url("data:$tail") {
+            return false
+        }
+        if is_http_url("https://host.test/$tail\nnewline") || is_http_url("https://host.test/$tail space") {
+            return false
+        }
+        true
+    }
+}

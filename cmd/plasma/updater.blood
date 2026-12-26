@@ -156,11 +156,12 @@ pub fn parse_github_release_json(body: str) -> Option<ReleaseInfo> {
     let tarball_url = ""
     let tarball_name = ""
     let checksums_url = ""
+    let expected_tarball = "plasma-v${version}-linux-x86_64.tar.gz"
     for a in doc.assets {
         if !is_trusted_download_url(a.browser_download_url) { continue }
         if a.name == "SHA256SUMS" {
             checksums_url = a.browser_download_url.clone()
-        } else if a.name.ends_with("-linux-x86_64.tar.gz") && a.name.starts_with("plasma-") {
+        } else if a.name == expected_tarball {
             tarball_name = a.name.clone()
             tarball_url = a.browser_download_url.clone()
         }
@@ -198,7 +199,8 @@ priv fn lower_hex(s: str) -> str {
 }
 
 /// Extracts the expected lowercase 64-hex SHA-256 digest for `filename` from a `SHA256SUMS` file.
-pub fn parse_sha256sum_for_file(checksums_text: str, filename: str) -> Option<str> {
+pub fn parse_sha256sum_for_file(checksums_text: str, filename: str) -> Option<str>
+    ensures { r => match r { .Some(h) => h.len() == 64, .None => true } } {
     let target = filename.trim()
     if target.is_empty() { return .None }
     let n = checksums_text.len()
@@ -389,6 +391,9 @@ pub fn download_and_install_release(
     exec_path: str,
     data_dir: str,
 ) -> str needs { http.Client, std.sys.Fs, std.sys.Process } fails { BridgeError } {
+    if !is_newer_version(info.version, APP_VERSION) {
+        fail BridgeError { message: "Release v${info.version} is not newer than installed v${APP_VERSION}" }
+    }
     if !is_trusted_download_url(info.tarball_url) || !is_trusted_download_url(info.checksums_url) {
         fail BridgeError { message: "Untrusted release download URL" }
     }

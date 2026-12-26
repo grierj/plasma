@@ -1,0 +1,574 @@
+namespace plasma.crypto
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 1. Exhaustive Model + Concrete Implementation Conformance (`Sut`) + Mutation
+//    Gate for `OlmAccount` One-Time Key Lifecycle (`olm.blood`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Abstract state of an `OlmAccount` with up to 3 generated one-time keys.
+/// `present_mask` bit `i` (0..3) tracks whether OTK `(i+1)` is still stored.
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct OtkState {
+    last_id: u8
+    published: u8
+    present_mask: u8
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum OtkAct {
+    GenerateOne
+    PublishAll
+    RemoveKey { idx: u8 }
+    RoundTripPickle
+}
+
+@derive(Copy)
+priv struct OtkModel {
+    bug_publish_past_last: bool = false
+    bug_keep_removed: bool = false
+}
+
+impl verify.Named<OtkAct> for OtkModel {
+    fn action_name(_m: Self, a: OtkAct) -> str {
+        match a {
+            .GenerateOne => "generate_one"
+            .PublishAll => "publish_all"
+            .RemoveKey { idx } => "remove_${idx}"
+            .RoundTripPickle => "roundtrip_pickle"
+        }
+    }
+}
+
+priv fn mask_has(mask: u8, idx: u8) -> bool {
+    ((mask >> idx) & 1u8) != 0u8
+}
+
+priv fn mask_set(mask: u8, idx: u8) -> u8 {
+    mask | (1u8 << idx)
+}
+
+priv fn mask_clear(mask: u8, idx: u8) -> u8 {
+    mask & ~(1u8 << idx)
+}
+
+impl verify.Model<OtkState, OtkAct> for OtkModel {
+    fn init(_m: Self, mut out: Vec<OtkState>) {
+        out.push(OtkState { last_id: 0u8, published: 0u8, present_mask: 0u8 })
+    }
+
+    fn actions(_m: Self, s: OtkState, mut out: Vec<OtkAct>) {
+        if s.last_id < 3u8 {
+            out.push(.GenerateOne)
+        }
+        out.push(.PublishAll)
+        for i in 0u8..3u8 {
+            out.push(.RemoveKey { idx: i })
+        }
+        out.push(.RoundTripPickle)
+    }
+
+    fn step(m: Self, s: OtkState, a: OtkAct) -> Option<OtkState> {
+        match a {
+            .GenerateOne => {
+                if s.last_id >= 3u8 { return .None }
+                let idx = s.last_id
+                .Some(OtkState {
+                    last_id: s.last_id + 1u8,
+                    published: s.published,
+                    present_mask: mask_set(s.present_mask, idx),
+                })
+            }
+            .PublishAll => {
+                let next_pub = if m.bug_publish_past_last { s.last_id + 1u8 } else { s.last_id }
+                .Some(OtkState {
+                    last_id: s.last_id,
+                    published: next_pub,
+                    present_mask: s.present_mask,
+                })
+            }
+            .RemoveKey { idx } => {
+                if idx >= 3u8 || !mask_has(s.present_mask, idx) {
+                    return .None
+                }
+                let next_mask = if m.bug_keep_removed { s.present_mask } else { mask_clear(s.present_mask, idx) }
+                .Some(OtkState {
+                    last_id: s.last_id,
+                    published: s.published,
+                    present_mask: next_mask,
+                })
+            }
+            .RoundTripPickle => .Some(s)
+        }
+    }
+
+    fn check(_m: Self, s: OtkState, mut broken: Vec<verify.FailureId>) {
+        if s.published > s.last_id {
+            broken.push(verify.FailureId.invariant("otk_published", .Custom("published_exceeds_last_id")))
+        }
+        for i in 0u8..3u8 {
+            if i >= s.last_id && mask_has(s.present_mask, i) {
+                broken.push(verify.FailureId.invariant("otk_mask", .Custom("ghost_uncreated_key")))
+            }
+        }
+    }
+}
+
+priv fn fixed_seed(tag: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = tag ^ (i.to_u8() * 7u8 + 13u8)
+    }
+    out
+}
+
+priv struct OlmOtkSut {
+    acct: OlmAccount
+    gen_count: u8
+    pub_count: u8
+    pubs: [[u8; 32]; 3]
+}
+
+priv fn new_olm_otk_sut() -> OlmOtkSut {
+    let rng64: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 { rng64[i] = (i.to_u8() + 1u8) * 3u8 }
+    let s0 = fixed_seed(0x11u8)
+    let s1 = fixed_seed(0x22u8)
+    let s2 = fixed_seed(0x33u8)
+    OlmOtkSut {
+        acct: OlmAccount.new(rng64),
+        gen_count: 0u8,
+        pub_count: 0u8,
+        pubs: [
+            std.crypto.x25519_public(s0),
+            std.crypto.x25519_public(s1),
+            std.crypto.x25519_public(s2),
+        ],
+    }
+}
+
+impl verify.Sut<OtkState, OtkAct> for OlmOtkSut {
+    fn reset(mut sut: Self) {
+        sut = new_olm_otk_sut()
+    }
+
+    fn apply(mut sut: Self, a: OtkAct) fails { verify.Refused } {
+        match a {
+            .GenerateOne => {
+                if sut.gen_count >= 3u8 { fail verify.Refused {} }
+                let seed = fixed_seed(match sut.gen_count {
+                    0u8 => 0x11u8
+                    1u8 => 0x22u8
+                    _ => 0x33u8
+                })
+                let ok = (try sut.acct.generate_one_time_keys(1, seed)).is_ok()
+                if !ok { fail verify.Refused {} }
+                sut.gen_count += 1u8
+            }
+            .PublishAll => {
+                sut.acct.mark_keys_as_published()
+                sut.pub_count = sut.gen_count
+            }
+            .RemoveKey { idx } => {
+                if idx >= 3u8 { fail verify.Refused {} }
+                if !sut.acct.remove_one_time_key(sut.pubs[idx.to_u64()]) {
+                    fail verify.Refused {}
+                }
+            }
+            .RoundTripPickle => {
+                let key = fixed_seed(0x99u8)
+                let pickled = sut.acct.pickle(key)
+                let unpickled = OlmAccount.unpickle(key, pickled) catch {
+                    _ => fail verify.Refused {}
+                }
+                sut.acct = move unpickled
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> OtkState {
+        let mask: u8 = 0u8
+        let expected_unpub: u64 = 0
+        for i in 0u8..3u8 {
+            let probe = sut.acct.clone()
+            if probe.remove_one_time_key(sut.pubs[i.to_u64()]) {
+                mask = mask_set(mask, i)
+                if (i + 1u8) > sut.pub_count {
+                    expected_unpub += 1
+                }
+            }
+        }
+        // Assert unpublished_otk_count() matches exact remaining unpublished keys on every state!
+        assert sut.acct.unpublished_otk_count() == expected_unpub
+        OtkState {
+            last_id: sut.gen_count,
+            published: sut.pub_count,
+            present_mask: mask,
+        }
+    }
+}
+
+test "formal proof: OlmAccount OTK lifecycle conforms exhaustively to model with mutation gate" {
+    let sp = verify.spec<OtkModel, OtkState, OtkAct>(OtkModel {})
+    let space = sp.explore(.{ name: "olm_otk_lifecycle", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 12
+    let sut = new_olm_otk_sut()
+    sp.conform(space, mut sut, .{ name: "olm_otk_conform" })
+
+    // Mutation gate: verify planted bugs are caught
+    let bad_pub = verify.spec<OtkModel, OtkState, OtkAct>(OtkModel { bug_publish_past_last: true })
+        .try_explore(.{ name: "olm_otk_bad_pub" }).verdict
+    verify.assert_all_break([
+        verify.breaks("publish_past_last_id", bad_pub, op: .Some("otk_published"), kind: .Some(.Custom("published_exceeds_last_id"))),
+    ])
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2. Independent Single-Step Megolm Ratchet Oracle (`verify.compare`) +
+//    Semigroup / Monotonicity / Export Isolation Proofs (`megolm.blood`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Completely independent Matrix Megolm v1 single-step ratchet reference oracle.
+/// Never delegates to production `advance()` or `advance_to()`.
+priv fn megolm_oracle_step_once(mut r: [u8; 128], counter: u32) -> [u8; 128] {
+    let next = counter + 1
+    let mut_r = r
+    let h_idx: u64 = if (next & 0x00ffffffu32) == 0u32 {
+        0u64
+    } else if (next & 0x0000ffffu32) == 0u32 {
+        1u64
+    } else if (next & 0x000000ffu32) == 0u32 {
+        2u64
+    } else {
+        3u64
+    }
+    let src: [u8; 32] = fixed32(mut_r[h_idx * 32..h_idx * 32 + 32])
+    let lbl: [u8; 1] = [0u8]
+    for dest in h_idx..4u64 {
+        lbl[0] = dest.to_u8()
+        let v = std.crypto.hmac_sha256(src, lbl)
+        for i in 0..32u64 {
+            mut_r[dest * 32 + i] = v[i]
+        }
+    }
+    mut_r
+}
+
+priv fn megolm_oracle_advance(init_state: [u8; 128], start_idx: u32, steps: u32) -> ([u8; 32], [u8; 32], [u8; 16]) {
+    let cur = init_state
+    let c = start_idx
+    for _ in 0..steps {
+        cur = megolm_oracle_step_once(mut cur, c)
+        c += 1
+    }
+    message_keys(cur, "MEGOLM_KEYS")
+}
+
+@derive(Eq, Copy, Show)
+priv struct MegolmJumpCase {
+    base_idx: u32
+    delta: u32
+    seed_byte: u8
+}
+
+priv fn make_ratchet_bytes(seed: u8) -> [u8; 128] {
+    let out: [u8; 128] = [0u8; 128]
+    for i in 0..128u64 {
+        out[i] = seed ^ (i.to_u8().wrapping_mul(37u8).wrapping_add(11u8))
+    }
+    out
+}
+
+priv fn megolm_fast_keys(c: MegolmJumpCase) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let r = MegolmRatchet.new(make_ratchet_bytes(c.seed_byte), c.base_idx)
+    let _ = (try r.advance_to(c.base_idx + c.delta)).ok()
+    let (a, m, iv) = r.derive_keys()
+    let va: Vec<u8> = []; va.push_bytes(a)
+    let vm: Vec<u8> = []; vm.push_bytes(m)
+    let vi: Vec<u8> = []; vi.push_bytes(iv)
+    (va, vm, vi)
+}
+
+priv fn megolm_oracle_keys(c: MegolmJumpCase) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (a, m, iv) = megolm_oracle_advance(make_ratchet_bytes(c.seed_byte), c.base_idx, c.delta)
+    let va: Vec<u8> = []; va.push_bytes(a)
+    let vm: Vec<u8> = []; vm.push_bytes(m)
+    let vi: Vec<u8> = []; vi.push_bytes(iv)
+    (va, vm, vi)
+}
+
+test "formal proof: MegolmRatchet.advance_to matches independent single-step oracle across carry boundaries" {
+    verify.compare<MegolmJumpCase, (Vec<u8>, Vec<u8>, Vec<u8>)>(
+        .{ name: "megolm_fast_forward_oracle", seed: 202601, trials: 120 },
+        { mut t: std.Tape =>
+            let bucket = t.pick(5)
+            let base: u32 = match bucket {
+                0 => 0u32
+                1 => 252u32
+                2 => 65532u32
+                3 => 16777212u32
+                _ => t.uint_span(0, 100000).to_u32()
+            }
+            let delta = t.uint_span(0, 265).to_u32()
+            let seed = t.draw<u8>()
+            MegolmJumpCase { base_idx: base, delta, seed_byte: seed }
+        },
+        megolm_fast_keys,
+        megolm_oracle_keys,
+    )
+}
+
+test "formal proof: Megolm semigroup composition, backward rejection, and export_at forward-secrecy isolation" {
+    verify.property(.{ name: "megolm_semigroup_and_export", seed: 202602, trials: 80 }) { mut t =>
+        let seed = t.draw<u8>()
+        let rbytes = make_ratchet_bytes(seed)
+        let d1 = t.uint_span(1, 300).to_u32()
+        let d2 = t.uint_span(0, 300).to_u32()
+        let direct = MegolmRatchet.new(rbytes, 0)
+        let staged = MegolmRatchet.new(rbytes, 0)
+        let ok1 = (try direct.advance_to(d1 + d2)).is_ok()
+        let ok2 = (try staged.advance_to(d1)).is_ok()
+        let ok3 = (try staged.advance_to(d1 + d2)).is_ok()
+        if !ok1 || !ok2 || !ok3 { return false }
+        let (da, dm, div) = direct.derive_keys()
+        let (sa, sm, siv) = staged.derive_keys()
+        if !std.crypto.ct_eq(da, sa) || !std.crypto.ct_eq(dm, sm) || !std.crypto.ct_eq(div, siv) {
+            return false
+        }
+        // Backward jump must fail without mutating counter
+        let before = staged.message_index()
+        let back_err = (try staged.advance_to(before - 1)).is_err()
+        if !back_err || staged.message_index() != before { return false }
+
+        // Outbound -> Inbound export_at(split): messages >= split decrypt, messages < split fail!
+        let sign_seed = fixed_seed(seed ^ 0x5au8)
+        let out_sess = OutboundGroupSession.new(rbytes, sign_seed)
+        let sk = out_sess.session_key()
+        let .Ok(in_full) = try InboundGroupSession.from_session_key(sk) else { return false }
+        let .Ok(c0) = try out_sess.encrypt(b"msg-zero") else { return false }
+        let .Ok(c1) = try out_sess.encrypt(b"msg-one") else { return false }
+        let .Ok(c2) = try out_sess.encrypt(b"msg-two") else { return false }
+        let .Ok(exp1) = try in_full.export_at(1) else { return false }
+        let .Ok(in_exp) = try InboundGroupSession.from_export_key(exp1) else { return false }
+        if in_exp.first_known_index() != 1u32 { return false }
+        // Index 0 MUST NOT decrypt from an export taken at index 1 (forward secrecy)
+        if (try in_exp.decrypt(c0)).is_ok() { return false }
+        // Out-of-order decrypt (2 then 1) must succeed and preserve earliest known index 1
+        let .Ok(m2) = try in_exp.decrypt(c2) else { return false }
+        let .Ok(m1) = try in_exp.decrypt(c1) else { return false }
+        m2.message_index == 2u32 && m1.message_index == 1u32
+            && std.crypto.ct_eq(m2.plaintext, b"msg-two")
+            && std.crypto.ct_eq(m1.plaintext, b"msg-one")
+            && in_exp.first_known_index() == 1u32
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3. Property Proofs: Base58 Recovery Key, SSSS, Encrypted Attachments,
+//    Canonical JSON, Protobuf Varint, SAS DH Symmetry & Cross-Signing
+// ═════════════════════════════════════════════════════════════════════════════
+
+test "formal proof: SSSS Base58 recovery key bijection and single-character tamper rejection" {
+    verify.property(.{ name: "recovery_key_bijection_and_parity", seed: 202603, trials: 120 }) { mut t =>
+        let raw = t.bytes(32)
+        if raw.len() < 32 {
+            while raw.len() < 32 { raw.push(t.draw<u8>()) }
+        }
+        let key: [u8; 32] = fixed32(raw[..32])
+        let enc = encode_recovery_key(key)
+        // 48 Base58 digits + 11 group-separator spaces = 59 bytes
+        if enc.len() != 59 { return false }
+        let .Ok(dec) = try decode_recovery_key(enc) else { return false }
+        if !std.crypto.ct_eq(dec, key) { return false }
+
+        // Flip any non-space Base58 character -> parity / prefix check MUST reject
+        let pos = t.pick(59)
+        if enc.byte(pos) == ' ' { pos += 1 }
+        let bytes = std.bytes.Bytes.new()
+        for i in 0..enc.len() {
+            let b = enc.byte(i)
+            if i == pos {
+                bytes.push_byte(if b == '1' { '2' } else { '1' })
+            } else {
+                bytes.push_byte(b)
+            }
+        }
+        let tampered = bytes.to_str() ?? ""
+        (try decode_recovery_key(tampered)).is_err()
+    }
+}
+
+test "formal proof: SSSS secrets and Matrix v2 attachments round-trip and reject 1-byte tampering" {
+    verify.property(.{ name: "ssss_and_attachment_integrity", seed: 202604, trials: 80 }) { mut t =>
+        let key = fixed_seed(t.draw<u8>())
+        let iv_seed = fixed_seed(t.draw<u8>() ^ 0xa5u8)
+        let iv: [u8; 16] = fixed16(iv_seed[..16])
+        let msg = t.bytes(64)
+        let sec = encrypt_secret(key, "m.cross_signing.master", msg.view_of(), iv)
+        // Verify bit 63 is cleared in stored IV
+        let .Ok(dec_iv) = try unb64(sec.iv) else { return false }
+        if dec_iv.len() != 16 || (dec_iv[8] & 128u8) != 0u8 { return false }
+        let .Ok(plain) = try decrypt_secret(key, "m.cross_signing.master", sec) else { return false }
+        if !std.crypto.ct_eq(plain, msg) { return false }
+        // Wrong secret name must fail MAC check
+        if (try decrypt_secret(key, "m.cross_signing.self_signing", sec)).is_ok() { return false }
+
+        // Matrix v2 encrypted attachment round-trip + lower 64-bit IV zeroing + JSON codec + tamper rejection
+        let att = encrypt_attachment(msg.view_of(), key, iv)
+        let .Ok(att_iv) = try unb64(att.iv_b64) else { return false }
+        if att_iv.len() != 16 { return false }
+        for z in 8..16u64 {
+            if att_iv[z] != 0u8 { return false }
+        }
+        let encoded_json = encode_encrypted_file_json("mxc://plasma.chat/abc", att)
+        let .Ok((u, k, iv_s, sha)) = try decode_encrypted_file_json(encoded_json) else { return false }
+        if u != "mxc://plasma.chat/abc" { return false }
+        let .Ok(att_plain) = try decrypt_attachment(att.ciphertext.view_of(), k, iv_s, sha) else { return false }
+        if !std.crypto.ct_eq(att_plain, msg) { return false }
+        if !att.ciphertext.is_empty() {
+            let bad = att.ciphertext.clone()
+            let flip_i = t.pick(bad.len())
+            bad[flip_i] ^= 1u8
+            if (try decrypt_attachment(bad.view_of(), k, iv_s, sha)).is_ok() { return false }
+        }
+        true
+    }
+}
+
+test "formal proof: Canonical JSON idempotence, permutation invariance, signing exclusion, and Ed25519 tamper rejection" {
+    verify.property(.{ name: "canonical_json_and_signatures", seed: 202605, trials: 80 }) { mut t =>
+        let a = t.int_span(-100000, 100000)
+        let b = t.bool()
+        let label = t.ascii(16)
+        let w1 = std.json.Writer.new()
+        w1.object { mut w =>
+            w.field_str("z_key", label)
+            w.field_i64("a_num", a)
+            w.field_bool("m_flag", b)
+            w.field_object("nested") { mut w =>
+                w.field_str("signatures", "must_stay_signed")
+                w.field_i64("v", 1)
+            }
+            w.field_object("unsigned") { mut w =>
+                w.field_i64("age", 42)
+            }
+        }
+        let w2 = std.json.Writer.new()
+        w2.object { mut w =>
+            w.field_object("unsigned") { mut w =>
+                w.field_i64("age", 9999)
+            }
+            w.field_bool("m_flag", b)
+            w.field_object("nested") { mut w =>
+                w.field_i64("v", 1)
+                w.field_str("signatures", "must_stay_signed")
+            }
+            w.field_i64("a_num", a)
+            w.field_str("z_key", label)
+        }
+        let j1 = w1.finish()
+        let j2 = w2.finish()
+        let .Ok(v1) = try std.json.Value.parse(j1) else { return false }
+        let .Ok(v2) = try std.json.Value.parse(j2) else { return false }
+        // Top-level unsigned excluded; nested signatures preserved; key permutation invariant
+        let .Ok(s1) = try canonicalize_for_signing(v1) else { return false }
+        let .Ok(s2) = try canonicalize_for_signing(v2) else { return false }
+        if s1 != s2 || !s1.contains("must_stay_signed") || s1.contains("age") { return false }
+        // Idempotence
+        let .Ok(c1) = try canonicalize_str(j1) else { return false }
+        let .Ok(c2) = try canonicalize_str(c1) else { return false }
+        if c1 != c2 { return false }
+
+        // Ed25519 sign & verify round-trip + wrong-key rejection
+        let seed = fixed_seed(t.draw<u8>())
+        let pubk = std.crypto.ed25519_public(seed)
+        let wrong_pub = std.crypto.ed25519_public(fixed_seed(t.draw<u8>() ^ 0xffu8))
+        let .Ok(signed) = try sign_json(j1, "@alice:x", "ed25519:DEV1", seed) else { return false }
+        if !verify_json(signed, "@alice:x", "ed25519:DEV1", pubk) { return false }
+        if !std.crypto.ct_eq(pubk, wrong_pub) && verify_json(signed, "@alice:x", "ed25519:DEV1", wrong_pub) {
+            return false
+        }
+        true
+    }
+}
+
+test "formal proof: protobuf varint codec round-trips all u64 boundaries and rejects truncation" {
+    verify.property(.{ name: "protobuf_varint_roundtrip", seed: 202606, trials: 200 }) { mut t =>
+        let bucket = t.pick(6)
+        let v: u64 = match bucket {
+            0 => 0u64
+            1 => 127u64
+            2 => 128u64
+            3 => std.u32.MAX.to_u64()
+            4 => std.u64.MAX
+            _ => t.draw<u64>()
+        }
+        let buf: Vec<u8> = []
+        write_varint(mut buf, v)
+        let at: u64 = 0
+        let .Ok(got) = try read_varint(buf.view_of(), mut at) else { return false }
+        if got != v || at != buf.len() { return false }
+        if buf.len() > 1 {
+            let trunc_at: u64 = 0
+            let trunc_end = buf.len() - 1
+            if (try read_varint(buf[..trunc_end], mut trunc_at)).is_ok() { return false }
+        }
+        true
+    }
+}
+
+test "formal proof: SAS DH symmetry and cross-signing trust chain tamper rejection" {
+    verify.property(.{ name: "sas_and_cross_signing_soundness", seed: 202607, trials: 40 }) { mut t =>
+        let sa = fixed_seed(t.draw<u8>())
+        let sb = fixed_seed(t.draw<u8>() ^ 0x3cu8)
+        let alice = SasSession.new(sa)
+        let bob = SasSession.new(sb)
+        let .Ok(sh_a) = try alice.compute_shared_secret(bob.public_key_b64()) else { return false }
+        let .Ok(sh_b) = try bob.compute_shared_secret(alice.public_key_b64()) else { return false }
+        if !std.crypto.ct_eq(sh_a, sh_b) { return false }
+        let info = "MATRIX_KEY_VERIFICATION_SAS|@a:x|D1|@b:x|D2|txn1"
+        let em_a = derive_emoji(sh_a, info)
+        let em_b = derive_emoji(sh_b, info)
+        let dec_a = derive_decimals(sh_a, info)
+        let dec_b = derive_decimals(sh_b, info)
+        if em_a != em_b || dec_a != dec_b || em_a.len() != 7 { return false }
+
+        // Cross-signing chain: valid 4-link chain verifies; wrong peer_user_id or wrong own_master_pub fails!
+        let a_rng: [u8; 96] = [0u8; 96]
+        let b_rng: [u8; 96] = [0u8; 96]
+        let base_b = t.draw<u8>()
+        for i in 0..96u64 {
+            a_rng[i] = base_b ^ (i.to_u8() + 1u8)
+            b_rng[i] = base_b ^ (i.to_u8() + 101u8)
+        }
+        let a_cs = CrossSigningKeys.generate(a_rng)
+        let b_cs = CrossSigningKeys.generate(b_rng)
+        let dev_seed = fixed_seed(base_b ^ 0x77u8)
+        let dev_ed = b64(std.crypto.ed25519_public(dev_seed))
+        let raw_dev = "{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\"],\"device_id\":\"BDEV1\",\"keys\":{\"ed25519:BDEV1\":\"${dev_ed}\"},\"user_id\":\"@bob:x\"}"
+        let .Ok(self_signed_dev) = try sign_json(raw_dev, "@bob:x", "ed25519:BDEV1", dev_seed) else { return false }
+        let .Ok(ssk_signed_dev) = try sign_device_json(b_cs.self_signing, "@bob:x", self_signed_dev) else { return false }
+        let .Ok(signed_b_master) = try sign_peer_master_key(a_cs.user_signing, "@alice:x", b_cs.master_key_json("@bob:x")) else { return false }
+        let a_usk = a_cs.user_signing_key_json("@alice:x")
+        let b_ssk = b_cs.self_signing_key_json("@bob:x")
+        if !verify_user_device_via_cross_signing(
+            a_cs.master.public_bytes(), a_usk, signed_b_master, b_ssk, ssk_signed_dev,
+            "@alice:x", "@bob:x", "BDEV1",
+        ) {
+            return false
+        }
+        // Wrong master pubkey or wrong device ID MUST be rejected!
+        if verify_user_device_via_cross_signing(
+            b_cs.master.public_bytes(), a_usk, signed_b_master, b_ssk, ssk_signed_dev,
+            "@alice:x", "@bob:x", "BDEV1",
+        ) {
+            return false
+        }
+        if verify_user_device_via_cross_signing(
+            a_cs.master.public_bytes(), a_usk, signed_b_master, b_ssk, ssk_signed_dev,
+            "@alice:x", "@bob:x", "BDEV2",
+        ) {
+            return false
+        }
+        true
+    }
+}

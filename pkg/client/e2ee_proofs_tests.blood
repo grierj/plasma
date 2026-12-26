@@ -1,0 +1,581 @@
+namespace plasma.client
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 1. SAS Verification Handshake & Trust Commitment Formal Proof
+//    (`Model` + `explore` + `liveness` + `verify.breaks`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum SasPhase {
+    Idle
+    Requested
+    Started
+    Accepted
+    ShowingSas
+    Confirmed
+    Verified
+    Cancelled
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct SasProtoState {
+    phase: SasPhase
+    initiator: bool
+    wildcard: bool
+    bound_dev: u8        // 0 = unbound, 1 = dev1, 2 = dev2
+    commit_ok: bool
+    key_exchanged: bool
+    local_confirmed: bool
+    peer_mac_ok: bool
+    device_trusted: bool
+    master_trusted: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum SasProtoAct {
+    BeginDirect { dev: u8 }
+    BeginWildcard
+    RecvReady { dev: u8 }
+    RecvAccept
+    RecvKey { commit_matches: bool }
+    UserConfirm
+    RecvMac { valid: bool, includes_master: bool }
+    Cancel
+    Stutter
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum SasPred {
+    InProgress
+    Terminal
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum SasLaw {
+    Progress
+}
+
+@derive(Copy)
+priv struct SasProtoModel {
+    bug_skip_local_confirm: bool = false
+    bug_trust_master_before_confirm: bool = false
+    bug_resurrect_cancelled: bool = false
+}
+
+impl verify.Named<SasProtoAct> for SasProtoModel {
+    fn action_name(_m: Self, a: SasProtoAct) -> str {
+        match a {
+            .BeginDirect { dev } => "begin_direct_${dev}"
+            .BeginWildcard => "begin_wildcard"
+            .RecvReady { dev } => "recv_ready_${dev}"
+            .RecvAccept => "recv_accept"
+            .RecvKey { commit_matches } => if commit_matches { "recv_key_ok" } else { "recv_key_bad" }
+            .UserConfirm => "user_confirm"
+            .RecvMac { valid, includes_master } => "recv_mac_${valid}_${includes_master}"
+            .Cancel => "cancel"
+            .Stutter => "stutter"
+        }
+    }
+}
+
+impl verify.Model<SasProtoState, SasProtoAct> for SasProtoModel {
+    fn init(_m: Self, mut out: Vec<SasProtoState>) {
+        out.push(SasProtoState {
+            phase: .Idle,
+            initiator: true,
+            wildcard: false,
+            bound_dev: 0u8,
+            commit_ok: false,
+            key_exchanged: false,
+            local_confirmed: false,
+            peer_mac_ok: false,
+            device_trusted: false,
+            master_trusted: false,
+        })
+    }
+
+    fn actions(m: Self, s: SasProtoState, mut out: Vec<SasProtoAct>) {
+        match s.phase {
+            .Idle => {
+                out.push(.BeginDirect { dev: 1u8 })
+                out.push(.BeginWildcard)
+                out.push(.Stutter)
+            }
+            .Requested => {
+                out.push(.RecvReady { dev: 1u8 })
+                if s.wildcard { out.push(.RecvReady { dev: 2u8 }) }
+                out.push(.Cancel)
+            }
+            .Started => {
+                out.push(.RecvAccept)
+                out.push(.Cancel)
+            }
+            .Accepted => {
+                out.push(.RecvKey { commit_matches: true })
+                out.push(.RecvKey { commit_matches: false })
+                out.push(.Cancel)
+            }
+            .ShowingSas => {
+                out.push(.UserConfirm)
+                if !s.peer_mac_ok {
+                    out.push(.RecvMac { valid: true, includes_master: true })
+                    out.push(.RecvMac { valid: false, includes_master: false })
+                }
+                out.push(.Cancel)
+            }
+            .Confirmed => {
+                out.push(.RecvMac { valid: true, includes_master: true })
+                out.push(.RecvMac { valid: false, includes_master: false })
+                out.push(.Cancel)
+            }
+            .Verified => {
+                out.push(.Stutter)
+            }
+            .Cancelled => {
+                if m.bug_resurrect_cancelled {
+                    out.push(.RecvMac { valid: true, includes_master: false })
+                }
+                out.push(.Stutter)
+            }
+        }
+    }
+
+    fn step(m: Self, s: SasProtoState, a: SasProtoAct) -> Option<SasProtoState> {
+        let next = s
+        match a {
+            .BeginDirect { dev } => {
+                if s.phase != .Idle { return .None }
+                next.phase = .Requested
+                next.initiator = true
+                next.wildcard = false
+                next.bound_dev = dev
+                .Some(next)
+            }
+            .BeginWildcard => {
+                if s.phase != .Idle { return .None }
+                next.phase = .Requested
+                next.initiator = true
+                next.wildcard = true
+                next.bound_dev = 0u8
+                .Some(next)
+            }
+            .RecvReady { dev } => {
+                if s.phase != .Requested { return .None }
+                if !s.wildcard && dev != s.bound_dev { return .None }
+                next.wildcard = false
+                next.bound_dev = dev
+                next.phase = .Started
+                .Some(next)
+            }
+            .RecvAccept => {
+                if s.phase != .Started { return .None }
+                next.phase = .Accepted
+                .Some(next)
+            }
+            .RecvKey { commit_matches } => {
+                if s.phase != .Accepted { return .None }
+                if !commit_matches {
+                    next.phase = .Cancelled
+                    return .Some(next)
+                }
+                next.commit_ok = true
+                next.key_exchanged = true
+                next.phase = .ShowingSas
+                .Some(next)
+            }
+            .UserConfirm => {
+                if s.phase != .ShowingSas { return .None }
+                next.local_confirmed = true
+                if s.peer_mac_ok {
+                    next.phase = .Verified
+                    next.device_trusted = true
+                    next.master_trusted = true
+                } else {
+                    next.phase = .Confirmed
+                }
+                .Some(next)
+            }
+            .RecvMac { valid, includes_master } => {
+                if s.phase == .Cancelled && m.bug_resurrect_cancelled {
+                    next.phase = .Verified
+                    next.device_trusted = true
+                    return .Some(next)
+                }
+                if s.phase != .ShowingSas && s.phase != .Confirmed { return .None }
+                if !valid {
+                    next.phase = .Cancelled
+                    return .Some(next)
+                }
+                next.peer_mac_ok = true
+                if includes_master && m.bug_trust_master_before_confirm && s.phase == .ShowingSas {
+                    next.master_trusted = true
+                }
+                if s.phase == .Confirmed || m.bug_skip_local_confirm {
+                    next.phase = .Verified
+                    next.device_trusted = true
+                    if includes_master { next.master_trusted = true }
+                }
+                .Some(next)
+            }
+            .Cancel => {
+                if s.phase == .Idle || s.phase == .Verified || s.phase == .Cancelled { return .None }
+                next.phase = .Cancelled
+                .Some(next)
+            }
+            .Stutter => .Some(s)
+        }
+    }
+
+    fn check(_m: Self, s: SasProtoState, mut broken: Vec<verify.FailureId>) {
+        // Safety 1: Device trust requires verified phase + commitment + key exchange + local confirm + valid peer MAC + bound device
+        if s.device_trusted || s.phase == .Verified {
+            if !s.local_confirmed {
+                broken.push(verify.FailureId.invariant("sas_trust", .Custom("verified_without_user_confirm")))
+            }
+            if !s.commit_ok || !s.key_exchanged || !s.peer_mac_ok || s.bound_dev == 0u8 {
+                broken.push(verify.FailureId.invariant("sas_trust", .Custom("verified_without_crypto_proof")))
+            }
+        }
+        // Safety 2: Master-key trust must NEVER be committed before full Verified state
+        if s.master_trusted && s.phase != .Verified {
+            broken.push(verify.FailureId.invariant("sas_master_trust", .Custom("master_trusted_before_verified")))
+        }
+        // Safety 3: Once past Requested, wildcard MUST be resolved to a single bound device
+        if s.phase != .Idle && s.phase != .Requested && s.phase != .Cancelled {
+            if s.wildcard || s.bound_dev == 0u8 {
+                broken.push(verify.FailureId.invariant("sas_binding", .Custom("unbound_device_past_requested")))
+            }
+        }
+    }
+}
+
+impl verify.Temporal<SasProtoState, SasProtoAct, SasPred, SasLaw> for SasProtoModel {
+    fn law(_m: Self, a: SasProtoAct) -> Option<SasLaw> {
+        match a {
+            .RecvReady { .. } | .RecvAccept | .RecvKey { .. } | .UserConfirm | .RecvMac { .. } | .Cancel => .Some(.Progress)
+            _ => .None
+        }
+    }
+
+    fn holds(_m: Self, p: SasPred, s: SasProtoState) -> bool {
+        match p {
+            .InProgress => s.phase != .Idle && s.phase != .Verified && s.phase != .Cancelled
+            .Terminal => s.phase == .Verified || s.phase == .Cancelled
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<SasPred>>, mut fair: Vec<verify.Fairness<SasLaw>>) {
+        props.push(.LeadsTo { trigger: .InProgress, response: .Terminal })
+        fair.push(.Weak { law: .Progress })
+    }
+}
+
+test "formal proof: SAS verification safety, master-trust commitment, termination liveness, and mutation gates" {
+    let sp = verify.spec<SasProtoModel, SasProtoState, SasProtoAct>(SasProtoModel {})
+    let space = sp.explore(.{ name: "sas_verification", deadlock: true })
+    assert space.is_exhausted() && space.states_len() >= 10
+    sp.liveness(space, .{ name: "sas_verification_liveness" })
+
+    let m1 = verify.spec<SasProtoModel, SasProtoState, SasProtoAct>(SasProtoModel { bug_skip_local_confirm: true })
+        .try_explore(.{ name: "sas_mut_confirm" }).verdict
+    let m2 = verify.spec<SasProtoModel, SasProtoState, SasProtoAct>(SasProtoModel { bug_trust_master_before_confirm: true })
+        .try_explore(.{ name: "sas_mut_master" }).verdict
+    let m3 = verify.spec<SasProtoModel, SasProtoState, SasProtoAct>(SasProtoModel { bug_resurrect_cancelled: true })
+        .try_explore(.{ name: "sas_mut_resurrect" }).verdict
+    verify.assert_all_break([
+        verify.breaks("skip_local_confirm", m1, op: .Some("sas_trust"), kind: .Some(.Custom("verified_without_user_confirm"))),
+        verify.breaks("trust_master_early", m2, op: .Some("sas_master_trust"), kind: .Some(.Custom("master_trusted_before_verified"))),
+        verify.breaks("resurrect_cancelled", m3, op: .Some("sas_trust"), kind: .Some(.Custom("verified_without_user_confirm"))),
+    ])
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2. Outbound Megolm Session Rotation & Recipient Authorization Formal Proof
+//    (`Model` + `explore` + `verify.breaks`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 2 peer devices: bit 0 = peer_dev_a, bit 1 = peer_dev_b.
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct OutboundState {
+    eligible_mask: u8        // currently joined, active, non-blacklisted devices
+    exposed_mask: u8         // devices that have EVER received (or may have received) current session key
+    msg_count: u8            // 0..=2 (2 == rotation threshold in abstract model)
+    expired_or_rollback: bool
+    leaked_to_ineligible: bool
+    reused_after_revocation: bool
+    reused_after_limit: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum OutboundAct {
+    MemberLeaveOrBlacklist { dev: u8 }
+    MemberJoin { dev: u8 }
+    TimeLimitOrRollback
+    SendEncrypted
+}
+
+@derive(Copy)
+priv struct OutboundModel {
+    bug_skip_rotation_on_leave: bool = false
+    bug_share_to_blacklisted: bool = false
+}
+
+impl verify.Named<OutboundAct> for OutboundModel {
+    fn action_name(_m: Self, a: OutboundAct) -> str {
+        match a {
+            .MemberLeaveOrBlacklist { dev } => "revoke_${dev}"
+            .MemberJoin { dev } => "join_${dev}"
+            .TimeLimitOrRollback => "time_or_rollback"
+            .SendEncrypted => "send_encrypted"
+        }
+    }
+}
+
+impl verify.Model<OutboundState, OutboundAct> for OutboundModel {
+    fn init(_m: Self, mut out: Vec<OutboundState>) {
+        out.push(OutboundState {
+            eligible_mask: 3u8,
+            exposed_mask: 0u8,
+            msg_count: 0u8,
+            expired_or_rollback: false,
+            leaked_to_ineligible: false,
+            reused_after_revocation: false,
+            reused_after_limit: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: OutboundState, mut out: Vec<OutboundAct>) {
+        out.push(.MemberLeaveOrBlacklist { dev: 0u8 })
+        out.push(.MemberLeaveOrBlacklist { dev: 1u8 })
+        out.push(.MemberJoin { dev: 0u8 })
+        out.push(.MemberJoin { dev: 1u8 })
+        out.push(.TimeLimitOrRollback)
+        out.push(.SendEncrypted)
+    }
+
+    fn step(m: Self, s: OutboundState, a: OutboundAct) -> Option<OutboundState> {
+        let next = s
+        match a {
+            .MemberLeaveOrBlacklist { dev } => {
+                let bit = 1u8 << dev
+                if (s.eligible_mask & bit) == 0u8 { return .None }
+                next.eligible_mask = s.eligible_mask & ~bit
+                .Some(next)
+            }
+            .MemberJoin { dev } => {
+                let bit = 1u8 << dev
+                if (s.eligible_mask & bit) != 0u8 { return .None }
+                next.eligible_mask = s.eligible_mask | bit
+                .Some(next)
+            }
+            .TimeLimitOrRollback => {
+                if s.expired_or_rollback { return .None }
+                next.expired_or_rollback = true
+                .Some(next)
+            }
+            .SendEncrypted => {
+                let revoked_held_key = (s.exposed_mask & ~s.eligible_mask) != 0u8
+                let over_limit = s.msg_count >= 2u8 || s.expired_or_rollback
+                let must_rotate = over_limit || (revoked_held_key && !m.bug_skip_rotation_on_leave)
+                if must_rotate {
+                    next.exposed_mask = 0u8
+                    next.msg_count = 0u8
+                    next.expired_or_rollback = false
+                } else {
+                    if revoked_held_key { next.reused_after_revocation = true }
+                    if over_limit { next.reused_after_limit = true }
+                }
+                let share_targets = if m.bug_share_to_blacklisted { 3u8 } else { s.eligible_mask }
+                if (share_targets & ~s.eligible_mask) != 0u8 {
+                    next.leaked_to_ineligible = true
+                }
+                next.exposed_mask = next.exposed_mask | share_targets
+                next.msg_count += 1u8
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: OutboundState, mut broken: Vec<verify.FailureId>) {
+        if s.leaked_to_ineligible {
+            broken.push(verify.FailureId.invariant("outbound_auth", .Custom("key_shared_to_ineligible")))
+        }
+        if s.reused_after_revocation {
+            broken.push(verify.FailureId.invariant("outbound_rotation", .Custom("reused_after_member_revoked")))
+        }
+        if s.reused_after_limit {
+            broken.push(verify.FailureId.invariant("outbound_rotation", .Custom("reused_past_limit")))
+        }
+    }
+}
+
+test "formal proof: outbound Megolm rotation and recipient authorization with mutation gates" {
+    let sp = verify.spec<OutboundModel, OutboundState, OutboundAct>(OutboundModel {})
+    let space = sp.explore(.{ name: "outbound_megolm_policy", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 16
+
+    let m_rot = verify.spec<OutboundModel, OutboundState, OutboundAct>(OutboundModel { bug_skip_rotation_on_leave: true })
+        .try_explore(.{ name: "outbound_mut_rot" }).verdict
+    let m_blk = verify.spec<OutboundModel, OutboundState, OutboundAct>(OutboundModel { bug_share_to_blacklisted: true })
+        .try_explore(.{ name: "outbound_mut_blk" }).verdict
+    verify.assert_all_break([
+        verify.breaks("skip_rotation_on_leave", m_rot, op: .Some("outbound_rotation"), kind: .Some(.Custom("reused_after_member_revoked"))),
+        verify.breaks("share_to_blacklisted", m_blk, op: .Some("outbound_auth"), kind: .Some(.Custom("key_shared_to_ineligible"))),
+    ])
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3. Inbound Megolm Replay Protection & Session Ownership Formal Proof
+//    (`Model` + `explore` + `verify.breaks`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Inbound session state for one `(room, sender_key, session_id)` across 2 message indices (0, 1).
+/// `slot0`/`slot1`: 0 = unused, 1 = ev_a, 2 = ev_b.
+/// `owner`: 0 = unknown, 1 = alice, 2 = bob.
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct InboundState {
+    has_session: bool
+    earliest: u8           // 0 or 1
+    owner: u8              // 0 = unknown, 1 = alice, 2 = bob
+    slot0: u8
+    slot1: u8
+    replay_collision: bool
+    owner_hijacked: bool
+    earliest_regressed: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum InboundAct {
+    ImportSession { earliest: u8, owner: u8 }
+    DecryptEvent { idx: u8, ev_id: u8, sender: u8, auth_ok: bool }
+    RestartClient
+}
+
+@derive(Copy)
+priv struct InboundModel {
+    bug_allow_replay_override: bool = false
+    bug_overwrite_owner: bool = false
+    bug_regress_earliest: bool = false
+}
+
+impl verify.Named<InboundAct> for InboundModel {
+    fn action_name(_m: Self, a: InboundAct) -> str {
+        match a {
+            .ImportSession { earliest, owner } => "import_e${earliest}_o${owner}"
+            .DecryptEvent { idx, ev_id, sender, auth_ok } => "decrypt_i${idx}_e${ev_id}_s${sender}_${auth_ok}"
+            .RestartClient => "restart"
+        }
+    }
+}
+
+impl verify.Model<InboundState, InboundAct> for InboundModel {
+    fn init(_m: Self, mut out: Vec<InboundState>) {
+        out.push(InboundState {
+            has_session: false,
+            earliest: 1u8,
+            owner: 0u8,
+            slot0: 0u8,
+            slot1: 0u8,
+            replay_collision: false,
+            owner_hijacked: false,
+            earliest_regressed: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: InboundState, mut out: Vec<InboundAct>) {
+        out.push(.ImportSession { earliest: 1u8, owner: 0u8 })
+        out.push(.ImportSession { earliest: 1u8, owner: 1u8 })
+        out.push(.ImportSession { earliest: 0u8, owner: 1u8 })
+        out.push(.ImportSession { earliest: 0u8, owner: 2u8 })
+        out.push(.DecryptEvent { idx: 0u8, ev_id: 1u8, sender: 1u8, auth_ok: true })
+        out.push(.DecryptEvent { idx: 0u8, ev_id: 2u8, sender: 1u8, auth_ok: true })
+        out.push(.DecryptEvent { idx: 0u8, ev_id: 1u8, sender: 2u8, auth_ok: true })
+        out.push(.DecryptEvent { idx: 1u8, ev_id: 1u8, sender: 1u8, auth_ok: true })
+        out.push(.DecryptEvent { idx: 1u8, ev_id: 2u8, sender: 1u8, auth_ok: true })
+        out.push(.DecryptEvent { idx: 1u8, ev_id: 2u8, sender: 1u8, auth_ok: false })
+        out.push(.RestartClient)
+    }
+
+    fn step(m: Self, s: InboundState, a: InboundAct) -> Option<InboundState> {
+        let next = s
+        match a {
+            .ImportSession { earliest, owner } => {
+                if !s.has_session {
+                    next.has_session = true
+                    next.earliest = earliest
+                    next.owner = owner
+                    return .Some(next)
+                }
+                let better = earliest < s.earliest
+                if m.bug_regress_earliest && earliest > s.earliest {
+                    next.earliest = earliest
+                    next.earliest_regressed = true
+                } else if better {
+                    next.earliest = earliest
+                }
+                if m.bug_overwrite_owner && s.owner != 0u8 && owner != s.owner {
+                    next.owner = owner
+                    next.owner_hijacked = true
+                } else if s.owner == 0u8 && owner != 0u8 && better {
+                    next.owner = owner
+                }
+                .Some(next)
+            }
+            .DecryptEvent { idx, ev_id, sender, auth_ok } => {
+                if !s.has_session || idx < s.earliest || !auth_ok {
+                    // Failed decryption MUST NOT modify replay slots
+                    return .Some(s)
+                }
+                if s.owner != 0u8 && sender != s.owner {
+                    return .Some(s)
+                }
+                let cur_slot = if idx == 0u8 { s.slot0 } else { s.slot1 }
+                if cur_slot == 0u8 {
+                    if idx == 0u8 { next.slot0 = ev_id } else { next.slot1 = ev_id }
+                } else if cur_slot != ev_id {
+                    if m.bug_allow_replay_override {
+                        if idx == 0u8 { next.slot0 = ev_id } else { next.slot1 = ev_id }
+                        next.replay_collision = true
+                    } else {
+                        return .Some(s)
+                    }
+                }
+                .Some(next)
+            }
+            .RestartClient => {
+                // Durable replay slots, earliest index, and established owner survive restart
+                .Some(s)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: InboundState, mut broken: Vec<verify.FailureId>) {
+        if s.replay_collision {
+            broken.push(verify.FailureId.invariant("inbound_replay", .Custom("distinct_event_reused_index")))
+        }
+        if s.owner_hijacked {
+            broken.push(verify.FailureId.invariant("inbound_owner", .Custom("established_owner_overwritten")))
+        }
+        if s.earliest_regressed {
+            broken.push(verify.FailureId.invariant("inbound_earliest", .Custom("earliest_index_regressed")))
+        }
+    }
+}
+
+test "formal proof: inbound Megolm replay protection, ownership stability, and earliest-index monotonicity" {
+    let sp = verify.spec<InboundModel, InboundState, InboundAct>(InboundModel {})
+    let space = sp.explore(.{ name: "inbound_megolm_replay", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 10
+
+    let m_rep = verify.spec<InboundModel, InboundState, InboundAct>(InboundModel { bug_allow_replay_override: true })
+        .try_explore(.{ name: "inbound_mut_rep" }).verdict
+    let m_own = verify.spec<InboundModel, InboundState, InboundAct>(InboundModel { bug_overwrite_owner: true })
+        .try_explore(.{ name: "inbound_mut_own" }).verdict
+    let m_ear = verify.spec<InboundModel, InboundState, InboundAct>(InboundModel { bug_regress_earliest: true })
+        .try_explore(.{ name: "inbound_mut_ear" }).verdict
+    verify.assert_all_break([
+        verify.breaks("allow_replay_override", m_rep, op: .Some("inbound_replay"), kind: .Some(.Custom("distinct_event_reused_index"))),
+        verify.breaks("overwrite_established_owner", m_own, op: .Some("inbound_owner"), kind: .Some(.Custom("established_owner_overwritten"))),
+        verify.breaks("regress_earliest_index", m_ear, op: .Some("inbound_earliest"), kind: .Some(.Custom("earliest_index_regressed"))),
+    ])
+}

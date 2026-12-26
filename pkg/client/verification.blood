@@ -46,6 +46,7 @@ priv fn sas_reset_session(mut mgr: E2eeManager, ed: str, initiator: bool, wildca
     mgr.commitment = ""
     mgr.sas_mac_algo = "hkdf-hmac-sha256.v2"
     mgr.sas_wildcard = wildcard
+    mgr.peer_verified_master_pubs = []
 }
 
 priv fn sas_begin(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore,
@@ -92,6 +93,7 @@ priv fn sas_cancel(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, rea
     state.cancel_reason = .Some(reason.clone())
     mgr.sas_session = .None
     mgr.sas_wildcard = false
+    mgr.peer_verified_master_pubs = []
     mgr.sas_state = .Some(state.clone())
     if notify { sas_send(mut mc, state, "cancel", ",\"code\":\"m.user\",\"reason\":${q(reason)}")? }
 }
@@ -186,11 +188,10 @@ priv fn sas_build_and_send_mac(
 }
 
 priv fn sas_verify_peer_mac(
-    mgr: E2eeManager,
-    mut store: plasma.store.PlasmaStore,
+    mut mgr: E2eeManager,
     state: plasma.model.SasVerificationState,
     n: std.json.DocNode,
-) -> bool needs { std.sys.Fs } fails { Error } {
+) -> bool fails { Error } {
     let (shared, info) = sas_mac_info(mgr, state, false)?
     let .Some(mac_obj) = n.get("mac") else { return false }
     if !mac_obj.is_object() { return false }
@@ -231,15 +232,8 @@ priv fn sas_verify_peer_mac(
     }
     if !saw_device_key { return false }
 
-    // 3. Mark any verified cross-signing master key for this user.
-    if !verified_master_pubs.is_empty() {
-        let peer_cs = store.load_cross_signing_keys(state.peer_user_id) catch { err => fail Error.Store { err } }
-        for k in peer_cs {
-            if k.usage == "master" && verified_master_pubs.contains(k.pubkey) {
-                store.set_cross_signing_verified(state.peer_user_id, "master", true) catch { err => fail Error.Store { err } }
-            }
-        }
-    }
+    // 3. Stage verified cross-signing master pubkeys; commit trust ONLY in sas_finish after user confirmation!
+    mgr.peer_verified_master_pubs = move verified_master_pubs
     true
 }
 
@@ -293,6 +287,14 @@ priv fn sas_finish(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut
         if dev.device_id != state.peer_device_id || dev.ed25519_key != mgr.peer_ed || dev.blacklisted { continue }
         sas_send(mut mc, state, "done", "")?
         store.set_device_verified(state.peer_user_id, state.peer_device_id, true) catch { err => fail Error.Store { err } }
+        if !mgr.peer_verified_master_pubs.is_empty() {
+            let peer_cs = store.load_cross_signing_keys(state.peer_user_id) catch { err => fail Error.Store { err } }
+            for k in peer_cs {
+                if k.usage == "master" && mgr.peer_verified_master_pubs.contains(k.pubkey) {
+                    store.set_cross_signing_verified(state.peer_user_id, "master", true) catch { err => fail Error.Store { err } }
+                }
+            }
+        }
         if state.peer_user_id != mgr.user_id {
             sign_peer_master_on_sas(mut mgr, mut mc, mut store, state.peer_user_id)?
         } else {
@@ -302,6 +304,7 @@ priv fn sas_finish(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut
         state.stage = .Verified
         mgr.sas_session = .None
         mgr.sas_wildcard = false
+        mgr.peer_verified_master_pubs = []
         return
     }
     fail crypto_error(.InvalidKey)
@@ -436,7 +439,7 @@ priv fn sas_event(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut 
             show_sas(mgr, session, mut state)?
         }
         "m.key.verification.mac" if state.stage == .ShowingSas || state.stage == .Confirmed => {
-            if !sas_verify_peer_mac(mgr, mut store, state, n)? {
+            if !sas_verify_peer_mac(mut mgr, state, n)? {
                 return sas_cancel(mut mgr, mut mc, "MAC mismatch", true)?
             }
             mgr.peer_mac = true
