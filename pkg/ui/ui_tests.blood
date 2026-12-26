@@ -1658,3 +1658,170 @@ test "PageUp and PageDown scroll the message timeline while composer is focused 
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert w.scroll_of(sid) == w.scroll_max_of(sid)
 }
+
+test "extract_message_links parses Markdown links, bare URLs, trims punctuation, and filters unsafe schemes" {
+    let links = extract_message_links("Check [Plasma Docs](https://plasma.chat/docs) and https://en.wikipedia.org/wiki/Rust_(programming_language). Ignore javascript:alert(1) and file:///etc/passwd and dup https://plasma.chat/docs!")
+    assert links.len() == 2
+    assert links[0].url == "https://plasma.chat/docs"
+    assert links[0].label == "Plasma Docs"
+    assert links[1].url == "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+    assert is_valid_http_url("https://matrix.org")
+    assert !is_valid_http_url("file:///etc/passwd")
+    assert !is_valid_http_url("javascript:void(0)")
+}
+
+test "Settings typography, line spacing, density, and clickable URL controls update state, layout, and emit UiActions" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let rid = s.selected_room_id.clone() ?? "!hq_general:plasma.chat"
+    // Add a message with a bare URL (no link_preview) to verify clickable URL chips toggle on/off
+    if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
+        msgs.push(plasma.model.TimelineItem {
+            event_id: r"$ev_url_test",
+            room_id: rid.clone(),
+            sender: "@aria:matrix.org",
+            sender_name: "Aria Chen",
+            origin_server_ts: 1735089999000,
+            kind: .Text,
+            body: "Here is a long multi-line paragraph with a helpful link https://matrix.org/docs/guide for testing both line spacing height and clickable URL chips in the timeline.",
+            encrypted: true,
+        })
+        s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
+    }
+
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Measure baseline wrapped paragraph height with default 13.5pt / 1.15x line spacing
+    let msg_idx = (s.snapshot.messages_by_room.get_view(rid).get()?).len() - 1
+    let para_id = messages_scroll_id()
+        .child("msg_group").index(msg_idx)
+        .child("head_row")
+        .child("body_col")
+        .child("md_blocks")
+        .child("p_0")
+    let base_h = match w.rect_of(para_id) {
+        .Some(r) => r.h
+        .None => 0.0
+    }
+    assert base_h > 0.0
+
+    // Clickable URL chip is present by default and clicking emits OpenExternalUrl
+    let url_chip_id = messages_scroll_id()
+        .child("msg_group").index(msg_idx)
+        .child("head_row")
+        .child("body_col")
+        .child("msg_links")
+        .child("url_chip").index(0)
+    assert w.rect_of(url_chip_id).is_some()
+    w.input_with(mut s, .Activate { id: url_chip_id }, draw, on_scene)
+    let u_acts = s.drain_actions()
+    assert u_acts.len() == 1 && u_acts[0] is .OpenExternalUrl { url } && url == "https://matrix.org/docs/guide"
+
+    // Open Settings modal via Profile Bar gear button and verify clean layout
+    let settings_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("sidebar")
+        .child("profile_bar")
+        .child("profile_settings_btn")
+    w.input_with(mut s, .Activate { id: settings_btn }, draw, on_scene)
+    assert s.modal == .Settings
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let card = ui.key("plasma_root").child("modal_backdrop").child("modal_card")
+    let inc_btn = card.child("typography_box").child("font_size_row").child("font_inc_btn")
+    let cozy_btn = card.child("typography_box").child("density_row").child("dens_cozy")
+    let loose_btn = card.child("typography_box").child("line_spacing_row").child("ls_loose")
+    let urls_btn = card.child("links_row").child("toggle_urls_btn")
+
+    w.input_with(mut s, .Activate { id: inc_btn }, draw, on_scene)
+    w.input_with(mut s, .Activate { id: inc_btn }, draw, on_scene)
+    w.input_with(mut s, .Activate { id: cozy_btn }, draw, on_scene)
+    w.input_with(mut s, .Activate { id: loose_btn }, draw, on_scene)
+    w.input_with(mut s, .Activate { id: urls_btn }, draw, on_scene)
+    assert s.prefs.message_font_size == 14.5
+    assert s.prefs.density == "cozy"
+    assert s.prefs.line_spacing == 1.55
+    assert !s.prefs.clickable_urls
+    let pref_acts = s.drain_actions()
+    assert pref_acts.len() == 5
+    assert pref_acts[4] is .SaveUiPrefs { prefs } && !prefs.clickable_urls && prefs.line_spacing == 1.55
+
+    // Close Settings via Escape, step, and verify paragraph grew taller & clickable URL chip is hidden
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_scene)
+    assert s.modal == .None
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    let bigger_h = match w.rect_of(para_id) {
+        .Some(r) => r.h
+        .None => 0.0
+    }
+    assert bigger_h > base_h * 1.25
+    assert w.rect_of(url_chip_id).is_none()
+
+    // Direct OpenExternalUrl message is blocked while clickable_urls is false
+    let dummy_cmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .OpenExternalUrl { url: "https://matrix.org" }, mut dummy_cmds)
+    assert s.drain_actions().is_empty()
+}
+
+test "Uploaded user and room avatars render cleanly across rail, sidebar, header, timeline, members, threads, and modals" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let fake_id = ui.ImageId { raw: 42u32 }
+    s.set_image("mxc://plasma.chat/av_space", fake_id)
+    s.set_image("mxc://plasma.chat/av_room", fake_id)
+    s.set_image("mxc://plasma.chat/av_user", fake_id)
+    if std.mem.replace(mut s.snapshot.session, .None) is .Some(sess) {
+        sess.avatar_mxc = .Some("mxc://plasma.chat/av_user")
+        s.snapshot.session = .Some(move sess)
+    }
+    for sp in mut s.snapshot.spaces {
+        sp.avatar_mxc = .Some("mxc://plasma.chat/av_space")
+    }
+    for r in mut s.snapshot.rooms {
+        r.avatar_mxc = .Some("mxc://plasma.chat/av_room")
+    }
+    let rid = s.selected_room_id.clone() ?? "!hq_general:plasma.chat"
+    if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
+        for m in mut msgs {
+            m.sender_avatar = .Some("mxc://plasma.chat/av_user")
+        }
+        s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
+    }
+    if s.snapshot.members_by_room.get_cloned(rid) is .Some(mems) {
+        for m in mut mems {
+            m.avatar_mxc = .Some("mxc://plasma.chat/av_user")
+        }
+        s.snapshot.members_by_room.insert(rid.clone(), move mems)
+    }
+
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    // Header room avatar replaces sigil when room avatar is loaded
+    let hdr_av = ui.key("plasma_root").child("workspace").child("timeline").child("tl_header").child("hdr_room_av")
+    assert w.rect_of(hdr_av).is_some()
+
+    // Thread panel with avatars
+    s.active_thread_root_id = .Some(r"$ev_hq_4")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Settings modal & MemberCard modal with avatars
+    s.active_thread_root_id = .None
+    s.modal = .Settings
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    s.modal = .MemberCard { user_id: "@aria:matrix.org" }
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+}

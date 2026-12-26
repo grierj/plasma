@@ -3,6 +3,7 @@ namespace plasma
 pub struct PendingMedia {
     pub mxc_uri: str
     pub data: Vec<u8>
+    pub is_avatar: bool = false
 }
 
 @derive(Eq, Show)
@@ -160,6 +161,8 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .SetSlidingSync { enabled } => .Some(.SetSlidingSync { enabled })
         .ExecuteSlash { room_id, command } => .Some(.ExecuteSlash { room_id, input: command })
         .SetSlopMode { enabled } => .Some(.SetVibeSynergy { enabled })
+        .SaveUiPrefs { prefs } => .Some(.SaveUiPrefs { prefs })
+        .OpenExternalUrl { .. } => .None
     }
 }
 
@@ -277,7 +280,15 @@ pub fn apply_engine_event(
             true
         }
         .MediaReady { mxc_uri, data } => {
-            pending_media.push(PendingMedia { mxc_uri, data })
+            pending_media.push(PendingMedia { mxc_uri, data, is_avatar: false })
+            true
+        }
+        .AvatarReady { mxc_uri, data } => {
+            pending_media.push(PendingMedia { mxc_uri, data, is_avatar: true })
+            true
+        }
+        .UiPrefsLoaded { prefs } => {
+            s.prefs = prefs.normalized()
             true
         }
         .VibeSynergy { enabled } => {
@@ -292,10 +303,12 @@ pub fn apply_engine_event(
         .LoggedOut => {
             let mode = s.mode
             let pre_slop = s.pre_slop_mode
+            let prefs = s.prefs.clone()
             let hs = s.login_homeserver.value.clone()
             let fresh = plasma.ui.PlasmaUiState.new_login(hs)
             fresh.mode = mode
             fresh.pre_slop_mode = pre_slop
+            fresh.prefs = move prefs
             s = move fresh
             notif_tracker = NotificationTracker {}
             true
@@ -322,6 +335,87 @@ pub fn collect_missing_room_media(
         }
     }
     out
+}
+
+priv fn maybe_queue_avatar(
+    s: plasma.ui.PlasmaUiState,
+    mxc_opt: Option<str>,
+    mut requested_uris: Set<str>,
+    max_batch: u64,
+    mut out: Vec<plasma.client.EngineCmd>,
+) {
+    if out.len() >= max_batch { return }
+    let .Some(uri) = mxc_opt else { return }
+    if !uri.starts_with("mxc://") { return }
+    if s.image_ids.contains(uri) || requested_uris.contains(uri) { return }
+    let _ = requested_uris.insert(uri.clone())
+    out.push(.FetchAvatar { mxc_uri: uri.clone() })
+}
+
+pub fn collect_missing_avatars(
+    s: plasma.ui.PlasmaUiState,
+    mut requested_uris: Set<str>,
+    max_batch: u64,
+) -> Vec<plasma.client.EngineCmd> {
+    let out: Vec<plasma.client.EngineCmd> = []
+    if max_batch == 0 { return out }
+    if s.snapshot.session is .Some(sess) {
+        maybe_queue_avatar(s, sess.avatar_mxc, mut requested_uris, max_batch, mut out)
+    }
+    for sp in s.snapshot.spaces {
+        maybe_queue_avatar(s, sp.avatar_mxc, mut requested_uris, max_batch, mut out)
+    }
+    if s.selected_room_id is .Some(rid) {
+        for r in s.snapshot.rooms {
+            if r.room_id == rid {
+                maybe_queue_avatar(s, r.avatar_mxc, mut requested_uris, max_batch, mut out)
+                break
+            }
+        }
+        if s.snapshot.messages_by_room.get_view(rid) is .Some(msgs) {
+            for i in 0..msgs.len() {
+                maybe_queue_avatar(s, msgs[i].sender_avatar, mut requested_uris, max_batch, mut out)
+                for rr in msgs[i].read_by {
+                    maybe_queue_avatar(s, rr.avatar_mxc, mut requested_uris, max_batch, mut out)
+                }
+            }
+        }
+        if s.snapshot.members_by_room.get_view(rid) is .Some(members) {
+            for i in 0..members.len() {
+                maybe_queue_avatar(s, members[i].avatar_mxc, mut requested_uris, max_batch, mut out)
+            }
+        }
+    }
+    for r in s.snapshot.rooms {
+        maybe_queue_avatar(s, r.avatar_mxc, mut requested_uris, max_batch, mut out)
+    }
+    out
+}
+
+pub fn crop_square_rgba(pixels: [u8], w: u64, h: u64) -> (Vec<u8>, u64, u64) {
+    if w == 0 || h == 0 || w == h {
+        let copy: Vec<u8> = []
+        for b in pixels { copy.push(b) }
+        return (copy, w, h)
+    }
+    let expected = w * h * 4
+    if pixels.len() < expected {
+        let copy: Vec<u8> = []
+        for b in pixels { copy.push(b) }
+        return (copy, w, h)
+    }
+    let side = if w < h { w } else { h }
+    let x0 = (w - side) / 2
+    let y0 = (h - side) / 2
+    let out: Vec<u8> = Vec.with_capacity<u8>(side * side * 4)
+    for row in 0..side {
+        let src_start = ((y0 + row) * w + x0) * 4
+        let src_end = src_start + side * 4
+        for idx in src_start..src_end {
+            out.push(pixels[idx])
+        }
+    }
+    (out, side, side)
 }
 
 pub fn should_auto_load_older(
@@ -402,6 +496,9 @@ pub fn apply_render_modal(mut state: plasma.ui.PlasmaUiState, modal_name: str) {
         "audit" | "audit-log" => {
             state.modal = .AuditLog
         }
+        "settings" => {
+            state.modal = .Settings
+        }
         "thread" => {
             if state.selected_room_id is .Some(rid) {
                 if state.snapshot.threads_by_room.get_view(rid) is .Some(threads) {
@@ -435,7 +532,12 @@ pub fn upload_pending_media(
         let decoded = try image.decode(item.data.view_of(), image.Caps.default())
         if move decoded is .Ok(img) {
             if img.w > 0 && img.h > 0 {
-                let id = sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+                let id = if item.is_avatar && img.w != img.h {
+                    let (sq_pixels, sq_w, sq_h) = crop_square_rgba(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+                    sh.upload_image(sq_pixels.view_of(), sq_w, sq_h)
+                } else {
+                    sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+                }
                 if !id.is_none() {
                     s.set_image(item.mxc_uri, id)
                     uploaded_any = true

@@ -148,6 +148,21 @@ priv fn txa_ink(resolved: TxaMetrics, sc: f32, w: f32, lines: u64) -> ui.engine.
     if resolved.host { resolved.m.ink(w, lines) } else { txa_fallback_ink(sc, w, lines) }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn txa_ink_scaled(resolved: TxaMetrics, sc: f32, line_mult: f32, w: f32, lines: u64) -> ui.engine.GlyphMetrics {
+    let base_ink = txa_ink(resolved, sc, w, lines)
+    if (line_mult - 1.0).abs() <= 0.0001 { return base_ink }
+    let n = if lines == 0u64 { 1u64 } else { lines }
+    let base_lh = txa_line_h(resolved, sc)
+    let lh = base_lh * line_mult
+    ui.engine.GlyphMetrics {
+        w: base_ink.w,
+        h: lh * n.to_f32(),
+        base: base_ink.base + (lh - base_lh) * 0.5,
+        cap: base_ink.cap,
+    }
+}
+
 /// Decodes the valid UTF-8 scalar starting at `at` within `bytes[..limit]`: (scalar, length).
 /// Invalid, overlong, surrogate, or truncated sequences decode as `(U+FFFD, 1)`.
 /// Returns the `(U+FFFD, 0)` sentinel when `at >= limit`.
@@ -729,7 +744,7 @@ pub fn HostText.line(t: ui.engine.HostText, font: ui.Font, bytes: Vec<u8>, at: u
         let resolved = txa_resolve_probe(t, font)
         let from = at.to_u64()
         let (w, _) = host_measure_span_checked(mc, bytes.view_of(), from, from + len.to_u64())
-        txa_ink(resolved, mc.sc, w, 1u64)
+        txa_ink_scaled(resolved, mc.sc, font.effective_line_height(), w, 1u64)
     }
 }
 
@@ -750,7 +765,7 @@ pub fn HostText.wrap_with(t: ui.engine.HostText, font: ui.Font, bytes: [u8], at:
         if line.2 > widest { widest = line.2 }
         lines = lines + 1u64
     }
-    txa_ink(resolved, mc.sc, widest, lines)
+    txa_ink_scaled(resolved, mc.sc, font.effective_line_height(), widest, lines)
 }
 
 /// Measures `len` bytes of `bytes` from `at` in `font`, wrapped to `width`, via `WindowHost`.
@@ -765,7 +780,7 @@ pub fn HostText.wrap(t: ui.engine.HostText, font: ui.Font, bytes: Vec<u8>, at: u
 @budget(max_heap_allocs: 0)
 pub fn HostText.empty(t: ui.engine.HostText, font: ui.Font) -> ui.engine.GlyphMetrics needs { ui.WindowHost } {
     provide { HostTextProbe.Live } {
-        txa_ink(txa_resolve_probe(t, font), font.effective_scale(), 0.0, 1u64)
+        txa_ink_scaled(txa_resolve_probe(t, font), font.effective_scale(), font.effective_line_height(), 0.0, 1u64)
     }
 }
 
@@ -1008,6 +1023,116 @@ pub fn expand_single_line_runs_with(
 ) -> bool needs { ui.engine.HostTextProbe } {
     let unused: Vec<u8> = []
     expand_frame_runs_with(t, runs, bytes, clips, max_run_dp, max_runs, false, mut out, mut unused)
+}
+
+/// Expands runs whose `run_line_mult[i] != 1.0` into individual single-line `TextRun`s spaced by
+/// `base_line_h * run_line_mult[i]`, leaving all `1.0` runs untouched. Keeps `TextRun`'s C ABI intact.
+pub fn expand_spaced_runs_with(
+    t: ui.engine.HostText,
+    runs: [ui.engine.TextRun],
+    run_line_mult: [f32],
+    bytes: [u8],
+    clips: [ui.engine.ClipRect],
+    max_run_dp: f32,
+    max_runs: u64,
+    mut out: Vec<ui.engine.TextRun>,
+) -> bool needs { ui.engine.HostTextProbe } {
+    out.clear()
+    if !std.f32.is_finite(max_run_dp) || !(max_run_dp > 0.0) || runs.len() == 0u64 || max_runs == 0u64 {
+        return false
+    }
+    let expanded = false
+    let n_bytes = bytes.len()
+    let has_cached_lh = false
+    let cached_face: u8 = 0u8
+    let cached_size_milli: u16 = 0u16
+    let cached_line_h: f32 = 0.0
+    for i in 0u64..runs.len() {
+        if expanded && out.len() >= max_runs { break }
+        let tr = runs[i]
+        let mult: f32 = if i < run_line_mult.len() { run_line_mult[i] } else { 1.0 }
+        let is_custom = std.f32.is_finite(mult) && (mult - 1.0).abs() > 0.0001 && (tr.align & ui.engine.RUN_TRIM_CAP) == 0u8
+        if !is_custom {
+            if expanded { out.push(tr) }
+            continue
+        }
+        let r_lo = tr.byte_off.to_u64()
+        let r_len = tr.byte_len.to_u64()
+        let rc = std.simd.f32x4.to_array(tr.rect)
+        let rx0 = rc[0u64]
+        let ry0 = rc[1u64]
+        let rw0 = rc[2u64]
+        let rh0 = rc[3u64]
+        let drawable = tr.size_milli != 0u16 && r_len > 0u64 && r_lo <= n_bytes && r_len <= n_bytes - r_lo
+            && r_lo + r_len <= std.u32.MAX.to_u64() && tr.rgba[3u64] != 0u8
+            && finite4(rx0, ry0, rw0, rh0) && rw0 > 1.0 && rh0 > 1.0
+        if !drawable {
+            if expanded { out.push(tr) }
+            continue
+        }
+        let size_pt = tr.size_milli.to_f32() / 16.0
+        let mc = MeasureCtx { t, size_pt, sc: size_pt / 13.0, face: tr.face }
+        let sh = std.simd.f32x2.to_array(tr.shift)
+        let sx = if std.f32.is_finite(sh[0u64]) { sh[0u64] } else { 0.0 }
+        let sy = if std.f32.is_finite(sh[1u64]) { sh[1u64] } else { 0.0 }
+        let base_lh: f32 = if has_cached_lh && cached_face == tr.face && cached_size_milli == tr.size_milli {
+            cached_line_h
+        } else {
+            let resolved = txa_resolve_pt_probe(t, mc.size_pt, mc.sc, tr.face)
+            let lh = txa_line_h(resolved, mc.sc)
+            if resolved.host || t.handle == 0u64 {
+                has_cached_lh = true
+                cached_face = tr.face
+                cached_size_milli = tr.size_milli
+                cached_line_h = lh
+            }
+            lh
+        }
+        if !(std.f32.is_finite(base_lh) && base_lh > 1.0) {
+            if expanded { out.push(tr) }
+            continue
+        }
+        ensure_expanded_prefix(runs, i, max_runs, mut expanded, mut out)
+        if out.len() >= max_runs { break }
+        let clip = resolve_run_clip_bounds(tr, clips, sx, sy)
+        if !clip.valid { continue }
+        let pitch = base_lh * mult
+        let y_pad = (pitch - base_lh) * 0.5
+        let emit_h = if base_lh < size_pt * 2.1 { base_lh } else { size_pt * 2.0 }
+        let r_hi = r_lo + r_len
+        let cache = span_cache_new()
+        let ec = EmitRunCtx { mc, tr, rx0, rw0, clip, max_run_dp, max_runs }
+        let cur = wrap_cursor_new(mc, bytes, r_lo, r_hi, ui.nonneg_f32(rw0), mut cache)
+        let space_w = cur.space_w
+        let line_idx: u64 = 0u64
+        let bottom = ry0 + rh0 + 1.0
+        while wrap_cursor_next(mut cur, mc, bytes, mut cache) is .Some(line) {
+            let slot_y = ry0 + line_idx.to_f32() * pitch
+            let line_y = slot_y + y_pad
+            line_idx = line_idx + 1u64
+            if slot_y + pitch > bottom || (clip.has_clip && line_y >= clip.y1) { break }
+            if clip.has_clip && line_y + emit_h <= clip.y0 { continue }
+            emit_wrapped_line(ec, bytes, line.0, line.1, line.2, space_w, line_y, emit_h, mut cache, mut out)
+            if out.len() >= max_runs { break }
+        }
+    }
+    expanded
+}
+
+/// Live `WindowHost` wrapper around `expand_spaced_runs_with`.
+pub fn expand_spaced_runs(
+    t: ui.engine.HostText,
+    runs: [ui.engine.TextRun],
+    run_line_mult: [f32],
+    bytes: [u8],
+    clips: [ui.engine.ClipRect],
+    max_run_dp: f32,
+    max_runs: u64,
+    mut out: Vec<ui.engine.TextRun>,
+) -> bool needs { ui.WindowHost } {
+    provide { HostTextProbe.Live } {
+        expand_spaced_runs_with(t, runs, run_line_mult, bytes, clips, max_run_dp, max_runs, mut out)
+    }
 }
 
 /// When truncating, offsets address frame_bytes if nonempty, otherwise bytes.

@@ -159,26 +159,242 @@ priv fn parse_markdown_blocks(body: str) -> Vec<MdBlockItem> {
     blocks
 }
 
+/// Extracted clickable HTTP/HTTPS link from a message body.
+@derive(Eq, Show)
+pub struct MessageLink {
+    pub label: str
+    pub url: str
+}
+
+priv fn ascii_starts_with_ci(s: str, prefix_lower: str) -> bool {
+    if s.len() < prefix_lower.len() { return false }
+    for i in 0..prefix_lower.len() {
+        let b = s.byte(i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lo != prefix_lower.byte(i) { return false }
+    }
+    true
+}
+
+/// Validates that `raw` is a clean `http://` or `https://` URL with a non-empty host and no whitespace/control chars.
+pub fn is_valid_http_url(raw: str) -> bool {
+    let t = raw.trim()
+    let prefix_len: u64 = if ascii_starts_with_ci(t, "https://") {
+        8u64
+    } else if ascii_starts_with_ci(t, "http://") {
+        7u64
+    } else {
+        return false
+    }
+    if t.len() <= prefix_len { return false }
+    let first_host = t.byte(prefix_len)
+    if first_host == '/' || first_host == '?' || first_host == '#' { return false }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn trim_url_trailing_punct(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 {
+        let b = raw.byte(end - 1)
+        if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?'
+            || b == '\'' || b == '"' || b == '>' || b == ']' {
+            end -= 1
+        } else if b == ')' {
+            let opens: u64 = 0
+            let closes: u64 = 0
+            for j in 0..end {
+                let c = raw.byte(j)
+                if c == '(' { opens += 1 }
+                else if c == ')' { closes += 1 }
+            }
+            if closes > opens { end -= 1 } else { break }
+        } else {
+            break
+        }
+    }
+    let slice: view str = raw[0..end]
+    slice.to_owned()
+}
+
+priv fn strip_http_scheme(url: str) -> str {
+    if ascii_starts_with_ci(url, "https://") && url.len() > 8 {
+        let v: view str = url[8..]
+        return v.to_owned()
+    }
+    if ascii_starts_with_ci(url, "http://") && url.len() > 7 {
+        let v: view str = url[7..]
+        return v.to_owned()
+    }
+    url.clone()
+}
+
+priv fn push_unique_link(mut out: Vec<MessageLink>, raw_url: str, raw_label: str) {
+    if out.len() >= 6 { return }
+    let clean = trim_url_trailing_punct(raw_url.trim())
+    if !is_valid_http_url(clean) { return }
+    for existing in out {
+        if existing.url == clean { return }
+    }
+    let trimmed_lbl = raw_label.trim()
+    let lbl = if !trimmed_lbl.is_empty() && trimmed_lbl != clean {
+        ellipsize(trimmed_lbl, 44)
+    } else {
+        ellipsize(strip_http_scheme(clean), 48)
+    }
+    out.push(MessageLink { label: lbl, url: clean })
+}
+
+priv fn ascii_matches_ci_at(s: str, at: u64, prefix_lower: str) -> bool {
+    if at + prefix_lower.len() > s.len() { return false }
+    for j in 0..prefix_lower.len() {
+        let b = s.byte(at + j)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lo != prefix_lower.byte(j) { return false }
+    }
+    true
+}
+
+priv fn scan_bare_http_urls(text: str, mut out: Vec<MessageLink>) {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n && out.len() < 6 {
+        let b0 = text.byte(i)
+        if b0 == 'h' || b0 == 'H' {
+            let is_https = ascii_matches_ci_at(text, i, "https://")
+            let is_http = !is_https && ascii_matches_ci_at(text, i, "http://")
+            if is_https || is_http {
+                let start = i
+                let end = i
+                while end < n {
+                    let b = text.byte(end)
+                    if b <= 32u8 || b == '<' || b == '>' || b == '"' || b == '\'' || b == '`' || b >= 128u8 {
+                        break
+                    }
+                    end += 1
+                }
+                let cand: view str = text[start..end]
+                push_unique_link(mut out, cand.to_owned(), "")
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Extracts deduplicated valid `http://` and `https://` links from Markdown and bare URLs in `body`.
+pub fn extract_message_links(body: str) -> Vec<MessageLink> {
+    let out: Vec<MessageLink> = []
+    if body.trim().is_empty() { return out }
+    md.parse_events(body, .Gfm) { batch, mut inlines =>
+        for i in 0..batch.events.len() {
+            let ev = batch.events[i]
+            let span_bytes_opt: Option<[u8]> = match ev {
+                .Heading { text, .. } => .Some(text.slice(batch.text))
+                .Para { text, .. } => .Some(text.slice(batch.text))
+                _ => .None
+            }
+            if span_bytes_opt is .Some(bytes) {
+                let cur_link_dest: Option<str> = .None
+                let cur_link_label: str = ""
+                inlines.parse(bytes) { iev =>
+                    match iev {
+                        .Link { dest, .. } => {
+                            cur_link_dest = .Some(std.text.from_utf8_lossy(dest))
+                            cur_link_label = ""
+                        }
+                        .EndLink => {
+                            if std.mem.replace(mut cur_link_dest, .None) is .Some(d) {
+                                push_unique_link(mut out, d, cur_link_label)
+                            }
+                            cur_link_label = ""
+                        }
+                        .Autolink { text, .. } => {
+                            let s = std.text.from_utf8_lossy(text)
+                            push_unique_link(mut out, s, "")
+                        }
+                        .Text { text } => {
+                            let s = std.text.from_utf8_lossy(text)
+                            if cur_link_dest.is_some() {
+                                cur_link_label.push(s)
+                            } else {
+                                scan_bare_http_urls(s, mut out)
+                            }
+                        }
+                        .Code { text } => {
+                            if cur_link_dest.is_some() {
+                                cur_link_label.push(std.text.from_utf8_lossy(text))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    scan_bare_http_urls(body, mut out)
+    out
+}
+
+/// Renders clickable link chips beneath a message body when `s.prefs.clickable_urls` is enabled.
+pub fn draw_clickable_links_strip(
+    links: Vec<MessageLink>,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    if links.is_empty() { return }
+    let chip_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: 7.0,
+        pad: ui.Insets.xy(8.0, 3.0),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+    })
+    v.col("msg_links", ui.Box { w: .Fill, min_w: 0.0, gap: 4.0 }) { mut v =>
+        for l_ix in 0..links.len() {
+            let lk = links[l_ix]
+            v.row_at("url_chip", l_ix, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0, style: chip_st }) { mut v =>
+                v.on_click(.OpenExternalUrl { url: lk.url.clone() })
+                v.canvas_static("ext_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                    paint_external_link_icon(p.accent, 11.0, mut c)
+                }
+                v.text("lbl", lk.label, lbl_st)
+            }
+        }
+    }
+}
+
 priv fn draw_markdown_body(
     msg_item: plasma.model.TimelineItem,
+    cm: ChatMetrics,
     p: PlasmaPalette,
     mut v: ui.View<PlasmaMsg>,
 ) {
     let para_st = v.style(ui.Style {
         color: .Some(if msg_item.kind is .Notice { p.text_secondary } else { p.text_primary }),
-        font: ui.Font.sized(13.5, ui.FACE_REGULAR),
+        font: ui.Font.sized(cm.body_pt, ui.FACE_REGULAR).with_line_height(cm.line_h),
     })
     let para_strong_st = v.style(ui.Style {
         color: .Some(p.text_primary),
-        font: ui.Font.sized(13.5, ui.FACE_MEDIUM),
+        font: ui.Font.sized(cm.body_pt, ui.FACE_MEDIUM).with_line_height(cm.line_h),
     })
     let redacted_st = v.style(ui.Style {
         color: .Some(p.text_muted),
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        font: ui.Font.sized(cm.quote_pt, ui.FACE_REGULAR).with_line_height(cm.line_h),
     })
     let err_st = v.style(ui.Style {
         color: .Some(p.coral),
-        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        font: ui.Font.sized(cm.quote_pt, ui.FACE_MEDIUM).with_line_height(cm.line_h),
     })
 
     if msg_item.redacted || msg_item.kind is .Redacted {
@@ -196,11 +412,11 @@ priv fn draw_markdown_body(
 
     let h1_st = v.style(ui.Style {
         color: .Some(p.text_primary),
-        font: ui.Font.sized(16.0, ui.FACE_BOLD),
+        font: ui.Font.sized(cm.h1_pt, ui.FACE_BOLD).with_line_height(cm.line_h),
     })
     let h2_st = v.style(ui.Style {
         color: .Some(p.text_primary),
-        font: ui.Font.sized(14.5, ui.FACE_BOLD),
+        font: ui.Font.sized(cm.h2_pt, ui.FACE_BOLD).with_line_height(cm.line_h),
     })
     let code_box_st = v.style(ui.Style {
         bg: .Some(p.code_bg),
@@ -215,7 +431,7 @@ priv fn draw_markdown_body(
     })
     let code_txt_st = v.style(ui.Style {
         color: .Some(p.text_primary),
-        font: ui.Font.sized(12.0, ui.FACE_MONO),
+        font: ui.Font.sized(cm.code_pt, ui.FACE_MONO).with_line_height(cm.line_h),
     })
     let quote_rail_st = v.style(ui.Style {
         bg: .Some(p.accent),
@@ -223,18 +439,18 @@ priv fn draw_markdown_body(
     })
     let quote_txt_st = v.style(ui.Style {
         color: .Some(p.text_secondary),
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        font: ui.Font.sized(cm.quote_pt, ui.FACE_REGULAR).with_line_height(cm.line_h),
     })
     let bullet_mk_st = v.style(ui.Style {
         color: .Some(p.accent),
-        font: ui.Font.sized(13.5, ui.FACE_BOLD),
+        font: ui.Font.sized(cm.body_pt, ui.FACE_BOLD),
     })
     let rule_st = v.style(ui.Style {
         bg: .Some(p.border),
     })
 
     let blocks = parse_markdown_blocks(msg_item.body)
-    v.col("md_blocks", ui.Box { w: .Fill, min_w: 0.0, gap: 6.0 }) { mut v =>
+    v.col("md_blocks", ui.Box { w: .Fill, min_w: 0.0, gap: cm.block_gap }) { mut v =>
         for b_ix in 0..blocks.len() {
             match blocks[b_ix] {
                 .Heading { level, text } => {
@@ -499,12 +715,30 @@ priv fn draw_message_media_and_reactions(
         }
     }
 
+    // Clickable URL chips when enabled in Settings
+    if !item.redacted && s.prefs.clickable_urls {
+        let lp_url = match item.link_preview {
+            .Some(lp) => if is_valid_http_url(lp.url) { lp.url.trim() } else { "" }
+            .None => ""
+        }
+        let all_links = extract_message_links(item.body)
+        let extra_links: Vec<MessageLink> = []
+        for lk in all_links {
+            if !lp_url.is_empty() && lk.url == lp_url { continue }
+            extra_links.push(lk.clone())
+        }
+        draw_clickable_links_strip(extra_links, p, mut v)
+    }
+
     // Link Preview Embed Card (3pt left accent bar)
     if !item.redacted && item.link_preview is .Some(lp) {
+        let lp_clickable = s.prefs.clickable_urls && is_valid_http_url(lp.url)
         let lp_card_st = v.style(ui.Style {
             bg: .Some(p.elevated_bg),
+            hover_bg: if lp_clickable { .Some(p.hover_bg) } else { .None },
+            pressed_bg: if lp_clickable { .Some(p.active_bg) } else { .None },
             border_w: 1.0,
-            border: .Some(p.border),
+            border: .Some(if lp_clickable { p.accent_border } else { p.border }),
             radius: 9.0,
             pad: ui.Insets.xy(10.0, 8.0),
         })
@@ -526,10 +760,23 @@ priv fn draw_message_media_and_reactions(
         })
 
         v.row("link_preview", ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: 10.0, style: lp_card_st }) { mut v =>
+            if lp_clickable {
+                v.on_click(.OpenExternalUrl { url: lp.url.clone() })
+            }
             v.rect("lp_accent", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 46.0 }, style: lp_bar_st })
             v.col("lp_body", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
-                if !lp.site_name.is_empty() {
-                    v.text("site", ellipsize(lp.site_name, 30), lp_site_st)
+                if !lp.site_name.is_empty() || lp_clickable {
+                    v.row("lp_site_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        if !lp.site_name.is_empty() {
+                            v.text("site", ellipsize(lp.site_name, 30), lp_site_st)
+                        }
+                        v.space()
+                        if lp_clickable {
+                            v.canvas_static("lp_ext", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                                paint_external_link_icon(p.accent, 11.0, mut c)
+                            }
+                        }
+                    }
                 }
                 if !lp.title.is_empty() {
                     v.text_box("title", ellipsize(lp.title, 64), .Fill, .Hug, lp_title_st)
@@ -604,31 +851,34 @@ priv fn draw_message_media_and_reactions(
         }
     }
 
-    // Read Receipt Strip (compact initials chips)
+    // Read Receipt Strip (compact avatar or initials chips)
     if !item.redacted && !item.read_by.is_empty() {
         let rr_lbl_st = v.style(ui.Style {
             color: .Some(p.text_muted),
             font: ui.Font.sized(10.0, ui.FACE_REGULAR),
-        })
-        let chip_txt_st = v.style(ui.Style {
-            color: .Some(p.on_accent),
-            font: ui.Font.aligned(8.5, ui.FACE_BOLD, .Center),
-            text_align: .Some(.Center),
         })
         v.row("read_receipts_row", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
             v.text("rr_lbl", "Seen by", rr_lbl_st)
             let cap = if item.read_by.len() > 5 { 5 } else { item.read_by.len() }
             for r_i in 0..cap {
                 let rr = item.read_by[r_i]
-                let chip_st = v.style(ui.Style {
-                    bg: .Some(user_color(p, rr.user_id)),
-                    corners: .Circle,
-                    radius: 9.0,
-                })
-                let disp = if rr.display_name.is_empty() { rr.user_id } else { rr.display_name }
-                v.col_at("rr_chip", r_i, ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: chip_st }) { mut v =>
-                    v.text("ini", initials_of(disp), chip_txt_st)
+                let rr_mxc: Option<str> = match rr.avatar_mxc {
+                    .Some(u) if !u.is_empty() => .Some(u.clone())
+                    _ => {
+                        let found_av: Option<str> = .None
+                        if s.snapshot.members_by_room.get_view(item.room_id) is .Some(mems) {
+                            for mi in 0..mems.len() {
+                                if mems[mi].user_id == rr.user_id {
+                                    found_av = mems[mi].avatar_mxc.clone()
+                                    break
+                                }
+                            }
+                        }
+                        found_av
+                    }
                 }
+                let disp = if rr.display_name.is_empty() { rr.user_id } else { rr.display_name }
+                draw_clipped_avatar("rr_chip_${r_i}", 18.0, 9.0, true, user_color(p, rr.user_id), p.on_accent, disp, 8.5, lookup_image(s, rr_mxc), mut v)
             }
             if item.read_by.len() > 5 {
                 let extra: str = "+"
@@ -668,6 +918,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
 
     let room = s.snapshot.rooms[room_ix]
     let me_id = current_user_id(s)
+    let cm = chat_metrics(s.prefs)
 
     let header_st = v.style(ui.Style {
         pad: ui.Insets.xy(12.0, 10.0),
@@ -752,9 +1003,13 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
 
     v.col("timeline", ui.Box { w: .Fill, h: .Fill, min_w: 0.0, style: canvas_st }) { mut v =>
         // 54pt Top Channel Header
-        v.row("tl_header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 5.0, style: header_st }) { mut v =>
-            let sigil = if room.kind is .DirectMessage { "@" } else { "#" }
-            v.text("sigil", sigil, sigil_st)
+        v.row("tl_header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 6.0, style: header_st }) { mut v =>
+            if lookup_image(s, room.avatar_mxc) is .Some(hdr_img) {
+                draw_clipped_avatar("hdr_room_av", 24.0, 7.0, false, user_color(p, room.room_id), p.on_accent, room.name, 10.0, .Some(hdr_img), mut v)
+            } else {
+                let sigil = if room.kind is .DirectMessage { "@" } else { "#" }
+                v.text("sigil", sigil, sigil_st)
+            }
             v.text("rname", ellipsize(room.name, 14), rname_st)
             v.row("e2ee_chip", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, gap: 3.0, style: e2ee_chip_st }) { mut v =>
                 if room.is_encrypted {
@@ -878,7 +1133,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         let msg_head_idle_st = v.style(ui.Style {
             hover_bg: .Some(p.hover_bg.with_alpha(0.55)),
             radius: 10.0,
-            pad: ui.Insets.xy(10.0, 5.0),
+            pad: ui.Insets.xy(10.0, cm.head_pad_y),
         })
         let msg_head_sel_st = v.style(ui.Style {
             bg: .Some(p.hover_bg),
@@ -886,12 +1141,12 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             border_w: 1.0,
             border: .Some(p.accent_border),
             radius: 10.0,
-            pad: ui.Insets.xy(10.0, 5.0),
+            pad: ui.Insets.xy(10.0, cm.head_pad_y),
         })
         let msg_cont_idle_st = v.style(ui.Style {
             hover_bg: .Some(p.hover_bg.with_alpha(0.55)),
             radius: 8.0,
-            pad: ui.Insets.xy(10.0, 2.5),
+            pad: ui.Insets.xy(10.0, cm.cont_pad_y),
         })
         let msg_cont_sel_st = v.style(ui.Style {
             bg: .Some(p.hover_bg),
@@ -899,12 +1154,12 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             border_w: 1.0,
             border: .Some(p.accent_border),
             radius: 8.0,
-            pad: ui.Insets.xy(10.0, 2.5),
+            pad: ui.Insets.xy(10.0, cm.cont_pad_y),
         })
 
         let ts_st = v.style(ui.Style {
             color: .Some(p.text_muted),
-            font: ui.Font.sized(11.0, ui.FACE_MONO),
+            font: ui.Font.sized(cm.meta_pt, ui.FACE_MONO),
         })
         let ts_gutter_st = v.style(ui.Style {
             color: .Some(p.text_muted),
@@ -987,7 +1242,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         let show_jump_latest = (scrolled_up || s.force_show_jump_latest) && s.modal is .None
 
         v.stack("timeline_feed_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.scroll("messages_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 2.0 }) { mut v =>
+            v.scroll("messages_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: cm.feed_gap }) { mut v =>
                 if s.mode is .Slop {
                     draw_slop_hero_section(s, p, mut v)
                 }
@@ -1041,7 +1296,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                     let s_col = role_color(p, s_tier)
                     let sender_name_st = v.style(ui.Style {
                         color: .Some(s_col),
-                        font: ui.Font.sized(13.5, ui.FACE_BOLD),
+                        font: ui.Font.sized(cm.sender_pt, ui.FACE_BOLD),
                     })
                     let role_pill_st = v.style(ui.Style {
                         bg: .Some(s_col.with_alpha(0.16)),
@@ -1054,18 +1309,9 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                         font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
                         text_align: .Some(.Center),
                     })
-                    let av_st = v.style(ui.Style {
-                        bg: .Some(user_color(p, item.sender)),
-                        radius: 14.0,
-                        squircle: true,
-                    })
-                    let av_txt_st = v.style(ui.Style {
-                        color: .Some(p.on_accent),
-                        font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center),
-                        text_align: .Some(.Center),
-                    })
+                    let disp = if item.sender_name.is_empty() { item.sender } else { item.sender_name }
 
-                    v.col_at("msg_group", i, ui.Box { w: .Fill, min_w: 0.0, gap: 6.0, style: if is_selected { msg_head_sel_st } else { msg_head_idle_st } }) { mut v =>
+                    v.col_at("msg_group", i, ui.Box { w: .Fill, min_w: 0.0, gap: cm.group_gap, style: if is_selected { msg_head_sel_st } else { msg_head_idle_st } }) { mut v =>
                         v.on_click(.SelectMessage { event_id: item.event_id.clone() })
 
                         // Optional Quote / Reply Reference Bar (3pt Plasma Indigo left stripe)
@@ -1080,17 +1326,10 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                             }
                         }
 
-                        v.row("head_row", ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: 12.0 }) { mut v =>
-                            v.col("avatar", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: av_st }) { mut v =>
-                                if lookup_image(s, item.sender_avatar) is .Some(img_id) {
-                                    v.image("img", ui.Size { w: 40.0, h: 40.0 }, img_id)
-                                } else {
-                                    let disp = if item.sender_name.is_empty() { item.sender } else { item.sender_name }
-                                    v.text("ini", initials_of(disp), av_txt_st)
-                                }
-                            }
+                        v.row("head_row", ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: cm.avatar_gap }) { mut v =>
+                            draw_clipped_avatar("avatar", 40.0, 14.0, false, user_color(p, item.sender), p.on_accent, disp, 13.0, lookup_image(s, item.sender_avatar), mut v)
 
-                            v.col("body_col", ui.Box { w: .Fill, min_w: 0.0, gap: 5.0 }) { mut v =>
+                            v.col("body_col", ui.Box { w: .Fill, min_w: 0.0, gap: cm.body_gap }) { mut v =>
                                 v.row("meta_bar", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 7.0 }) { mut v =>
                                     let sname = if item.sender_name.is_empty() { item.sender.clone() } else { item.sender_name.clone() }
                                     v.text("sender", ellipsize(sname, 20), sender_name_st)
@@ -1135,7 +1374,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                     draw_message_actions(item, can_edit, can_delete, is_selected, p, mut v)
                                 }
 
-                                draw_markdown_body(item, p, mut v)
+                                draw_markdown_body(item, cm, p, mut v)
                                 if s.mode is .Slop {
                                     draw_slop_message_annotations(item, me_id, p, mut v)
                                 }
@@ -1148,15 +1387,15 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                     }
                 } else {
                     // Compact Continuation Row
-                    v.row_at("msg_cont", i, ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: 12.0, style: if is_selected { msg_cont_sel_st } else { msg_cont_idle_st } }) { mut v =>
+                    v.row_at("msg_cont", i, ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: cm.avatar_gap, style: if is_selected { msg_cont_sel_st } else { msg_cont_idle_st } }) { mut v =>
                         v.on_click(.SelectMessage { event_id: item.event_id.clone() })
 
                         v.col("gutter", ui.Box { w: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
                             v.text("ts", format_timestamp(item.origin_server_ts), ts_gutter_st)
                         }
 
-                        v.col("body_col", ui.Box { w: .Fill, min_w: 0.0, gap: 5.0 }) { mut v =>
-                            draw_markdown_body(item, p, mut v)
+                        v.col("body_col", ui.Box { w: .Fill, min_w: 0.0, gap: cm.body_gap }) { mut v =>
+                            draw_markdown_body(item, cm, p, mut v)
                             if s.mode is .Slop {
                                 draw_slop_message_annotations(item, me_id, p, mut v)
                             }
@@ -1283,6 +1522,7 @@ priv fn draw_composer_area(
         font: ui.Font.aligned(11.5, ui.FACE_BOLD, .Center),
         text_align: .Some(.Center),
     })
+    let cm = chat_metrics(s.prefs)
     let field_st = v.style(ui.Style {
         pad: ui.Insets.xy(10.0, 7.0),
         radius: 8.0,
@@ -1293,7 +1533,7 @@ priv fn draw_composer_area(
         pressed_border: .Some(p.accent),
         color: .Some(p.text_primary),
         caret_ink: .Some(p.accent),
-        font: ui.Font.sized(13.5, ui.FACE_REGULAR),
+        font: ui.Font.sized(cm.body_pt, ui.FACE_REGULAR),
     })
     let send_btn_st = v.style(pill_button_style(
         p.accent, p.accent_hover, p.on_accent, 9.0, 14.0, 7.0, 13.0, ui.FACE_BOLD
@@ -1415,8 +1655,8 @@ priv fn draw_composer_area(
 
             let spec = ui.FieldSpec {
                 w: .Fill,
-                h: .Fixed { pt: 36.0 },
-                font: .Some(ui.Font.sized(13.5, ui.FACE_REGULAR)),
+                h: .Fixed { pt: std.num.max<f32>(36.0, cm.body_pt + 22.0) },
+                font: .Some(ui.Font.sized(cm.body_pt, ui.FACE_REGULAR)),
                 style: field_st,
             }
 

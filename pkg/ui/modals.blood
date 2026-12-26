@@ -242,7 +242,11 @@ priv fn draw_quick_switcher_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.V
                     }
                     v.row_at("hit", idx, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 8.0, style: if idx == 0 { row_top_st } else { row_idle_st } }) { mut v =>
                         v.on_click(.SwitcherPickRoom { room_id: r.room_id.clone() })
-                        v.text("sig", if r.kind is .DirectMessage { "@" } else { "#" }, sigil_st)
+                        if lookup_image(s, r.avatar_mxc) is .Some(img_id) {
+                            draw_clipped_avatar("r_av", 20.0, 6.0, false, user_color(p, r.room_id), p.on_accent, r.name, 9.0, .Some(img_id), mut v)
+                        } else {
+                            v.text("sig", if r.kind is .DirectMessage { "@" } else { "#" }, sigil_st)
+                        }
                         v.text("nm", ellipsize(r.name, 20), name_st)
                         if r.is_encrypted {
                             v.canvas_static("enc", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
@@ -375,7 +379,7 @@ priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pl
         border_w: 1.0,
         border: .Some(p.border),
         radius: 10.0,
-        pad: ui.Insets.all(12.0),
+        pad: ui.Insets.all(11.0),
     })
     let name_st = v.style(ui.Style {
         color: .Some(p.text_primary),
@@ -383,14 +387,46 @@ priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pl
     })
     let sub_st = v.style(ui.Style {
         color: .Some(p.text_muted),
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
     })
     let lbl_st = v.style(ui.Style {
         color: .Some(p.text_muted),
         font: ui.Font.sized(10.5, ui.FACE_BOLD),
     })
+    let row_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+    })
+    let val_pill_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 7.0,
+        pad: ui.Insets.xy(9.0, 4.0),
+    })
+    let val_txt_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.aligned(11.5, ui.FACE_MONO, .Center),
+        text_align: .Some(.Center),
+    })
+    let seg_idle_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 7.0, 9.0, 4.0, 11.0, ui.FACE_SEMIBOLD)
+    })
+    let seg_active_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        ..pill_button_style(p.accent_tint, p.hover_bg, p.accent, 7.0, 9.0, 4.0, 11.0, ui.FACE_BOLD)
+    })
+    let on_pill_st = v.style(pill_button_style(
+        p.emerald_tint, p.hover_bg, p.emerald, 999.0, 11.0, 4.0, 11.0, ui.FACE_BOLD
+    ))
+    let off_pill_st = v.style(pill_button_style(
+        p.elevated_bg, p.hover_bg, p.text_muted, 999.0, 11.0, 4.0, 11.0, ui.FACE_BOLD
+    ))
     let theme_btn_st = v.style(pill_button_style(
-        p.accent_tint, p.hover_bg, p.accent, 8.0, 12.0, 6.0, 12.0, ui.FACE_BOLD
+        p.accent_tint, p.hover_bg, p.accent, 8.0, 12.0, 5.0, 11.5, ui.FACE_BOLD
     ))
     let invite_btn_st = v.style(pill_button_style(
         p.accent, p.accent_hover, p.on_accent, 8.0, 14.0, 7.0, 12.5, ui.FACE_BOLD
@@ -401,21 +437,17 @@ priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pl
 
     let me_id = current_user_id(s)
     let me_name = current_display_name(s)
+    let me_avatar: Option<str> = if s.snapshot.session is .Some(sess) {
+        sess.avatar_mxc.clone()
+    } else {
+        .None
+    }
     let hs = if s.snapshot.session is .Some(sess) && !sess.homeserver.is_empty() {
         sess.homeserver.clone()
     } else {
         "https://plasma.chat"
     }
-    let av_st = v.style(ui.Style {
-        bg: .Some(user_color(p, me_id)),
-        radius: 14.0,
-        squircle: true,
-    })
-    let av_txt_st = v.style(ui.Style {
-        color: .Some(p.on_accent),
-        font: ui.Font.aligned(14.0, ui.FACE_BOLD, .Center),
-        text_align: .Some(.Center),
-    })
+    let prefs = s.prefs.normalized()
 
     let spec = ui.FieldSpec {
         w: .Fill,
@@ -424,13 +456,16 @@ priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pl
         style: input_st,
     }
 
-    v.col("modal_card", ui.Box { w: .Fixed { pt: 460.0 }, gap: 14.0, style: card_st }) { mut v =>
-        draw_modal_header("Workspace Settings", "Account, appearance, and quick room invite", p, mut v)
+    let ls_tight = (prefs.line_spacing - 1.0).abs() < 0.05
+    let ls_norm = (prefs.line_spacing - 1.15).abs() < 0.08
+    let ls_relax = (prefs.line_spacing - 1.35).abs() < 0.08
+    let ls_loose = prefs.line_spacing >= 1.48
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 500.0 }, gap: 11.0, style: card_st }) { mut v =>
+        draw_modal_header("Workspace Settings", "Account, typography, links, and room invite", p, mut v)
 
         v.row("profile_card", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: box_st }) { mut v =>
-            v.col("av", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: av_st }) { mut v =>
-                v.text("ini", initials_of(me_name), av_txt_st)
-            }
+            draw_clipped_avatar("av", 44.0, 14.0, false, user_color(p, me_id), p.on_accent, me_name, 14.0, lookup_image(s, me_avatar), mut v)
             v.col("p_info", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
                 v.text("nm", ellipsize(me_name, 22), name_st)
                 v.text("uid", ellipsize(me_id, 28), sub_st)
@@ -448,10 +483,57 @@ priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pl
                 }
                 v.text("m", cur_theme, sub_st)
             }
-            v.button_box("settings_theme_btn", "Switch Theme", .Hug, .Fixed { pt: 32.0 }, theme_btn_st, .ToggleTheme)
+            v.button_box("settings_theme_btn", "Switch Theme", .Hug, .Fixed { pt: 30.0 }, theme_btn_st, .ToggleTheme)
         }
 
-        v.col("invite_section", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.col("typography_box", ui.Box { w: .Fill, gap: 8.0, style: box_st }) { mut v =>
+            v.row("ty_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.text("t", "TEXT SIZE & SPACING", lbl_st)
+                v.space()
+                v.button_box("reset_text_btn", "Reset", .Hug, .Fixed { pt: 24.0 }, seg_idle_st, .ResetTextPrefs)
+            }
+            v.row("font_size_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.text("lbl", "Message Text Size", row_lbl_st)
+                v.space()
+                v.button_box("font_dec_btn", "-", .Fixed { pt: 28.0 }, .Fixed { pt: 26.0 }, seg_idle_st, .AdjustFontSize { delta: -0.5 })
+                v.row("font_val_pill", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: val_pill_st }) { mut v =>
+                    v.text("val", format_pt_label(prefs.message_font_size), val_txt_st)
+                }
+                v.button_box("font_inc_btn", "+", .Fixed { pt: 28.0 }, .Fixed { pt: 26.0 }, seg_idle_st, .AdjustFontSize { delta: 0.5 })
+            }
+            v.row("density_row", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                v.text("lbl", "Message Density", row_lbl_st)
+                v.space()
+                v.button_box("dens_compact", "Compact", .Hug, .Fixed { pt: 26.0 }, if prefs.density == "compact" { seg_active_st } else { seg_idle_st }, .SetTextDensity { density: "compact" })
+                v.button_box("dens_normal", "Normal", .Hug, .Fixed { pt: 26.0 }, if prefs.density == "normal" { seg_active_st } else { seg_idle_st }, .SetTextDensity { density: "normal" })
+                v.button_box("dens_cozy", "Cozy", .Hug, .Fixed { pt: 26.0 }, if prefs.density == "cozy" { seg_active_st } else { seg_idle_st }, .SetTextDensity { density: "cozy" })
+            }
+            v.row("line_spacing_row", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                v.text("lbl", "Line Spacing", row_lbl_st)
+                v.space()
+                v.button_box("ls_tight", "1.0x", .Hug, .Fixed { pt: 26.0 }, if ls_tight { seg_active_st } else { seg_idle_st }, .SetLineSpacing { spacing: 1.0 })
+                v.button_box("ls_normal", "1.15x", .Hug, .Fixed { pt: 26.0 }, if ls_norm { seg_active_st } else { seg_idle_st }, .SetLineSpacing { spacing: 1.15 })
+                v.button_box("ls_relaxed", "1.35x", .Hug, .Fixed { pt: 26.0 }, if ls_relax { seg_active_st } else { seg_idle_st }, .SetLineSpacing { spacing: 1.35 })
+                v.button_box("ls_loose", "1.55x", .Hug, .Fixed { pt: 26.0 }, if ls_loose { seg_active_st } else { seg_idle_st }, .SetLineSpacing { spacing: 1.55 })
+            }
+        }
+
+        v.row("links_row", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: box_st }) { mut v =>
+            v.col("lk_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                v.text("t", "CLICKABLE URLS", lbl_st)
+                v.text("m", "Open http/https links in your default browser", sub_st)
+            }
+            v.button_box(
+                "toggle_urls_btn",
+                if prefs.clickable_urls { "ON" } else { "OFF" },
+                .Hug,
+                .Fixed { pt: 28.0 },
+                if prefs.clickable_urls { on_pill_st } else { off_pill_st },
+                .ToggleClickableUrls,
+            )
+        }
+
+        v.col("invite_section", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
             v.text("inv_lbl", "INVITE USER TO ACTIVE ROOM", lbl_st)
             v.row("invite_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                 v.text_field("invite_input", "@friend:matrix.org", s.invite_user_field, spec, on_invite_change)
@@ -483,6 +565,7 @@ priv fn draw_member_card(s: PlasmaUiState, target_uid: str, p: PlasmaPalette, mu
     let me_level = room.power_levels.effective_level(me_id)
 
     let target_name = target_uid.clone()
+    let target_avatar: Option<str> = .None
     let target_status: str = ""
     let target_pres: plasma.model.Presence = .Offline
     let target_level: i64 = room.power_levels.effective_level(target_uid)
@@ -491,6 +574,7 @@ priv fn draw_member_card(s: PlasmaUiState, target_uid: str, p: PlasmaPalette, mu
         for i in 0..members.len() {
             if members[i].user_id == target_uid {
                 target_name = members[i].display_name.clone()
+                target_avatar = members[i].avatar_mxc.clone()
                 target_status = members[i].status_msg.clone()
                 target_pres = members[i].presence
                 target_level = effective_member_level(room, members[i])
@@ -502,16 +586,6 @@ priv fn draw_member_card(s: PlasmaUiState, target_uid: str, p: PlasmaPalette, mu
     let tier = plasma.model.RoleTier.from_level(target_level)
     let t_col = role_color(p, tier)
 
-    let av_st = v.style(ui.Style {
-        bg: .Some(user_color(p, target_uid)),
-        radius: 14.0,
-        squircle: true,
-    })
-    let av_txt_st = v.style(ui.Style {
-        color: .Some(p.on_accent),
-        font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center),
-        text_align: .Some(.Center),
-    })
     let name_st = v.style(ui.Style {
         color: .Some(p.text_primary),
         font: ui.Font.sized(15.5, ui.FACE_BOLD),
@@ -560,9 +634,7 @@ priv fn draw_member_card(s: PlasmaUiState, target_uid: str, p: PlasmaPalette, mu
         draw_modal_header("Member Profile", "Room role & moderation actions", p, mut v)
 
         v.row("mc_head", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
-            v.col("av", ui.Box { w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 46.0 }, align: .Center, justify: .Center, style: av_st }) { mut v =>
-                v.text("ini", initials_of(target_name), av_txt_st)
-            }
+            draw_clipped_avatar("av", 46.0, 14.0, false, user_color(p, target_uid), p.on_accent, target_name, 15.0, lookup_image(s, target_avatar), mut v)
             v.col("mc_info", ui.Box { w: .Fill, min_w: 0.0, gap: 3.0 }) { mut v =>
                 v.text("nm", ellipsize(target_name, 22), name_st)
                 v.text("id", ellipsize(target_uid, 28), uid_st)

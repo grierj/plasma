@@ -880,3 +880,76 @@ test "unread_divider_event_id tracks m.fully_read and clears when read to latest
         }
     }
 }
+
+test "UiPrefs persists across engine reopen and normalizes out-of-range values" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_prefs_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = dir.join("prefs.db")?
+        {
+            let e1 = PlasmaEngine.open(db, HOME)?
+            defer PlasmaEngine.close(move e1)
+            let def = e1.load_ui_prefs()?
+            assert def.message_font_size == 13.5 && def.density == "normal" && def.line_spacing == 1.15 && def.clickable_urls
+            e1.save_ui_prefs(plasma.model.UiPrefs {
+                message_font_size: 26.0,
+                density: "cozy",
+                line_spacing: 1.35,
+                clickable_urls: false,
+            })?
+        }
+
+        let e2 = PlasmaEngine.open(db, HOME)?
+        defer PlasmaEngine.close(move e2)
+        let loaded = e2.load_ui_prefs()?
+        assert loaded.message_font_size == 20.0
+        assert loaded.density == "cozy"
+        assert loaded.line_spacing == 1.35
+        assert !loaded.clickable_urls
+    }
+}
+
+test "fetch_avatar caches thumbnail/fallback media and DM rooms inherit peer avatar" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_avatar_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let _ = alice.login_password(HOME, "alice", "a", "A")?
+            let raw_img: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+            let mxc = plasma.matrix.upload_media(mut alice.mc, "image/png", "avatar.png", raw_img)?
+            let got1 = alice.fetch_avatar(mxc)?
+            assert got1 == raw_img
+            // Second fetch hits local SQLite media_cache under avatar:96:
+            let cached = alice.store.get_media("avatar:96:$mxc")?
+            assert cached.is_some()
+
+            // Verify DM room without m.room.avatar inherits peer member avatar_mxc
+            alice.store.upsert_room(plasma.model.RoomSummary {
+                room_id: "!dm1:matrix.test",
+                name: "",
+                kind: .DirectMessage,
+            })?
+            alice.store.set_account_data("", "m.direct", r#"{"@bob:matrix.test":["!dm1:matrix.test"]}"#)?
+            alice.store.upsert_member("!dm1:matrix.test", plasma.model.RoomMember {
+                user_id: "@alice:matrix.test",
+                display_name: "Alice",
+                membership: .Join,
+            })?
+            alice.store.upsert_member("!dm1:matrix.test", plasma.model.RoomMember {
+                user_id: "@bob:matrix.test",
+                display_name: "Bob",
+                avatar_mxc: .Some(mxc.clone()),
+                membership: .Join,
+            })?
+            let snap = alice.snapshot()?
+            let dm = find_room(snap, "!dm1:matrix.test").get()?
+            assert dm.kind == .DirectMessage
+            assert dm.name == "Bob"
+            assert dm.avatar_mxc == .Some(mxc)
+        }
+    }
+}

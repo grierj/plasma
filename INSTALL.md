@@ -1,4 +1,4 @@
-# Installing Plasma (`v0.1.2`)
+# Installing Plasma (`v0.1.3`)
 
 > **Runbook for AI coding agents & humans.**
 > This file is structured as a deterministic, step-by-step installation guide so an AI agent (Claude Code, Codex, Antigravity, Gemini CLI, Cursor, etc.) can safely install Plasma onto a local machine with minimal guesswork.
@@ -37,17 +37,17 @@ command -v curl tar sha256sum gh blood clang || true
 | Linux `x86_64` with **glibc >= 2.38** (Arch/Omarchy, Ubuntu 24.04+, Debian 13+, Fedora 39+, openSUSE Tumbleweed) | **Path A — Prebuilt GitHub Release** (~15 seconds, includes bundled `libwgpu_native.so`) |
 | Linux `x86_64` with glibc < 2.38, Linux `aarch64`, macOS, or user asked to build from source | **Path B — Build from Source** (Blood `0.0.23` + `wgpu-native` v29.0.1.1) |
 
-*(Note: `v0.1.2` prebuilt binaries are published for Linux `x86_64` only.)*
+*(Note: `v0.1.3` prebuilt binaries are published for Linux `x86_64` only.)*
 
 ---
 
-## Step 2A — Path A: Install Prebuilt Release (`v0.1.2` Linux `x86_64`)
+## Step 2A — Path A: Install Prebuilt Release (`v0.1.3` Linux `x86_64`)
 
 ### 1. Download & verify checksums
 
 ```bash
 set -euo pipefail
-VERSION="v0.1.2"
+VERSION="v0.1.3"
 ARCHIVE="plasma-${VERSION}-linux-x86_64.tar.gz"
 BASE_URL="https://github.com/grierj/plasma/releases/download/${VERSION}"
 TMPDIR_PLASMA="$(mktemp -d /tmp/plasma-install-XXXXXX)"
@@ -141,7 +141,7 @@ rm -f /tmp/wgpu-native.zip
 ```bash
 git clone https://github.com/grierj/plasma.git
 cd plasma
-git checkout v0.1.2
+git checkout v0.1.3
 
 PLASMA_RELEASE=1 BLOOD_CC="$PWD/scripts/wgpu-cc" blood build plasma.main -o bin/plasma
 
@@ -199,9 +199,9 @@ If any library is missing or optional desktop features are absent, **ask the use
 Run **all 4 checks** and report their output to the user:
 
 ```bash
-# 1. Confirm binary executes and reports v0.1.2
+# 1. Confirm binary executes and reports v0.1.3
 "$HOME/.local/bin/plasma" --version
-# Expected: plasma 0.1.2 (blood 0.0.23)
+# Expected: plasma 0.1.3 (blood 0.0.23)
 
 # 2. Confirm zero missing shared libraries and bundled libwgpu_native.so resolves locally
 ldd "$HOME/.local/bin/plasma" | grep -E "not found|libwgpu_native"

@@ -1,7 +1,7 @@
 namespace plasma
 
 priv const MAIN_WIN_ID: u8 = 0u8
-priv const APP_VERSION: str = "0.1.2"
+priv const APP_VERSION: str = "0.1.3"
 
 priv struct AppHost {
     ui: plasma.ui.PlasmaUiState
@@ -42,6 +42,7 @@ priv fn live_update(mut app: AppHost, move msg: plasma.ui.PlasmaMsg, mut cmds: u
 
 priv fn drop_cmd(move _c: plasma.client.EngineCmd) {}
 priv fn drop_evt(move _e: plasma.client.EngineEvent) {}
+priv fn drop_str(move _s: str) {}
 
 priv fn drop_worker_start(move ws: WorkerStart) {
     let WorkerStart { db_path: _, homeserver: _, master_key: _, sliding_sync: _, cmd_rx, evt_tx } = ws
@@ -127,6 +128,8 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
     let cmd_sink = cmd_ch.sink()
     let evt_ch = std.sync.Channel.unbounded<plasma.client.EngineEvent>()
     let evt_sink = evt_ch.sink()
+    let url_ch = std.sync.Channel.unbounded<str>()
+    let url_sink = url_ch.sink()
 
     let start_q = std.sync.Channel.new<WorkerStart>(1)
     let hs = args.homeserver.clone()
@@ -142,6 +145,8 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
         .Err(.Closed { item }) | .Err(.Full { item }) => {
             drop_worker_start(move item)
             std.sync.Sink.release(move cmd_sink)
+            std.sync.Sink.release(move url_sink)
+            std.sync.Channel.close_drain(move url_ch, drop_str)
             std.sync.Channel.close_drain(move evt_ch, drop_evt)
             std.sync.Channel.close_drain(move start_q, drop_worker_start)
             std.sys.Stdio.eprintln("plasma: failed to initialize worker queue")
@@ -164,6 +169,16 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
     let auto_loaded_rooms: Set<str> = Set.new()
 
     scope {
+        let url_opener = fork {
+            loop {
+                match try url_ch.recv() {
+                    .Ok(url) => {
+                        let _ = plasma.platform.open_external_url(url)
+                    }
+                    .Err(_) => break
+                }
+            }
+        }
         let worker = fork {
             let start_res = try start_q.recv()
             if move start_res is .Ok(start) {
@@ -224,6 +239,10 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                 for mcmd in move media_cmds {
                     let _ = cmd_sink.try_send(move mcmd)
                 }
+                let avatar_cmds = collect_missing_avatars(app.ui, mut requested_media, 12)
+                for acmd in move avatar_cmds {
+                    let _ = cmd_sink.try_send(move acmd)
+                }
                 if should_auto_load_older(app.ui, mut auto_loaded_rooms) is .Some(rid) {
                     let _ = cmd_sink.try_send(.LoadOlder { room_id: rid })
                 }
@@ -236,6 +255,10 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
 
             let actions = app.ui.drain_actions()
             for act in move actions {
+                if act is .OpenExternalUrl { url } {
+                    let _ = url_sink.try_send(url.clone())
+                    continue
+                }
                 match try action_to_cmd(move act) {
                     .Ok(.Some(cmd)) => {
                         let _ = cmd_sink.try_send(move cmd)
@@ -252,8 +275,12 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
         let _ = cmd_sink.try_send(.Shutdown)
         cmd_sink.close()
         std.sync.Sink.release(move cmd_sink)
+        url_sink.close()
+        std.sync.Sink.release(move url_sink)
         worker.join()
+        url_opener.join()
     }
+    std.sync.Channel.close_drain(move url_ch, drop_str)
     std.sync.Channel.close_drain(move evt_ch, drop_evt)
     std.sync.Channel.close_drain(move start_q, drop_worker_start)
     0u8

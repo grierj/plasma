@@ -708,6 +708,140 @@ pub fn paint_down_chevron_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
     c.line(ui.canvas.Pt.new(size * 0.50, size * 0.66), ui.canvas.Pt.new(size * 0.78, size * 0.36), st)
 }
 
+/// Draws a crisp vector external-link arrow-out-of-box icon for clickable URLs.
+pub fn paint_external_link_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.35, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.48, size * 0.22), ui.canvas.Pt.new(size * 0.20, size * 0.22), st)
+    c.line(ui.canvas.Pt.new(size * 0.20, size * 0.22), ui.canvas.Pt.new(size * 0.20, size * 0.80), st)
+    c.line(ui.canvas.Pt.new(size * 0.20, size * 0.80), ui.canvas.Pt.new(size * 0.78, size * 0.80), st)
+    c.line(ui.canvas.Pt.new(size * 0.78, size * 0.80), ui.canvas.Pt.new(size * 0.78, size * 0.52), st)
+    c.line(ui.canvas.Pt.new(size * 0.58, size * 0.18), ui.canvas.Pt.new(size * 0.82, size * 0.18), st)
+    c.line(ui.canvas.Pt.new(size * 0.82, size * 0.18), ui.canvas.Pt.new(size * 0.82, size * 0.42), st)
+    c.line(ui.canvas.Pt.new(size * 0.46, size * 0.54), ui.canvas.Pt.new(size * 0.82, size * 0.18), st)
+}
+
+/// Computed message typography & spacing metrics derived from `plasma.model.UiPrefs`.
+@derive(Copy)
+pub struct ChatMetrics {
+    pub body_pt: f32
+    pub sender_pt: f32
+    pub h1_pt: f32
+    pub h2_pt: f32
+    pub code_pt: f32
+    pub quote_pt: f32
+    pub meta_pt: f32
+    pub line_h: f32
+    pub feed_gap: f32
+    pub head_pad_y: f32
+    pub cont_pad_y: f32
+    pub group_gap: f32
+    pub body_gap: f32
+    pub block_gap: f32
+    pub avatar_gap: f32
+}
+
+/// Derives message font sizes and spacing values from user `prefs`.
+pub fn chat_metrics(prefs: plasma.model.UiPrefs) -> ChatMetrics {
+    let p = prefs.normalized()
+    let body = p.message_font_size
+    let (feed_gap, head_py, cont_py, group_gap, body_gap, block_gap, av_gap): (f32, f32, f32, f32, f32, f32, f32) =
+        if p.density == "compact" {
+            (0.0, 2.5, 1.0, 3.0, 2.5, 3.0, 8.0)
+        } else if p.density == "cozy" {
+            (6.0, 8.5, 4.5, 9.0, 8.0, 9.0, 14.0)
+        } else {
+            (2.0, 5.0, 2.5, 6.0, 5.0, 6.0, 12.0)
+        }
+    ChatMetrics {
+        body_pt: body,
+        sender_pt: body,
+        h1_pt: body + 2.5,
+        h2_pt: body + 1.0,
+        code_pt: std.num.max<f32>(body - 1.5, 10.0),
+        quote_pt: std.num.max<f32>(body - 0.5, 10.5),
+        meta_pt: std.num.clamp<f32>(body - 2.5, 9.5, 14.0),
+        line_h: p.line_spacing,
+        feed_gap,
+        head_pad_y: head_py,
+        cont_pad_y: cont_py,
+        group_gap,
+        body_gap,
+        block_gap,
+        avatar_gap: av_gap,
+    }
+}
+
+/// Formats a point size (0.5 pt resolution) as e.g. `"13.5 pt"` or `"14 pt"`.
+pub fn format_pt_label(pt: f32) -> str {
+    let halves = (pt * 2.0 + 0.5).to_u64()
+    let whole = halves / 2
+    let rem = halves % 2
+    let out: str = ""
+    std.text.push_u64(mut out, whole)
+    if rem != 0 {
+        out.push(".5")
+    }
+    out.push(" pt")
+    out
+}
+
+/// Formats a line-spacing multiplier as e.g. `"1.15x"`.
+pub fn format_mult_label(mult: f32) -> str {
+    let hundredths = (mult * 100.0 + 0.5).to_u64()
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    let out: str = ""
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    if frac < 10 { out.push("0") }
+    std.text.push_u64(mut out, frac)
+    out.push("x")
+    out
+}
+
+/// Renders a GPU-clipped rounded/circle avatar displaying `img_opt` when loaded or `initials_of(label)` fallback.
+pub fn draw_clipped_avatar(
+    key: str,
+    size: f32,
+    radius: f32,
+    circle: bool,
+    bg: ui.Color,
+    fg: ui.Color,
+    label: str,
+    font_pt: f32,
+    img_opt: Option<ui.ImageId>,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let has_img = img_opt.is_some()
+    let av_st = if circle {
+        v.style(ui.Style {
+            bg: if has_img { .None } else { .Some(bg) },
+            corners: .Circle,
+            radius: size * 0.5,
+            clip_children: has_img,
+        })
+    } else {
+        v.style(ui.Style {
+            bg: if has_img { .None } else { .Some(bg) },
+            radius,
+            squircle: !has_img,
+            clip_children: has_img,
+        })
+    }
+    let av_txt_st = v.style(ui.Style {
+        color: .Some(fg),
+        font: ui.Font.aligned(font_pt, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: av_st }) { mut v =>
+        if img_opt is .Some(img_id) {
+            v.image("img", ui.Size { w: size, h: size }, img_id)
+        } else {
+            v.text("ini", initials_of(label), av_txt_st)
+        }
+    }
+}
+
 /// Cycles `PushLevel` in order: All -> MentionsOnly -> Muted -> All.
 pub fn next_push_level(level: plasma.model.PushLevel) -> plasma.model.PushLevel {
     match level {

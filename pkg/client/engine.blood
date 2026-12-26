@@ -83,11 +83,39 @@ pub fn PlasmaEngine.is_vibe_synergy(mut e: PlasmaEngine) -> bool needs { std.sys
     saved == .Some("overdrive")
 }
 
+pub fn PlasmaEngine.load_ui_prefs(mut e: PlasmaEngine) -> plasma.model.UiPrefs needs { std.sys.Fs } fails { Error } {
+    let raw_opt = e.store.get_meta("ui_prefs") catch { err => fail Error.Store { err } }
+    let .Some(raw) = raw_opt else { return plasma.model.UiPrefs {} }
+    let decoded = std.json.decode<plasma.model.UiPrefs>(raw) ?? plasma.model.UiPrefs {}
+    decoded.normalized()
+}
+
+pub fn PlasmaEngine.save_ui_prefs(mut e: PlasmaEngine, prefs: plasma.model.UiPrefs) needs { std.sys.Fs } fails { Error } {
+    let norm = prefs.normalized()
+    e.store.set_meta("ui_prefs", std.json.encode(norm)) catch { err => fail Error.Store { err } }
+}
+
 priv fn activate(mut e: PlasmaEngine, session: plasma.model.SessionInfo) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
     let mc = plasma.matrix.MatrixClient.from_session(session)
     mc.allow_insecure_local = loopback(session.homeserver)
     let mgr = E2eeManager.open_with_key(mut e.store, session.user_id, session.device_id, e.master_key)?
     ensure_keys_uploaded(mut mgr, mut mc, mut e.store, 50)?
+    // Best-effort refresh of own profile (display name & avatar MXC).
+    if (try plasma.matrix.get_profile(mut mc, session.user_id)) is .Ok(prof) {
+        let updated = session.clone()
+        let changed = false
+        if prof.display_name is .Some(dn) && !dn.is_empty() && dn != updated.display_name {
+            updated.display_name = dn
+            changed = true
+        }
+        if prof.avatar_url is .Some(av) && !av.is_empty() && updated.avatar_mxc != .Some(av.clone()) {
+            updated.avatar_mxc = .Some(av)
+            changed = true
+        }
+        if changed {
+            let _ = try e.store.save_session(updated)
+        }
+    }
     // Best-effort refresh of own devices, cross-signing keys, and server backup metadata.
     let _ = try query_and_store_devices(mut mgr, mut mc, mut e.store, [session.user_id.clone()])
     if (try plasma.matrix.get_key_backup_version(mc, .None)) is .Ok(.Some(ver_info)) {
@@ -173,6 +201,21 @@ pub fn PlasmaEngine.fetch_media(mut e: PlasmaEngine, mxc_uri: str) -> Vec<u8>
     let data = plasma.matrix.download_media(mut e.mc, mxc_uri) catch { err => fail Error.Matrix { err } }
     e.store.put_media(plasma.store.StoredMedia {
         mxc_uri: mxc_uri.clone(), data: data.clone(), content_type: "application/octet-stream", fetched_ts: now_ms()
+    }) catch { err => fail Error.Store { err } }
+    data
+}
+
+pub fn PlasmaEngine.fetch_avatar(mut e: PlasmaEngine, mxc_uri: str) -> Vec<u8>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let cache_key = "avatar:96:$mxc_uri"
+    let cached = e.store.get_media(cache_key) catch { err => fail Error.Store { err } }
+    if cached is .Some(media) { return media.data.clone() }
+    let data = plasma.matrix.download_thumbnail(mut e.mc, mxc_uri, 96, 96, "crop") catch {
+        _ => plasma.matrix.download_media(mut e.mc, mxc_uri) catch { err => fail Error.Matrix { err } }
+    }
+    e.store.put_media(plasma.store.StoredMedia {
+        mxc_uri: cache_key, data: data.clone(), content_type: "image/png", fetched_ts: now_ms()
     }) catch { err => fail Error.Store { err } }
     data
 }

@@ -315,3 +315,77 @@ test "StartSelfVerification mapping, Notice toast, and should_auto_load_older de
     // Must not trigger twice for the same room.
     assert should_auto_load_older(s, mut auto_set).is_none()
 }
+
+test "collect_missing_avatars prioritizes own/space/room/member avatars, deduplicates, and respects batch cap" {
+    let s = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    if std.mem.replace(mut s.snapshot.session, .None) is .Some(sess) {
+        sess.avatar_mxc = .Some("mxc://plasma.chat/me")
+        s.snapshot.session = .Some(move sess)
+    }
+    s.snapshot.spaces[0].avatar_mxc = .Some("mxc://plasma.chat/sp0")
+    let rid = s.selected_room_id.clone() ?? "!hq_general:plasma.chat"
+    for r in mut s.snapshot.rooms {
+        if r.room_id == rid {
+            r.avatar_mxc = .Some("mxc://plasma.chat/active_room")
+            break
+        }
+    }
+    if s.snapshot.members_by_room.get_cloned(rid) is .Some(mems) {
+        mems[1].avatar_mxc = .Some("mxc://plasma.chat/aria")
+        s.snapshot.members_by_room.insert(rid.clone(), move mems)
+    }
+
+    let requested: Set<str> = Set.new()
+    let batch1 = collect_missing_avatars(s, mut requested, 2)
+    assert batch1.len() == 2
+    assert batch1[0] is .FetchAvatar { mxc_uri } && mxc_uri == "mxc://plasma.chat/me"
+    assert batch1[1] is .FetchAvatar { mxc_uri } && mxc_uri == "mxc://plasma.chat/sp0"
+
+    let batch2 = collect_missing_avatars(s, mut requested, 10)
+    assert batch2.len() == 2
+    assert batch2[0] is .FetchAvatar { mxc_uri } && mxc_uri == "mxc://plasma.chat/active_room"
+    assert batch2[1] is .FetchAvatar { mxc_uri } && mxc_uri == "mxc://plasma.chat/aria"
+
+    // Calling again produces empty list (deduplicated)
+    assert collect_missing_avatars(s, mut requested, 10).is_empty()
+}
+
+test "crop_square_rgba center-crops rectangular images to square RGBA" {
+    // 4x2 image where middle 2x2 columns (x=1,2) have R=99 and outer columns have R=11
+    let pixels: Vec<u8> = []
+    for y in 0u64..2 {
+        for x in 0u64..4 {
+            let r: u8 = if x == 1 || x == 2 { 99u8 } else { 11u8 }
+            pixels.push(r)
+            pixels.push(20u8)
+            pixels.push(30u8)
+            pixels.push(255u8)
+        }
+    }
+    let (sq, sw, sh) = crop_square_rgba(pixels.view_of(), 4, 2)
+    assert sw == 2 && sh == 2 && sq.len() == 16
+    assert sq[0] == 99u8 && sq[4] == 99u8 && sq[8] == 99u8 && sq[12] == 99u8
+}
+
+test "UiPrefsLoaded, AvatarReady, SaveUiPrefs, OpenExternalUrl, and settings modal flag wire cleanly" {
+    provide { std.sys.Host } {
+        let p = plasma.model.UiPrefs { message_font_size: 16.0, density: "compact", line_spacing: 1.35, clickable_urls: false }
+        let cmd = action_to_cmd(.SaveUiPrefs { prefs: move p })?
+        assert cmd is .Some(.SaveUiPrefs { prefs }) && prefs.message_font_size == 16.0
+        assert (action_to_cmd(.OpenExternalUrl { url: "https://matrix.org" })?) is .None
+    }
+
+    let s = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    let media: Vec<PendingMedia> = []
+    let tracker = NotificationTracker {}
+    let notifs: Vec<plasma.platform.NotificationRequest> = []
+    assert apply_engine_event(mut s, .AvatarReady { mxc_uri: "mxc://x/av", data: [1u8, 2u8] }, mut media, mut tracker, mut notifs)
+    assert media.len() == 1 && media[0].is_avatar && media[0].mxc_uri == "mxc://x/av"
+
+    let custom_prefs = plasma.model.UiPrefs { message_font_size: 15.0, density: "cozy", line_spacing: 1.35, clickable_urls: false }
+    assert apply_engine_event(mut s, .UiPrefsLoaded { prefs: custom_prefs }, mut media, mut tracker, mut notifs)
+    assert s.prefs.message_font_size == 15.0 && s.prefs.density == "cozy" && !s.prefs.clickable_urls
+
+    apply_render_modal(mut s, "settings")
+    assert s.modal == .Settings
+}

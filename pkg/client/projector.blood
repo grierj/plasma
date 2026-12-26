@@ -110,7 +110,13 @@ priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.
     let items: Vec<plasma.model.TimelineItem> = []
     let indexes: Map<str, u64> = Map.new()
     let member_names: Map<str, str> = Map.new()
-    for m in members { member_names.insert(m.user_id.clone(), m.display_name.clone()) }
+    let member_avatars: Map<str, str> = Map.new()
+    for m in members {
+        member_names.insert(m.user_id.clone(), m.display_name.clone())
+        if m.avatar_mxc is .Some(av) && !av.is_empty() {
+            member_avatars.insert(m.user_id.clone(), av.clone())
+        }
+    }
 
     for ev in events {
         let .Ok(doc) = try document(ev.decrypted_json.clone() ?? ev.raw_json.clone()) else { continue }
@@ -179,9 +185,11 @@ priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.
     for r in receipts {
         if indexes.get_cloned(r.event_id) is .Some(idx) {
             let disp = member_names.get_cloned(r.user_id) ?? r.user_id.clone()
+            let av = member_avatars.get_cloned(r.user_id)
             items[idx].read_by.push(plasma.model.ReadReceipt {
                 user_id: r.user_id.clone(),
                 display_name: disp,
+                avatar_mxc: av,
                 event_id: r.event_id.clone(),
                 ts: r.ts,
             })
@@ -274,6 +282,24 @@ priv fn fallback_room_name(room: plasma.model.RoomSummary, members: [plasma.mode
         return std.text.join(others, ", ")
     }
     room.room_id.clone()
+}
+
+priv fn fallback_dm_avatar(room: plasma.model.RoomSummary, members: [plasma.model.RoomMember], me: str) -> Option<str> {
+    if room.avatar_mxc is .Some(av) && !av.is_empty() {
+        return .Some(av.clone())
+    }
+    if !(room.kind is .DirectMessage) {
+        return room.avatar_mxc.clone()
+    }
+    for m in members {
+        if m.user_id == me { continue }
+        if m.membership == .Join || m.membership == .Invite {
+            if m.avatar_mxc is .Some(av) && !av.is_empty() {
+                return .Some(av.clone())
+            }
+        }
+    }
+    .None
 }
 
 priv fn compute_unread_divider(
@@ -390,6 +416,7 @@ pub fn project_snapshot(mut store: plasma.store.PlasmaStore, session: Option<pla
         }
         if direct_rooms.contains(room.room_id) { room.kind = .DirectMessage }
         room.name = fallback_room_name(room, members, me)
+        room.avatar_mxc = fallback_dm_avatar(room, members, me)
         let window = store.get_meta("window:${room.room_id}") catch { err => fail Error.Store { err } }
         let limit = std.num.parse_u64(window ?? "200") ?? 200
         let events = store.load_recent_events(room.room_id, limit) catch { err => fail Error.Store { err } }
