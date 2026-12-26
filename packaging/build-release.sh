@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${PLASMA_VERSION:-0.1.1}"
+VERSION="${PLASMA_VERSION:-0.1.2}"
 ARCH="${PLASMA_ARCH:-x86_64}"
 DIST_DIR="${PLASMA_DIST_DIR:-$REPO_ROOT/dist}"
 WGPU_PREFIX="${WGPU_NATIVE_PREFIX:-$HOME/.local/wgpu-native}"

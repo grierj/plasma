@@ -1,6 +1,6 @@
 # Plasma
 
-**Plasma** is a native Matrix desktop client written 100% in **Blood (`0.0.22`)** — combining a Discord-class GPU-accelerated user interface, pure-Blood Matrix end-to-end encryption, full Matrix Client-Server v3 + Simplified Sliding Sync connectivity, and first-class roles and permissions management.
+**Plasma** is a native Matrix desktop client written 100% in **Blood (`0.0.23`)** — combining a Discord-class GPU-accelerated user interface, pure-Blood Matrix end-to-end encryption, full Matrix Client-Server v3 + Simplified Sliding Sync connectivity, and first-class roles and permissions management.
 
 > **Security Notice:** Blood's `std.crypto` and `pkg/tls` are currently pre-alpha and unaudited. Plasma's pure-Blood E2EE stack (`plasma.crypto`) implements Matrix's wire formats cleanly and is verified against official test vectors and live Element Rust `vodozemac` interoperability tests, but should be treated as experimental until independently audited.
 
@@ -64,7 +64,7 @@ Zero C/Rust crypto dependencies — the entire Matrix cryptographic stack is imp
 
 ## Prerequisites
 
-- **Blood toolchain:** `0.0.22` (`blood` on `PATH`)
+- **Blood toolchain:** `0.0.23` (`blood` on `PATH`)
 - **C compiler:** `clang`
 - **`wgpu-native` v29:** installed under `$HOME/.local/wgpu-native` (or specify `WGPU_NATIVE_PREFIX=/path/to/wgpu-native`)
 - **Linux runtime libraries & tools:**
@@ -176,7 +176,7 @@ Spins up a local Matrix Synapse container and runs a real Rust `vodozemac` peer 
 
 ```bash
 ./packaging/build-release.sh
-# Produces dist/plasma-v0.1.1-linux-x86_64.tar.gz and dist/SHA256SUMS
+# Produces dist/plasma-v0.1.2-linux-x86_64.tar.gz and dist/SHA256SUMS
 # Bundle layout: bin/plasma, lib/libwgpu_native.so, share/applications/plasma.desktop,
 #                share/icons/hicolor/scalable/apps/plasma.svg, INSTALL.md, README.md,
 #                LICENSE, THIRD_PARTY_NOTICES.md, and inner SHA256SUMS
