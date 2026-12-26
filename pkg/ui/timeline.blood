@@ -1,11 +1,23 @@
 namespace plasma.ui
 
+/// One inline text span, optionally linked to a validated `http://` or `https://` URL.
+@derive(Eq, Show)
+pub struct TextSeg {
+    pub text: str
+    pub url: Option<str> = .None
+}
+
+priv struct PackedLine {
+    segs: Vec<TextSeg>
+    wrap_full: bool
+}
+
 priv enum MdBlockItem {
     Heading { level: u64, text: str }
-    Paragraph { text: str, strong_lead: bool }
+    Paragraph { text: str, lines: Vec<Vec<TextSeg>>, strong_lead: bool }
     CodeBlock { lang: str, code: str }
-    Quote { text: str }
-    Bullet { marker: str, text: str }
+    Quote { text: str, lines: Vec<Vec<TextSeg>> }
+    Bullet { marker: str, text: str, lines: Vec<Vec<TextSeg>> }
     Rule
 }
 
@@ -23,34 +35,165 @@ priv fn trim_trailing_newlines(raw: str) -> str {
     slice.to_owned()
 }
 
-priv fn flatten_inlines(mut inlines: md.Inlines, bytes: [u8]) -> (str, bool) {
+priv fn push_seg_merged(mut line: Vec<TextSeg>, text: str, url: Option<str>) {
+    if text.is_empty() { return }
+    let n = line.len()
+    if n > 0 && line[n - 1].url == url {
+        line[n - 1].text.push(text)
+    } else {
+        line.push(TextSeg { text: text.clone(), url: url.clone() })
+    }
+}
+
+priv fn split_bare_urls_into_segs(text: str, mut line: Vec<TextSeg>) {
+    let n = text.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b0 = text.byte(i)
+        if b0 == 'h' || b0 == 'H' {
+            let is_https = ascii_matches_ci_at(text, i, "https://")
+            let is_http = !is_https && ascii_matches_ci_at(text, i, "http://")
+            if is_https || is_http {
+                let end = i
+                while end < n {
+                    let b = text.byte(end)
+                    if b <= 32u8 || b == '<' || b == '>' || b == '"' || b == '\'' || b == '`' || b >= 128u8 {
+                        break
+                    }
+                    end += 1
+                }
+                let raw_v: view str = text[i..end]
+                let clean = trim_url_trailing_punct(raw_v.to_owned())
+                if is_valid_http_url(clean) {
+                    if i > seg_start {
+                        let pre_v: view str = text[seg_start..i]
+                        push_seg_merged(mut line, pre_v.to_owned(), .None)
+                    }
+                    push_seg_merged(mut line, clean, .Some(clean.clone()))
+                    let next_pos = i + clean.len()
+                    seg_start = next_pos
+                    i = next_pos
+                    continue
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    if seg_start < n {
+        let tail_v: view str = text[seg_start..n]
+        push_seg_merged(mut line, tail_v.to_owned(), .None)
+    }
+}
+
+/// Splits a plain text string on explicit newlines and extracts bare `http://`/`https://` URLs inline.
+pub fn split_plain_lines_with_links(body: str) -> Vec<Vec<TextSeg>> {
+    let lines: Vec<Vec<TextSeg>> = []
+    let cur: Vec<TextSeg> = []
+    let n = body.len()
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = body.byte(i)
+        if b == '\n' {
+            let end = if i > line_start && body.byte(i - 1) == '\r' { i - 1 } else { i }
+            let lv: view str = body[line_start..end]
+            split_bare_urls_into_segs(lv.to_owned(), mut cur)
+            lines.push(std.mem.replace(mut cur, []))
+            line_start = i + 1
+        }
+        i += 1
+    }
+    if line_start <= n {
+        let end = if n > line_start && body.byte(n - 1) == '\r' { n - 1 } else { n }
+        let lv: view str = body[line_start..end]
+        split_bare_urls_into_segs(lv.to_owned(), mut cur)
+        if !cur.is_empty() || lines.is_empty() {
+            lines.push(move cur)
+        }
+    }
+    lines
+}
+
+priv fn parse_inline_lines(mut inlines: md.Inlines, bytes: [u8]) -> (Vec<Vec<TextSeg>>, str, bool) {
+    let lines: Vec<Vec<TextSeg>> = []
+    let cur_line: Vec<TextSeg> = []
     let out: str = ""
     let depth_strong: u64 = 0
     let saw_any = false
     let first_was_strong = false
+    let cur_link_dest: Option<str> = .None
+    let cur_link_text: str = ""
+
     inlines.parse(bytes) { ev =>
         match ev {
+            .Link { dest, .. } => {
+                let raw = std.text.from_utf8_lossy(dest)
+                let clean = trim_url_trailing_punct(raw.trim())
+                cur_link_dest = if is_valid_http_url(clean) { .Some(clean) } else { .Some("") }
+                cur_link_text = ""
+            }
+            .EndLink => {
+                if std.mem.replace(mut cur_link_dest, .None) is .Some(d) {
+                    if !cur_link_text.is_empty() {
+                        if !saw_any && !cur_link_text.trim().is_empty() {
+                            saw_any = true
+                            first_was_strong = depth_strong > 0
+                        }
+                        out.push(cur_link_text)
+                        if !d.is_empty() {
+                            push_seg_merged(mut cur_line, cur_link_text.clone(), .Some(d))
+                        } else {
+                            push_seg_merged(mut cur_line, cur_link_text.clone(), .None)
+                        }
+                    }
+                }
+                cur_link_text = ""
+            }
             .Text { text } => {
                 let s = std.text.from_utf8_lossy(text)
-                if !saw_any && !s.trim().is_empty() {
-                    saw_any = true
-                    first_was_strong = depth_strong > 0
+                if cur_link_dest.is_some() {
+                    cur_link_text.push(s)
+                } else {
+                    if !saw_any && !s.trim().is_empty() {
+                        saw_any = true
+                        first_was_strong = depth_strong > 0
+                    }
+                    out.push(s)
+                    split_bare_urls_into_segs(s, mut cur_line)
                 }
-                out.push(s)
             }
             .Code { text } => {
                 let s = std.text.from_utf8_lossy(text)
-                if !saw_any { saw_any = true }
-                out.push(s)
+                if cur_link_dest.is_some() {
+                    cur_link_text.push(s)
+                } else {
+                    if !saw_any { saw_any = true }
+                    out.push(s)
+                    push_seg_merged(mut cur_line, s, .None)
+                }
             }
             .Autolink { text, .. } => {
                 let s = std.text.from_utf8_lossy(text)
                 if !saw_any { saw_any = true }
                 out.push(s)
+                let clean = trim_url_trailing_punct(s.trim())
+                if is_valid_http_url(clean) {
+                    push_seg_merged(mut cur_line, clean.clone(), .Some(clean.clone()))
+                    if clean.len() < s.len() {
+                        let tail_v: view str = s[clean.len()..s.len()]
+                        push_seg_merged(mut cur_line, tail_v.to_owned(), .None)
+                    }
+                } else {
+                    push_seg_merged(mut cur_line, s, .None)
+                }
             }
             .Html { text } => {
                 let s = std.text.from_utf8_lossy(text)
                 out.push(s)
+                push_seg_merged(mut cur_line, s, .None)
             }
             .Open { tag } => {
                 if tag is .Strong { depth_strong += 1 }
@@ -58,16 +201,17 @@ priv fn flatten_inlines(mut inlines: md.Inlines, bytes: [u8]) -> (str, bool) {
             .Close { tag } => {
                 if tag is .Strong && depth_strong > 0 { depth_strong -= 1 }
             }
-            .Break { kind } => {
-                match kind {
-                    .Soft => out.push(" ")
-                    .Hard => out.push("\n")
-                }
+            .Break { .. } => {
+                out.push("\n")
+                lines.push(std.mem.replace(mut cur_line, []))
             }
-            .Link { .. } | .EndLink | .Image { .. } | .EndImage => {}
+            .Image { .. } | .EndImage => {}
         }
     }
-    (out.trim(), first_was_strong)
+    if !cur_line.is_empty() || lines.is_empty() {
+        lines.push(move cur_line)
+    }
+    (lines, out.trim(), first_was_strong)
 }
 
 priv fn parse_markdown_blocks(body: str) -> Vec<MdBlockItem> {
@@ -117,20 +261,20 @@ priv fn parse_markdown_blocks(body: str) -> Vec<MdBlockItem> {
                     pending_marker = .None
                 }
                 .Heading { level, text } => {
-                    let (clean, _) = flatten_inlines(mut inlines, text.slice(batch.text))
+                    let (_, clean, _) = parse_inline_lines(mut inlines, text.slice(batch.text))
                     if !clean.is_empty() {
                         blocks.push(.Heading { level, text: move clean })
                     }
                 }
                 .Para { text, .. } => {
-                    let (clean, strong_lead) = flatten_inlines(mut inlines, text.slice(batch.text))
+                    let (lines, clean, strong_lead) = parse_inline_lines(mut inlines, text.slice(batch.text))
                     if !clean.is_empty() {
                         if std.mem.replace(mut pending_marker, .None) is .Some(mk) {
-                            blocks.push(.Bullet { marker: mk.clone(), text: move clean })
+                            blocks.push(.Bullet { marker: mk.clone(), text: move clean, lines: move lines })
                         } else if in_quote > 0 {
-                            blocks.push(.Quote { text: move clean })
+                            blocks.push(.Quote { text: move clean, lines: move lines })
                         } else {
-                            blocks.push(.Paragraph { text: move clean, strong_lead })
+                            blocks.push(.Paragraph { text: move clean, lines: move lines, strong_lead })
                         }
                     }
                 }
@@ -154,7 +298,9 @@ priv fn parse_markdown_blocks(body: str) -> Vec<MdBlockItem> {
     }
 
     if blocks.is_empty() {
-        blocks.push(.Paragraph { text: body.trim(), strong_lead: false })
+        let trimmed = body.trim()
+        let lines = split_plain_lines_with_links(trimmed)
+        blocks.push(.Paragraph { text: move trimmed, lines: move lines, strong_lead: false })
     }
     blocks
 }
@@ -340,35 +486,153 @@ pub fn extract_message_links(body: str) -> Vec<MessageLink> {
     out
 }
 
-/// Renders clickable link chips beneath a message body when `s.prefs.clickable_urls` is enabled.
-pub fn draw_clickable_links_strip(
-    links: Vec<MessageLink>,
-    p: PlasmaPalette,
+priv fn lines_have_any_link(lines: [Vec<TextSeg>]) -> bool {
+    for ln in lines {
+        for seg in ln {
+            if seg.url.is_some() { return true }
+        }
+    }
+    false
+}
+
+priv fn trim_end_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ' ' {
+        end -= 1
+    }
+    if end == s.len() { return s.clone() }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+priv fn tokenize_seg_words(seg: TextSeg, mut out: Vec<TextSeg>) {
+    let s = seg.text
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        if s.byte(i) == ' ' {
+            while i < n && s.byte(i) == ' ' { i += 1 }
+        } else {
+            while i < n && s.byte(i) != ' ' { i += 1 }
+        }
+        let tok: view str = s[start..i]
+        out.push(TextSeg { text: tok.to_owned(), url: seg.url.clone() })
+    }
+}
+
+priv fn flush_packed_row(mut cur: Vec<TextSeg>, mut out: Vec<PackedLine>) {
+    if cur.is_empty() { return }
+    let last = cur.len() - 1
+    cur[last].text = trim_end_spaces(cur[last].text)
+    if cur[last].text.is_empty() {
+        let _ = (try cur.pop()).ok()
+    }
+    if !cur.is_empty() {
+        out.push(PackedLine { segs: std.mem.replace(mut cur, []), wrap_full: false })
+    }
+}
+
+priv fn pack_inline_lines(
+    raw_lines: Vec<Vec<TextSeg>>,
+    avail_w: f32,
+    font: ui.Font,
+    mut v: ui.View<PlasmaMsg>,
+) -> Vec<PackedLine> {
+    let packed: Vec<PackedLine> = []
+    let max_w = std.num.max<f32>(120.0, avail_w)
+    for l_ix in 0..raw_lines.len() {
+        let raw_line = raw_lines[l_ix]
+        if raw_line.is_empty() { continue }
+        if raw_line.len() == 1 {
+            let only = raw_line[0]
+            if only.url.is_none() {
+                packed.push(PackedLine { segs: [only.clone()], wrap_full: true })
+                continue
+            }
+            let w = v.measure_text(only.text, font)
+            if w > max_w {
+                packed.push(PackedLine { segs: [only.clone()], wrap_full: true })
+            } else {
+                packed.push(PackedLine { segs: [only.clone()], wrap_full: false })
+            }
+            continue
+        }
+        let tokens: Vec<TextSeg> = []
+        for s_ix in 0..raw_line.len() {
+            tokenize_seg_words(raw_line[s_ix], mut tokens)
+        }
+        let cur: Vec<TextSeg> = []
+        let cur_w: f32 = 0.0
+        for t_ix in 0..tokens.len() {
+            let tok = tokens[t_ix]
+            let is_space = tok.text.len() > 0 && tok.text.byte(0) == ' '
+            if cur.is_empty() && is_space {
+                continue
+            }
+            let tw = v.measure_text(tok.text, font)
+            if !cur.is_empty() && cur_w + tw > max_w {
+                flush_packed_row(mut cur, mut packed)
+                cur_w = 0.0
+                if is_space { continue }
+            }
+            if cur.is_empty() && tw > max_w {
+                packed.push(PackedLine { segs: [tok.clone()], wrap_full: true })
+                continue
+            }
+            push_seg_merged(mut cur, tok.text, tok.url)
+            cur_w += tw
+        }
+        flush_packed_row(mut cur, mut packed)
+    }
+    packed
+}
+
+/// Renders text with inline clickable `http://`/`https://` links directly in place when `clickable_urls` is true,
+/// falling back to a single plain `text_box` when disabled or when no valid links are present.
+pub fn draw_inline_linked_text(
+    key: str,
+    raw_lines: Vec<Vec<TextSeg>>,
+    flat_text: str,
+    clickable_urls: bool,
+    avail_w: f32,
+    font: ui.Font,
+    plain_st: ui.StyleId,
+    link_st: ui.StyleId,
     mut v: ui.View<PlasmaMsg>,
 ) {
-    if links.is_empty() { return }
-    let chip_st = v.style(ui.Style {
-        bg: .Some(p.accent_tint),
-        hover_bg: .Some(p.hover_bg),
-        pressed_bg: .Some(p.active_bg),
-        border_w: 1.0,
-        border: .Some(p.accent_border),
-        radius: 7.0,
-        pad: ui.Insets.xy(8.0, 3.0),
-    })
-    let lbl_st = v.style(ui.Style {
-        color: .Some(p.accent),
-        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
-    })
-    v.col("msg_links", ui.Box { w: .Fill, min_w: 0.0, gap: 4.0 }) { mut v =>
-        for l_ix in 0..links.len() {
-            let lk = links[l_ix]
-            v.row_at("url_chip", l_ix, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0, style: chip_st }) { mut v =>
-                v.on_click(.OpenExternalUrl { url: lk.url.clone() })
-                v.canvas_static("ext_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
-                    paint_external_link_icon(p.accent, 11.0, mut c)
+    if !clickable_urls || !lines_have_any_link(raw_lines.view_of()) {
+        v.text_box(key, flat_text, .Fill, .Hug, plain_st)
+        return
+    }
+    let packed = pack_inline_lines(raw_lines, avail_w, font, mut v)
+    if packed.is_empty() {
+        v.text_box(key, flat_text, .Fill, .Hug, plain_st)
+        return
+    }
+    v.col(key, ui.Box { w: .Fill, min_w: 0.0, gap: 0.0 }) { mut v =>
+        for li in 0..packed.len() {
+            let pl = packed[li]
+            if pl.wrap_full && pl.segs.len() == 1 {
+                let seg = pl.segs[0]
+                if seg.url is .Some(u) {
+                    v.text_box("ln_${li}", seg.text, .Fill, .Hug, link_st)
+                    v.on_click(.OpenExternalUrl { url: u.clone() })
+                } else {
+                    v.text_box("ln_${li}", seg.text, .Fill, .Hug, plain_st)
                 }
-                v.text("lbl", lk.label, lbl_st)
+            } else {
+                v.row_at("ln", li, ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 0.0 }) { mut v =>
+                    for si in 0..pl.segs.len() {
+                        let seg = pl.segs[si]
+                        if seg.url is .Some(u) {
+                            v.text("s_${si}", seg.text, link_st)
+                            v.on_click(.OpenExternalUrl { url: u.clone() })
+                        } else {
+                            v.text("s_${si}", seg.text, plain_st)
+                        }
+                    }
+                }
             }
         }
     }
@@ -377,20 +641,40 @@ pub fn draw_clickable_links_strip(
 priv fn draw_markdown_body(
     msg_item: plasma.model.TimelineItem,
     cm: ChatMetrics,
+    clickable_urls: bool,
+    avail_w: f32,
     p: PlasmaPalette,
     mut v: ui.View<PlasmaMsg>,
 ) {
+    let para_font = ui.Font.sized(cm.body_pt, ui.FACE_REGULAR).with_line_height(cm.line_h)
+    let para_strong_font = ui.Font.sized(cm.body_pt, ui.FACE_MEDIUM).with_line_height(cm.line_h)
+    let quote_font = ui.Font.sized(cm.quote_pt, ui.FACE_REGULAR).with_line_height(cm.line_h)
     let para_st = v.style(ui.Style {
         color: .Some(if msg_item.kind is .Notice { p.text_secondary } else { p.text_primary }),
-        font: ui.Font.sized(cm.body_pt, ui.FACE_REGULAR).with_line_height(cm.line_h),
+        font: para_font,
     })
     let para_strong_st = v.style(ui.Style {
         color: .Some(p.text_primary),
-        font: ui.Font.sized(cm.body_pt, ui.FACE_MEDIUM).with_line_height(cm.line_h),
+        font: para_strong_font,
+    })
+    let link_st = v.style(ui.Style {
+        color: .Some(p.link),
+        hover_color: .Some(p.link_hover),
+        font: para_font,
+    })
+    let link_strong_st = v.style(ui.Style {
+        color: .Some(p.link),
+        hover_color: .Some(p.link_hover),
+        font: para_strong_font,
+    })
+    let quote_link_st = v.style(ui.Style {
+        color: .Some(p.link),
+        hover_color: .Some(p.link_hover),
+        font: quote_font,
     })
     let redacted_st = v.style(ui.Style {
         color: .Some(p.text_muted),
-        font: ui.Font.sized(cm.quote_pt, ui.FACE_REGULAR).with_line_height(cm.line_h),
+        font: quote_font,
     })
     let err_st = v.style(ui.Style {
         color: .Some(p.coral),
@@ -439,7 +723,7 @@ priv fn draw_markdown_body(
     })
     let quote_txt_st = v.style(ui.Style {
         color: .Some(p.text_secondary),
-        font: ui.Font.sized(cm.quote_pt, ui.FACE_REGULAR).with_line_height(cm.line_h),
+        font: quote_font,
     })
     let bullet_mk_st = v.style(ui.Style {
         color: .Some(p.accent),
@@ -456,7 +740,7 @@ priv fn draw_markdown_body(
                 .Heading { level, text } => {
                     v.text_box("h_${b_ix}", text, .Fill, .Hug, if level <= 1 { h1_st } else { h2_st })
                 }
-                .Paragraph { text, strong_lead } => {
+                .Paragraph { text, lines, strong_lead } => {
                     let body_txt = if msg_item.kind is .Emote {
                         let em = "* "
                         em.push(msg_item.sender_name)
@@ -466,7 +750,29 @@ priv fn draw_markdown_body(
                     } else {
                         text.clone()
                     }
-                    v.text_box("p_${b_ix}", body_txt, .Fill, .Hug, if strong_lead { para_strong_st } else { para_st })
+                    let use_lines: Vec<Vec<TextSeg>> = if msg_item.kind is .Emote {
+                        let em_prefix = "* "
+                        em_prefix.push(msg_item.sender_name)
+                        em_prefix.push(" ")
+                        let out_l: Vec<Vec<TextSeg>> = []
+                        for li in 0..lines.len() {
+                            let row: Vec<TextSeg> = []
+                            if li == 0 {
+                                row.push(TextSeg { text: em_prefix.clone(), url: .None })
+                            }
+                            for seg in lines[li] {
+                                push_seg_merged(mut row, seg.text.clone(), seg.url.clone())
+                            }
+                            out_l.push(move row)
+                        }
+                        out_l
+                    } else {
+                        lines.clone()
+                    }
+                    let f = if strong_lead { para_strong_font } else { para_font }
+                    let pst = if strong_lead { para_strong_st } else { para_st }
+                    let lst = if strong_lead { link_strong_st } else { link_st }
+                    draw_inline_linked_text("p_${b_ix}", use_lines, body_txt, clickable_urls, avail_w, f, pst, lst, mut v)
                 }
                 .CodeBlock { lang, code } => {
                     v.col_at("code", b_ix, ui.Box { w: .Fill, min_w: 0.0, gap: 5.0, style: code_box_st }) { mut v =>
@@ -476,16 +782,16 @@ priv fn draw_markdown_body(
                         v.text_box("src", code, .Fill, .Hug, code_txt_st)
                     }
                 }
-                .Quote { text } => {
+                .Quote { text, lines } => {
                     v.row_at("quote", b_ix, ui.Box { w: .Fill, min_w: 0.0, gap: 8.0, align: .Center }) { mut v =>
                         v.stack("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 20.0 }, style: quote_rail_st }) { _ => {} }
-                        v.text_box("qtxt", text, .Fill, .Hug, quote_txt_st)
+                        draw_inline_linked_text("qtxt", lines.clone(), text, clickable_urls, avail_w - 11.0, quote_font, quote_txt_st, quote_link_st, mut v)
                     }
                 }
-                .Bullet { marker, text } => {
+                .Bullet { marker, text, lines } => {
                     v.row_at("li", b_ix, ui.Box { w: .Fill, min_w: 0.0, gap: 7.0, align: .Start }) { mut v =>
                         v.text("mk", marker, bullet_mk_st)
-                        v.text_box("itxt", text, .Fill, .Hug, para_st)
+                        draw_inline_linked_text("itxt", lines.clone(), text, clickable_urls, avail_w - 22.0, para_font, para_st, link_st, mut v)
                     }
                 }
                 .Rule => {
@@ -715,21 +1021,6 @@ priv fn draw_message_media_and_reactions(
         }
     }
 
-    // Clickable URL chips when enabled in Settings
-    if !item.redacted && s.prefs.clickable_urls {
-        let lp_url = match item.link_preview {
-            .Some(lp) => if is_valid_http_url(lp.url) { lp.url.trim() } else { "" }
-            .None => ""
-        }
-        let all_links = extract_message_links(item.body)
-        let extra_links: Vec<MessageLink> = []
-        for lk in all_links {
-            if !lp_url.is_empty() && lk.url == lp_url { continue }
-            extra_links.push(lk.clone())
-        }
-        draw_clickable_links_strip(extra_links, p, mut v)
-    }
-
     // Link Preview Embed Card (3pt left accent bar)
     if !item.redacted && item.link_preview is .Some(lp) {
         let lp_clickable = s.prefs.clickable_urls && is_valid_http_url(lp.url)
@@ -919,6 +1210,14 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
     let room = s.snapshot.rooms[room_ix]
     let me_id = current_user_id(s)
     let cm = chat_metrics(s.prefs)
+    let right_pane_w: f32 = if s.active_thread_root_id is .Some(_) {
+        301.0
+    } else if s.show_members {
+        241.0
+    } else {
+        0.0
+    }
+    let body_avail_w = std.num.max<f32>(180.0, v.vp().w - 72.0 - 1.0 - 248.0 - 1.0 - right_pane_w - 32.0 - 20.0 - 40.0 - cm.avatar_gap - 12.0)
 
     let header_st = v.style(ui.Style {
         pad: ui.Insets.xy(12.0, 10.0),
@@ -1374,7 +1673,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                     draw_message_actions(item, can_edit, can_delete, is_selected, p, mut v)
                                 }
 
-                                draw_markdown_body(item, cm, p, mut v)
+                                draw_markdown_body(item, cm, s.prefs.clickable_urls, body_avail_w, p, mut v)
                                 if s.mode is .Slop {
                                     draw_slop_message_annotations(item, me_id, p, mut v)
                                 }
@@ -1395,7 +1694,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                         }
 
                         v.col("body_col", ui.Box { w: .Fill, min_w: 0.0, gap: cm.body_gap }) { mut v =>
-                            draw_markdown_body(item, cm, p, mut v)
+                            draw_markdown_body(item, cm, s.prefs.clickable_urls, body_avail_w, p, mut v)
                             if s.mode is .Slop {
                                 draw_slop_message_annotations(item, me_id, p, mut v)
                             }

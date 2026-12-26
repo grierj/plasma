@@ -1674,7 +1674,7 @@ test "Settings typography, line spacing, density, and clickable URL controls upd
     let s = PlasmaUiState.new_demo(.Dark)
     s.snapshot.sas = .None
     let rid = s.selected_room_id.clone() ?? "!hq_general:plasma.chat"
-    // Add a message with a bare URL (no link_preview) to verify clickable URL chips toggle on/off
+    // Add a message with a standalone URL line + comment line (no link_preview) to verify inline clickable URLs directly
     if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
         msgs.push(plasma.model.TimelineItem {
             event_id: r"$ev_url_test",
@@ -1683,7 +1683,7 @@ test "Settings typography, line spacing, density, and clickable URL controls upd
             sender_name: "Aria Chen",
             origin_server_ts: 1735089999000,
             kind: .Text,
-            body: "Here is a long multi-line paragraph with a helpful link https://matrix.org/docs/guide for testing both line spacing height and clickable URL chips in the timeline.",
+            body: "https://x.com/rysana/status/2136630198481092769\nHere is a long multi-line follow-up comment that wraps cleanly across lines in the timeline.",
             encrypted: true,
         })
         s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
@@ -1708,17 +1708,19 @@ test "Settings typography, line spacing, density, and clickable URL controls upd
     }
     assert base_h > 0.0
 
-    // Clickable URL chip is present by default and clicking emits OpenExternalUrl
-    let url_chip_id = messages_scroll_id()
+    // No duplicate msg_links strip exists; the original URL text itself is directly clickable
+    let dup_strip_id = messages_scroll_id()
         .child("msg_group").index(msg_idx)
         .child("head_row")
         .child("body_col")
         .child("msg_links")
-        .child("url_chip").index(0)
-    assert w.rect_of(url_chip_id).is_some()
-    w.input_with(mut s, .Activate { id: url_chip_id }, draw, on_scene)
+    assert w.rect_of(dup_strip_id).is_none()
+
+    let inline_url_id = para_id.child("ln").index(0).child("s_0")
+    assert w.rect_of(inline_url_id).is_some()
+    w.input_with(mut s, .Activate { id: inline_url_id }, draw, on_scene)
     let u_acts = s.drain_actions()
-    assert u_acts.len() == 1 && u_acts[0] is .OpenExternalUrl { url } && url == "https://matrix.org/docs/guide"
+    assert u_acts.len() == 1 && u_acts[0] is .OpenExternalUrl { url } && url == "https://x.com/rysana/status/2136630198481092769"
 
     // Open Settings modal via Profile Bar gear button and verify clean layout
     let settings_btn = ui.key("plasma_root")
@@ -1750,7 +1752,7 @@ test "Settings typography, line spacing, density, and clickable URL controls upd
     assert pref_acts.len() == 5
     assert pref_acts[4] is .SaveUiPrefs { prefs } && !prefs.clickable_urls && prefs.line_spacing == 1.55
 
-    // Close Settings via Escape, step, and verify paragraph grew taller & clickable URL chip is hidden
+    // Close Settings via Escape, step, and verify paragraph grew taller & inline clickable URL node is gone (plain text only)
     w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_scene)
     assert s.modal == .None
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
@@ -1760,7 +1762,7 @@ test "Settings typography, line spacing, density, and clickable URL controls upd
         .None => 0.0
     }
     assert bigger_h > base_h * 1.25
-    assert w.rect_of(url_chip_id).is_none()
+    assert w.rect_of(inline_url_id).is_none()
 
     // Direct OpenExternalUrl message is blocked while clickable_urls is false
     let dummy_cmds = ui.Cmds.new<PlasmaMsg>()
