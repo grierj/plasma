@@ -311,6 +311,7 @@ test "reply, edit, toggle reaction, and redact message flows" {
     // 1. Toggle existing reaction 🔥 on message 0 ($ev_hq_1)
     let rx_btn = messages_scroll_id()
         .child("msg_group").index(0)
+        .child("msg_body")
         .child("head_row")
         .child("body_col")
         .child("reactions_row")
@@ -329,9 +330,7 @@ test "reply, edit, toggle reaction, and redact message flows" {
     assert s.selected_event_id == .Some(r"$ev_hq_1")
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     let reply_btn = msg0_card
-        .child("head_row")
-        .child("body_col")
-        .child("meta_bar")
+        .child("actions_overlay")
         .child("msg_actions")
         .child("act_reply")
     w.input_with(mut s, .Activate { id: reply_btn }, draw, on_scene)
@@ -363,9 +362,7 @@ test "reply, edit, toggle reaction, and redact message flows" {
     assert_clean_layout(w, s.mode)
 
     let edit_btn = own_msg_card
-        .child("head_row")
-        .child("body_col")
-        .child("meta_bar")
+        .child("actions_overlay")
         .child("msg_actions")
         .child("act_edit")
     w.input_with(mut s, .Activate { id: edit_btn }, draw, on_scene)
@@ -384,9 +381,7 @@ test "reply, edit, toggle reaction, and redact message flows" {
     // 4. Redact own message via Delete action button -> inline delete confirmation -> ConfirmDeleteMessage
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     let del_btn = own_msg_card
-        .child("head_row")
-        .child("body_col")
-        .child("meta_bar")
+        .child("actions_overlay")
         .child("msg_actions")
         .child("act_del")
     w.input_with(mut s, .Activate { id: del_btn }, draw, on_scene)
@@ -967,6 +962,7 @@ test "Thread Side Panel open, reply, close, and layout audit at 1440x900 and 128
     // Click "2 replies" pill on message 3 ($ev_hq_4)
     let th_pill = messages_scroll_id()
         .child("msg_group").index(3)
+        .child("msg_body")
         .child("head_row")
         .child("body_col")
         .child("thread_pill_row")
@@ -1799,6 +1795,7 @@ test "Settings typography, line spacing, density, and clickable URL controls upd
     let msg_idx = main_timeline_items(s, rid).len() - 1
     let para_id = messages_scroll_id()
         .child("msg_group").index(msg_idx)
+        .child("msg_body")
         .child("head_row")
         .child("body_col")
         .child("md_blocks")
@@ -1812,6 +1809,7 @@ test "Settings typography, line spacing, density, and clickable URL controls upd
     // No duplicate msg_links strip exists; the original URL text itself is directly clickable
     let dup_strip_id = messages_scroll_id()
         .child("msg_group").index(msg_idx)
+        .child("msg_body")
         .child("head_row")
         .child("body_col")
         .child("msg_links")
@@ -1946,9 +1944,7 @@ test "Emoji picker modal replaces +1, filters catalog, promotes recently used, a
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
     let react_btn = last_row
-        .child("head_row")
-        .child("body_col")
-        .child("meta_bar")
+        .child("actions_overlay")
         .child("msg_actions")
         .child("act_react")
     assert w.rect_of(react_btn).is_some()
@@ -1958,6 +1954,7 @@ test "Emoji picker modal replaces +1, filters catalog, promotes recently used, a
     assert_clean_layout(w, s.mode)
 
     let qr_more = last_row
+        .child("msg_body")
         .child("head_row")
         .child("body_col")
         .child("quick_react_bar")
@@ -2031,6 +2028,7 @@ test "Media attachments offer Download and images offer Hide/Show toggle with cl
     let msg_idx = main_timeline_items(s, rid).len() - 1
     let card = messages_scroll_id()
         .child("msg_group").index(msg_idx)
+        .child("msg_body")
         .child("head_row")
         .child("body_col")
         .child("media_box")
@@ -2392,4 +2390,66 @@ test "Settings Notifications manages separate room & DM defaults and one-shot Ap
     }
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
+}
+
+test "Highlighting or selecting head and continuation messages causes 0.0pt layout shift" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // Demo #general has:
+    //   index 1: Devon head message (msg_group)
+    //   index 2: Devon continuation message (msg_cont)
+    //   index 3: Kira head message (msg_group) directly below index 2
+    let head_id = messages_scroll_id().child("msg_group").index(1)
+    let cont_id = messages_scroll_id().child("msg_cont").index(2)
+    let below_id = messages_scroll_id().child("msg_group").index(3)
+
+    let head_idle = w.rect_of(head_id).get()?
+    let cont_idle = w.rect_of(cont_id).get()?
+    let below_idle = w.rect_of(below_id).get()?
+
+    // 1. Hover head message -> 0.0pt shift on head, cont, and below; floating actions appear
+    w.input_with(mut s, .Move { x: head_idle.x + 80.0, y: head_idle.y + 12.0 }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    assert w.rect_of(head_id.child("actions_overlay").child("msg_actions")).is_some()
+    let head_hov = w.rect_of(head_id).get()?
+    let cont_after_head_hov = w.rect_of(cont_id).get()?
+    let below_after_head_hov = w.rect_of(below_id).get()?
+    assert head_hov.y == head_idle.y && head_hov.h == head_idle.h
+    assert cont_after_head_hov.y == cont_idle.y && cont_after_head_hov.h == cont_idle.h
+    assert below_after_head_hov.y == below_idle.y && below_after_head_hov.h == below_idle.h
+
+    // 2. Hover continuation message -> 0.0pt shift on head, cont, and below; floating actions + gutter ts appear
+    w.input_with(mut s, .Move { x: cont_idle.x + 80.0, y: cont_idle.y + 10.0 }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    assert w.rect_of(cont_id.child("actions_overlay").child("msg_actions")).is_some()
+    assert w.rect_of(cont_id.child("cont_row").child("gutter").child("ts")).is_some()
+    let cont_hov = w.rect_of(cont_id).get()?
+    let below_after_cont_hov = w.rect_of(below_id).get()?
+    assert cont_hov.y == cont_idle.y && cont_hov.h == cont_idle.h
+    assert below_after_cont_hov.y == below_idle.y && below_after_cont_hov.h == below_idle.h
+
+    // 3. Select continuation message -> 0.0pt shift (no border_w jump!)
+    w.input_with(mut s, .Activate { id: cont_id }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    let cont_sel = w.rect_of(cont_id).get()?
+    let below_after_cont_sel = w.rect_of(below_id).get()?
+    assert cont_sel.y == cont_idle.y && cont_sel.h == cont_idle.h
+    assert below_after_cont_sel.y == below_idle.y && below_after_cont_sel.h == below_idle.h
+
+    // 4. Select head message -> 0.0pt shift
+    w.input_with(mut s, .Activate { id: head_id }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    let head_sel = w.rect_of(head_id).get()?
+    let cont_after_head_sel = w.rect_of(cont_id).get()?
+    assert head_sel.y == head_idle.y && head_sel.h == head_idle.h
+    assert cont_after_head_sel.y == cont_idle.y && cont_after_head_sel.h == cont_idle.h
 }
