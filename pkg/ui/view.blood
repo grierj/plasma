@@ -84,11 +84,11 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
                 if lay.show_sidebar {
                     draw_sidebar(s, p, mut v)
                     if has_pane_after_sidebar {
-                        v.col("sidebar_splitter", ui.Box { w: .Fixed { pt: SPACE_6 }, h: .Fill, align: .Center, style: splitter_st }) { mut v =>
+                        v.col("sidebar_splitter", ui.Box { w: .Fixed { pt: SIDEBAR_SPLITTER_W }, h: .Fill, align: .Center, style: splitter_st }) { mut v =>
                             v.on_drag { ev =>
                                 match ev.kind {
                                     .Start => .Some(.SidebarResizeStart)
-                                    .Move => .Some(.SidebarResizeMove { pointer_x: ev.x })
+                                    .Move => .Some(.SidebarResizeMove { delta_x: ev.dx })
                                     .End => .Some(.SidebarResizeEnd)
                                     .Cancel => .Some(.SidebarResizeCancel)
                                 }
@@ -966,6 +966,13 @@ priv fn toggle_slop_mode(mut s: PlasmaUiState) {
     }
 }
 
+priv fn clear_sensitive_verify_state(mut s: PlasmaUiState) {
+    s.backup_pass_input.set("")
+    s.recovery_key_input.set("")
+    s.verify_confirm_reset = false
+    s.verify_recovery_mode = false
+}
+
 /// Main state reducer for `ui.app.Runner` and `ui.app.run`.
 pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg>) {
     match move msg {
@@ -1434,12 +1441,14 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.modal = .None
             s.perm_draft = .None
             s.show_advanced_security_studio = false
+            clear_sensitive_verify_state(mut s)
         }
         .EscapePressed => {
             if !(s.modal is .None) {
                 s.modal = .None
                 s.perm_draft = .None
                 s.show_advanced_security_studio = false
+                clear_sensitive_verify_state(mut s)
             } else if s.room_context_menu is .Some(_) || s.message_context_menu is .Some(_) {
                 s.room_context_menu = .None
                 s.message_context_menu = .None
@@ -1895,12 +1904,13 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.toast_text = .Some("Restoring keys from recovery key or passphrase...")
         }
         .ToggleSlidingSync => {
-            s.sliding_sync_active = !s.sliding_sync_active
-            s.snapshot.sync_mode = if s.sliding_sync_active { "sliding" } else { "v3" }
+            let next_enabled = !s.prefs.sliding_sync_enabled
+            s.sliding_sync_active = next_enabled
+            s.snapshot.sync_mode = if next_enabled { "sliding" } else { "v3" }
             let next = s.prefs.normalized()
-            next.sliding_sync_enabled = s.sliding_sync_active
+            next.sliding_sync_enabled = next_enabled
             s.apply_prefs(next)
-            s.actions.push(.SetSlidingSync { enabled: s.sliding_sync_active })
+            s.actions.push(.SetSlidingSync { enabled: next_enabled })
         }
 
         .ToggleTheme => {
@@ -2575,6 +2585,9 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
 
         .SetWorkspaceView { view } => {
+            if (s.workspace_view is .Settings) && !(view is .Settings) {
+                clear_sensitive_verify_state(mut s)
+            }
             s.modal = .None
             s.room_context_menu = .None
             s.message_context_menu = .None
@@ -2632,6 +2645,9 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             }
         }
         .SetSettingsSection { section } => {
+            if (s.settings_section is .Encryption) && !(section is .Encryption) {
+                clear_sensitive_verify_state(mut s)
+            }
             s.settings_section = section
         }
         .SetThemePreset { preset } => {
@@ -3063,12 +3079,27 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.compact_show_sidebar = false
             s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
         }
+        .RevealSidebar => {
+            if s.active_thread_root_id.is_some() {
+                save_thread_draft(mut s)
+            }
+            s.right_panel = .None
+            s.active_thread_root_id = .None
+            s.show_members = false
+            s.compact_show_sidebar = false
+            if s.prefs.sidebar_collapsed {
+                let next = s.prefs.normalized()
+                next.sidebar_collapsed = false
+                s.apply_prefs(next)
+                s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+            }
+        }
         .SidebarResizeStart => {
             s.sidebar_dragging = true
             s.sidebar_drag_orig_w = s.prefs.sidebar_width
         }
-        .SidebarResizeMove { pointer_x } => {
-            let raw_w = pointer_x - RAIL_W - 1.0
+        .SidebarResizeMove { delta_x } => {
+            let raw_w = s.sidebar_drag_orig_w + delta_x
             let clamped = std.num.clamp<f32>(raw_w, SIDEBAR_MIN_W, SIDEBAR_MAX_W)
             s.prefs.sidebar_width = clamped
         }
@@ -3143,6 +3174,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             if s.modal is .Security {
                 s.modal = .None
                 s.show_advanced_security_studio = false
+                clear_sensitive_verify_state(mut s)
             } else {
                 s.modal = .Security
                 s.show_advanced_security_studio = true

@@ -2663,18 +2663,18 @@ test "v0.4.2 integration: collapsible & draggable sidebar, Ctrl+B, masked UIAA p
     assert !s.prefs.sidebar_collapsed
     let _ = s.drain_actions()
 
-    // 4. Draggable sidebar splitter resizes within [192, 420], persists on End, reverts on Cancel, resets on double-click
+    // 4. Draggable sidebar splitter resizes smoothly by delta_x within [192, 420], persists on End, reverts on Cancel, resets on double-click
     let cmds = ui.Cmds.new<PlasmaMsg>()
     on(mut s, .SidebarResizeStart, mut cmds)
     assert s.sidebar_dragging
-    on(mut s, .SidebarResizeMove { pointer_x: 425.0 }, mut cmds) // 425 - 64 - 1 = 360
+    on(mut s, .SidebarResizeMove { delta_x: 104.0 }, mut cmds) // 256 + 104 = 360
     assert s.prefs.sidebar_width == 360.0
-    on(mut s, .SidebarResizeMove { pointer_x: 900.0 }, mut cmds) // clamped to SIDEBAR_MAX_W (420)
+    on(mut s, .SidebarResizeMove { delta_x: 500.0 }, mut cmds) // clamped to SIDEBAR_MAX_W (420)
     assert s.prefs.sidebar_width == SIDEBAR_MAX_W
     on(mut s, .SidebarResizeCancel, mut cmds)
     assert !s.sidebar_dragging && s.prefs.sidebar_width == SIDEBAR_W
     on(mut s, .SidebarResizeStart, mut cmds)
-    on(mut s, .SidebarResizeMove { pointer_x: 405.0 }, mut cmds) // 340
+    on(mut s, .SidebarResizeMove { delta_x: 84.0 }, mut cmds) // 256 + 84 = 340
     on(mut s, .SidebarResizeEnd, mut cmds)
     assert !s.sidebar_dragging && s.prefs.sidebar_width == 340.0
     let rs_acts = s.drain_actions()
@@ -2685,7 +2685,20 @@ test "v0.4.2 integration: collapsible & draggable sidebar, Ctrl+B, masked UIAA p
     assert s.prefs.sidebar_width == SIDEBAR_W
     let _ = s.drain_actions()
 
-    // 5. Masked UIAA account password passes to BootstrapCrossSigning and clears on submit
+    // 4b. At Medium width (900pt) with Room Info open, RevealSidebar closes the competing drawer and shows sidebar
+    s.right_panel = .RoomInfo
+    s.show_members = true
+    on(mut s, .RevealSidebar, mut cmds)
+    assert s.right_panel is .None && !s.show_members && !s.prefs.sidebar_collapsed
+
+    // 5. Masked UIAA account password clears on dismissal (CloseModal / leaving Encryption) AND on submit
+    s.modal = .Security
+    s.verify_confirm_reset = true
+    on(mut s, .BackupPassChanged(type_change(0, "secret_discard")), mut cmds)
+    assert s.backup_pass_input.value == "secret_discard"
+    on(mut s, .CloseModal, mut cmds)
+    assert s.backup_pass_input.value.is_empty() && !s.verify_confirm_reset
+
     on(mut s, .BackupPassChanged(type_change(0, "hunter2")), mut cmds)
     assert s.backup_pass_input.value == "hunter2"
     on(mut s, .BootstrapCrossSigning, mut cmds)
@@ -2694,7 +2707,7 @@ test "v0.4.2 integration: collapsible & draggable sidebar, Ctrl+B, masked UIAA p
     assert bs_acts.len() == 1 && bs_acts[0] is .BootstrapCrossSigning { password } && password == .Some("hunter2")
 
     // 6. ToggleSlidingSync updates persisted prefs.sliding_sync_enabled alongside SetSlidingSync action
-    let before_ss = s.sliding_sync_active
+    let before_ss = s.prefs.sliding_sync_enabled
     on(mut s, .ToggleSlidingSync, mut cmds)
     assert s.sliding_sync_active == !before_ss && s.prefs.sliding_sync_enabled == !before_ss
     let ss_acts = s.drain_actions()
