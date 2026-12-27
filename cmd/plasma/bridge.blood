@@ -269,6 +269,13 @@ pub fn apply_engine_event(
                 s.login_error = .None
             }
             s.apply_snapshot(move snap)
+            if s.snapshot.search_stats is .Some(stats) {
+                let submitted = s.search_submitted_query.trim()
+                if submitted.is_empty() || stats.query == s.search_submitted_query || stats.query.trim() == submitted {
+                    s.search_loading = false
+                    s.search_error = stats.server_error.clone()
+                }
+            }
             true
         }
         .LoginFailed { message } => {
@@ -278,6 +285,10 @@ pub fn apply_engine_event(
         }
         .Error { message } => {
             s.login_busy = false
+            if s.search_loading {
+                s.search_loading = false
+                s.search_error = .Some(message.clone())
+            }
             s.toast_text = .Some(message)
             true
         }
@@ -299,6 +310,8 @@ pub fn apply_engine_event(
         }
         .UiPrefsLoaded { prefs } => {
             s.apply_prefs(prefs)
+            s.sliding_sync_active = s.prefs.sliding_sync_enabled
+            s.snapshot.sync_mode = if s.prefs.sliding_sync_enabled { "sliding" } else { "v3" }
             if !(s.mode is .Slop) {
                 let resolved = plasma.ui.palette_by_preset(s.prefs.theme_preset, s.system_theme_colors)
                 s.mode = resolved.mode
@@ -345,6 +358,8 @@ pub fn apply_engine_event(
             fresh.pre_slop_mode = pre_slop
             fresh.system_theme_colors = move sys_colors
             fresh.apply_prefs(prefs)
+            fresh.sliding_sync_active = fresh.prefs.sliding_sync_enabled
+            fresh.snapshot.sync_mode = if fresh.prefs.sliding_sync_enabled { "sliding" } else { "v3" }
             fresh.update_status = move upd
             fresh.app_version = move ver
             s = move fresh

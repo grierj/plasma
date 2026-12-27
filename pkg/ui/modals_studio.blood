@@ -8,6 +8,10 @@ priv fn on_recovery_key_change(move ch: ui.FieldChange) -> PlasmaMsg {
     .RecoveryKeyChanged(move ch)
 }
 
+priv fn on_sec_backup_pass_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .BackupPassChanged(move ch)
+}
+
 priv fn on_search_query_change(move ch: ui.FieldChange) -> PlasmaMsg {
     .SearchQueryChanged(move ch)
 }
@@ -913,8 +917,10 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
     })
     let sliding_on = s.sliding_sync_active || s.snapshot.sync_mode == "sliding"
     let user_groups = group_security_devices(s)
+    let vp = v.vp()
+    let max_card_h = std.num.max<f32>(280.0, vp.h - SPACE_48)
 
-    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_8, style: card_st }) { mut v =>
+    v.scroll("modal_card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, max_h: max_card_h, gap: SPACE_8, style: card_st }) { mut v =>
         v.on_click(.Noop)
         draw_modal_header("Security, Cross-Signing & Recovery", "Olm v3 · Megolm v1 · SSSS Key Backup · SAS Verification", p, mut v)
 
@@ -983,6 +989,24 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
                     v.button_box("bootstrap_cs_btn", if compact_sec { "Reset..." } else { "Reset Cross-Signing..." }, .Hug, .Fixed { pt: CTRL_SM }, sub_btn_st, .ToggleVerifyConfirmReset)
                 } else {
                     v.button_box("bootstrap_cs_btn", if compact_sec { "Bootstrap" } else { "Bootstrap Cross-Signing" }, .Hug, .Fixed { pt: CTRL_SM }, sub_btn_st, .BootstrapCrossSigning)
+                }
+            }
+
+            if !cs.initialized || s.verify_confirm_reset {
+                v.col("cs_uiaa_box", ui.Box { w: .Fill, gap: SPACE_4 }) { mut v =>
+                    v.text_box(
+                        "uiaa_lbl",
+                        if cs.initialized {
+                            "Account password (if required by your homeserver to reset cross-signing):"
+                        } else {
+                            "Account password (if required by your homeserver for UIAA setup):"
+                        },
+                        .Fill,
+                        .Hug,
+                        muted_st,
+                    )
+                    v.text_field("sec_uiaa_pass_input", "Account password (for homeserver UIAA)...", masked_text_field(s.backup_pass_input), spec, on_sec_backup_pass_change)
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .BootstrapCrossSigning)
                 }
             }
 
@@ -1153,9 +1177,11 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
                 pad: ui.Insets.xy(SPACE_12, SPACE_4),
             })
             let scroll_h: f32 = if s.snapshot.sas is .Some(sas_st) {
-                if sas_st.emojis.len() == 7 && card_w < MODAL_LG { 120.0 } else { 144.0 }
+                let base_h: f32 = if sas_st.emojis.len() == 7 && card_w < MODAL_LG { 120.0 } else { 144.0 }
+                std.num.clamp<f32>(vp.h - 656.0, 96.0, base_h)
             } else {
-                344.0
+                let extra_h: f32 = if !cs.initialized || s.verify_confirm_reset { 64.0 } else { 0.0 }
+                std.num.clamp<f32>(vp.h - 456.0 - extra_h, 96.0, 344.0)
             }
             v.scroll("devices_scroll", ui.Box { w: .Fill, h: .Fixed { pt: scroll_h }, gap: SPACE_6 }) { mut v =>
                 if user_groups.is_empty() {
@@ -1815,4 +1841,173 @@ test "All modals, SAS 4+3 narrow layout, context menus, toast, and dividers pass
     let _ = w_sm.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert w_sm.rect_of(ws.child("div_rail")).is_some()
     assert w_sm.rect_of(ws.child("div_sidebar")).is_none()
+}
+
+test "UIAA cross-signing password fields and Security Studio short-viewport clamp audit cleanly" {
+    let sh = ui.FakeShell {}
+    let modes: Vec<ThemeMode> = [.Dark, .Light]
+
+    for mi in 0..modes.len() {
+        let mode = modes[mi]
+        let cfg = ui.LayoutLintConfig {
+            theme: kit_theme_of(mode),
+            check_viewport_read: false,
+            check_text_below_6pt: true,
+            flags: ui.LINT_REDUNDANT_OVERDRAW | ui.LINT_CONCENTRIC_RADIUS,
+        }
+        let c_cfg = ui.ContrastConfig { theme: kit_theme_of(mode), min_text: 4.5, min_ui: 3.0 }
+
+        // 1. Guided Verification: uninitialized setup (!cs.initialized) at 1440x900 and 480x800
+        let s = PlasmaUiState.new_demo(mode)
+        s.workspace_view = .Settings
+        s.settings_section = .Encryption
+        s.snapshot.sas = .None
+        s.snapshot.cross_signing.initialized = false
+        s.snapshot.cross_signing.self_signed_device = false
+        s.backup_pass_input = ui.TextField { value: "secret-pass" }
+
+        let verify_inner = ui.key("plasma_root")
+            .child("workspace")
+            .child("settings_view")
+            .child("settings_body")
+            .child("settings_scroll")
+            .child("settings_inner")
+            .child("verify_card")
+            .child("verify_action_box")
+
+        let w_1440 = ui.Scene.open<PlasmaMsg>(1024, 1440.0, 900.0)
+        let _ = w_1440.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w_1440.rect_of(verify_inner.child("setup_uiaa_box").child("verify_uiaa_pass_input")).is_some()
+        assert w_1440.rect_of(verify_inner.child("unver_btns").child("setup_enc_btn")).is_some()
+        let f_v1 = ui.lint_layout(w_1440, cfg)
+        for fi in 0..f_v1.len() {
+            let f0 = f_v1[fi]
+            let _ = dbg("v_uninit_1440 [${f0.rule.slug()}] ${f0.node}: ${f0.detail} m=${f0.measured} lim=${f0.limit}")
+        }
+        assert f_v1.is_empty()
+        let c_v1: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(w_1440, c_cfg, mut c_v1)
+        for fi in 0..c_v1.len() {
+            let f0 = c_v1[fi]
+            let _ = dbg("c_v_uninit_1440 ${f0.node}: ${f0.detail} m=${f0.measured} lim=${f0.limit}")
+        }
+        assert c_v1.is_empty()
+
+        let w_480 = ui.Scene.open<PlasmaMsg>(1024, 480.0, 800.0)
+        let _ = w_480.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w_480.rect_of(verify_inner.child("setup_uiaa_box").child("verify_uiaa_pass_input")).is_some()
+        let f_v2 = ui.lint_layout(w_480, cfg)
+        for fi in 0..f_v2.len() {
+            let f0 = f_v2[fi]
+            let _ = dbg("v_uninit_480 [${f0.rule.slug()}] ${f0.node}: ${f0.detail} m=${f0.measured} lim=${f0.limit}")
+        }
+        assert f_v2.is_empty()
+
+        // 2. Guided Verification: verified + reset confirmation (reset_confirm_box) at 1440x900 and 480x800
+        s.snapshot.cross_signing.initialized = true
+        s.snapshot.cross_signing.self_signed_device = true
+        s.verify_confirm_reset = true
+        w_1440.invalidate()
+        let _ = w_1440.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w_1440.rect_of(verify_inner.child("reset_confirm_box").child("verify_uiaa_pass_input")).is_some()
+        assert w_1440.rect_of(verify_inner.child("reset_confirm_box").child("rst_btns").child("confirm_rst_btn")).is_some()
+        let f_v3 = ui.lint_layout(w_1440, cfg)
+        for fi in 0..f_v3.len() {
+            let f0 = f_v3[fi]
+            let _ = dbg("v_reset_1440 [${f0.rule.slug()}] ${f0.node}: ${f0.detail} m=${f0.measured} lim=${f0.limit}")
+        }
+        assert f_v3.is_empty()
+        let c_v3: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(w_1440, c_cfg, mut c_v3)
+        for fi in 0..c_v3.len() {
+            let f0 = c_v3[fi]
+            let _ = dbg("c_v_reset_1440 ${f0.node}: ${f0.detail} m=${f0.measured} lim=${f0.limit}")
+        }
+        assert c_v3.is_empty()
+
+        w_480.invalidate()
+        let _ = w_480.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w_480.rect_of(verify_inner.child("reset_confirm_box").child("verify_uiaa_pass_input")).is_some()
+        let f_v4 = ui.lint_layout(w_480, cfg)
+        for fi in 0..f_v4.len() {
+            let f0 = f_v4[fi]
+            let _ = dbg("v_reset_480 [${f0.rule.slug()}] ${f0.node}: ${f0.detail} m=${f0.measured} lim=${f0.limit}")
+        }
+        assert f_v4.is_empty()
+
+        // 3. Security Studio: uninitialized UIAA + reset-confirm UIAA + short viewport clamp (484x480 & 640x520)
+        s.workspace_view = .Chat
+        s.modal = .Security
+        let sec_card = ui.key("plasma_root").child("modal_backdrop").child("modal_card")
+        let cs_box = sec_card.child("cross_signing_box")
+
+        // 3a. Initialized + verify_confirm_reset at 1280x800
+        let w_desk = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+        let _ = w_desk.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w_desk.rect_of(cs_box.child("cs_uiaa_box").child("sec_uiaa_pass_input")).is_some()
+        assert w_desk.rect_of(cs_box.child("cs_reset_confirm_row").child("confirm_bootstrap_cs_btn")).is_some()
+        assert w_desk.rect_of(sec_card.child("sec_status_row").child("toggle_sync_btn")).is_some()
+        assert w_desk.rect_of(sec_card.child("devices_list").child("devices_scroll")).is_some()
+        let f_s1 = ui.lint_layout(w_desk, cfg)
+        for fi in 0..f_s1.len() {
+            let f0 = f_s1[fi]
+            let _ = dbg("s_reset_1280 [${f0.rule.slug()}] ${f0.node}: ${f0.detail} m=${f0.measured} lim=${f0.limit}")
+        }
+        assert f_s1.is_empty()
+        let c_s1: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(w_desk, c_cfg, mut c_s1)
+        for fi in 0..c_s1.len() {
+            let f0 = c_s1[fi]
+            let _ = dbg("c_s_reset_1280 ${f0.node}: ${f0.detail} m=${f0.measured} lim=${f0.limit}")
+        }
+        assert c_s1.is_empty()
+
+        // 3b. Uninitialized (!cs.initialized) at 484x480 (short & narrow)
+        s.snapshot.cross_signing.initialized = false
+        s.verify_confirm_reset = false
+        let w_short = ui.Scene.open<PlasmaMsg>(1024, 484.0, 480.0)
+        let _ = w_short.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w_short.rect_of(cs_box.child("cs_uiaa_box").child("sec_uiaa_pass_input")).is_some()
+        let sr1 = w_short.rect_of(sec_card).get()?
+        assert sr1.h <= 480.0 - SPACE_48 + 0.5
+        assert sr1.y >= 0.0 && sr1.y + sr1.h <= 480.0 + 0.5
+        let f_s2 = ui.lint_layout(w_short, cfg)
+        for fi in 0..f_s2.len() {
+            let f0 = f_s2[fi]
+            let _ = dbg("s_uninit_484x480 [${f0.rule.slug()}] ${f0.node}: ${f0.detail} m=${f0.measured} lim=${f0.limit}")
+        }
+        assert f_s2.is_empty()
+
+        // 3c. Initialized + SAS + verify_confirm_reset at 484x480 (worst-case height!)
+        s.snapshot.cross_signing.initialized = true
+        s.verify_confirm_reset = true
+        let demo_sas = PlasmaUiState.new_demo(mode).snapshot.sas
+        s.snapshot.sas = move demo_sas
+        w_short.invalidate()
+        let _ = w_short.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let sr2 = w_short.rect_of(sec_card).get()?
+        assert sr2.h <= 480.0 - SPACE_48 + 0.5
+        assert sr2.y >= 0.0 && sr2.y + sr2.h <= 480.0 + 0.5
+        let f_s3 = ui.lint_layout(w_short, cfg)
+        for fi in 0..f_s3.len() {
+            let f0 = f_s3[fi]
+            let _ = dbg("s_sas_484x480 [${f0.rule.slug()}] ${f0.node}: ${f0.detail} m=${f0.measured} lim=${f0.limit}")
+        }
+        assert f_s3.is_empty()
+
+        // 3d. 640x520 without SAS
+        s.snapshot.sas = .None
+        s.verify_confirm_reset = false
+        let w_mid = ui.Scene.open<PlasmaMsg>(1024, 640.0, 520.0)
+        let _ = w_mid.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let sr3 = w_mid.rect_of(sec_card).get()?
+        assert sr3.h <= 520.0 - SPACE_48 + 0.5
+        assert sr3.y >= 0.0 && sr3.y + sr3.h <= 520.0 + 0.5
+        let f_s4 = ui.lint_layout(w_mid, cfg)
+        for fi in 0..f_s4.len() {
+            let f0 = f_s4[fi]
+            let _ = dbg("s_640x520 [${f0.rule.slug()}] ${f0.node}: ${f0.detail} m=${f0.measured} lim=${f0.limit}")
+        }
+        assert f_s4.is_empty()
+    }
 }

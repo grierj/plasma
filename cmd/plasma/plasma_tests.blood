@@ -916,3 +916,67 @@ test "collect_missing_room_media scans newest-first, caps at MAX_ACTIVE_ROOM_INL
     let (_, dw, dh) = downsample_rgba_max_dim(tiny.view_of(), 4, 4, MAX_INLINE_IMAGE_DIM)
     assert dw == 4 && dh == 4
 }
+
+test "apply_engine_event restores sliding_sync from UiPrefsLoaded and propagates search_stats.server_error" {
+    let s = plasma.ui.PlasmaUiState.new_login("https://matrix.org")
+    let media: Vec<PendingMedia> = []
+    let tracker = NotificationTracker {}
+    let notifs: Vec<plasma.platform.NotificationRequest> = []
+
+    // UiPrefsLoaded with sliding_sync_enabled = true restores sliding_sync_active & snapshot.sync_mode
+    let sliding_prefs = plasma.model.UiPrefs { sliding_sync_enabled: true }
+    assert apply_engine_event(mut s, .UiPrefsLoaded { prefs: sliding_prefs }, mut media, mut tracker, mut notifs)
+    assert s.sliding_sync_active
+    assert s.snapshot.sync_mode == "sliding"
+    assert s.prefs.sliding_sync_enabled
+
+    // UiPrefsLoaded with sliding_sync_enabled = false switches back to v3
+    let v3_prefs = plasma.model.UiPrefs { sliding_sync_enabled: false }
+    assert apply_engine_event(mut s, .UiPrefsLoaded { prefs: v3_prefs }, mut media, mut tracker, mut notifs)
+    assert !s.sliding_sync_active
+    assert s.snapshot.sync_mode == "v3"
+    assert !s.prefs.sliding_sync_enabled
+
+    // Snapshot search state reconciliation: stale search_stats keeps search_loading true
+    s.search_submitted_query = "quantum"
+    s.search_loading = true
+    s.search_error = .None
+    let stale_snap = plasma.model.build_demo_workspace()
+    stale_snap.search_stats = .Some(plasma.model.SearchStats {
+        query: "older query",
+        server_rooms: 1,
+        encrypted_rooms: 1,
+        scanned_messages: 4,
+        server_error: .Some("stale error"),
+    })
+    assert apply_engine_event(mut s, .Snapshot(move stale_snap), mut media, mut tracker, mut notifs)
+    assert s.search_loading
+    assert s.search_error.is_none()
+
+    // Matching search_stats clears search_loading and propagates server_error
+    let err_snap = plasma.model.build_demo_workspace()
+    err_snap.search_stats = .Some(plasma.model.SearchStats {
+        query: "quantum",
+        server_rooms: 2,
+        encrypted_rooms: 1,
+        scanned_messages: 5,
+        server_error: .Some("Server search unavailable (M_UNKNOWN, HTTP 500)"),
+    })
+    assert apply_engine_event(mut s, .Snapshot(move err_snap), mut media, mut tracker, mut notifs)
+    assert !s.search_loading
+    assert s.search_error == .Some("Server search unavailable (M_UNKNOWN, HTTP 500)")
+
+    // Subsequent clean search_stats for the same query clears search_error
+    s.search_loading = true
+    let ok_snap = plasma.model.build_demo_workspace()
+    ok_snap.search_stats = .Some(plasma.model.SearchStats {
+        query: "quantum",
+        server_rooms: 2,
+        encrypted_rooms: 1,
+        scanned_messages: 5,
+        server_error: .None,
+    })
+    assert apply_engine_event(mut s, .Snapshot(move ok_snap), mut media, mut tracker, mut notifs)
+    assert !s.search_loading
+    assert s.search_error.is_none()
+}

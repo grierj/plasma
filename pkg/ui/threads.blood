@@ -178,6 +178,31 @@ pub fn draw_thread_panel(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plas
 
         v.rect("thread_div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
 
+        let thread_scroll_id = v.scope_id().child("thread_scroll")
+        if s.thread_scroll_req_gen > 0u64 {
+            let th_target: ui.ScrollTarget = match s.thread_scroll_req_event_id {
+                .Some(target_ev) => {
+                    if target_ev == root_id && root_opt.is_some() {
+                        ui.ScrollTarget.NodeTop { node: thread_scroll_id.child("thread_root_card"), margin_top: 24.0, fallback_bottom: true }
+                    } else {
+                        let target_node: Option<ui.Id> = .None
+                        for ri in 0..replies.len() {
+                            if replies[ri].event_id == target_ev {
+                                target_node = .Some(thread_scroll_id.child("thread_reply").index(ri))
+                                break
+                            }
+                        }
+                        match target_node {
+                            .Some(node) => ui.ScrollTarget.NodeTop { node, margin_top: 24.0, fallback_bottom: true }
+                            .None => ui.ScrollTarget.Bottom
+                        }
+                    }
+                }
+                .None => ui.ScrollTarget.Bottom
+            }
+            v.scroll_request(thread_scroll_id, s.thread_scroll_req_gen, th_target)
+        }
+
         v.scroll("thread_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(SPACE_12), gap: SPACE_12 }) { mut v =>
             if root_opt is .Some(root) {
                 let rn = if root.sender_name.is_empty() { root.sender.clone() } else { root.sender_name.clone() }
@@ -373,4 +398,37 @@ test "threads Stage 3: DRAWER_W on Wide, Fill + Back on Medium/Narrow, Markdown 
         }
         assert false
     }
+
+    // Thread jump auto-scroll: populate many replies and request scroll to a deep reply
+    if s.snapshot.messages_by_room.get_cloned("!hq_general:plasma.chat") is .Some(msgs) {
+        for ri in 0u64..16u64 {
+            let ev_id = r"$ev_th_jump_"
+            std.text.push_u64(mut ev_id, ri)
+            msgs.push(plasma.model.TimelineItem {
+                event_id: move ev_id,
+                room_id: "!hq_general:plasma.chat",
+                sender: "@elena:plasma.chat",
+                sender_name: "Elena",
+                origin_server_ts: 1735081910000 + (ri.to_i64() * 1000),
+                kind: .Text,
+                body: "Thread reply body with enough text to scroll past the viewport height cleanly.",
+                thread_root_id: .Some(r"$ev_hq_4"),
+                encrypted: true,
+                verified_sender: true,
+                sender_trust: .VerifiedCrossSigned,
+            })
+        }
+        s.snapshot.messages_by_room.insert("!hq_general:plasma.chat", move msgs)
+    }
+    let w_scroll = ui.Scene.open<PlasmaMsg>(2048, 1280.0, 480.0)
+    let _ = w_scroll.step_with(s, mut sh, ui.OutlineText {}, draw_thread_stage3_harness)
+    let th_sid = thread_messages_scroll_id()
+    let target_r_id = th_sid.child("thread_reply").index(14)
+    s.thread_scroll_req_gen = 1u64
+    s.thread_scroll_req_event_id = .Some(r"$ev_th_jump_12")
+    w_scroll.invalidate()
+    let _ = w_scroll.step_with(s, mut sh, ui.OutlineText {}, draw_thread_stage3_harness)
+    assert w_scroll.rect_of(th_sid).is_some()
+    assert w_scroll.rect_of(target_r_id).is_some()
+    assert ui.lint_layout(w_scroll, cfg).is_empty()
 }

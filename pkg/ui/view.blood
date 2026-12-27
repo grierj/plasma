@@ -10,6 +10,7 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
         v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .OpenSearch)
         v.key(ui.KeyIn.Char { ch: 'm' }, ui.Mods { cmd: true }, .ToggleMembers)
         if s.modal is .None {
+            v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true }, .ToggleSidebarCollapsed)
             v.key(ui.KeyIn.Up, ui.Mods { cmd: true }, .SwitchAdjacentRoom { delta: -1 })
             v.key(ui.KeyIn.Down, ui.Mods { cmd: true }, .SwitchAdjacentRoom { delta: 1 })
             v.key(ui.KeyIn.PageUp, ui.Mods {}, .PageUpTimeline)
@@ -55,7 +56,22 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
             let vw = v.width()
             let thread_open = s.active_thread_root_id.is_some() || s.right_panel is .Thread { .. }
             let right_open = thread_open || s.right_panel is .RoomInfo || s.show_members
-            let lay = compute_workspace_layout(vw, s.workspace_view, right_open, s.compact_show_sidebar)
+            let lay = compute_workspace_layout_ex(
+                vw,
+                s.workspace_view,
+                right_open,
+                s.compact_show_sidebar,
+                s.prefs.sidebar_collapsed,
+                s.prefs.sidebar_width,
+            )
+
+            let splitter_st = v.style(ui.Style {
+                bg: .Some(if s.sidebar_dragging { p.accent_tint } else { p.canvas_bg }),
+                hover_bg: .Some(p.accent_tint),
+            })
+            let splitter_line_st = v.style(ui.Style {
+                bg: .Some(if s.sidebar_dragging { p.accent } else { p.border }),
+            })
 
             v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 let has_pane_after_sidebar = !(s.workspace_view is .Chat) || lay.show_timeline || lay.show_drawer
@@ -68,7 +84,23 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
                 if lay.show_sidebar {
                     draw_sidebar(s, p, mut v)
                     if has_pane_after_sidebar {
-                        v.rect("div_sidebar", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+                        v.col("sidebar_splitter", ui.Box { w: .Fixed { pt: SPACE_6 }, h: .Fill, align: .Center, style: splitter_st }) { mut v =>
+                            v.on_drag { ev =>
+                                match ev.kind {
+                                    .Start => .Some(.SidebarResizeStart)
+                                    .Move => .Some(.SidebarResizeMove { pointer_x: ev.x })
+                                    .End => .Some(.SidebarResizeEnd)
+                                    .Cancel => .Some(.SidebarResizeCancel)
+                                }
+                            }
+                            v.rect("div_sidebar", ui.Box { w: .Fixed { pt: if s.sidebar_dragging { SPACE_2 } else { 1.0 } }, h: .Fill, style: splitter_line_st })
+                        }
+                        v.on_input { move ev =>
+                            match ev.kind {
+                                .Down { button: .Left, clicks } if clicks >= 2u32 => .Send(.ResetSidebarWidth)
+                                _ => .Pass
+                            }
+                        }
                     }
                 }
                 match s.workspace_view {
@@ -1818,7 +1850,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.actions.push(.CancelSas)
         }
         .BackupPassChanged(ch) => {
-            let _ = s.backup_pass_input.apply_change(ch)
+            let _ = apply_masked_field_change(mut s.backup_pass_input, ch)
         }
         .RecoveryKeyChanged(ch) => {
             let _ = apply_masked_field_change(mut s.recovery_key_input, ch)
@@ -1826,6 +1858,8 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         .BootstrapCrossSigning => {
             let pw_raw = s.backup_pass_input.value.clone()
             let pass_opt: Option<str> = if pw_raw.trim().is_empty() { .None } else { .Some(pw_raw) }
+            s.backup_pass_input.set("")
+            s.verify_confirm_reset = false
             if s.demo_mode {
                 s.snapshot.cross_signing.initialized = true
                 s.snapshot.cross_signing.self_signed_device = true
@@ -1863,6 +1897,9 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         .ToggleSlidingSync => {
             s.sliding_sync_active = !s.sliding_sync_active
             s.snapshot.sync_mode = if s.sliding_sync_active { "sliding" } else { "v3" }
+            let next = s.prefs.normalized()
+            next.sliding_sync_enabled = s.sliding_sync_active
+            s.apply_prefs(next)
             s.actions.push(.SetSlidingSync { enabled: s.sliding_sync_active })
         }
 
@@ -2025,6 +2062,10 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
         .SubmitSearch => {
             let q = s.search_query_field.value.trim()
+            s.search_submitted_query = q.clone()
+            s.search_submitted_scope = s.search_scope_room_id.clone()
+            s.search_error = .None
+            s.search_loading = !s.demo_mode && !q.is_empty()
             run_local_message_search(mut s, q.clone())
             s.actions.push(.SearchMessages { query: q, room_id: s.search_scope_room_id.clone() })
         }
@@ -2841,6 +2882,10 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.search_scope_room_id = room_id.clone()
             let q = s.search_query_field.value.trim()
             if !q.is_empty() {
+                s.search_submitted_query = q.clone()
+                s.search_submitted_scope = room_id.clone()
+                s.search_error = .None
+                s.search_loading = !s.demo_mode
                 run_local_message_search(mut s, q.clone())
                 s.actions.push(.SearchMessages { query: q, room_id })
             }
@@ -2957,9 +3002,14 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             if intent == "search" {
                 s.workspace_view = .Search
                 if !target.trim().is_empty() {
-                    s.search_query_field.set(target.trim())
-                    run_local_message_search(mut s, target.trim())
-                    s.actions.push(.SearchMessages { query: target.trim(), room_id: s.search_scope_room_id.clone() })
+                    let q = target.trim()
+                    s.search_query_field.set(q.clone())
+                    s.search_submitted_query = q.clone()
+                    s.search_submitted_scope = s.search_scope_room_id.clone()
+                    s.search_error = .None
+                    s.search_loading = !s.demo_mode
+                    run_local_message_search(mut s, q.clone())
+                    s.actions.push(.SearchMessages { query: q, room_id: s.search_scope_room_id.clone() })
                 }
                 cmds.focus(search_view_input_id())
             } else if intent == "settings" {
@@ -3006,6 +3056,40 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         .ToggleCompactSidebar => {
             s.compact_show_sidebar = !s.compact_show_sidebar
         }
+        .ToggleSidebarCollapsed => {
+            let next = s.prefs.normalized()
+            next.sidebar_collapsed = !next.sidebar_collapsed
+            s.apply_prefs(next)
+            s.compact_show_sidebar = false
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+        }
+        .SidebarResizeStart => {
+            s.sidebar_dragging = true
+            s.sidebar_drag_orig_w = s.prefs.sidebar_width
+        }
+        .SidebarResizeMove { pointer_x } => {
+            let raw_w = pointer_x - RAIL_W - 1.0
+            let clamped = std.num.clamp<f32>(raw_w, SIDEBAR_MIN_W, SIDEBAR_MAX_W)
+            s.prefs.sidebar_width = clamped
+        }
+        .SidebarResizeEnd => {
+            s.sidebar_dragging = false
+            let next = s.prefs.normalized()
+            s.apply_prefs(next)
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+        }
+        .SidebarResizeCancel => {
+            s.sidebar_dragging = false
+            s.prefs.sidebar_width = s.sidebar_drag_orig_w
+        }
+        .ResetSidebarWidth => {
+            s.sidebar_dragging = false
+            let next = s.prefs.normalized()
+            next.sidebar_width = SIDEBAR_W
+            s.apply_prefs(next)
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+            s.toast_text = .Some("Sidebar width reset to default")
+        }
         .JumpToEvent { room_id, event_id } => {
             s.modal = .None
             s.workspace_view = .Chat
@@ -3051,6 +3135,9 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
         .ToggleVerifyConfirmReset => {
             s.verify_confirm_reset = !s.verify_confirm_reset
+            if !s.verify_confirm_reset {
+                s.backup_pass_input.set("")
+            }
         }
         .ToggleAdvancedSecurity => {
             if s.modal is .Security {

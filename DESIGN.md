@@ -139,9 +139,9 @@ All modals use `modal_card_style` (`R_XL = 16`, `pad: SPACE_24`, `1pt` border, u
 
 ### Structural Chrome Constants (8pt Grid)
 - **`RAIL_W = 64pt`** (Spaces + Home + Explore/Search + pinned Verification Shield & machined 6-tooth Settings cog)
-- **`SIDEBAR_W = 256pt`** (Max 2 hierarchy levels: collapsible sections → room rows; clean profile bar with identity + quick Dark/Light toggle only)
+- **`SIDEBAR_W = 256pt`** (`SIDEBAR_MIN_W = 192pt` .. `SIDEBAR_MAX_W = 420pt`, default `256pt`; user-resizable via a Discord-style draggable sidebar divider with double-click to reset to `256pt`, and user-collapsible via `ToggleSidebarCollapsed` / `Ctrl+B` or the sidebar-panel icon buttons in both the sidebar header (`sb_collapse_btn`) and timeline header (`hdr_sidebar_btn`), persisted in `UiPrefs`; max 2 hierarchy levels: collapsible sections → room rows; clean profile bar with identity + quick Dark/Light toggle only)
 - **`DRAWER_W = 320pt`** (Trailing inspector: mutually exclusive Room Info/Members or Thread panel)
-- **`MIN_CONVERSATION_W = 420pt`** (Guaranteed minimum readable timeline width whenever timeline is shown)
+- **`MIN_CONVERSATION_W = 420pt`** (Guaranteed minimum readable timeline width whenever timeline is shown; `clamp_sidebar_width` clamps any custom sidebar width so `timeline_w >= MIN_CONVERSATION_W` always holds)
 - **`HEADER_H = 56pt`** (Unified top bar height + `1pt` bottom border across **every** workspace view: Sidebar, Timeline, Members, Threads, Settings, Search, and Explore)
 - **`SETTINGS_NAV_W = 208pt`** (`200 + 8×1`; collapses to a top horizontal tab strip below `750pt`)
 - **`READABLE_PROSE_MAX_W = 820pt`** (Leading-edge aligned avatars & full-width Discord hover rows, with message paragraph/markdown prose capped at `820pt` so long messages stay scannable on wide/ultrawide displays)
@@ -149,12 +149,14 @@ All modals use `modal_card_style` (`R_XL = 16`, `pad: SPACE_24`, `1pt` border, u
 ### Responsive Tiers & Hard 3-Pane Ceiling
 `Wide ≥ 1064pt` · `Medium 742–1063pt` · `Narrow 485–741pt` · `Compact < 485pt`
 
-1. **`Wide` (`≥ 1064pt`):** `Rail (64) + Sidebar (256) + Timeline (fluid ≥ 420) + optional Drawer (320)`.
+Tier breakpoints are always classified using canonical `SIDEBAR_W (256pt)` so dragging the sidebar never triggers abrupt layout-tier flips.
+
+1. **`Wide` (`≥ 1064pt`):** `Rail (64) + Sidebar (192–420, collapsible to 0 via Ctrl+B / header toggle) + Timeline (fluid ≥ 420) + optional Drawer (320)`.
 2. **`Medium` (`742–1063pt`) — M3 Supporting Pane + Apple HIG Focus Priority:**
-   - When drawer is closed: `Rail (64) + Sidebar (256) + Timeline (fluid ≥ 420)`.
-   - When drawer opens and `viewport_w ≥ 806pt` (`64 + 420 + 320 + 2`): **auto-collapse the room sidebar** so `Rail (64) + Timeline (≥ 420) + Drawer (320)` stay side-by-side — never hiding the active conversation the user is inspecting!
+   - When drawer is closed: `Rail (64) + Sidebar (192–420 clamped, collapsible to 0) + Timeline (fluid ≥ 420)`.
+   - When drawer opens and `viewport_w ≥ 806pt` (`64 + 420 + 320 + 2`): **auto-collapse (or keep user-collapsed) the room sidebar** so `Rail (64) + Timeline (≥ 420) + Drawer (320)` stay side-by-side — never hiding the active conversation the user is inspecting!
    - Between `742–805pt`: drawer takes the full detail slot cleanly with a Back button (`drawer_replaces_timeline = true`).
-3. **`Narrow` (`485–741pt`):** `Rail (64)` + single active pane (Timeline, Sidebar toggle, or Drawer with Back).
+3. **`Narrow` (`485–741pt`):** `Rail (64)` + single active pane (Timeline, Sidebar toggle via `"Rooms"`, or Drawer with Back).
 4. **`Compact` (`< 485pt`):** Single active pane (Rail hidden only below `64pt`).
 
 ### Canonical View Patterns (Ant Design 24-Col Grid + M3)

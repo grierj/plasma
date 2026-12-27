@@ -741,11 +741,153 @@ priv fn draw_settings_content(
     }
 }
 
+/// Pure helper that finds the first case-insensitive match of `query` anywhere in `body`
+/// (strictly on valid UTF-8 scalar boundaries) and returns
+/// `(prefix_with_leading_ellipsis, matched_slice, suffix_with_trailing_ellipsis)` centered around
+/// the match with up to ~28 chars of leading context and ~52 chars of trailing context, capped
+/// cleanly to `max_chars` total UTF-8 scalars.
+///
+/// Falls back to `(ellipsize(clean_body, max_chars), "", "")` when `query` is empty or absent.
+pub fn extract_match_centered_snippet(body: str, query: str, max_chars: u64) -> (str, str, str) {
+    if max_chars == 0 || body.is_empty() {
+        return ("", "", "")
+    }
+    // Normalize line breaks to single spaces (1-byte ASCII -> 1-byte ASCII, preserving UTF-8).
+    let clean_bytes = std.bytes.Bytes.new()
+    for bi in 0..body.len() {
+        let b = body.byte(bi)
+        clean_bytes.push_byte(if b == '\n' || b == '\r' || b == '\t' { ' ' } else { b })
+    }
+    let clean = clean_bytes.to_str() ?? body.clone()
+
+    let q_trim = query.trim()
+    if q_trim.is_empty() {
+        return (ellipsize(clean, max_chars), "", "")
+    }
+
+    let clean_lo = ascii_lower(clean)
+    let q_lo = ascii_lower(q_trim)
+    if q_lo.is_empty() {
+        return (ellipsize(clean, max_chars), "", "")
+    }
+
+    let match_byte: Option<u64> = match (clean_lo.find(q_lo) catch { NotFound => clean.len() }) {
+        idx => if idx < clean.len() && idx + q_lo.len() <= clean.len() { .Some(idx) } else { .None }
+    }
+    let .Some(m_start_byte) = match_byte else {
+        return (ellipsize(clean, max_chars), "", "")
+    }
+    let m_end_byte = m_start_byte + q_lo.len()
+
+    // Collect every UTF-8 scalar boundary byte offset in `clean`.
+    let bounds: Vec<u64> = [0u64]
+    let at: u64 = 0
+    while at < clean.len() {
+        let dec = std.text.decode_char(clean, at)
+        let step = if dec.len > 0 { dec.len } else { 1 }
+        at += step
+        if at > clean.len() { at = clean.len() }
+        bounds.push(at)
+    }
+    let total_chars = bounds.len() - 1
+
+    // Map byte offsets to scalar indices and verify exact UTF-8 boundaries.
+    let m_start_ch: u64 = 0
+    while m_start_ch < total_chars && bounds[m_start_ch] < m_start_byte {
+        m_start_ch += 1
+    }
+    if bounds[m_start_ch] != m_start_byte {
+        return (ellipsize(clean, max_chars), "", "")
+    }
+    let m_end_ch = m_start_ch
+    while m_end_ch < total_chars && bounds[m_end_ch] < m_end_byte {
+        m_end_ch += 1
+    }
+    if bounds[m_end_ch] != m_end_byte {
+        return (ellipsize(clean, max_chars), "", "")
+    }
+
+    let match_chars = m_end_ch - m_start_ch
+    let mid_v: view str = clean[bounds[m_start_ch]..bounds[m_end_ch]]
+    if match_chars >= max_chars {
+        return ("", ellipsize(mid_v.to_owned(), max_chars), "")
+    }
+
+    let rem = max_chars - match_chars
+    let lead_target: u64 = if rem < 28 {
+        rem / 3
+    } else {
+        std.num.min<u64>(28u64, (rem * 35) / 100)
+    }
+
+    let need_lead_ell = false
+    let win_start_ch = m_start_ch
+    let used_lead: u64 = 0
+    if lead_target > 0 {
+        if m_start_ch > lead_target {
+            need_lead_ell = true
+            let body_lead = lead_target - 1
+            win_start_ch = m_start_ch - body_lead
+            used_lead = lead_target
+        } else {
+            win_start_ch = 0
+            used_lead = m_start_ch
+        }
+    }
+
+    let rem_after = rem - used_lead
+    let avail_trail = total_chars - m_end_ch
+    let need_trail_ell = false
+    let win_end_ch = m_end_ch
+    if rem_after > 0 {
+        if avail_trail > rem_after {
+            need_trail_ell = true
+            let body_trail = rem_after - 1
+            win_end_ch = m_end_ch + body_trail
+        } else {
+            win_end_ch = total_chars
+        }
+    }
+
+    let pre_out = ""
+    if need_lead_ell {
+        pre_out.push("…")
+    }
+    if win_start_ch < m_start_ch {
+        let pre_v: view str = clean[bounds[win_start_ch]..bounds[m_start_ch]]
+        pre_out.push(pre_v.to_owned())
+    }
+
+    let suf_out = ""
+    if m_end_ch < win_end_ch {
+        let suf_v: view str = clean[bounds[m_end_ch]..bounds[win_end_ch]]
+        suf_out.push(suf_v.to_owned())
+    }
+    if need_trail_ell {
+        suf_out.push("…")
+    }
+
+    (move pre_out, mid_v.to_owned(), move suf_out)
+}
+
+priv fn utf8_char_len(s: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let dec = std.text.decode_char(s, at)
+        let step = if dec.len > 0 { dec.len } else { 1 }
+        at += step
+        count += 1
+    }
+    count
+}
+
 /// Full-canvas Search view (`WorkspaceView.Search`) with unified `HEADER_H` top bar,
 /// scope chips, transparent search-source statistics, and rich clickable hit cards.
 pub fn draw_search_view(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
     let search_w = compute_workspace_layout(v.width(), .Search, false, false).timeline_w
     let outer_pad = if search_w < 640.0 { SPACE_16 } else { SPACE_24 }
+    let card_avail_w = std.num.max<f32>(180.0, std.num.min<f32>(SEARCH_CONTENT_MAX_W, std.num.max<f32>(0.0, search_w - outer_pad * 2.0)) - SPACE_32)
 
     let canvas_st = v.style(ui.Style {
         bg: .Some(p.canvas_bg),
@@ -855,13 +997,89 @@ pub fn draw_search_view(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plasm
         font: ui.Font.aligned(TYPE_BODY, ui.FACE_REGULAR, .Center),
         text_align: .Some(.Center),
     })
+    let warn_banner_st = v.style(ui.Style {
+        bg: .Some(p.amber_tint),
+        border_w: 1.0,
+        border: .Some(p.amber.with_alpha(0.55)),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_8),
+    })
+    let warn_title_st = v.style(ui.Style {
+        color: .Some(p.amber),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD),
+    })
+    let warn_body_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
 
     let q_trim = s.search_query_field.value.trim()
+    let submitted_q: str = if !s.search_submitted_query.trim().is_empty() {
+        s.search_submitted_query.trim()
+    } else if s.snapshot.search_stats is .Some(st) && !st.query.trim().is_empty() {
+        st.query.trim()
+    } else {
+        ""
+    }
+    let has_submitted = !submitted_q.is_empty()
+    let is_loading = s.search_loading
+    let is_stale_draft = has_submitted && !q_trim.is_empty() && q_trim != submitted_q
+    let is_unsubmitted_draft = !has_submitted && !q_trim.is_empty() && !is_loading
     let all_scope = s.search_scope_room_id.is_none()
+
+    let search_err_opt: Option<str> = match s.search_error {
+        .Some(e) if !e.trim().is_empty() => .Some(e.clone())
+        _ => match s.snapshot.search_stats {
+            .Some(st) => match st.server_error {
+                .Some(se) if !se.trim().is_empty() => .Some(se.clone())
+                _ => .None
+            }
+            .None => .None
+        }
+    }
+
+    let sb_lay_s = compute_workspace_layout_ex(
+        v.vp().w,
+        s.workspace_view,
+        false,
+        s.compact_show_sidebar,
+        s.prefs.sidebar_collapsed,
+        s.prefs.sidebar_width,
+    )
+    let sb_btn_open_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: R_MD,
+    })
+    let sb_btn_closed_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+    })
 
     v.col("search_view", ui.Box { w: .Fill, h: .Fill, gap: SPACE_0, style: canvas_st }) { mut v =>
         // Unified HEADER_H (56pt) top header bar with seamless 1pt bottom divider
         v.row("sv_hdr", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: SPACE_8, style: hdr_st }) { mut v =>
+            if sb_lay_s.tier is .Wide | .Medium {
+                v.col("hdr_sidebar_btn", ui.Box {
+                    w: .Fixed { pt: CTRL_SM },
+                    h: .Fixed { pt: CTRL_SM },
+                    align: .Center,
+                    justify: .Center,
+                    style: if sb_lay_s.show_sidebar { sb_btn_open_st } else { sb_btn_closed_st },
+                }) { mut v =>
+                    v.on_click(.ToggleSidebarCollapsed)
+                    v.canvas_static("sb_ico", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+                        paint_sidebar_icon(if sb_lay_s.show_sidebar { p.accent } else { p.text_secondary }, 13.0, sb_lay_s.show_sidebar, mut c)
+                    }
+                }
+            }
             v.canvas_static("s_ico", ui.Size { w: SPACE_20, h: SPACE_20 }) { mut c =>
                 paint_search_icon(p.accent, SPACE_20, mut c)
             }
@@ -905,30 +1123,69 @@ pub fn draw_search_view(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plasm
             }
         }
 
-        // Transparent status line
-        let status_line: str = if s.snapshot.search_stats is .Some(st) && !st.query.is_empty() {
-            let line = ""
-            std.text.push_u64(mut line, s.snapshot.search_results.len())
-            line.push(" hit(s) for '")
-            line.push(ellipsize(st.query, 24))
-            line.push("' · ")
-            std.text.push_u64(mut line, st.server_rooms)
-            line.push(" unencrypted room(s) on server, ")
-            std.text.push_u64(mut line, st.encrypted_rooms)
-            line.push(" encrypted room(s) searched locally")
-            line
-        } else if !q_trim.is_empty() {
-            let line = ""
-            std.text.push_u64(mut line, s.snapshot.search_results.len())
-            line.push(" hit(s) for '")
-            line.push(ellipsize(q_trim, 24))
+        // Transparent status line distinguishing idle, unsubmitted draft, loading, stale draft, and submitted results
+        let status_line: str = if is_loading {
+            let active_q = if has_submitted { submitted_q.clone() } else { q_trim.clone() }
+            if !active_q.is_empty() {
+                let line = "Searching for '"
+                line.push(ellipsize(active_q, 28))
+                line.push("'...")
+                line
+            } else {
+                "Searching..."
+            }
+        } else if is_unsubmitted_draft {
+            let line = "Press Enter or click Search to search for '"
+            line.push(ellipsize(q_trim, 28))
             line.push("'")
             line
+        } else if is_stale_draft {
+            let line = "Press Enter or click Search to search for '"
+            line.push(ellipsize(q_trim, 24))
+            line.push("' · Showing ")
+            std.text.push_u64(mut line, s.snapshot.search_results.len())
+            line.push(" hit(s) for '")
+            line.push(ellipsize(submitted_q, 20))
+            line.push("'")
+            line
+        } else if has_submitted {
+            if s.snapshot.search_stats is .Some(st) && !st.query.is_empty() {
+                let line = ""
+                std.text.push_u64(mut line, s.snapshot.search_results.len())
+                line.push(" hit(s) for '")
+                line.push(ellipsize(submitted_q, 24))
+                line.push("' · ")
+                std.text.push_u64(mut line, st.server_rooms)
+                line.push(" unencrypted room(s) on server, ")
+                std.text.push_u64(mut line, st.encrypted_rooms)
+                line.push(" encrypted room(s) searched locally")
+                line
+            } else {
+                let line = ""
+                std.text.push_u64(mut line, s.snapshot.search_results.len())
+                line.push(" hit(s) for '")
+                line.push(ellipsize(submitted_q, 24))
+                line.push("'")
+                line
+            }
         } else {
             "Search across unencrypted server history and locally decrypted encrypted timelines."
         }
         v.col("sv_status_wrap", ui.Box { w: .Fill, max_w: SEARCH_CONTENT_MAX_W + outer_pad * 2.0, pad: ui.Insets.xy(outer_pad, SPACE_4) }) { mut v =>
             v.text_box("sv_status", status_line, .Fill, .Hug, muted_st)
+        }
+
+        if search_err_opt is .Some(err_msg) {
+            v.col("sv_err_wrap", ui.Box {
+                w: .Fill,
+                max_w: SEARCH_CONTENT_MAX_W + outer_pad * 2.0,
+                pad: ui.Insets { top: SPACE_4, right: outer_pad, bottom: SPACE_4, left: outer_pad },
+            }) { mut v =>
+                v.col("sv_server_err_banner", ui.Box { w: .Fill, max_w: SEARCH_CONTENT_MAX_W, gap: SPACE_2, style: warn_banner_st }) { mut v =>
+                    v.text("ttl", "Server search failed — local encrypted results are still shown", warn_title_st)
+                    v.text_box("detail", ellipsize(err_msg, 180), .Fill, .Hug, warn_body_st)
+                }
+            }
         }
 
         v.scroll("sv_results_scroll", ui.Box {
@@ -938,21 +1195,40 @@ pub fn draw_search_view(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plasm
             pad: ui.Insets { top: SPACE_4, right: outer_pad, bottom: outer_pad, left: outer_pad },
         }) { mut v =>
             if s.snapshot.search_results.is_empty() {
-                let empty_msg = if q_trim.is_empty() {
+                let empty_msg = if is_loading {
+                    let active_q = if has_submitted { submitted_q.clone() } else { q_trim.clone() }
+                    if !active_q.is_empty() {
+                        let line = "Searching for '"
+                        line.push(ellipsize(active_q, 28))
+                        line.push("'...")
+                        line
+                    } else {
+                        "Searching..."
+                    }
+                } else if is_unsubmitted_draft {
+                    let line = "Press Enter or click Search to search for '"
+                    line.push(ellipsize(q_trim, 28))
+                    line.push("'.")
+                    line
+                } else if !has_submitted {
                     "Enter a query and press Enter to search."
                 } else {
-                    "No matching messages found."
+                    let line = "No matching messages found for '"
+                    line.push(ellipsize(submitted_q, 28))
+                    line.push("'.")
+                    line
                 }
                 v.text_box("sv_empty", empty_msg, .Fill, .Hug, empty_st)
             } else {
-                let q_lo = ascii_lower(q_trim)
+                let highlight_q = if has_submitted { submitted_q.clone() } else { q_trim.clone() }
+                let line_chars_est: u64 = std.num.max<u64>(32u64, std.num.min<u64>(92u64, (card_avail_w / 9.0).to_u64()))
+                let max_inline_lead_mid: u64 = (line_chars_est * 65) / 100
                 for i in 0..s.snapshot.search_results.len() {
                     let hit = s.snapshot.search_results[i]
                     let r_tag = "#"
                     r_tag.push(ellipsize(hit.room_name, 18))
                     let ts_lbl = format_relative_time(hit.ts, s.now_ms)
-                    let snip = ellipsize(hit.snippet, 140)
-                    let matched_q = !q_lo.is_empty() && ascii_lower(snip).contains(q_lo)
+                    let (pre_s, mid_s, suf_s) = extract_match_centered_snippet(hit.snippet, highlight_q, line_chars_est)
 
                     v.col_at("sv_hit", i, ui.Box { w: .Fill, max_w: SEARCH_CONTENT_MAX_W, gap: SPACE_8, style: hit_st }) { mut v =>
                         v.on_click(.JumpToEvent { room_id: hit.room_id.clone(), event_id: hit.event_id.clone() })
@@ -965,30 +1241,32 @@ pub fn draw_search_view(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plasm
                             v.space()
                             v.text("ts", ts_lbl, ts_st)
                         }
-                        if matched_q {
-                            let snip_lo = ascii_lower(snip)
-                            let pos_opt: Option<u64> = match (snip_lo.find(q_lo) catch { NotFound => snip.len() }) {
-                                idx => if idx < snip.len() && idx + q_lo.len() <= snip.len() { .Some(idx) } else { .None }
-                            }
-                            if pos_opt is .Some(pos) && pos + q_lo.len() <= 36 {
-                                let end = pos + q_lo.len()
-                                let pre_v: view str = snip[0..pos]
-                                let mid_v: view str = snip[pos..end]
-                                let suf_v: view str = snip[end..]
-                                v.row("snip_hi", ui.Box { w: .Fill, align: .Center, gap: SPACE_0 }) { mut v =>
-                                    if !pre_v.is_empty() {
-                                        v.text("pre", pre_v.to_owned(), snip_st)
+                        if !mid_s.is_empty() {
+                            let pre_chars = utf8_char_len(pre_s)
+                            let mid_chars = utf8_char_len(mid_s)
+                            if pre_chars + mid_chars <= max_inline_lead_mid {
+                                v.row("snip_hi", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: SPACE_0 }) { mut v =>
+                                    if !pre_s.is_empty() {
+                                        v.text("pre", pre_s, snip_st)
                                     }
-                                    v.text("mid", mid_v.to_owned(), hi_snip_st)
-                                    if !suf_v.is_empty() {
-                                        v.text_box("suf", suf_v.to_owned(), .Fill, .Hug, snip_st)
+                                    v.text("mid", mid_s, hi_snip_st)
+                                    if !suf_s.is_empty() {
+                                        v.text_box("suf", suf_s, .Fill, .Hug, snip_st)
                                     }
                                 }
                             } else {
-                                v.text_box("snip", snip, .Fill, .Hug, snip_st)
+                                v.col("snip_hi", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                                    if !pre_s.is_empty() {
+                                        v.text_box("pre", pre_s, .Fill, .Hug, snip_st)
+                                    }
+                                    v.text_box("mid", mid_s, .Fill, .Hug, hi_snip_st)
+                                    if !suf_s.is_empty() {
+                                        v.text_box("suf", suf_s, .Fill, .Hug, snip_st)
+                                    }
+                                }
                             }
                         } else {
-                            v.text_box("snip", snip, .Fill, .Hug, snip_st)
+                            v.text_box("snip", pre_s, .Fill, .Hug, snip_st)
                         }
                     }
                 }
@@ -1120,9 +1398,48 @@ pub fn draw_explore_view(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plas
         }
     }
 
+    let sb_lay_e = compute_workspace_layout_ex(
+        v.vp().w,
+        s.workspace_view,
+        false,
+        s.compact_show_sidebar,
+        s.prefs.sidebar_collapsed,
+        s.prefs.sidebar_width,
+    )
+    let ev_sb_open_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: R_MD,
+    })
+    let ev_sb_closed_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+    })
+
     v.col("explore_view", ui.Box { w: .Fill, h: .Fill, gap: SPACE_0, style: canvas_st }) { mut v =>
         // Unified HEADER_H (56pt) top header bar with seamless 1pt bottom divider
         v.row("ev_hdr", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: SPACE_12, style: hdr_st }) { mut v =>
+            if sb_lay_e.tier is .Wide | .Medium {
+                v.col("hdr_sidebar_btn", ui.Box {
+                    w: .Fixed { pt: CTRL_SM },
+                    h: .Fixed { pt: CTRL_SM },
+                    align: .Center,
+                    justify: .Center,
+                    style: if sb_lay_e.show_sidebar { ev_sb_open_st } else { ev_sb_closed_st },
+                }) { mut v =>
+                    v.on_click(.ToggleSidebarCollapsed)
+                    v.canvas_static("sb_ico", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+                        paint_sidebar_icon(if sb_lay_e.show_sidebar { p.accent } else { p.text_secondary }, 13.0, sb_lay_e.show_sidebar, mut c)
+                    }
+                }
+            }
             v.canvas_static("c_ico", ui.Size { w: SPACE_20, h: SPACE_20 }) { mut c =>
                 paint_compass_icon(p.accent, SPACE_20, mut c)
             }
@@ -1535,4 +1852,125 @@ test "Stage 2 reducer invariants: unread-divider read-receipt fix, Escape preced
     assert format_relative_time(1735081200000, 1735081200000) == "23:00"
     assert format_relative_time(1735081200000 - day_ms, 1735081200000) == "Yesterday"
     assert format_relative_time(1735081200000 - day_ms * 3, 1735081200000) == "21 Dec"
+}
+
+test "extract_match_centered_snippet handles start, late (>100 byte), UTF-8 boundaries, no-match, and empty query" {
+    // 1. Start match (preserves original casing, no leading ellipsis)
+    let (p1, m1, s1) = extract_match_centered_snippet("Megolm session rotated for the room", "megolm", 90)
+    assert p1.is_empty()
+    assert m1 == "Megolm"
+    assert s1 == " session rotated for the room"
+    assert utf8_char_len(p1) + utf8_char_len(m1) + utf8_char_len(s1) <= 90
+
+    // 2. Late match past byte 100 (centered with leading and trailing ellipses)
+    let long_pre = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega "
+    let long_suf = " trailing context words that continue far past the window so we also verify trailing truncation and ellipsis cleanly"
+    let long_body = long_pre.clone()
+    long_body.push("MegolmKey")
+    long_body.push(long_suf)
+    assert long_pre.len() > 100
+    let (p2, m2, s2) = extract_match_centered_snippet(long_body, "megolmkey", 90)
+    assert p2.starts_with("…")
+    assert m2 == "MegolmKey"
+    assert s2.ends_with("…")
+    assert utf8_char_len(p2) <= 28
+    assert utf8_char_len(p2) + utf8_char_len(m2) + utf8_char_len(s2) <= 90
+
+    // 3. Multi-byte UTF-8 safety (emojis + accented chars around match & non-ASCII query)
+    let utf8_body = "🎉🚀🔥 café résumé naïve über 🎉🚀🔥 café résumé naïve über 🎉🚀🔥 Megolm élan 🎉🚀🔥 café résumé naïve über"
+    let (p3, m3, s3) = extract_match_centered_snippet(utf8_body, "megolm", 52)
+    assert p3.starts_with("…")
+    assert m3 == "Megolm"
+    assert s3.ends_with("…")
+    assert utf8_char_len(p3) + utf8_char_len(m3) + utf8_char_len(s3) <= 52
+
+    let (p3b, m3b, s3b) = extract_match_centered_snippet("prefix text before café au lait suffix", "café", 40)
+    assert m3b == "café"
+    assert p3b.contains("before ")
+    assert s3b.contains(" au lait")
+
+    // 4. No-match fallback
+    let (p4, m4, s4) = extract_match_centered_snippet("Hello world from Plasma Matrix client", "nonexistent", 16)
+    assert m4.is_empty() && s4.is_empty()
+    assert p4.ends_with("…") && utf8_char_len(p4) <= 16
+
+    // 5. Empty query fallback
+    let (p5, m5, s5) = extract_match_centered_snippet("Hello world from Plasma Matrix client", "   ", 16)
+    assert m5.is_empty() && s5.is_empty()
+    assert p5.ends_with("…") && utf8_char_len(p5) <= 16
+}
+
+priv fn draw_search_view_harness(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
+    let p = palette_for(s)
+    v.stack("plasma_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_search_view(s, p, mut v)
+        }
+    }
+}
+
+test "draw_search_view honesty states (idle, draft, loading, stale, server error, late match) lint clean across viewports" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.workspace_view = .Search
+    let sh = ui.FakeShell {}
+
+    let vp_ws: [f32; 3] = [1440.0, 640.0, 480.0]
+    for vi in 0..3u64 {
+        let w = ui.Scene.open<PlasmaMsg>(512, vp_ws[vi], 760.0)
+
+        // Idle + unsubmitted draft (no submitted query yet)
+        s.search_submitted_query = ""
+        s.search_loading = false
+        s.search_error = .None
+        s.snapshot.search_results = []
+        s.snapshot.search_stats = .None
+        s.search_query_field.set("unsubmitted")
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_search_view_harness)
+        assert_view_lint_clean(w, s, "search_unsubmitted_${vi}")
+
+        // Loading state
+        s.search_loading = true
+        s.search_submitted_query = "megolm"
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_search_view_harness)
+        assert_view_lint_clean(w, s, "search_loading_${vi}")
+
+        // Partial failure + late match (> 100 bytes) + stale draft
+        s.search_loading = false
+        s.search_error = .Some("Homeserver returned HTTP 503 Service Unavailable")
+        s.search_query_field.set("edited draft")
+        s.snapshot.search_results = [
+            plasma.model.SearchHit {
+                room_id: "!hq_e2ee:plasma.chat",
+                room_name: "e2ee-dev",
+                event_id: r"$ev_late_1",
+                sender_name: "Elena",
+                snippet: "This is a very long encrypted message with lots of introductory context that pushes the keyword well past byte one hundred so we verify MegolmKey centering and highlighting cleanly without overflow.",
+                ts: 1735081200000,
+            },
+        ]
+        s.snapshot.search_stats = .Some(plasma.model.SearchStats {
+            query: "megolmkey",
+            server_rooms: 2,
+            encrypted_rooms: 3,
+            scanned_messages: 42,
+            server_error: .Some("503 Service Unavailable"),
+        })
+        s.search_submitted_query = "megolmkey"
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_search_view_harness)
+        let err_id = ui.key("plasma_root").child("workspace").child("search_view").child("sv_err_wrap").child("sv_server_err_banner")
+        assert w.rect_of(err_id).is_some()
+        assert_view_lint_clean(w, s, "search_partial_late_${vi}")
+
+        // Also verify Light mode WCAG AA contrast on amber server-error banner & match-centered highlight
+        s.mode = .Light
+        s.prefs.theme_preset = "alabaster"
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_search_view_harness)
+        assert_view_lint_clean(w, s, "search_partial_late_light_${vi}")
+        s.mode = .Dark
+        s.prefs.theme_preset = "obsidian"
+    }
 }

@@ -291,15 +291,23 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
         .ToggleCallMute => e.toggle_call_mute()
         .ToggleCallDeafen => e.toggle_call_deafen()
         .ToggleCallVideo => e.toggle_call_video()
-        .SetSlidingSync { enabled } => e.set_sliding_sync(enabled)
+        .SetSlidingSync { enabled } => {
+            e.set_sliding_sync(enabled)
+            let prefs = (try e.load_ui_prefs()).ok() ?? plasma.model.UiPrefs {}
+            prefs.sliding_sync_enabled = enabled
+            let norm = prefs.normalized()
+            let _ = try e.save_ui_prefs(norm)
+            extra_events.push(.UiPrefsLoaded { prefs: norm })
+        }
         .ExecuteSlash { room_id, input } => { let _ = e.execute_slash_command(room_id, input)? }
         .SetVibeSynergy { enabled } => {
             e.set_vibe_synergy(enabled)?
             return [.VibeSynergy { enabled }]
         }
         .SaveUiPrefs { prefs } => {
-            e.save_ui_prefs(prefs)?
-            return [.UiPrefsLoaded { prefs: prefs.normalized() }]
+            let norm = prefs.normalized()
+            e.save_ui_prefs(norm)?
+            return [.UiPrefsLoaded { prefs: norm }]
         }
         .AcceptInvite { room_id } => {
             let joined_id = e.accept_invite(room_id)?
@@ -374,14 +382,26 @@ pub fn run_worker_with_key(
         }
     }
     defer PlasmaEngine.close(move e)
-    e.set_sliding_sync(sliding_sync)
+    let stored_prefs: Option<plasma.model.UiPrefs> = if (try e.store.get_meta("ui_prefs")).ok() is .Some(.Some(_)) {
+        (try e.load_ui_prefs()).ok()
+    } else {
+        .None
+    }
+    let saved_sliding_sync = match stored_prefs {
+        .Some(p) => p.sliding_sync_enabled
+        .None => false
+    }
+    let effective_sliding = sliding_sync || saved_sliding_sync
+    e.set_sliding_sync(effective_sliding)
     if (try e.is_vibe_synergy()).ok() == .Some(true) {
         let _ = evt_tx.send(.VibeSynergy { enabled: true })
     }
-    if (try e.store.get_meta("ui_prefs")).ok() is .Some(.Some(_)) {
-        if (try e.load_ui_prefs()).ok() is .Some(prefs) {
-            let _ = evt_tx.send(.UiPrefsLoaded { prefs })
+    if stored_prefs is .Some(prefs) {
+        let out_prefs = prefs.normalized()
+        if sliding_sync {
+            out_prefs.sliding_sync_enabled = true
         }
+        let _ = evt_tx.send(.UiPrefsLoaded { prefs: out_prefs })
     }
     let delay: u64 = 250000000
     let last_sync_ms: i64 = 0

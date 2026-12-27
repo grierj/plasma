@@ -1284,3 +1284,190 @@ test "default room & DM notification prefs apply on create/join/invite/DM and Ap
         }
     }
 }
+
+test "sliding sync preference persists across worker restarts and toggles cleanly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_sliding_persist_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("sliding.db")?
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            // 1. Start worker with sliding_sync = false, login, enable sliding sync via EngineCmd.SetSlidingSync
+            {
+                let cmds = std.sync.Channel.unbounded<EngineCmd>()
+                defer std.sync.Channel.release(move cmds)
+                let evts = std.sync.Channel.unbounded<EngineEvent>()
+                defer std.sync.Channel.release(move evts)
+                let sink = evts.sink()
+                defer std.sync.Sink.release(move sink)
+
+                assert cmds.send(.Login { homeserver: HOME, username: "alice", password: "a" }).is_ok()
+                assert cmds.send(.SetSlidingSync { enabled: true }).is_ok()
+                assert cmds.send(.Shutdown).is_ok()
+                run_worker_with_key(db_path, HOME, .None, false, cmds, sink)
+
+                let saw_sliding_snap = false
+                let saw_sliding_pref = false
+                while true {
+                    match evts.recv()? {
+                        .Snapshot(snap) => {
+                            if snap.sync_mode == "sliding" { saw_sliding_snap = true }
+                        }
+                        .UiPrefsLoaded { prefs } => {
+                            if prefs.sliding_sync_enabled { saw_sliding_pref = true }
+                        }
+                        .Stopped => break
+                        _ => {}
+                    }
+                }
+                assert saw_sliding_snap
+                assert saw_sliding_pref
+            }
+
+            // 2. Reopen DB on a fresh worker with CLI sliding_sync = false -> restores sliding_sync_enabled == true & sync_mode == "sliding"
+            {
+                let cmds = std.sync.Channel.unbounded<EngineCmd>()
+                defer std.sync.Channel.release(move cmds)
+                let evts = std.sync.Channel.unbounded<EngineEvent>()
+                defer std.sync.Channel.release(move evts)
+                let sink = evts.sink()
+                defer std.sync.Sink.release(move sink)
+
+                assert cmds.send(.RestoreSession).is_ok()
+                assert cmds.send(.SetSlidingSync { enabled: false }).is_ok()
+                assert cmds.send(.Shutdown).is_ok()
+                run_worker_with_key(db_path, HOME, .None, false, cmds, sink)
+
+                let first_pref_sliding: Option<bool> = .None
+                let first_snap_mode = ""
+                let last_pref_sliding: Option<bool> = .None
+                let last_snap_mode = ""
+                while true {
+                    match evts.recv()? {
+                        .UiPrefsLoaded { prefs } => {
+                            if first_pref_sliding.is_none() {
+                                first_pref_sliding = .Some(prefs.sliding_sync_enabled)
+                            }
+                            last_pref_sliding = .Some(prefs.sliding_sync_enabled)
+                        }
+                        .Snapshot(snap) => {
+                            if first_snap_mode.is_empty() {
+                                first_snap_mode = snap.sync_mode.clone()
+                            }
+                            last_snap_mode = snap.sync_mode.clone()
+                        }
+                        .Stopped => break
+                        _ => {}
+                    }
+                }
+                assert first_pref_sliding == .Some(true)
+                assert first_snap_mode == "sliding"
+                assert last_pref_sliding == .Some(false)
+                assert last_snap_mode == "v3"
+            }
+
+            // 3. Reopen DB again with CLI sliding_sync = false -> persists false & sync_mode == "v3"
+            {
+                let cmds = std.sync.Channel.unbounded<EngineCmd>()
+                defer std.sync.Channel.release(move cmds)
+                let evts = std.sync.Channel.unbounded<EngineEvent>()
+                defer std.sync.Channel.release(move evts)
+                let sink = evts.sink()
+                defer std.sync.Sink.release(move sink)
+
+                assert cmds.send(.RestoreSession).is_ok()
+                assert cmds.send(.Shutdown).is_ok()
+                run_worker_with_key(db_path, HOME, .None, false, cmds, sink)
+
+                let restored_pref: Option<bool> = .None
+                let restored_mode = ""
+                while true {
+                    match evts.recv()? {
+                        .UiPrefsLoaded { prefs } => restored_pref = .Some(prefs.sliding_sync_enabled)
+                        .Snapshot(snap) => restored_mode = snap.sync_mode.clone()
+                        .Stopped => break
+                        _ => {}
+                    }
+                }
+                assert restored_pref == .Some(false)
+                assert restored_mode == "v3"
+            }
+
+            // 4. CLI sliding_sync = true overrides stored false on startup
+            {
+                let cmds = std.sync.Channel.unbounded<EngineCmd>()
+                defer std.sync.Channel.release(move cmds)
+                let evts = std.sync.Channel.unbounded<EngineEvent>()
+                defer std.sync.Channel.release(move evts)
+                let sink = evts.sink()
+                defer std.sync.Sink.release(move sink)
+
+                assert cmds.send(.RestoreSession).is_ok()
+                assert cmds.send(.Shutdown).is_ok()
+                run_worker_with_key(db_path, HOME, .None, true, cmds, sink)
+
+                let cli_pref: Option<bool> = .None
+                let cli_mode = ""
+                while true {
+                    match evts.recv()? {
+                        .UiPrefsLoaded { prefs } => cli_pref = .Some(prefs.sliding_sync_enabled)
+                        .Snapshot(snap) => cli_mode = snap.sync_mode.clone()
+                        .Stopped => break
+                        _ => {}
+                    }
+                }
+                assert cli_pref == .Some(true)
+                assert cli_mode == "sliding"
+            }
+        }
+    }
+}
+
+test "search_messages records server_error when server search fails while still returning local encrypted hits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_search_err_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let _ = alice.login_password(HOME, "alice", "a", "A")?
+
+            let enc_room = alice.create_room("Vault", "Encrypted", .None, true, false)?
+            let pub_room = alice.create_room("Lobby", "Public", .None, false, true)?
+            let _ = alice.send_message(enc_room, "quantum lattice breakthrough", .None)?
+            let _ = alice.send_message(pub_room, "quantum announcement", .None)?
+
+            // Break access token so /_matrix/client/v3/search returns HTTP 401 API error
+            let saved_token = alice.mc.access_token.clone()
+            alice.mc.access_token = .Some("invalid-search-token")
+
+            let hits = alice.search_messages("quantum", .None)?
+            // Local index still returns the encrypted room match even though remote search failed
+            let found_enc = false
+            for h in hits {
+                if h.room_id == enc_room && h.snippet.contains("quantum lattice") {
+                    found_enc = true
+                }
+            }
+            assert found_enc
+
+            let stats = alice.snapshot()?.search_stats.get()?
+            assert stats.query == "quantum"
+            assert stats.encrypted_rooms == 1
+            assert stats.server_rooms == 1
+            assert stats.server_error is .Some(err_msg)
+                && err_msg.contains("Server search unavailable")
+                && err_msg.contains("401")
+
+            // Restoring valid token succeeds and clears server_error
+            alice.mc.access_token = saved_token
+            let ok_hits = alice.search_messages("quantum", .None)?
+            assert ok_hits.len() >= 2
+            let ok_stats = alice.snapshot()?.search_stats.get()?
+            assert ok_stats.server_error.is_none()
+        }
+    }
+}

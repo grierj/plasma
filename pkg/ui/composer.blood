@@ -150,10 +150,8 @@ pub fn draw_shared_composer(
         pad: ui.Insets.all(SPACE_6),
     })
     let ac_item_st = v.style(ui.Style {
-        bg: .Some(p.sidebar_bg),
-        hover_bg: .Some(p.accent_tint),
-        border_w: 1.0,
-        border: .Some(p.border),
+        bg: .None,
+        hover_bg: .Some(p.hover_bg),
         radius: R_SM,
         pad: ui.Insets.xy(SPACE_12, SPACE_4),
     })
@@ -190,14 +188,33 @@ pub fn draw_shared_composer(
 
     v.col(outer_key, ui.Box { w: .Fill, gap: SPACE_6, style: outer_st }) { mut v =>
         if !is_thread && s.show_autocomplete && !s.autocomplete_items.is_empty() {
-            v.row("autocomplete_popup", ui.Box { w: .Fill, align: .Center, gap: SPACE_6, style: ac_card_st }) { mut v =>
+            let show_ac_hint = avail_w >= 380.0
+            v.col("autocomplete_popup", ui.Box { w: .Fill, max_w: 420.0, gap: SPACE_2, style: ac_card_st }) { mut v =>
                 let cap = if s.autocomplete_items.len() > 5 { 5 } else { s.autocomplete_items.len() }
                 let sel_ix = if s.autocomplete_selected_ix < cap { s.autocomplete_selected_ix } else { 0u64 }
                 for ac_i in 0..cap {
                     let item_str = s.autocomplete_items[ac_i]
-                    v.row_at("ac_item", ac_i, ui.Box { w: .Hug, h: .Fixed { pt: CTRL_SM }, align: .Center, justify: .Center, style: if ac_i == sel_ix { ac_item_sel_st } else { ac_item_st } }) { mut v =>
+                    let is_sel = ac_i == sel_ix
+                    let item_cap: u64 = if !show_ac_hint {
+                        28
+                    } else if is_sel {
+                        34
+                    } else {
+                        44
+                    }
+                    v.row_at("ac_item", ac_i, ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: CTRL_SM },
+                        align: .Center,
+                        gap: SPACE_8,
+                        style: if is_sel { ac_item_sel_st } else { ac_item_st },
+                    }) { mut v =>
                         v.on_click(.PickAutocomplete { item: item_str.clone() })
-                        v.text("t", ellipsize(item_str, 18), ac_txt_st)
+                        v.text("t", ellipsize(item_str, item_cap), ac_txt_st)
+                        if is_sel && show_ac_hint {
+                            v.space()
+                            v.text("hint", "Tab / Enter", hint_txt_st)
+                        }
                     }
                 }
             }
@@ -360,13 +377,31 @@ pub fn draw_shared_composer(
                 }
 
                 if !is_thread && s.mode is .Slop {
-                    let model_btn_st = v.style(ui.Style {
+                    let model_pill_st = v.style(ui.Style {
+                        bg: .Some(p.sidebar_bg),
+                        hover_bg: .Some(p.hover_bg),
+                        pressed_bg: .Some(p.hover_bg),
                         border_w: 1.0,
                         border: .Some(p.emerald.with_alpha(0.50)),
                         corners: .Capsule,
-                        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.emerald, R_PILL, SPACE_8, SPACE_4, TYPE_MICRO, ui.FACE_BOLD)
+                        radius: R_PILL,
+                        pad: ui.Insets.xy(SPACE_12, SPACE_0),
                     })
-                    v.button_box("slop_model_btn", slop_model_label(s.slop_model_idx), .Hug, .Fixed { pt: CTRL_MD }, model_btn_st, .CycleSlopModel)
+                    let model_txt_st = v.style(ui.Style {
+                        color: .Some(p.emerald),
+                        font: ui.Font.aligned(TYPE_CAPTION, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    v.row("slop_model_btn", ui.Box {
+                        w: .Hug,
+                        h: .Fixed { pt: CTRL_MD },
+                        align: .Center,
+                        justify: .Center,
+                        style: model_pill_st,
+                    }) { mut v =>
+                        v.on_click(.CycleSlopModel)
+                        v.text("lbl", slop_model_label(s.slop_model_idx), model_txt_st)
+                    }
                 }
 
                 let submit_lbl = if is_editing {
@@ -492,6 +527,46 @@ test "shared multiline composer renders cleanly across multiline, staged attachm
         for fi in 0..findings_th.len() {
             let f0 = findings_th[fi]
             let _ = dbg("thread composer finding [${f0.rule.slug()}] node=${f0.node}: ${f0.detail}")
+        }
+        assert false
+    }
+
+    // Vertical autocomplete suggestion list audit (including long Matrix IDs & Slop mode pill centering)
+    s.active_thread_root_id = .None
+    s.show_members = false
+    s.right_panel = .None
+    s.show_autocomplete = true
+    s.autocomplete_selected_ix = 1
+    s.autocomplete_items = [
+        "@elena:plasma.chat",
+        "@very-long-matrix-username-for-testing:homeserver.example.org",
+        "/shrug",
+    ]
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_composer_harness)
+    let ac_root = ui.key("comp_root").child("composer_outer").child("autocomplete_popup")
+    let ac0_r = w.rect_of(ac_root.child("ac_item").index(0)).get()?
+    let ac1_r = w.rect_of(ac_root.child("ac_item").index(1)).get()?
+    assert ac1_r.y > ac0_r.y
+    assert w.rect_of(ac_root.child("ac_item").index(1).child("hint")).is_some()
+    assert ui.lint_layout(w, cfg).is_empty()
+
+    // Slop mode model pill vertical centering check
+    s.show_autocomplete = false
+    s.mode = .Slop
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_composer_harness)
+    let pill_id = ui.key("comp_root").child("composer_outer").child("composer_card").child("composer_row").child("slop_model_btn")
+    let pill_r = w.rect_of(pill_id).get()?
+    let lbl_r = w.rect_of(pill_id.child("lbl")).get()?
+    let pill_cy = pill_r.y + pill_r.h * 0.5
+    let lbl_cy = lbl_r.y + lbl_r.h * 0.5
+    assert (pill_cy - lbl_cy).abs() <= 1.0
+    let findings_slop = ui.lint_layout(w, cfg)
+    if !findings_slop.is_empty() {
+        for fi in 0..findings_slop.len() {
+            let f0 = findings_slop[fi]
+            let _ = dbg("slop composer finding [${f0.rule.slug()}] node=${f0.node}: ${f0.detail}")
         }
         assert false
     }

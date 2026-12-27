@@ -1675,7 +1675,14 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
     let cm = chat_metrics(s.prefs)
     let thread_open = s.active_thread_root_id.is_some() || s.right_panel is .Thread { .. }
     let right_open = thread_open || s.right_panel is .RoomInfo || s.show_members
-    let lay = compute_workspace_layout(v.width(), s.workspace_view, right_open, s.compact_show_sidebar)
+    let lay = compute_workspace_layout_ex(
+        v.width(),
+        s.workspace_view,
+        right_open,
+        s.compact_show_sidebar,
+        s.prefs.sidebar_collapsed,
+        s.prefs.sidebar_width,
+    )
     let tl_w = if lay.timeline_w > 0.0 { lay.timeline_w } else { std.num.max<f32>(320.0, v.width()) }
     let body_avail_w = std.num.max<f32>(180.0, tl_w - SPACE_32 - SPACE_24 - SPACE_40 - cm.avatar_gap - SPACE_12)
     let prose_avail_w = std.num.min<f32>(body_avail_w, READABLE_PROSE_MAX_W)
@@ -1761,8 +1768,15 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
     let pin_count = room.pinned_event_ids.len()
     let info_active = s.right_panel is .RoomInfo && s.active_thread_root_id.is_none()
     let is_compact_tier = lay.tier is .Narrow | .Compact
-    let name_cap: u64 = if tl_w >= 620.0 { 28 } else if tl_w >= 480.0 { 20 } else { 14 }
-    let topic_cap: u64 = if tl_w >= 660.0 { 58 } else if tl_w >= 500.0 { 36 } else { 24 }
+    let extra_icons_w: f32 = (if room.is_encrypted { 18.0 } else { 0.0 })
+        + (if room.favourite { 18.0 } else { 0.0 })
+        + (if !room.bridge_name.is_empty() { 78.0 } else { 0.0 })
+    let pins_w: f32 = if pin_count > 0 { 44.0 } else { CTRL_SM }
+    let lead_w: f32 = if is_compact_tier { 56.0 } else { CTRL_SM }
+    let hdr_avail = std.num.max<f32>(64.0, tl_w - SPACE_32 - lead_w - CTRL_MD - pins_w - CTRL_SM * 3.0 - 54.0 - SPACE_8 * 7.0)
+    let name_avail = std.num.max<f32>(40.0, hdr_avail - extra_icons_w)
+    let name_cap: u64 = std.num.clamp<f32>(name_avail / 8.8, 6.0, 28.0).to_u64()
+    let topic_cap: u64 = std.num.clamp<f32>(hdr_avail / 6.5, 10.0, 58.0).to_u64()
     let subtitle_raw: str = if !room.topic.is_empty() {
         room.topic.clone()
     } else if !room.bridge_name.is_empty() {
@@ -1781,6 +1795,20 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         v.row("tl_header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: SPACE_8, style: header_st }) { mut v =>
             if is_compact_tier {
                 v.button_box("hdr_rooms_btn", "Rooms", .Hug, .Fixed { pt: CTRL_SM }, hdr_pill_st, .ToggleCompactSidebar)
+            } else {
+                let sb_open = lay.show_sidebar
+                v.col("hdr_sidebar_btn", ui.Box {
+                    w: .Fixed { pt: CTRL_SM },
+                    h: .Fixed { pt: CTRL_SM },
+                    align: .Center,
+                    justify: .Center,
+                    style: if sb_open { hdr_icon_active_st } else { hdr_icon_st },
+                }) { mut v =>
+                    v.on_click(.ToggleSidebarCollapsed)
+                    v.canvas_static("sb_ico", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+                        paint_sidebar_icon(if sb_open { p.accent } else { p.text_secondary }, 13.0, sb_open, mut c)
+                    }
+                }
             }
             if lookup_image(s, room.avatar_mxc) is .Some(hdr_img) {
                 draw_clipped_avatar("hdr_room_av", CTRL_MD, avatar_radius(CTRL_MD), false, user_color(p, room.room_id), p.on_accent, room.name, TYPE_CAPTION, .Some(hdr_img), mut v)
@@ -2642,8 +2670,10 @@ test "timeline Stage 3: 2-line header, pending jump, quick-react, E2EE anomaly &
         assert w.rect_of(ui.key("plasma_root").child("workspace").child("timeline").child("pending_jump_banner")).is_some()
         if widths[wi] < 750.0 {
             assert w.rect_of(hdr.child("hdr_rooms_btn")).is_some()
+            assert w.rect_of(hdr.child("hdr_sidebar_btn")).is_none()
         } else {
             assert w.rect_of(hdr.child("hdr_rooms_btn")).is_none()
+            assert w.rect_of(hdr.child("hdr_sidebar_btn")).is_some()
         }
         // Option 2A readable prose measure: full-width Discord hover row, prose capped to READABLE_PROSE_MAX_W
         if widths[wi] >= 1440.0 {
@@ -2681,4 +2711,12 @@ test "timeline Stage 3: 2-line header, pending jump, quick-react, E2EE anomaly &
         }
         assert false
     }
+
+    // Collapsed sidebar on Wide & Medium still shows hdr_sidebar_btn cleanly
+    s.prefs.sidebar_collapsed = true
+    let w_col = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let _ = w_col.step_with(s, mut sh, ui.OutlineText {}, draw_timeline_stage3_harness)
+    let hdr_col = ui.key("plasma_root").child("workspace").child("timeline").child("tl_header")
+    assert w_col.rect_of(hdr_col.child("hdr_sidebar_btn")).is_some()
+    assert ui.lint_layout(w_col, cfg_l).is_empty()
 }

@@ -81,6 +81,23 @@ priv fn sender_display_name_cached(
     name_cache.get_cloned("${room_id}\x00${user_id}") ?? user_id.clone()
 }
 
+priv fn describe_matrix_search_error(err: plasma.matrix.Error) -> str {
+    match err {
+        .Api { status, errcode, error, .. } => {
+            if !error.is_empty() {
+                "$error ($errcode, HTTP $status)"
+            } else {
+                "$errcode (HTTP $status)"
+            }
+        }
+        .Http { message } => if message.is_empty() { "network error" } else { message.clone() }
+        .Json { message } => if message.is_empty() { "invalid server response" } else { message.clone() }
+        .InvalidUrl { message } => if message.is_empty() { "invalid homeserver URL" } else { message.clone() }
+        .AuthRequired => "authentication required"
+        .DiscoveryFailed { message } => if message.is_empty() { "homeserver discovery failed" } else { message.clone() }
+    }
+}
+
 pub fn PlasmaEngine.search_messages(mut e: PlasmaEngine, query: str, room_id: Option<str>) -> Vec<plasma.model.SearchHit>
     needs { http.Client, std.sys.Fs } fails { Error } {
     if e.e2ee.is_none() { fail .NotLoggedIn }
@@ -126,30 +143,36 @@ pub fn PlasmaEngine.search_messages(mut e: PlasmaEngine, query: str, room_id: Op
         .Some(rid) => if unencrypted_set.contains(rid) { [rid.clone()] } else { [] }
         .None => public_room_ids
     }
+    let server_err: Option<str> = .None
     if !remote_room_ids.is_empty() {
-        let srv_res = try plasma.matrix.search_events(mut e.mc, query, remote_room_ids, 50)
-        if srv_res is .Ok(resp) {
-            for item in resp.results {
-                let eid = item.event.event_id.clone()
-                if eid.is_empty() || seen.contains(eid) { continue }
-                let _ = seen.insert(eid.clone())
-                let body = if (try document(item.event.content_json)) is .Ok(doc) {
-                    value(doc.root(), "body")
-                } else {
-                    ""
+        match try plasma.matrix.search_events(mut e.mc, query, remote_room_ids, 50) {
+            .Ok(resp) => {
+                for item in resp.results {
+                    let eid = item.event.event_id.clone()
+                    if eid.is_empty() || seen.contains(eid) { continue }
+                    let _ = seen.insert(eid.clone())
+                    let body = if (try document(item.event.content_json)) is .Ok(doc) {
+                        value(doc.root(), "body")
+                    } else {
+                        ""
+                    }
+                    if body.is_empty() { continue }
+                    let rid = item.room_id.clone()
+                    let rname = room_names.get_cloned(rid) ?? rid.clone()
+                    let sname = sender_display_name_cached(mut e.store, mut loaded_rooms, mut name_cache, rid, item.event.sender)?
+                    hits.push(plasma.model.SearchHit {
+                        room_id: rid,
+                        room_name: rname,
+                        event_id: eid,
+                        sender_name: sname,
+                        snippet: body,
+                        ts: item.event.origin_server_ts,
+                    })
                 }
-                if body.is_empty() { continue }
-                let rid = item.room_id.clone()
-                let rname = room_names.get_cloned(rid) ?? rid.clone()
-                let sname = sender_display_name_cached(mut e.store, mut loaded_rooms, mut name_cache, rid, item.event.sender)?
-                hits.push(plasma.model.SearchHit {
-                    room_id: rid,
-                    room_name: rname,
-                    event_id: eid,
-                    sender_name: sname,
-                    snippet: body,
-                    ts: item.event.origin_server_ts,
-                })
+            }
+            .Err(err) => {
+                let detail = describe_matrix_search_error(err)
+                server_err = .Some("Server search unavailable ($detail)")
             }
         }
     }
@@ -164,6 +187,7 @@ pub fn PlasmaEngine.search_messages(mut e: PlasmaEngine, query: str, room_id: Op
         server_rooms: remote_room_ids.len(),
         encrypted_rooms: enc_rooms_count,
         scanned_messages,
+        server_error: server_err,
     })
     e.last_search_results = hits.clone()
     hits

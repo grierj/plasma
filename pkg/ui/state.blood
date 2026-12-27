@@ -387,6 +387,12 @@ pub enum PlasmaMsg {
     StartDirectChat { user_id: str }
     SwitcherRunIntent { intent: str, target: str }
     ToggleCompactSidebar
+    ToggleSidebarCollapsed
+    SidebarResizeStart
+    SidebarResizeMove { pointer_x: f32 }
+    SidebarResizeEnd
+    SidebarResizeCancel
+    ResetSidebarWidth
     JumpToEvent { room_id: str, event_id: str }
     OpenVerifyFlow
     ToggleVerifyRecoveryMode
@@ -494,6 +500,14 @@ pub struct PlasmaUiState {
     pub verify_recovery_mode: bool = false
     pub verify_confirm_reset: bool = false
     pub compact_show_sidebar: bool = false
+    pub sidebar_dragging: bool = false
+    pub sidebar_drag_orig_w: f32 = 256.0
+    pub search_submitted_query: str = ""
+    pub search_submitted_scope: Option<str> = .None
+    pub search_loading: bool = false
+    pub search_error: Option<str> = .None
+    pub thread_scroll_req_gen: u64 = 0
+    pub thread_scroll_req_event_id: Option<str> = .None
     pub active_tooltip: Option<str> = .None
     pub now_ms: i64 = 0
     pub show_advanced_security_studio: bool = false
@@ -516,6 +530,11 @@ pub fn PlasmaUiState.apply_prefs(mut s: PlasmaUiState, prefs: plasma.model.UiPre
 /// Stable node `ui.Id` for the main message timeline scroll container.
 pub fn messages_scroll_id() -> ui.Id {
     ui.key("plasma_root").child("workspace").child("timeline").child("timeline_feed_stack").child("messages_scroll")
+}
+
+/// Stable node `ui.Id` for the thread side-panel replies scroll container.
+pub fn thread_messages_scroll_id() -> ui.Id {
+    ui.key("plasma_root").child("workspace").child("thread_panel").child("thread_scroll")
 }
 
 /// Stable node `ui.Id` for the unread divider banner inside the timeline.
@@ -1113,6 +1132,9 @@ pub fn complete_event_jump(mut s: PlasmaUiState, room_id: str, event_id: str, th
             let dk = draft_key(room_id, .Some(root_id.clone()))
             let restored = s.drafts_by_context.get_cloned(dk) ?? ""
             s.thread_composer.set_multiline(restored)
+            s.thread_scroll_req_gen = s.thread_scroll_req_gen.wrapping_add(1u64)
+            if s.thread_scroll_req_gen == 0u64 { s.thread_scroll_req_gen = 1u64 }
+            s.thread_scroll_req_event_id = .Some(event_id.clone())
         }
         _ => {
             request_timeline_scroll(mut s, .ToEvent { event_id: event_id.clone() })

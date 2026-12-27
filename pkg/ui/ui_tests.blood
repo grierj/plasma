@@ -2624,3 +2624,79 @@ test "v0.4.1 UX & safety regression: threshold stepping, empty edit with attachm
     assert s.drain_actions().is_empty()
     assert s.staged_attachment.is_some()
 }
+
+test "v0.4.2 integration: collapsible & draggable sidebar, Ctrl+B, masked UIAA password, Search state, and Sliding Sync prefs" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let w = ui.Scene.open<PlasmaMsg>(2048, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    // 1. Single leading timeline header sidebar toggle collapses sidebar & emits SaveUiPrefs (no duplicate icon in sb_header on Wide/Medium)
+    let sb_col_btn = ui.key("plasma_root").child("workspace").child("sidebar").child("sb_header").child("sb_collapse_btn")
+    assert w.rect_of(sb_col_btn).is_none()
+    let hdr_sb_btn = ui.key("plasma_root").child("workspace").child("timeline").child("tl_header").child("hdr_sidebar_btn")
+    assert w.rect_of(hdr_sb_btn).is_some()
+    let _ = s.drain_actions()
+    w.input_with(mut s, .Activate { id: hdr_sb_btn }, draw, on_scene)
+    assert s.prefs.sidebar_collapsed
+    let col_acts = s.drain_actions()
+    assert col_acts.len() == 1 && col_acts[0] is .SaveUiPrefs { prefs } && prefs.sidebar_collapsed
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    assert w.rect_of(ui.key("plasma_root").child("workspace").child("sidebar")).is_none()
+
+    // 2. Clicking the exact same leading timeline header sidebar toggle expands sidebar back
+    assert w.rect_of(hdr_sb_btn).is_some()
+    w.input_with(mut s, .Activate { id: hdr_sb_btn }, draw, on_scene)
+    assert !s.prefs.sidebar_collapsed
+    let _ = s.drain_actions()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    assert w.rect_of(ui.key("plasma_root").child("workspace").child("sidebar")).is_some()
+
+    // 3. Ctrl+B toggles sidebar collapse & expand cleanly
+    w.input_with(mut s, .Key { key: .Char { ch: 'b' }, mods: ui.Mods { cmd: true } }, draw, on_scene)
+    assert s.prefs.sidebar_collapsed
+    w.input_with(mut s, .Key { key: .Char { ch: 'b' }, mods: ui.Mods { cmd: true } }, draw, on_scene)
+    assert !s.prefs.sidebar_collapsed
+    let _ = s.drain_actions()
+
+    // 4. Draggable sidebar splitter resizes within [192, 420], persists on End, reverts on Cancel, resets on double-click
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .SidebarResizeStart, mut cmds)
+    assert s.sidebar_dragging
+    on(mut s, .SidebarResizeMove { pointer_x: 425.0 }, mut cmds) // 425 - 64 - 1 = 360
+    assert s.prefs.sidebar_width == 360.0
+    on(mut s, .SidebarResizeMove { pointer_x: 900.0 }, mut cmds) // clamped to SIDEBAR_MAX_W (420)
+    assert s.prefs.sidebar_width == SIDEBAR_MAX_W
+    on(mut s, .SidebarResizeCancel, mut cmds)
+    assert !s.sidebar_dragging && s.prefs.sidebar_width == SIDEBAR_W
+    on(mut s, .SidebarResizeStart, mut cmds)
+    on(mut s, .SidebarResizeMove { pointer_x: 405.0 }, mut cmds) // 340
+    on(mut s, .SidebarResizeEnd, mut cmds)
+    assert !s.sidebar_dragging && s.prefs.sidebar_width == 340.0
+    let rs_acts = s.drain_actions()
+    assert rs_acts.len() == 1 && rs_acts[0] is .SaveUiPrefs { prefs } && prefs.sidebar_width == 340.0
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    on(mut s, .ResetSidebarWidth, mut cmds)
+    assert s.prefs.sidebar_width == SIDEBAR_W
+    let _ = s.drain_actions()
+
+    // 5. Masked UIAA account password passes to BootstrapCrossSigning and clears on submit
+    on(mut s, .BackupPassChanged(type_change(0, "hunter2")), mut cmds)
+    assert s.backup_pass_input.value == "hunter2"
+    on(mut s, .BootstrapCrossSigning, mut cmds)
+    assert s.backup_pass_input.value.is_empty()
+    let bs_acts = s.drain_actions()
+    assert bs_acts.len() == 1 && bs_acts[0] is .BootstrapCrossSigning { password } && password == .Some("hunter2")
+
+    // 6. ToggleSlidingSync updates persisted prefs.sliding_sync_enabled alongside SetSlidingSync action
+    let before_ss = s.sliding_sync_active
+    on(mut s, .ToggleSlidingSync, mut cmds)
+    assert s.sliding_sync_active == !before_ss && s.prefs.sliding_sync_enabled == !before_ss
+    let ss_acts = s.drain_actions()
+    assert ss_acts.len() == 1 && ss_acts[0] is .SetSlidingSync { enabled } && enabled == !before_ss
+}

@@ -27,8 +27,33 @@ pub struct WorkspaceLayout {
 
 pub const RAIL_W: f32 = 64.0
 pub const SIDEBAR_W: f32 = 256.0
+pub const SIDEBAR_MIN_W: f32 = 192.0
+pub const SIDEBAR_MAX_W: f32 = 420.0
 pub const DRAWER_W: f32 = 320.0
 pub const MIN_CONVERSATION_W: f32 = 420.0
+
+/// Clamps a desired sidebar width to `[SIDEBAR_MIN_W, SIDEBAR_MAX_W]` while reserving
+/// enough space for the rail, dividers, optional right drawer, and `MIN_CONVERSATION_W`.
+/// Falls back to `SIDEBAR_MIN_W` when the viewport is too narrow.
+pub fn clamp_sidebar_width(desired_w: f32, viewport_w: f32, right_panel_open: bool) -> f32 {
+    let base = if std.f32.is_finite(desired_w) {
+        std.num.clamp<f32>(desired_w, SIDEBAR_MIN_W, SIDEBAR_MAX_W)
+    } else {
+        SIDEBAR_W
+    }
+    let vw = if std.f32.is_finite(viewport_w) && viewport_w > 0.0 {
+        viewport_w
+    } else {
+        0.0
+    }
+    let reserved = RAIL_W + MIN_CONVERSATION_W + (if right_panel_open { DRAWER_W + 3.0 } else { 2.0 })
+    let max_for_vp = vw - reserved
+    if max_for_vp < SIDEBAR_MIN_W {
+        return SIDEBAR_MIN_W
+    }
+    let upper = std.num.min<f32>(SIDEBAR_MAX_W, max_for_vp)
+    std.num.clamp<f32>(base, SIDEBAR_MIN_W, upper)
+}
 
 /// Returns whether full-canvas Settings should collapse its left section nav into a
 /// top horizontal tab strip to preserve readable content width.
@@ -36,7 +61,7 @@ pub fn settings_nav_is_stacked(viewport_w: f32) -> bool {
     viewport_w < 750.0
 }
 
-/// Pure responsive workspace layout engine.
+/// Pure responsive workspace layout engine with default sidebar state (`SIDEBAR_W`, expanded).
 ///
 /// Guarantees:
 /// - `timeline_w >= 0.0`, `rail_w >= 0.0`, `sidebar_w >= 0.0`, `drawer_w >= 0.0`
@@ -47,6 +72,21 @@ pub fn compute_workspace_layout(
     view: WorkspaceView,
     right_panel_open: bool,
     compact_show_sidebar: bool,
+) -> WorkspaceLayout {
+    compute_workspace_layout_ex(viewport_w, view, right_panel_open, compact_show_sidebar, false, SIDEBAR_W)
+}
+
+/// Extended responsive workspace layout engine supporting user-collapsible and resizable sidebars.
+///
+/// Tier classification always uses canonical `SIDEBAR_W` so dragging the sidebar never causes
+/// abrupt breakpoint flips, while `clamp_sidebar_width` guarantees `timeline_w >= MIN_CONVERSATION_W`.
+pub fn compute_workspace_layout_ex(
+    viewport_w: f32,
+    view: WorkspaceView,
+    right_panel_open: bool,
+    compact_show_sidebar: bool,
+    user_sidebar_collapsed: bool,
+    desired_sidebar_w: f32,
 ) -> WorkspaceLayout {
     let vw = if std.f32.is_finite(viewport_w) && viewport_w > 0.0 {
         viewport_w
@@ -91,19 +131,37 @@ pub fn compute_workspace_layout(
         .Search | .Explore => {
             match tier {
                 .Wide | .Medium => {
-                    let timeline_w = std.num.max<f32>(0.0, vw - RAIL_W - SIDEBAR_W - 2.0)
-                    WorkspaceLayout {
-                        tier,
-                        viewport_w: vw,
-                        rail_w: RAIL_W,
-                        sidebar_w: SIDEBAR_W,
-                        drawer_w: 0.0,
-                        show_rail: true,
-                        show_sidebar: true,
-                        show_timeline: true,
-                        show_drawer: false,
-                        drawer_replaces_timeline: false,
-                        timeline_w,
+                    if user_sidebar_collapsed {
+                        let timeline_w = std.num.max<f32>(0.0, vw - RAIL_W - 1.0)
+                        WorkspaceLayout {
+                            tier,
+                            viewport_w: vw,
+                            rail_w: RAIL_W,
+                            sidebar_w: 0.0,
+                            drawer_w: 0.0,
+                            show_rail: true,
+                            show_sidebar: false,
+                            show_timeline: true,
+                            show_drawer: false,
+                            drawer_replaces_timeline: false,
+                            timeline_w,
+                        }
+                    } else {
+                        let sb_w = clamp_sidebar_width(desired_sidebar_w, vw, false)
+                        let timeline_w = std.num.max<f32>(0.0, vw - RAIL_W - sb_w - 2.0)
+                        WorkspaceLayout {
+                            tier,
+                            viewport_w: vw,
+                            rail_w: RAIL_W,
+                            sidebar_w: sb_w,
+                            drawer_w: 0.0,
+                            show_rail: true,
+                            show_sidebar: true,
+                            show_timeline: true,
+                            show_drawer: false,
+                            drawer_replaces_timeline: false,
+                            timeline_w,
+                        }
                     }
                 }
                 .Narrow | .Compact => {
@@ -132,20 +190,39 @@ pub fn compute_workspace_layout(
                 .Wide => {
                     let show_drawer = right_panel_open
                     let drawer_w = if show_drawer { DRAWER_W } else { 0.0 }
-                    let divs = if show_drawer { 3.0 } else { 2.0 }
-                    let timeline_w = std.num.max<f32>(0.0, vw - RAIL_W - SIDEBAR_W - drawer_w - divs)
-                    WorkspaceLayout {
-                        tier,
-                        viewport_w: vw,
-                        rail_w: RAIL_W,
-                        sidebar_w: SIDEBAR_W,
-                        drawer_w,
-                        show_rail: true,
-                        show_sidebar: true,
-                        show_timeline: true,
-                        show_drawer,
-                        drawer_replaces_timeline: false,
-                        timeline_w,
+                    if user_sidebar_collapsed {
+                        let divs = if show_drawer { 2.0 } else { 1.0 }
+                        let timeline_w = std.num.max<f32>(0.0, vw - RAIL_W - drawer_w - divs)
+                        WorkspaceLayout {
+                            tier,
+                            viewport_w: vw,
+                            rail_w: RAIL_W,
+                            sidebar_w: 0.0,
+                            drawer_w,
+                            show_rail: true,
+                            show_sidebar: false,
+                            show_timeline: true,
+                            show_drawer,
+                            drawer_replaces_timeline: false,
+                            timeline_w,
+                        }
+                    } else {
+                        let sb_w = clamp_sidebar_width(desired_sidebar_w, vw, show_drawer)
+                        let divs = if show_drawer { 3.0 } else { 2.0 }
+                        let timeline_w = std.num.max<f32>(0.0, vw - RAIL_W - sb_w - drawer_w - divs)
+                        WorkspaceLayout {
+                            tier,
+                            viewport_w: vw,
+                            rail_w: RAIL_W,
+                            sidebar_w: sb_w,
+                            drawer_w,
+                            show_rail: true,
+                            show_sidebar: true,
+                            show_timeline: true,
+                            show_drawer,
+                            drawer_replaces_timeline: false,
+                            timeline_w,
+                        }
                     }
                 }
                 .Medium => {
@@ -153,8 +230,8 @@ pub fn compute_workspace_layout(
                     if right_panel_open {
                         if vw >= medium_drawer_min {
                             // M3 Supporting Pane + Apple HIG Focus Priority:
-                            // Auto-collapse the room sidebar so Rail + Timeline + Drawer sit
-                            // side-by-side without hiding the active conversation.
+                            // Auto-collapse (or keep user-collapsed) room sidebar so
+                            // Rail + Timeline + Drawer sit side-by-side cleanly.
                             let tl_w = std.num.max<f32>(0.0, vw - RAIL_W - DRAWER_W - 2.0)
                             WorkspaceLayout {
                                 tier,
@@ -169,13 +246,29 @@ pub fn compute_workspace_layout(
                                 drawer_replaces_timeline: false,
                                 timeline_w: tl_w,
                             }
-                        } else {
-                            let rem = std.num.max<f32>(0.0, vw - RAIL_W - SIDEBAR_W - 2.0)
+                        } else if user_sidebar_collapsed {
+                            let rem = std.num.max<f32>(0.0, vw - RAIL_W - 1.0)
                             WorkspaceLayout {
                                 tier,
                                 viewport_w: vw,
                                 rail_w: RAIL_W,
-                                sidebar_w: SIDEBAR_W,
+                                sidebar_w: 0.0,
+                                drawer_w: rem,
+                                show_rail: true,
+                                show_sidebar: false,
+                                show_timeline: false,
+                                show_drawer: true,
+                                drawer_replaces_timeline: true,
+                                timeline_w: 0.0,
+                            }
+                        } else {
+                            let sb_w = clamp_sidebar_width(desired_sidebar_w, vw, false)
+                            let rem = std.num.max<f32>(0.0, vw - RAIL_W - sb_w - 2.0)
+                            WorkspaceLayout {
+                                tier,
+                                viewport_w: vw,
+                                rail_w: RAIL_W,
+                                sidebar_w: sb_w,
                                 drawer_w: rem,
                                 show_rail: true,
                                 show_sidebar: true,
@@ -185,13 +278,29 @@ pub fn compute_workspace_layout(
                                 timeline_w: 0.0,
                             }
                         }
-                    } else {
-                        let rem = std.num.max<f32>(0.0, vw - RAIL_W - SIDEBAR_W - 2.0)
+                    } else if user_sidebar_collapsed {
+                        let rem = std.num.max<f32>(0.0, vw - RAIL_W - 1.0)
                         WorkspaceLayout {
                             tier,
                             viewport_w: vw,
                             rail_w: RAIL_W,
-                            sidebar_w: SIDEBAR_W,
+                            sidebar_w: 0.0,
+                            drawer_w: 0.0,
+                            show_rail: true,
+                            show_sidebar: false,
+                            show_timeline: true,
+                            show_drawer: false,
+                            drawer_replaces_timeline: false,
+                            timeline_w: rem,
+                        }
+                    } else {
+                        let sb_w = clamp_sidebar_width(desired_sidebar_w, vw, false)
+                        let rem = std.num.max<f32>(0.0, vw - RAIL_W - sb_w - 2.0)
+                        WorkspaceLayout {
+                            tier,
+                            viewport_w: vw,
+                            rail_w: RAIL_W,
+                            sidebar_w: sb_w,
                             drawer_w: 0.0,
                             show_rail: true,
                             show_sidebar: true,
@@ -299,4 +408,77 @@ test "compute_workspace_layout enforces tier breakpoints and geometric invariant
 
     let nar_search = compute_workspace_layout(600.0, .Search, false, false)
     assert nar_search.show_rail && !nar_search.show_sidebar && nar_search.show_timeline
+}
+
+test "compute_workspace_layout_ex handles user_sidebar_collapsed, custom sidebar widths, and viewport clamping" {
+    // clamp_sidebar_width bounds [SIDEBAR_MIN_W, SIDEBAR_MAX_W] and viewport constraints
+    assert clamp_sidebar_width(120.0, 1440.0, false) == SIDEBAR_MIN_W
+    assert clamp_sidebar_width(600.0, 1440.0, false) == SIDEBAR_MAX_W
+    assert clamp_sidebar_width(340.0, 1440.0, true) == 340.0
+    // Tight Wide viewport with drawer open clamps 420pt down so timeline_w == MIN_CONVERSATION_W
+    let c_wide_tight = clamp_sidebar_width(420.0, 1100.0, true)
+    assert c_wide_tight == 293.0
+    assert 1100.0 - RAIL_W - c_wide_tight - DRAWER_W - 3.0 >= MIN_CONVERSATION_W
+    // Narrow viewport falls back to SIDEBAR_MIN_W
+    assert clamp_sidebar_width(360.0, 500.0, true) == SIDEBAR_MIN_W
+
+    // Wide Chat collapsed reclaims full sidebar width for timeline (with and without drawer)
+    let w_open = compute_workspace_layout_ex(1280.0, .Chat, true, false, false, 320.0)
+    assert w_open.tier == .Wide && w_open.show_sidebar && w_open.sidebar_w == 320.0
+    assert w_open.timeline_w == 1280.0 - RAIL_W - 320.0 - DRAWER_W - 3.0
+
+    let w_col = compute_workspace_layout_ex(1280.0, .Chat, true, false, true, 320.0)
+    assert w_col.tier == .Wide && !w_col.show_sidebar && w_col.sidebar_w == 0.0 && w_col.show_timeline && w_col.show_drawer
+    assert w_col.timeline_w == 1280.0 - RAIL_W - DRAWER_W - 2.0
+    assert w_col.timeline_w > w_open.timeline_w
+
+    // Medium Chat collapsed with right panel closed gives full width to timeline
+    let m_col_no_dr = compute_workspace_layout_ex(900.0, .Chat, false, false, true, 300.0)
+    assert m_col_no_dr.tier == .Medium && !m_col_no_dr.show_sidebar && m_col_no_dr.sidebar_w == 0.0 && m_col_no_dr.show_timeline
+    assert m_col_no_dr.timeline_w == 900.0 - RAIL_W - 1.0
+
+    // Medium Chat collapsed with right panel open at >= 806pt sits side-by-side cleanly
+    let m_col_dr = compute_workspace_layout_ex(900.0, .Chat, true, false, true, 300.0)
+    assert m_col_dr.tier == .Medium && !m_col_dr.show_sidebar && m_col_dr.show_timeline && m_col_dr.show_drawer && !m_col_dr.drawer_replaces_timeline
+    assert m_col_dr.timeline_w >= MIN_CONVERSATION_W
+
+    // Medium Search & Explore respect user_sidebar_collapsed and custom sidebar_w
+    let s_col = compute_workspace_layout_ex(960.0, .Search, false, false, true, 320.0)
+    assert !s_col.show_sidebar && s_col.sidebar_w == 0.0 && s_col.timeline_w == 960.0 - RAIL_W - 1.0
+    let e_wide = compute_workspace_layout_ex(1280.0, .Explore, false, false, false, 360.0)
+    assert e_wide.show_sidebar && e_wide.sidebar_w == 360.0 && e_wide.timeline_w == 1280.0 - RAIL_W - 360.0 - 2.0
+
+    // Exhaustive invariant sweep across widths, views, collapsed flags, and desired sidebar widths
+    let widths: [f32; 7] = [360.0, 560.0, 742.0, 780.0, 900.0, 1064.0, 1440.0]
+    let sb_ws: [f32; 5] = [100.0, 192.0, 256.0, 340.0, 500.0]
+    let views: [WorkspaceView; 4] = [.Chat, .Settings, .Search, .Explore]
+    for wi in 0..7u64 {
+        let vw = widths[wi]
+        for vi in 0..4u64 {
+            for ri in 0..2u64 {
+                for ci in 0..2u64 {
+                    for uci in 0..2u64 {
+                        for si in 0..5u64 {
+                            let lay = compute_workspace_layout_ex(vw, views[vi], ri == 1u64, ci == 1u64, uci == 1u64, sb_ws[si])
+                            assert lay.timeline_w >= 0.0
+                            assert lay.rail_w >= 0.0
+                            assert lay.sidebar_w >= 0.0
+                            assert lay.drawer_w >= 0.0
+                            if lay.show_timeline && lay.show_drawer {
+                                assert lay.timeline_w >= MIN_CONVERSATION_W
+                            }
+                            if lay.show_sidebar && (lay.tier is .Wide | .Medium) {
+                                assert lay.sidebar_w >= SIDEBAR_MIN_W && lay.sidebar_w <= SIDEBAR_MAX_W
+                            }
+                            let sum = (if lay.show_rail { lay.rail_w } else { 0.0 })
+                                + (if lay.show_sidebar { lay.sidebar_w } else { 0.0 })
+                                + (if lay.show_timeline { lay.timeline_w } else { 0.0 })
+                                + (if lay.show_drawer { lay.drawer_w } else { 0.0 })
+                            assert sum <= vw + 0.001
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

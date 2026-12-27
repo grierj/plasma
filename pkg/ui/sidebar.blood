@@ -85,8 +85,11 @@ priv fn bridge_badge_color(p: PlasmaPalette, protocol: str) -> ui.Color {
 }
 
 /// Renders inline room invitation cards at the top of the sidebar scroll container.
-priv fn draw_inline_invites(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+priv fn draw_inline_invites(s: PlasmaUiState, p: PlasmaPalette, sb_w: f32, mut v: ui.View<PlasmaMsg>) {
     if s.snapshot.invites.is_empty() { return }
+    let inv_avail = std.num.max<f32>(88.0, sb_w - 42.0)
+    let inv_name_max: u64 = std.num.max<f32>(8.0, inv_avail / 8.0).to_u64()
+    let inv_from_max: u64 = std.num.max<f32>(6.0, (inv_avail - 32.0) / 6.8).to_u64()
 
     let card_st = v.style(ui.Style {
         bg: .Some(p.elevated_bg),
@@ -156,8 +159,8 @@ priv fn draw_inline_invites(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
                         }
                     }
                 }
-                v.text("inv_name", ellipsize(inv_title, 22), name_st)
-                v.text("inv_from", "from ${ellipsize(inviter_lbl, 20)}", from_st)
+                v.text("inv_name", ellipsize(inv_title, inv_name_max), name_st)
+                v.text("inv_from", "from ${ellipsize(inviter_lbl, inv_from_max)}", from_st)
                 v.row("inv_actions", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
                     v.button_box("inv_accept_btn", "Accept", .Fill, .Fixed { pt: CTRL_SM }, accept_btn_st, .AcceptInvite { room_id: inv.room_id.clone() })
                     v.button_box("inv_decline_btn", "Decline", .Fill, .Fixed { pt: CTRL_SM }, decline_btn_st, .DeclineInvite { room_id: inv.room_id.clone() })
@@ -174,6 +177,7 @@ priv fn draw_compact_channel_row(
     r: plasma.model.RoomSummary,
     s: PlasmaUiState,
     p: PlasmaPalette,
+    sb_w: f32,
     mut v: ui.View<PlasmaMsg>,
 ) {
     let selected = match s.selected_room_id {
@@ -271,15 +275,15 @@ priv fn draw_compact_channel_row(
         text_align: .Some(.Center),
     })
 
-    // Dynamically reserve width for right-hand badges so text never clips inside 256pt sidebar.
+    // Dynamically reserve width for right-hand badges so text never clips at any sidebar width (192..420pt).
     let right_w: f32 = 0.0
     if has_draft { right_w += 48.0 }
     if has_voice { right_w += 46.0 }
     if show_push_btn { right_w += 34.0 }
     if r.highlight_count > 0 || r.unread_count > 0 { right_w += 30.0 }
     let left_w: f32 = 36.0 + (if r.is_encrypted { 16.0 } else { 0.0 })
-    let avail_w = std.num.max<f32>(48.0, 218.0 - left_w - right_w)
-    let name_max: u64 = (avail_w / 8.2).to_u64()
+    let avail_w = std.num.max<f32>(36.0, sb_w - 38.0 - left_w - right_w)
+    let name_max: u64 = std.num.max<f32>(4.0, avail_w / 8.2).to_u64()
 
     let chan_img = lookup_image(s, r.avatar_mxc)
     let ctx_rid = r.room_id.clone()
@@ -355,6 +359,7 @@ priv fn draw_rich_room_row(
     r: plasma.model.RoomSummary,
     s: PlasmaUiState,
     p: PlasmaPalette,
+    sb_w: f32,
     mut v: ui.View<PlasmaMsg>,
 ) {
     let selected = match s.selected_room_id {
@@ -440,18 +445,21 @@ priv fn draw_rich_room_row(
         .None
     }
 
-    let name_max: u64 = if time_str.len() > 6 {
-        if r.is_encrypted { 10 } else { 12 }
+    let meta_w = std.num.max<f32>(64.0, sb_w - 78.0)
+    let ts_w: f32 = if time_str.len() > 6 {
+        58.0
     } else if !time_str.is_empty() {
-        if r.is_encrypted { 12 } else { 14 }
+        38.0
     } else {
-        if r.is_encrypted { 16 } else { 18 }
+        0.0
     }
+    let enc_w: f32 = if r.is_encrypted { 16.0 } else { 0.0 }
+    let name_avail = std.num.max<f32>(36.0, meta_w - ts_w - enc_w - 8.0)
+    let name_max: u64 = std.num.max<f32>(5.0, name_avail / 8.5).to_u64()
 
-    let preview_max: u64 = if has_badge && is_muted { 14 }
-        else if has_badge { 17 }
-        else if is_muted { 19 }
-        else { 21 }
+    let r2_w: f32 = (if is_muted { 18.0 } else { 0.0 }) + (if has_badge { 32.0 } else { 0.0 })
+    let prev_avail = std.num.max<f32>(36.0, meta_w - r2_w - 8.0)
+    let preview_max: u64 = std.num.max<f32>(6.0, prev_avail / 6.8).to_u64()
 
     let ctx_rid = r.room_id.clone()
     v.row_at(key, r_ix, ui.Box { w: .Fill, h: .Fixed { pt: SPACE_48 }, align: .Center, gap: SPACE_8, style: row_st }) { mut v =>
@@ -540,14 +548,31 @@ priv fn draw_rich_room_row(
     }
 }
 
-/// Draws the 256pt (`SIDEBAR_W`, or `.Fill` in Narrow/Compact tier) Channel & DM Sidebar
-/// with Space header, Quick Switcher pill, inline invitations, Favourites, categories,
-/// rich 2-line Home/DM rows, voice bar, and pinned Profile Bar.
+/// Draws the resizable (`192..420pt`, default `SIDEBAR_W = 256pt`, or `.Fill` in Narrow/Compact tier)
+/// Channel & DM Sidebar with Space header, collapse toggle, Quick Switcher pill, inline invitations,
+/// Favourites, categories, rich 2-line Home/DM rows, voice bar, and pinned Profile Bar.
 pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
     let thread_open = s.active_thread_root_id.is_some() || s.right_panel is .Thread { .. }
     let right_open = thread_open || s.right_panel is .RoomInfo || s.show_members
-    let lay = compute_workspace_layout(v.width(), s.workspace_view, right_open, s.compact_show_sidebar)
+    let lay = compute_workspace_layout_ex(
+        v.width(),
+        s.workspace_view,
+        right_open,
+        s.compact_show_sidebar,
+        s.prefs.sidebar_collapsed,
+        s.prefs.sidebar_width,
+    )
     let sb_fill = lay.tier is .Narrow | .Compact
+    let sb_w = if lay.sidebar_w > 0.0 {
+        lay.sidebar_w
+    } else {
+        clamp_sidebar_width(s.prefs.sidebar_width, v.width(), right_open)
+    }
+    let eff_sb_w = if sb_fill {
+        std.num.max<f32>(SIDEBAR_W, sb_w)
+    } else {
+        sb_w
+    }
 
     let sb_st = v.style(ui.Style {
         bg: .Some(p.sidebar_bg),
@@ -562,6 +587,14 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
     let header_topic_st = v.style(ui.Style {
         color: .Some(p.text_muted),
         font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
+    let collapse_btn_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
     })
     let add_chan_btn_st = v.style(ui.Style {
         border_w: 1.0,
@@ -605,8 +638,13 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
         .Some(ix) => (s.snapshot.spaces[ix].name.clone(), s.snapshot.spaces[ix].topic.clone())
         .None => ("Home & Messages", "Direct messages and rooms")
     }
+    let sb_hdr_btns: f32 = if sb_fill { CTRL_SM * 2.0 + SPACE_6 * 2.0 } else { CTRL_SM + SPACE_6 }
+    let hdr_text_w = std.num.max<f32>(48.0, eff_sb_w - SPACE_32 - sb_hdr_btns)
+    let title_max: u64 = std.num.max<f32>(6.0, hdr_text_w / 9.0).to_u64()
+    let topic_max: u64 = std.num.max<f32>(8.0, hdr_text_w / 6.8).to_u64()
+    let cat_max: u64 = std.num.max<f32>(10.0, (eff_sb_w - 56.0) / 7.5).to_u64()
 
-    v.col("sidebar", ui.Box { w: if sb_fill { .Fill } else { .Fixed { pt: SIDEBAR_W } }, h: .Fill, style: sb_st }) { mut v =>
+    v.col("sidebar", ui.Box { w: if sb_fill { .Fill } else { .Fixed { pt: sb_w } }, h: .Fill, style: sb_st }) { mut v =>
         // Space / Home Header (HEADER_H in Dark/Light, Hug in Slop Mode for PRO MAX badge + tagline)
         if s.mode is .Slop {
             let pro_pill_st = v.style(ui.Style {
@@ -626,27 +664,57 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                 color: .Some(p.text_muted),
                 font: ui.Font.sized(TYPE_MICRO, ui.FACE_REGULAR),
             })
-            v.row("sb_header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_8, style: header_st }) { mut v =>
+            v.row("sb_header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_6, style: header_st }) { mut v =>
                 v.col("sb_titles", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
                     v.row("slop_brand", ui.Box { w: .Fill, align: .Center, gap: SPACE_4 }) { mut v =>
                         v.canvas_static("sp_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
                             paint_sparkle_icon(p.amber, 12.0, mut c)
                         }
                         v.text("title", "PlasmaAI", header_title_st)
-                        v.row("pro_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: pro_pill_st }) { mut v =>
-                            v.text("lbl", "PRO MAX", pro_txt_st)
+                        if eff_sb_w >= 232.0 {
+                            v.row("pro_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: pro_pill_st }) { mut v =>
+                                v.text("lbl", "PRO MAX", pro_txt_st)
+                            }
                         }
                     }
                     v.text_box("topic", "Where your conversations become connections.", .Fill, .Hug, slop_tag_st)
                 }
+                if sb_fill {
+                    v.col("sb_collapse_btn", ui.Box {
+                        w: .Fixed { pt: CTRL_SM },
+                        h: .Fixed { pt: CTRL_SM },
+                        align: .Center,
+                        justify: .Center,
+                        style: collapse_btn_st,
+                    }) { mut v =>
+                        v.on_click(.ToggleCompactSidebar)
+                        v.canvas_static("sb_ico", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+                            paint_sidebar_icon(p.text_secondary, 13.0, true, mut c)
+                        }
+                    }
+                }
                 v.button_box("new_channel_btn", "+", .Fixed { pt: CTRL_SM }, .Fixed { pt: CTRL_SM }, add_chan_btn_st, .OpenCreateRoom)
             }
         } else {
-            v.row("sb_header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: SPACE_8, style: header_st }) { mut v =>
+            v.row("sb_header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: SPACE_6, style: header_st }) { mut v =>
                 v.col("sb_titles", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
-                    v.text("title", ellipsize(space_title, 22), header_title_st)
+                    v.text("title", ellipsize(space_title, title_max), header_title_st)
                     if !space_topic.is_empty() {
-                        v.text("topic", ellipsize(space_topic, 32), header_topic_st)
+                        v.text("topic", ellipsize(space_topic, topic_max), header_topic_st)
+                    }
+                }
+                if sb_fill {
+                    v.col("sb_collapse_btn", ui.Box {
+                        w: .Fixed { pt: CTRL_SM },
+                        h: .Fixed { pt: CTRL_SM },
+                        align: .Center,
+                        justify: .Center,
+                        style: collapse_btn_st,
+                    }) { mut v =>
+                        v.on_click(.ToggleCompactSidebar)
+                        v.canvas_static("sb_ico", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+                            paint_sidebar_icon(p.text_secondary, 13.0, true, mut c)
+                        }
                     }
                 }
                 v.button_box("new_channel_btn", "+", .Fixed { pt: CTRL_SM }, .Fixed { pt: CTRL_SM }, add_chan_btn_st, .OpenCreateRoom)
@@ -659,7 +727,7 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
         v.col("search_wrap", ui.Box { w: .Fill, style: search_wrap_st }) { mut v =>
             v.row("quick_switcher_btn", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: search_pill_st }) { mut v =>
                 v.on_click(.OpenQuickSwitcher)
-                v.text("lbl", "Search or jump…", search_lbl_st)
+                v.text("lbl", if eff_sb_w < 216.0 { "Search…" } else { "Search or jump…" }, search_lbl_st)
                 v.space()
                 v.text("kbd", "Ctrl+K", search_kbd_st)
             }
@@ -672,7 +740,7 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
         // Scrollable Invitations, Favourites, Channels & DMs
         v.scroll("channels_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(SPACE_8, SPACE_4), gap: SPACE_12 }) { mut v =>
             // Inline Room Invitations
-            draw_inline_invites(s, p, mut v)
+            draw_inline_invites(s, p, eff_sb_w, mut v)
 
             // Collapsible FAVOURITES Section
             let fav_indices = collect_favourite_indices(s.snapshot.rooms, s.selected_space_id)
@@ -698,9 +766,9 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                             let r_ix = fav_indices[fi]
                             let r = s.snapshot.rooms[r_ix]
                             if s.selected_space_id is .None {
-                                draw_rich_room_row("fav_row", r_ix, r, s, p, mut v)
+                                draw_rich_room_row("fav_row", r_ix, r, s, p, eff_sb_w, mut v)
                             } else {
-                                draw_compact_channel_row("fav_row", r_ix, r, s, p, mut v)
+                                draw_compact_channel_row("fav_row", r_ix, r, s, p, eff_sb_w, mut v)
                             }
                         }
                     }
@@ -713,7 +781,7 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                     let cat_name = categories[c_ix]
                     let cat_key = "${sid}:${cat_name}"
                     let is_collapsed = s.collapsed_categories.contains(cat_key) || s.collapsed_categories.contains(cat_name)
-                    let cat_label = ellipsize(cat_name, 22)
+                    let cat_label = ellipsize(cat_name, cat_max)
 
                     v.col_at("cat_block", c_ix, ui.Box { w: .Fill, gap: SPACE_2 }) { mut v =>
                         v.row("cat_hdr", ui.Box { w: .Fill, h: .Fixed { pt: SPACE_24 }, align: .Center, gap: SPACE_6, style: cat_row_st }) { mut v =>
@@ -729,7 +797,7 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                                 let r = s.snapshot.rooms[r_ix]
                                 let r_cat = if r.category_name.is_empty() { "CHANNELS" } else { r.category_name }
                                 if r.kind is .Channel && r.parent_space_id is .Some(ps) && ps == sid && r_cat == cat_name {
-                                    draw_compact_channel_row("chan_row", r_ix, r, s, p, mut v)
+                                    draw_compact_channel_row("chan_row", r_ix, r, s, p, eff_sb_w, mut v)
                                 }
                             }
                         }
@@ -757,7 +825,7 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                             for r_ix in 0..s.snapshot.rooms.len() {
                                 let r = s.snapshot.rooms[r_ix]
                                 if r.kind is .Channel && r.parent_space_id is .None {
-                                    draw_rich_room_row("home_room_row", r_ix, r, s, p, mut v)
+                                    draw_rich_room_row("home_room_row", r_ix, r, s, p, eff_sb_w, mut v)
                                 }
                             }
                         }
@@ -781,7 +849,7 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                     for r_ix in 0..s.snapshot.rooms.len() {
                         let r = s.snapshot.rooms[r_ix]
                         if r.kind is .DirectMessage {
-                            draw_rich_room_row("dm_row", r_ix, r, s, p, mut v)
+                            draw_rich_room_row("dm_row", r_ix, r, s, p, eff_sb_w, mut v)
                         }
                     }
                 }
@@ -790,13 +858,13 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
 
         if s.snapshot.active_call is .Some(call) && call.active {
             v.rect("sb_div_voice", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
-            draw_voice_connected_bar(call, p, mut v)
+            draw_voice_connected_bar(call, p, eff_sb_w, mut v)
         }
 
         v.rect("sb_div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
 
         // Pinned User Profile Bar (HEADER_H)
-        draw_profile_bar(s, p, mut v)
+        draw_profile_bar(s, p, eff_sb_w, mut v)
 
         if s.mode is .Slop {
             let cap_wrap_st = v.style(ui.Style {
@@ -818,6 +886,7 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
 priv fn draw_voice_connected_bar(
     call: plasma.model.CallSessionState,
     p: PlasmaPalette,
+    sb_w: f32,
     mut v: ui.View<PlasmaMsg>,
 ) {
     let bar_st = v.style(ui.Style {
@@ -875,8 +944,9 @@ priv fn draw_voice_connected_bar(
 
     let p_count: str = ""
     std.text.push_u64(mut p_count, call.participants.len())
+    let voice_room_max: u64 = std.num.max<f32>(4.0, (sb_w - 156.0) / 7.0).to_u64()
     let r_label = "#"
-    r_label.push(ellipsize(call.room_name, 12))
+    r_label.push(ellipsize(call.room_name, voice_room_max))
 
     v.col("voice_bar", ui.Box { w: .Fill, gap: SPACE_6, style: bar_st }) { mut v =>
         v.row("voice_top", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
@@ -921,9 +991,12 @@ priv fn draw_voice_connected_bar(
     }
 }
 
-priv fn draw_profile_bar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+priv fn draw_profile_bar(s: PlasmaUiState, p: PlasmaPalette, sb_w: f32, mut v: ui.View<PlasmaMsg>) {
     let me_id = current_user_id(s)
     let me_name = current_display_name(s)
+    let me_meta_w = std.num.max<f32>(56.0, sb_w - 104.0)
+    let me_name_max: u64 = std.num.max<f32>(6.0, me_meta_w / 8.5).to_u64()
+    let me_sub_max: u64 = std.num.max<f32>(8.0, me_meta_w / 6.2).to_u64()
     let bar_st = v.style(ui.Style {
         bg: .Some(p.rail_bg),
         pad: ui.Insets.xy(SPACE_12, SPACE_8),
@@ -959,9 +1032,9 @@ priv fn draw_profile_bar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plas
         }
 
         v.col("me_meta", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
-            v.text("me_name", ellipsize(me_name, 16), name_st)
+            v.text("me_name", ellipsize(me_name, me_name_max), name_st)
             let conn_str = connection_badge_text(s.snapshot.connection, s.demo_mode)
-            v.text("me_sub", ellipsize(conn_str, 22), sub_st)
+            v.text("me_sub", ellipsize(conn_str, me_sub_max), sub_st)
         }
 
         let icon_sq_st = v.style(ui.Style {
@@ -1059,6 +1132,7 @@ test "sidebar renders SIDEBAR_W, inline invites, Favourites, 2-line rich rows, d
     let _ = w_nar.step_with(s_nar, mut sh_nar, ui.OutlineText {}, draw)
     let sb_nar_r = w_nar.rect_of(sb_id).get()?
     assert sb_nar_r.w > 440.0
+    assert w_nar.rect_of(sb_id.child("sb_header").child("sb_collapse_btn")).is_some()
     let cfg_light = ui.LayoutLintConfig {
         theme: .Light,
         check_viewport_read: false,
@@ -1066,4 +1140,75 @@ test "sidebar renders SIDEBAR_W, inline invites, Favourites, 2-line rich rows, d
         flags: ui.LINT_REDUNDANT_OVERDRAW | ui.LINT_CONCENTRIC_RADIUS,
     }
     assert ui.lint_layout(w_nar, cfg_light).is_empty()
+
+    // Resizable sidebar widths (SIDEBAR_MIN_W = 192pt and SIDEBAR_MAX_W = 420pt) render cleanly without duplicate header toggle on Wide
+    let s_min = PlasmaUiState.new_demo(.Dark)
+    s_min.snapshot.sas = .None
+    s_min.prefs.sidebar_width = SIDEBAR_MIN_W
+    let w_min = ui.Scene.open<PlasmaMsg>(1024, 1440.0, 900.0)
+    let sh_min = ui.FakeShell {}
+    let _ = w_min.step_with(s_min, mut sh_min, ui.OutlineText {}, draw)
+    assert w_min.rect_of(sb_id) is .Some(r_min) && r_min.w == SIDEBAR_MIN_W
+    assert w_min.rect_of(sb_id.child("sb_header").child("sb_collapse_btn")).is_none()
+    assert ui.lint_layout(w_min, cfg_dark).is_empty()
+
+    let s_max = PlasmaUiState.new_demo(.Light)
+    s_max.snapshot.sas = .None
+    s_max.prefs.sidebar_width = SIDEBAR_MAX_W
+    let w_max = ui.Scene.open<PlasmaMsg>(1024, 1440.0, 900.0)
+    let sh_max = ui.FakeShell {}
+    let _ = w_max.step_with(s_max, mut sh_max, ui.OutlineText {}, draw)
+    assert w_max.rect_of(sb_id) is .Some(r_max) && r_max.w == SIDEBAR_MAX_W
+    assert ui.lint_layout(w_max, cfg_light).is_empty()
+}
+
+priv fn draw_sidebar_width_harness(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
+    let p = palette_for(s)
+    v.stack("plasma_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_sidebar(s, p, mut v)
+        }
+    }
+}
+
+test "sidebar width range 192..420pt and collapse toggle audit cleanly in Dark, Light, Home, and Slop" {
+    let sb_id = ui.key("plasma_root").child("workspace").child("sidebar")
+    let widths: [f32; 4] = [SIDEBAR_MIN_W, SIDEBAR_W, 340.0, SIDEBAR_MAX_W]
+    let modes: [ThemeMode; 3] = [.Dark, .Light, .Slop]
+    let sh = ui.FakeShell {}
+
+    for mi in 0..3u64 {
+        for wi in 0..4u64 {
+            let s = PlasmaUiState.new_demo(modes[mi])
+            s.snapshot.sas = .None
+            s.now_ms = 1735168360000
+            s.prefs.sidebar_width = widths[wi]
+            s.drafts_by_context.insert(draft_key("!dm_devon:plasma.chat", .None), "Drafting reply about Vulkan")
+            for home_i in 0..2u64 {
+                if home_i == 1u64 {
+                    s.selected_space_id = .None
+                }
+                let w = ui.Scene.open<PlasmaMsg>(1024, 1440.0, 900.0)
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_sidebar_width_harness)
+                let sb_r = w.rect_of(sb_id).get()?
+                assert sb_r.w == widths[wi]
+                assert w.rect_of(sb_id.child("sb_header").child("sb_collapse_btn")).is_none()
+                assert w.rect_of(sb_id.child("sb_header").child("new_channel_btn")).is_some()
+                let cfg = ui.LayoutLintConfig {
+                    theme: active_kit_theme(s),
+                    check_viewport_read: false,
+                    check_text_below_6pt: true,
+                    flags: ui.LINT_REDUNDANT_OVERDRAW | ui.LINT_CONCENTRIC_RADIUS,
+                }
+                let findings = ui.lint_layout(w, cfg)
+                if !findings.is_empty() {
+                    for fi in 0..findings.len() {
+                        let f0 = findings[fi]
+                        let _ = dbg("sidebar w=${widths[wi]} home=${home_i} finding [${f0.rule.slug()}] node=${f0.node}: ${f0.detail} measured=${f0.measured} limit=${f0.limit}")
+                    }
+                    assert false
+                }
+            }
+        }
+    }
 }
