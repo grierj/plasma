@@ -4,6 +4,7 @@ pub struct PendingMedia {
     pub mxc_uri: str
     pub data: Vec<u8>
     pub is_avatar: bool = false
+    pub is_lightbox: bool = false
 }
 
 @derive(Eq, Show)
@@ -125,6 +126,7 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .SendAttachment { local_id, room_id, file_path } =>
             .Some(.SendAttachmentPath { local_id, room_id, file_path })
         .FetchDecryptedMedia { media } => .Some(.FetchDecryptedMedia { media })
+        .FetchLightboxMedia { media } => .Some(.FetchLightboxMedia { media })
         .BootstrapCrossSigning { password } => .Some(.BootstrapCrossSigning { password })
         .BackupSessions => .Some(.BackupSessions)
         .RestoreRecoveryKey { recovery_key } => .Some(.RestoreRecoveryKey { recovery_key })
@@ -283,11 +285,15 @@ pub fn apply_engine_event(
             true
         }
         .MediaReady { mxc_uri, data } => {
-            pending_media.push(PendingMedia { mxc_uri, data, is_avatar: false })
+            pending_media.push(PendingMedia { mxc_uri, data, is_avatar: false, is_lightbox: false })
+            true
+        }
+        .LightboxMediaReady { mxc_uri, data } => {
+            pending_media.push(PendingMedia { mxc_uri, data, is_avatar: false, is_lightbox: true })
             true
         }
         .AvatarReady { mxc_uri, data } => {
-            pending_media.push(PendingMedia { mxc_uri, data, is_avatar: true })
+            pending_media.push(PendingMedia { mxc_uri, data, is_avatar: true, is_lightbox: false })
             true
         }
         .UiPrefsLoaded { prefs } => {
@@ -350,11 +356,11 @@ pub fn apply_engine_event(
     }
 }
 
-pub fn collect_missing_room_media(
-    s: plasma.ui.PlasmaUiState,
-    mut requested_uris: Set<str>,
-) -> Vec<plasma.client.EngineCmd> {
-    let out: Vec<plasma.client.EngineCmd> = []
+pub fn active_room_inline_image_uris(s: plasma.ui.PlasmaUiState) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if s.modal is .ImageLightbox { mxc_uri, .. } && !mxc_uri.is_empty() {
+        let _ = out.insert(mxc_uri.clone())
+    }
     let .Some(rid) = s.selected_room_id else { return out }
     let .Some(msgs) = s.snapshot.messages_by_room.get_view(rid) else { return out }
     for i in 0..msgs.len() {
@@ -365,13 +371,98 @@ pub fn collect_missing_room_media(
         }
         if item.media is .Some(media) {
             let is_image = item.kind == .Image || media.mime.starts_with("image/")
-            if is_image && !media.url.is_empty() && !s.image_ids.contains(media.url) && !requested_uris.contains(media.url) {
-                let _ = requested_uris.insert(media.url.clone())
-                out.push(.FetchDecryptedMedia { media: media.clone() })
+            if is_image && !media.url.is_empty() {
+                let _ = out.insert(media.url.clone())
             }
         }
     }
     out
+}
+
+/// Clears non-resident URIs from `requested_uris` when switching rooms so images evicted
+/// while viewing another room reload cleanly on return, without ever re-requesting evicted
+/// images in a loop during a single room visit.
+pub fn prune_non_resident_requests(
+    s: plasma.ui.PlasmaUiState,
+    mut requested_uris: Set<str>,
+) {
+    let keep: Set<str> = Set.new()
+    for uri in requested_uris.items_view() {
+        if s.image_ids.contains(uri) {
+            let _ = keep.insert(uri.clone())
+        }
+    }
+    requested_uris = move keep
+}
+
+pub fn collect_missing_room_media_prioritized(
+    s: plasma.ui.PlasmaUiState,
+    visible_inline_uris: Set<str>,
+    mut requested_uris: Set<str>,
+) -> Vec<plasma.client.EngineCmd> {
+    let out: Vec<plasma.client.EngineCmd> = []
+    let .Some(rid) = s.selected_room_id else { return out }
+    let .Some(msgs) = s.snapshot.messages_by_room.get_view(rid) else { return out }
+
+    // Pass 1: prioritize any inline images currently on-screen (including older history scrolled into view).
+    if !visible_inline_uris.is_empty() {
+        let rev_v = msgs.len()
+        while rev_v > 0 {
+            rev_v -= 1
+            let item = msgs[rev_v]
+            if item.redacted || item.kind is .Redacted { continue }
+            if s.hidden_image_set.contains(item.event_id) || s.prefs.hidden_image_events.contains(item.event_id) {
+                continue
+            }
+            if item.media is .Some(media) {
+                let is_image = item.kind == .Image || media.mime.starts_with("image/")
+                if is_image && !media.url.is_empty() && visible_inline_uris.contains(media.url)
+                    && !s.image_ids.contains(media.url) && !requested_uris.contains(media.url)
+                {
+                    let _ = requested_uris.insert(media.url.clone())
+                    out.push(.FetchDecryptedMedia { media: media.clone() })
+                }
+            }
+        }
+    }
+
+    // Pass 2: newest-first warm cache up to MAX_ACTIVE_ROOM_INLINE_IMAGES.
+    let seen_inline: u64 = 0
+    let seen_uris: Set<str> = Set.new()
+    let rev = msgs.len()
+    while rev > 0 {
+        rev -= 1
+        let item = msgs[rev]
+        if item.redacted || item.kind is .Redacted { continue }
+        if s.hidden_image_set.contains(item.event_id) || s.prefs.hidden_image_events.contains(item.event_id) {
+            continue
+        }
+        if item.media is .Some(media) {
+            let is_image = item.kind == .Image || media.mime.starts_with("image/")
+            if is_image && !media.url.is_empty() {
+                if !seen_uris.contains(media.url) {
+                    if seen_inline >= MAX_ACTIVE_ROOM_INLINE_IMAGES {
+                        break
+                    }
+                    let _ = seen_uris.insert(media.url.clone())
+                    seen_inline += 1
+                }
+                if !s.image_ids.contains(media.url) && !requested_uris.contains(media.url) {
+                    let _ = requested_uris.insert(media.url.clone())
+                    out.push(.FetchDecryptedMedia { media: media.clone() })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn collect_missing_room_media(
+    s: plasma.ui.PlasmaUiState,
+    mut requested_uris: Set<str>,
+) -> Vec<plasma.client.EngineCmd> {
+    let empty_vis: Set<str> = Set.new()
+    collect_missing_room_media_prioritized(s, empty_vis, mut requested_uris)
 }
 
 priv fn maybe_queue_avatar(
@@ -412,17 +503,20 @@ pub fn collect_missing_avatars(
         }
         if out.len() >= max_batch { return out }
         if s.snapshot.messages_by_room.get_view(rid) is .Some(msgs) {
-            for i in 0..msgs.len() {
+            let rev = msgs.len()
+            while rev > 0 {
+                rev -= 1
                 if out.len() >= max_batch { return out }
-                maybe_queue_avatar(s, msgs[i].sender_avatar, mut requested_uris, max_batch, mut out)
-                for rr in msgs[i].read_by {
+                maybe_queue_avatar(s, msgs[rev].sender_avatar, mut requested_uris, max_batch, mut out)
+                for rr in msgs[rev].read_by {
                     if out.len() >= max_batch { return out }
                     maybe_queue_avatar(s, rr.avatar_mxc, mut requested_uris, max_batch, mut out)
                 }
             }
         }
         if s.snapshot.members_by_room.get_view(rid) is .Some(members) {
-            for i in 0..members.len() {
+            let lim = std.num.min<u64>(members.len(), MAX_ROOM_MEMBER_AVATARS)
+            for i in 0..lim {
                 if out.len() >= max_batch { return out }
                 maybe_queue_avatar(s, members[i].avatar_mxc, mut requested_uris, max_batch, mut out)
             }
@@ -716,9 +810,16 @@ pub fn reconcile_bottom_read_receipt(
     .None
 }
 
-priv const MAX_GPU_IMAGES: u64 = 192
-priv const MAX_GPU_IMAGE_BYTES: u64 = 96 * 1024 * 1024
-priv const MAX_INLINE_IMAGE_DIM: u64 = 1600
+pub const MAX_GPU_IMAGES: u64 = 224
+pub const MAX_GPU_AVATARS: u64 = 128
+pub const MAX_GPU_IMAGE_BYTES: u64 = 192 * 1024 * 1024
+// Inline timeline previews render at max 360x260 pt (720x520 px at 2x HiDPI).
+// Never upscales smaller images; full resolution (up to MAX_LIGHTBOX_IMAGE_DIM) loads on click.
+pub const MAX_INLINE_IMAGE_DIM: u64 = 720
+pub const MAX_LIGHTBOX_IMAGE_DIM: u64 = 2048
+pub const MAX_AVATAR_DIM: u64 = 128
+pub const MAX_ACTIVE_ROOM_INLINE_IMAGES: u64 = 64
+priv const MAX_ROOM_MEMBER_AVATARS: u64 = 64
 
 pub struct GpuImageEntry {
     pub mxc_uri: str
@@ -731,6 +832,7 @@ pub struct GpuImageEntry {
 pub struct GpuImageCache {
     pub entries: Vec<GpuImageEntry> = []
     pub total_bytes: u64 = 0
+    pub lightbox_id: Option<ui.ImageId> = .None
 }
 
 /// Downsamples an oversized RGBA image so its longer edge is at most `max_dim` pixels.
@@ -766,23 +868,138 @@ pub fn downsample_rgba_max_dim(pixels: [u8], w: u64, h: u64, max_dim: u64) -> (V
     (out, nw, nh)
 }
 
+/// Selects the next GPU cache victim while enforcing:
+/// 1. Avatars never exceed `max_avatars` and NEVER evict on-screen or active-room inline images.
+/// 2. Stale (inactive-room) inline images NEVER evict active-room inline images.
+/// 3. Active-room inline images evict strictly in order:
+///    Tier 1: oldest inactive-room inline image
+///    Tier 2: oldest OFF-SCREEN active-room inline image
+///    Tier 3: oldest excess avatar (>32)
+///    Tier 4: (last resort) oldest on-screen active-room inline image
+/// Returns `.None` when the incoming item cannot fit without evicting a protected image.
+pub fn pick_gpu_eviction_index(
+    cache: GpuImageCache,
+    active_inline_uris: Set<str>,
+    visible_inline_uris: Set<str>,
+    incoming_is_avatar: bool,
+    incoming_is_active: bool,
+    incoming_bytes: u64,
+    max_images: u64,
+    max_avatars: u64,
+    max_bytes: u64,
+) -> Option<u64> {
+    if cache.entries.is_empty() { return .None }
+    let avatar_count: u64 = 0
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].is_avatar {
+            avatar_count += 1
+        }
+    }
+    let over_slots = cache.entries.len() >= max_images
+    let over_bytes = (cache.total_bytes + incoming_bytes) > max_bytes
+    let over_avatars = incoming_is_avatar && avatar_count >= max_avatars
+    if !over_slots && !over_bytes && !over_avatars {
+        return .None
+    }
+
+    if incoming_is_avatar {
+        if over_avatars {
+            for i in 0..cache.entries.len() {
+                if cache.entries[i].is_avatar {
+                    return .Some(i)
+                }
+            }
+            return .None
+        }
+        // Prefer evicting an inactive-room inline image first, then an older avatar.
+        // Never evict an active-room inline image to upload an avatar.
+        for i in 0..cache.entries.len() {
+            let e = cache.entries[i]
+            if !e.is_avatar && !active_inline_uris.contains(e.mxc_uri) {
+                return .Some(i)
+            }
+        }
+        for i in 0..cache.entries.len() {
+            if cache.entries[i].is_avatar {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+
+    // Incoming inline image:
+    // Tier 1: oldest inactive-room inline image.
+    for i in 0..cache.entries.len() {
+        let e = cache.entries[i]
+        if !e.is_avatar && !active_inline_uris.contains(e.mxc_uri) {
+            return .Some(i)
+        }
+    }
+    // Stale in-flight inline image from a room we already left must never evict active-room
+    // images or avatars.
+    if !incoming_is_active {
+        return .None
+    }
+    // Tier 2: oldest OFF-SCREEN active-room inline image.
+    for i in 0..cache.entries.len() {
+        let e = cache.entries[i]
+        if !e.is_avatar && !visible_inline_uris.contains(e.mxc_uri) {
+            return .Some(i)
+        }
+    }
+    // Tier 3: oldest avatar when we have plenty of cached avatars (> 32).
+    if avatar_count > 32 {
+        for i in 0..cache.entries.len() {
+            if cache.entries[i].is_avatar {
+                return .Some(i)
+            }
+        }
+    }
+    // Tier 4: oldest active-room inline image (only if every resident image is on-screen).
+    for i in 0..cache.entries.len() {
+        if !cache.entries[i].is_avatar {
+            return .Some(i)
+        }
+    }
+    // Tier 5: oldest remaining avatar.
+    .Some(0u64)
+}
+
 priv fn evict_gpu_cache_if_needed(
     mut s: plasma.ui.PlasmaUiState,
     mut sh: ui.Window,
     mut cache: GpuImageCache,
-    mut requested_media: Set<str>,
+    active_inline_uris: Set<str>,
+    visible_inline_uris: Set<str>,
+    incoming_is_avatar: bool,
+    incoming_is_active: bool,
     incoming_bytes: u64,
-) needs { ui.WindowHost } {
-    while !cache.entries.is_empty()
-        && (cache.entries.len() >= MAX_GPU_IMAGES || (cache.total_bytes + incoming_bytes) > MAX_GPU_IMAGE_BYTES)
-    {
-        // Prefer evicting the oldest non-avatar image first so sidebar/chat avatars stay crisp.
-        let evict_ix: u64 = 0
+) -> bool needs { ui.WindowHost } {
+    loop {
+        let avatar_count: u64 = 0
         for i in 0..cache.entries.len() {
-            if !cache.entries[i].is_avatar {
-                evict_ix = i
-                break
+            if cache.entries[i].is_avatar {
+                avatar_count += 1
             }
+        }
+        let need_evict = cache.entries.len() >= MAX_GPU_IMAGES
+            || (cache.total_bytes + incoming_bytes) > MAX_GPU_IMAGE_BYTES
+            || (incoming_is_avatar && avatar_count >= MAX_GPU_AVATARS)
+        if !need_evict {
+            return true
+        }
+        let .Some(evict_ix) = pick_gpu_eviction_index(
+            cache,
+            active_inline_uris,
+            visible_inline_uris,
+            incoming_is_avatar,
+            incoming_is_active,
+            incoming_bytes,
+            MAX_GPU_IMAGES,
+            MAX_GPU_AVATARS,
+            MAX_GPU_IMAGE_BYTES,
+        ) else {
+            return false
         }
         let evicted = cache.entries[evict_ix].clone()
         let next_entries: Vec<GpuImageEntry> = []
@@ -799,8 +1016,26 @@ priv fn evict_gpu_cache_if_needed(
         }
         sh.release_image(evicted.id)
         let _ = s.image_ids.remove(evicted.mxc_uri)
-        let _ = requested_media.remove(evicted.mxc_uri)
+        // Intentionally do NOT remove `evicted.mxc_uri` from `requested_media`:
+        // keeping it marked as requested for the duration of this room visit prevents
+        // eviction -> immediate SQLite re-fetch -> eviction twinkling loops.
     }
+}
+
+/// Releases the dedicated full-resolution lightbox texture when the lightbox closes.
+pub fn release_lightbox_image(
+    mut s: plasma.ui.PlasmaUiState,
+    mut sh: ui.Window,
+    mut cache: GpuImageCache,
+) needs { ui.WindowHost } {
+    if cache.lightbox_id is .Some(id) && !id.is_none() {
+        sh.release_image(id)
+    } else if s.lightbox_image_id is .Some(id) && !id.is_none() {
+        sh.release_image(id)
+    }
+    cache.lightbox_id = .None
+    s.lightbox_image_id = .None
+    s.lightbox_image_mxc = .None
 }
 
 /// Releases all uploaded GPU textures owned by `cache` (e.g. on logout).
@@ -809,6 +1044,7 @@ pub fn release_all_gpu_images(
     mut sh: ui.Window,
     mut cache: GpuImageCache,
 ) needs { ui.WindowHost } {
+    release_lightbox_image(mut s, mut sh, mut cache)
     for i in 0..cache.entries.len() {
         sh.release_image(cache.entries[i].id)
     }
@@ -817,27 +1053,59 @@ pub fn release_all_gpu_images(
     s.image_ids.clear()
 }
 
-pub fn upload_pending_media_cached(
+pub fn upload_pending_media_cached_visible(
     mut s: plasma.ui.PlasmaUiState,
     mut sh: ui.Window,
     mut pending_media: Vec<PendingMedia>,
     mut cache: GpuImageCache,
     mut requested_media: Set<str>,
+    visible_inline_uris: Set<str>,
 ) -> bool needs { ui.WindowHost } {
     let uploaded_any = false
+    let active_inline_uris = active_room_inline_image_uris(s)
+    let _ = requested_media.len()
     while (try pending_media.pop()).ok() is .Some(item) {
+        if item.is_lightbox {
+            // Only decode & upload full-res texture if the lightbox is still open for this URI.
+            let still_open = match s.modal {
+                .ImageLightbox { mxc_uri, .. } => mxc_uri == item.mxc_uri
+                _ => false
+            }
+            if !still_open { continue }
+            if s.lightbox_image_mxc == .Some(item.mxc_uri.clone()) && s.lightbox_image_id.is_some() {
+                continue
+            }
+            let decoded = try image.decode(item.data.view_of(), image.Caps.default())
+            if move decoded is .Ok(img) {
+                if img.w > 0 && img.h > 0 {
+                    let (upload_px, uw, uh) = downsample_rgba_max_dim(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64(), MAX_LIGHTBOX_IMAGE_DIM)
+                    release_lightbox_image(mut s, mut sh, mut cache)
+                    let id = sh.upload_image(upload_px.view_of(), uw, uh)
+                    if !id.is_none() {
+                        cache.lightbox_id = .Some(id)
+                        s.lightbox_image_mxc = .Some(item.mxc_uri)
+                        s.lightbox_image_id = .Some(id)
+                        uploaded_any = true
+                    }
+                }
+            }
+            continue
+        }
         if s.image_ids.contains(item.mxc_uri) { continue }
         let decoded = try image.decode(item.data.view_of(), image.Caps.default())
         if move decoded is .Ok(img) {
             if img.w > 0 && img.h > 0 {
                 let (upload_px, uw, uh): (Vec<u8>, u64, u64) = if item.is_avatar {
                     let (sq_pixels, sq_w, sq_h) = crop_square_rgba(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
-                    downsample_rgba_max_dim(sq_pixels.view_of(), sq_w, sq_h, 256)
+                    downsample_rgba_max_dim(sq_pixels.view_of(), sq_w, sq_h, MAX_AVATAR_DIM)
                 } else {
                     downsample_rgba_max_dim(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64(), MAX_INLINE_IMAGE_DIM)
                 }
                 let bytes = uw * uh * 4
-                evict_gpu_cache_if_needed(mut s, mut sh, mut cache, mut requested_media, bytes)
+                let incoming_is_active = !item.is_avatar && active_inline_uris.contains(item.mxc_uri)
+                if !evict_gpu_cache_if_needed(mut s, mut sh, mut cache, active_inline_uris, visible_inline_uris, item.is_avatar, incoming_is_active, bytes) {
+                    continue
+                }
                 let id = sh.upload_image(upload_px.view_of(), uw, uh)
                 if !id.is_none() {
                     s.set_image(item.mxc_uri, id)
@@ -854,6 +1122,17 @@ pub fn upload_pending_media_cached(
         }
     }
     uploaded_any
+}
+
+pub fn upload_pending_media_cached(
+    mut s: plasma.ui.PlasmaUiState,
+    mut sh: ui.Window,
+    mut pending_media: Vec<PendingMedia>,
+    mut cache: GpuImageCache,
+    mut requested_media: Set<str>,
+) -> bool needs { ui.WindowHost } {
+    let empty_vis: Set<str> = Set.new()
+    upload_pending_media_cached_visible(mut s, mut sh, mut pending_media, mut cache, mut requested_media, empty_vis)
 }
 
 pub fn upload_pending_media(

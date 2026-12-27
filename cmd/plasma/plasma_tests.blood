@@ -820,3 +820,77 @@ test "action_to_cmd delegates SendAttachment with local_id to SendAttachmentPath
             && file_path == "/tmp/diagram.png"
     }
 }
+
+test "collect_missing_room_media scans newest-first, caps at MAX_ACTIVE_ROOM_INLINE_IMAGES, and GPU eviction protects active-room inline images" {
+    let s = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    let rid = s.selected_room_id.clone() ?? "!hq_general:plasma.chat"
+    // Fix origin_server_ts type and test off-screen-first eviction
+    let msgs: Vec<plasma.model.TimelineItem> = []
+    for i in 0u64..80u64 {
+        msgs.push(plasma.model.TimelineItem {
+            event_id: "$$img_${i}",
+            room_id: rid.clone(),
+            sender: "@aria:plasma.chat",
+            sender_name: "Aria Chen",
+            origin_server_ts: 1_700_000_000_000i64 + (i * 1000u64).to_i64(),
+            kind: .Image,
+            body: "photo_${i}.jpg",
+            media: .Some(plasma.model.MediaInfo {
+                url: "mxc://plasma.chat/photo_${i}",
+                mime: "image/jpeg",
+                filename: "photo_${i}.jpg",
+                w: 1600,
+                h: 1200,
+            }),
+        })
+    }
+    s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
+
+    let requested: Set<str> = Set.new()
+    let cmds = collect_missing_room_media(s, mut requested)
+    // Capped at MAX_ACTIVE_ROOM_INLINE_IMAGES (64) and newest-first (photo_79 first, photo_16 last)
+    assert cmds.len() == MAX_ACTIVE_ROOM_INLINE_IMAGES
+    assert cmds[0] is .FetchDecryptedMedia { media } && media.url == "mxc://plasma.chat/photo_79"
+    assert cmds[cmds.len() - 1] is .FetchDecryptedMedia { media } && media.url == "mxc://plasma.chat/photo_16"
+    // Re-running while in the same room returns empty (never re-fetches)
+    assert collect_missing_room_media(s, mut requested).is_empty()
+
+    // Eviction policy: incoming avatar must NEVER evict active-room inline images
+    let active_uris = active_room_inline_image_uris(s)
+    let visible_uris: Set<str> = Set.new()
+    let _ = visible_uris.insert("mxc://plasma.chat/photo_79")
+    let cache = GpuImageCache {
+        entries: [
+            GpuImageEntry { mxc_uri: "mxc://plasma.chat/photo_79", id: ui.ImageId { raw: 1u32 }, bytes: 1_500_000, is_avatar: false },
+            GpuImageEntry { mxc_uri: "mxc://plasma.chat/photo_78", id: ui.ImageId { raw: 2u32 }, bytes: 1_500_000, is_avatar: false },
+        ],
+        total_bytes: 3_000_000,
+    }
+    // Cache full of active-room inline images -> incoming avatar gets refused (.None)
+    assert pick_gpu_eviction_index(cache, active_uris, visible_uris, true, false, 65_536, 2, 1, 8_000_000).is_none()
+    // Stale inactive-room inline image also refused when only active-room inline images remain
+    assert pick_gpu_eviction_index(cache, active_uris, visible_uris, false, false, 1_500_000, 2, 1, 8_000_000).is_none()
+    // Incoming active-room inline image evicts oldest OFF-SCREEN active-room image (photo_78 at ix 1) BEFORE on-screen photo_79 (ix 0)
+    assert pick_gpu_eviction_index(cache, active_uris, visible_uris, false, true, 1_500_000, 2, 1, 8_000_000) == .Some(1u64)
+    // Incoming active-room inline image evicts oldest inactive-room image first when one exists
+    let cache_mixed = GpuImageCache {
+        entries: [
+            GpuImageEntry { mxc_uri: "mxc://plasma.chat/photo_79", id: ui.ImageId { raw: 1u32 }, bytes: 1_500_000, is_avatar: false },
+            GpuImageEntry { mxc_uri: "mxc://other.room/old_pic", id: ui.ImageId { raw: 2u32 }, bytes: 1_500_000, is_avatar: false },
+        ],
+        total_bytes: 3_000_000,
+    }
+    assert pick_gpu_eviction_index(cache_mixed, active_uris, visible_uris, false, true, 1_500_000, 2, 1, 8_000_000) == .Some(1u64)
+
+    // prune_non_resident_requests clears evicted URIs only on room switch while preserving resident ones
+    s.set_image("mxc://plasma.chat/photo_79", ui.ImageId { raw: 1u32 })
+    prune_non_resident_requests(s, mut requested)
+    assert requested.contains("mxc://plasma.chat/photo_79")
+    assert !requested.contains("mxc://plasma.chat/photo_78")
+
+    // Verify downsample never upscales smaller images
+    let tiny: Vec<u8> = []
+    for _ in 0u64..64u64 { tiny.push(0u8) }
+    let (_, dw, dh) = downsample_rgba_max_dim(tiny.view_of(), 4, 4, MAX_INLINE_IMAGE_DIM)
+    assert dw == 4 && dh == 4
+}

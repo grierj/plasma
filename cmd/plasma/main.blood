@@ -222,6 +222,7 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
     let notif_tracker = NotificationTracker {}
     let pending_notifs: Vec<plasma.platform.NotificationRequest> = []
     let requested_media: Set<str> = Set.new()
+    let prev_visible_inline_uris: Set<str> = Set.new()
     let auto_loaded_rooms: Set<str> = Set.new()
     let latest_release: Option<ReleaseInfo> = .None
     let last_update_check_ms: i64 = 0
@@ -416,6 +417,7 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                                 release_all_gpu_images(mut app.ui, mut win, mut gpu_cache)
                             }
                             requested_media.clear()
+                            prev_visible_inline_uris.clear()
                             auto_loaded_rooms.clear()
                         }
                     }
@@ -451,17 +453,68 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                     let _ = notif_sink.try_send(move req)
                 }
             }
+            // Determine which active-room inline images are currently on-screen (with 240pt lookahead)
+            // so GPU eviction always evicts oldest off-screen images first and scrolling into older
+            // history smoothly edge-triggers loading of newly visible images without thrashing.
+            let visible_inline_uris: Set<str> = Set.new()
+            if app.ui.modal is .ImageLightbox { mxc_uri, .. } && !mxc_uri.is_empty() {
+                let _ = visible_inline_uris.insert(mxc_uri.clone())
+            }
+            if app.ui.logged_in && !app.ui.demo_mode && timeline_laid_out && app.ui.workspace_view is .Chat {
+                let scroll_id = plasma.ui.messages_scroll_id()
+                if r.rect_of(MAIN_WIN_ID, scroll_id) is .Some(vp) {
+                    if app.ui.selected_room_id is .Some(rid) {
+                        let items = plasma.ui.main_timeline_items(app.ui, rid)
+                        let pad: f32 = 240.0
+                        for i in 0..items.len() {
+                            let item = items[i]
+                            if item.redacted || item.kind is .Redacted { continue }
+                            if item.media is .Some(media) {
+                                let is_image = item.kind == .Image || media.mime.starts_with("image/")
+                                if !is_image || media.url.is_empty() { continue }
+                                let row_rect: Option<ui.Rect> = match r.rect_of(MAIN_WIN_ID, scroll_id.child("msg_group").index(i)) {
+                                    .Some(rr) => .Some(rr)
+                                    .None => r.rect_of(MAIN_WIN_ID, scroll_id.child("msg_cont").index(i))
+                                }
+                                if row_rect is .Some(rr) {
+                                    if rr.y + rr.h >= vp.y - pad && rr.y <= vp.y + vp.h + pad {
+                                        let _ = visible_inline_uris.insert(media.url.clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for u in visible_inline_uris.items_view() {
+                if !prev_visible_inline_uris.contains(u) && !app.ui.image_ids.contains(u) {
+                    let _ = requested_media.remove(u)
+                    needs_media_scan = true
+                }
+            }
+            prev_visible_inline_uris = visible_inline_uris.clone()
+
+            if !(app.ui.modal is .ImageLightbox { .. }) && (app.ui.lightbox_image_id.is_some() || gpu_cache.lightbox_id.is_some()) {
+                let _ = r.with_window(MAIN_WIN_ID) { mut win =>
+                    release_lightbox_image(mut app.ui, mut win, mut gpu_cache)
+                }
+            }
             if !pending_media.is_empty() {
                 let _ = r.with_window(MAIN_WIN_ID) { mut win =>
-                    if upload_pending_media_cached(mut app.ui, mut win, mut pending_media, mut gpu_cache, mut requested_media) {
+                    if upload_pending_media_cached_visible(mut app.ui, mut win, mut pending_media, mut gpu_cache, mut requested_media, visible_inline_uris) {
                         dirty = true
                     }
                 }
             }
             if app.ui.logged_in && !app.ui.demo_mode && (needs_media_scan || app.ui.selected_room_id != last_scan_room_id) {
+                let room_switched = app.ui.selected_room_id != last_scan_room_id
                 needs_media_scan = false
                 last_scan_room_id = app.ui.selected_room_id.clone()
-                let media_cmds = collect_missing_room_media(app.ui, mut requested_media)
+                if room_switched {
+                    prune_non_resident_requests(app.ui, mut requested_media)
+                    prev_visible_inline_uris.clear()
+                }
+                let media_cmds = collect_missing_room_media_prioritized(app.ui, visible_inline_uris, mut requested_media)
                 for mcmd in move media_cmds {
                     let _ = cmd_sink.try_send(move mcmd)
                 }

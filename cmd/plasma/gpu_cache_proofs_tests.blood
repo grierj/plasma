@@ -1,0 +1,292 @@
+namespace plasma
+
+// ═════════════════════════════════════════════════════════════════════════════
+// GPU Image Cache Anti-Thrash & Active-Room Protection Formal Proof
+// (`verify.Model` + `verify.explore` + `verify.breaks`)
+//
+// Models a small, tight GPU texture cache (max 2 total slots, max 1 avatar slot)
+// serving:
+//   - 3 inline images belonging to Room 0 (ids 0, 1, 2) -> exceeds cache capacity!
+//   - 1 inline image belonging to Room 1 (id 3)
+//   - 2 avatars (ids 4, 5)
+//
+// Proves across the entire reachable state space:
+//   1. `no_same_room_thrash`: within any single room visit (before switching
+//      rooms), no URI is ever fetched more than once (`re_requested_in_visit == false`).
+//   2. `avatar_never_evicts_active_inline`: uploading an avatar never evicts an
+//      active-room inline image.
+//   3. `cache_capacity_bounds`: resident total slots <= 2 and resident avatars <= 1.
+//   4. Mutation gates (`verify.breaks`): re-introducing the v0.3.0 bug of removing
+//      evicted URIs from `requested_media`, or letting avatars evict active-room
+//      inline images, is immediately caught with a counterexample trace.
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct CacheModelState {
+    active_room: u8          // 0 or 1
+    // Bitmasks over 6 items:
+    //   bits 0..2: Room 0 inline images (3 images > 2-slot cache!)
+    //   bit  3:    Room 1 inline image
+    //   bits 4..5: Avatars (2 avatars > 1-avatar cap!)
+    resident_mask: u8
+    requested_mask: u8
+    seen_this_visit_mask: u8 // URIs fetched at least once during the current room visit
+    // 2-slot FIFO queue (0xFF = empty)
+    slot0: u8
+    slot1: u8
+    // Fault latches
+    re_requested_in_visit: bool
+    avatar_evicted_active_inline: bool
+    onscreen_evicted_over_offscreen: bool
+    cap_violation: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum CacheModelAct {
+    ScanAndUpload { id: u8 }
+    SwitchRoom { to: u8 }
+}
+
+@derive(Copy)
+priv struct CacheModel {
+    bug_clear_requested_on_evict: bool = false
+    bug_avatar_evicts_active_inline: bool = false
+    bug_ignore_offscreen_priority: bool = false
+}
+
+// In Room 0, id 1 is on-screen while ids 0 and 2 are off-screen (scrolled away).
+priv fn is_onscreen_id(room: u8, id: u8) -> bool {
+    if room == 0u8 { id == 1u8 } else { id == 3u8 }
+}
+
+priv fn bit_of(id: u8) -> u8 {
+    if id == 0u8 { 1u8 }
+    else if id == 1u8 { 2u8 }
+    else if id == 2u8 { 4u8 }
+    else if id == 3u8 { 8u8 }
+    else if id == 4u8 { 16u8 }
+    else { 32u8 }
+}
+
+priv fn is_avatar_id(id: u8) -> bool {
+    id >= 4u8
+}
+
+priv fn is_active_inline_id(room: u8, id: u8) -> bool {
+    if room == 0u8 { id <= 2u8 } else { id == 3u8 }
+}
+
+priv fn resident_count(s: CacheModelState) -> u8 {
+    let n: u8 = 0u8
+    if s.slot0 != 255u8 { n += 1u8 }
+    if s.slot1 != 255u8 { n += 1u8 }
+    n
+}
+
+priv fn resident_avatar_count(s: CacheModelState) -> u8 {
+    let n: u8 = 0u8
+    if s.slot0 != 255u8 && is_avatar_id(s.slot0) { n += 1u8 }
+    if s.slot1 != 255u8 && is_avatar_id(s.slot1) { n += 1u8 }
+    n
+}
+
+impl verify.Named<CacheModelAct> for CacheModel {
+    fn action_name(_m: Self, a: CacheModelAct) -> str {
+        match a {
+            .ScanAndUpload { id } => "fetch_upload_${id}"
+            .SwitchRoom { to } => "switch_room_${to}"
+        }
+    }
+}
+
+impl verify.Model<CacheModelState, CacheModelAct> for CacheModel {
+    fn init(_m: Self, mut out: Vec<CacheModelState>) {
+        out.push(CacheModelState {
+            active_room: 0u8,
+            resident_mask: 0u8,
+            requested_mask: 0u8,
+            seen_this_visit_mask: 0u8,
+            slot0: 255u8,
+            slot1: 255u8,
+            re_requested_in_visit: false,
+            avatar_evicted_active_inline: false,
+            onscreen_evicted_over_offscreen: false,
+            cap_violation: false,
+        })
+    }
+
+    fn actions(_m: Self, s: CacheModelState, mut out: Vec<CacheModelAct>) {
+        // Any item belonging to active room (inline) or any avatar that is neither
+        // resident nor already requested is eligible for media scan + upload.
+        for id in 0u8..6u8 {
+            let b = bit_of(id)
+            let wanted = is_avatar_id(id) || is_active_inline_id(s.active_room, id)
+            let is_res = (s.resident_mask & b) != 0u8
+            let is_req = (s.requested_mask & b) != 0u8
+            if wanted && !is_res && !is_req {
+                out.push(.ScanAndUpload { id })
+            }
+        }
+        out.push(.SwitchRoom { to: if s.active_room == 0u8 { 1u8 } else { 0u8 } })
+    }
+
+    fn step(m: Self, s: CacheModelState, a: CacheModelAct) -> Option<CacheModelState> {
+        let next = s
+        match a {
+            .SwitchRoom { to } => {
+                next.active_room = to
+                // `prune_non_resident_requests`: clear non-resident URIs on room switch
+                next.requested_mask = next.resident_mask
+                next.seen_this_visit_mask = 0u8
+            }
+            .ScanAndUpload { id } => {
+                let b = bit_of(id)
+                if (next.seen_this_visit_mask & b) != 0u8 {
+                    next.re_requested_in_visit = true
+                }
+                next.seen_this_visit_mask = next.seen_this_visit_mask | b
+                next.requested_mask = next.requested_mask | b
+
+                let incoming_av = is_avatar_id(id)
+                let cur_n = resident_count(next)
+                let cur_av = resident_avatar_count(next)
+                let need_evict = cur_n >= 2u8 || (incoming_av && cur_av >= 1u8)
+
+                let can_upload = true
+                if need_evict {
+                    // Pick eviction slot (0 or 1, 255 = refuse)
+                    let victim_slot: u8 = 255u8
+                    if incoming_av {
+                        if m.bug_avatar_evicts_active_inline {
+                            // Old buggy behavior: prefer evicting non-avatar even if active!
+                            if next.slot0 != 255u8 && !is_avatar_id(next.slot0) {
+                                victim_slot = 0u8
+                            } else if next.slot1 != 255u8 && !is_avatar_id(next.slot1) {
+                                victim_slot = 1u8
+                            } else if next.slot0 != 255u8 {
+                                victim_slot = 0u8
+                            }
+                        } else if cur_av >= 1u8 {
+                            if next.slot0 != 255u8 && is_avatar_id(next.slot0) {
+                                victim_slot = 0u8
+                            } else if next.slot1 != 255u8 && is_avatar_id(next.slot1) {
+                                victim_slot = 1u8
+                            }
+                        } else {
+                            // Prefer inactive inline image, then avatar; never active inline
+                            if next.slot0 != 255u8 && !is_avatar_id(next.slot0) && !is_active_inline_id(next.active_room, next.slot0) {
+                                victim_slot = 0u8
+                            } else if next.slot1 != 255u8 && !is_avatar_id(next.slot1) && !is_active_inline_id(next.active_room, next.slot1) {
+                                victim_slot = 1u8
+                            } else if next.slot0 != 255u8 && is_avatar_id(next.slot0) {
+                                victim_slot = 0u8
+                            } else if next.slot1 != 255u8 && is_avatar_id(next.slot1) {
+                                victim_slot = 1u8
+                            }
+                        }
+                    } else {
+                        // Incoming active inline image:
+                        // Tier 1: inactive inline image
+                        if next.slot0 != 255u8 && !is_avatar_id(next.slot0) && !is_active_inline_id(next.active_room, next.slot0) {
+                            victim_slot = 0u8
+                        } else if next.slot1 != 255u8 && !is_avatar_id(next.slot1) && !is_active_inline_id(next.active_room, next.slot1) {
+                            victim_slot = 1u8
+                        } else if !m.bug_ignore_offscreen_priority && next.slot0 != 255u8 && !is_avatar_id(next.slot0) && !is_onscreen_id(next.active_room, next.slot0) {
+                            // Tier 2: oldest OFF-SCREEN active inline image
+                            victim_slot = 0u8
+                        } else if !m.bug_ignore_offscreen_priority && next.slot1 != 255u8 && !is_avatar_id(next.slot1) && !is_onscreen_id(next.active_room, next.slot1) {
+                            victim_slot = 1u8
+                        } else if next.slot0 != 255u8 && !is_avatar_id(next.slot0) {
+                            // Tier 3: oldest active inline image
+                            victim_slot = 0u8
+                        } else if next.slot1 != 255u8 && !is_avatar_id(next.slot1) {
+                            victim_slot = 1u8
+                        } else if next.slot0 != 255u8 {
+                            victim_slot = 0u8
+                        }
+                    }
+
+                    if victim_slot == 255u8 {
+                        can_upload = false
+                    } else {
+                        let ev_id = if victim_slot == 0u8 { next.slot0 } else { next.slot1 }
+                        let other_id = if victim_slot == 0u8 { next.slot1 } else { next.slot0 }
+                        if incoming_av && is_active_inline_id(next.active_room, ev_id) {
+                            next.avatar_evicted_active_inline = true
+                        }
+                        if !incoming_av && is_onscreen_id(next.active_room, ev_id)
+                            && other_id != 255u8 && !is_avatar_id(other_id) && !is_onscreen_id(next.active_room, other_id)
+                        {
+                            next.onscreen_evicted_over_offscreen = true
+                        }
+                        if victim_slot == 0u8 {
+                            next.slot0 = next.slot1
+                            next.slot1 = 255u8
+                        } else {
+                            next.slot1 = 255u8
+                        }
+                        next.resident_mask = next.resident_mask & (255u8 ^ bit_of(ev_id))
+                        if m.bug_clear_requested_on_evict {
+                            next.requested_mask = next.requested_mask & (255u8 ^ bit_of(ev_id))
+                        }
+                    }
+                }
+
+                if can_upload {
+                    if next.slot0 == 255u8 {
+                        next.slot0 = id
+                    } else if next.slot1 == 255u8 {
+                        next.slot1 = id
+                    } else {
+                        next.cap_violation = true
+                    }
+                    next.resident_mask = next.resident_mask | b
+                }
+                if resident_count(next) > 2u8 || resident_avatar_count(next) > 1u8 {
+                    next.cap_violation = true
+                }
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: CacheModelState, mut broken: Vec<verify.FailureId>) {
+        if s.re_requested_in_visit {
+            broken.push(verify.FailureId.invariant("gpu_cache", .Custom("same_room_thrash_loop")))
+        }
+        if s.avatar_evicted_active_inline {
+            broken.push(verify.FailureId.invariant("gpu_cache", .Custom("avatar_evicted_active_inline")))
+        }
+        if s.onscreen_evicted_over_offscreen {
+            broken.push(verify.FailureId.invariant("gpu_cache", .Custom("onscreen_evicted_over_offscreen")))
+        }
+        if s.cap_violation {
+            broken.push(verify.FailureId.invariant("gpu_cache", .Custom("capacity_exceeded")))
+        }
+    }
+}
+
+test "formal proof: GPU image cache is thrash-free, evicts off-screen first, and avatars never evict active-room inline images" {
+    let clean = verify.spec<CacheModel, CacheModelState, CacheModelAct>(CacheModel {})
+    let space = clean.explore(.{ name: "gpu_cache_no_thrash", deadlock: true })
+    assert space.is_exhausted() && space.states_len() >= 40
+
+    // Mutation gate 1: re-introducing `requested_media.remove(evicted.mxc_uri)` breaks no-thrash invariant
+    let m_thrash = verify.spec<CacheModel, CacheModelState, CacheModelAct>(CacheModel {
+        bug_clear_requested_on_evict: true,
+    }).try_explore(.{ name: "gpu_mut_thrash" }).verdict
+    // Mutation gate 2: letting avatars evict active-room inline images breaks protection invariant
+    let m_av = verify.spec<CacheModel, CacheModelState, CacheModelAct>(CacheModel {
+        bug_avatar_evicts_active_inline: true,
+    }).try_explore(.{ name: "gpu_mut_avatar_evicts" }).verdict
+    // Mutation gate 3: ignoring off-screen eviction priority breaks off-screen-first invariant
+    let m_off = verify.spec<CacheModel, CacheModelState, CacheModelAct>(CacheModel {
+        bug_ignore_offscreen_priority: true,
+    }).try_explore(.{ name: "gpu_mut_offscreen" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("clear_requested_on_evict", m_thrash, op: .Some("gpu_cache"), kind: .Some(.Custom("same_room_thrash_loop"))),
+        verify.breaks("avatar_evicts_active_inline", m_av, op: .Some("gpu_cache"), kind: .Some(.Custom("avatar_evicted_active_inline"))),
+        verify.breaks("ignore_offscreen_priority", m_off, op: .Some("gpu_cache"), kind: .Some(.Custom("onscreen_evicted_over_offscreen"))),
+    ])
+}
