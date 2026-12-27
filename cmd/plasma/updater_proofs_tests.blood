@@ -249,6 +249,32 @@ test "formal proof: auto-updater authorization, integrity, liveness, and mutatio
     ])
 }
 
+test "formal proof: parse_github_release_redirect enforces trusted origin, strict semver, and exact asset URLs" {
+    verify.property(.{ name: "github_release_redirect_safety", seed: 404101, trials: 200 }) { mut t =>
+        let maj = t.uint_span(0u64, 9u64)
+        let min = t.uint_span(0u64, 99u64)
+        let pat = t.uint_span(0u64, 99u64)
+        let tag = "v${maj}.${min}.${pat}"
+        let abs_loc = "https://github.com/grierj/plasma/releases/tag/${tag}"
+        let .Some(info) = parse_github_release_redirect(abs_loc) else { return false }
+        if info.tag_name != tag { return false }
+        if !is_trusted_download_url(info.tarball_url) { return false }
+        if !is_trusted_download_url(info.checksums_url) { return false }
+        if parse_semver(info.version) != .Some((maj, min, pat)) { return false }
+
+        // Relative redirect with query/fragment resolves identically
+        let rel_loc = "/grierj/plasma/releases/tag/${tag}?from=latest#assets"
+        let .Some(rinfo) = parse_github_release_redirect(rel_loc) else { return false }
+        if rinfo != info { return false }
+
+        // Untrusted origin, nested path, or pre-release suffix must always be rejected
+        if parse_github_release_redirect("https://evil.example/grierj/plasma/releases/tag/${tag}").is_some() { return false }
+        if parse_github_release_redirect("${abs_loc}/extra").is_some() { return false }
+        if parse_github_release_redirect("${abs_loc}-rc1").is_some() { return false }
+        true
+    }
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // 2. Concrete Implementation Conformance (`Sut`) for `NotificationTracker` &
 //    `collect_snapshot_notifications` (`bridge.blood`)

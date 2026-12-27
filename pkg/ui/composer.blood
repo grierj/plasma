@@ -136,6 +136,9 @@ pub fn draw_shared_composer(
         caret_ink: .Some(p.accent),
         font: ui.Font.sized(cm.body_pt, ui.FACE_REGULAR),
     })
+    let send_btn_disabled_st = v.style(pill_button_style(
+        p.elevated_bg, p.elevated_bg, p.text_muted, R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_BOLD
+    ))
     let send_btn_st = v.style(pill_button_style(
         p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_BOLD
     ))
@@ -307,8 +310,13 @@ pub fn draw_shared_composer(
                 max_h: 124.0,
             }
 
-            let submit_msg: PlasmaMsg = if is_thread {
+            let is_editing = !is_thread && s.editing_event_id is .Some(_)
+            let submit_msg: PlasmaMsg = if !can_post {
+                .Noop
+            } else if is_thread {
                 .SendThreadReply
+            } else if is_editing {
+                .SendComposer
             } else if has_staged && !has_draft {
                 .SendStagedAttachment
             } else {
@@ -318,16 +326,20 @@ pub fn draw_shared_composer(
             v.row(row_key, ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
                 if !is_thread {
                     v.col("attach_btn", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: attach_btn_st }) { mut v =>
-                        v.on_click(.PickAttachmentFile)
+                        if can_post {
+                            v.on_click(.PickAttachmentFile)
+                        }
                         v.canvas_static("clip_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
-                            paint_clip_icon(p.text_secondary, 14.0, mut c)
+                            paint_clip_icon(if can_post { p.text_secondary } else { p.text_muted }, 14.0, mut c)
                         }
                     }
                 }
 
                 if is_thread {
                     v.multiline_field(input_key, placeholder, s.thread_composer, spec, on_shared_thread_composer_change)
-                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendThreadReply)
+                    if can_post {
+                        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendThreadReply)
+                    }
                     v.on_key(ui.KeyIn.Enter, ui.Mods { shift: true }, .ThreadComposerNewline)
                     v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .ThreadComposerNewline)
                 } else {
@@ -341,7 +353,7 @@ pub fn draw_shared_composer(
                         v.on_key(ui.KeyIn.Enter, ui.Mods {}, submit_msg.clone())
                         v.on_key(ui.KeyIn.Enter, ui.Mods { shift: true }, .ComposerNewline)
                         v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .ComposerNewline)
-                        if s.composer.value.is_empty() && s.editing_event_id.is_none() {
+                        if can_post && s.composer.value.is_empty() && s.editing_event_id.is_none() {
                             v.on_key(ui.KeyIn.Up, ui.Mods {}, .EditLastOwnMessage)
                         }
                     }
@@ -357,7 +369,7 @@ pub fn draw_shared_composer(
                     v.button_box("slop_model_btn", slop_model_label(s.slop_model_idx), .Hug, .Fixed { pt: CTRL_MD }, model_btn_st, .CycleSlopModel)
                 }
 
-                let submit_lbl = if !is_thread && s.editing_event_id is .Some(_) {
+                let submit_lbl = if is_editing {
                     "Save"
                 } else if !is_thread && has_staged && !has_draft {
                     "Send File"
@@ -366,7 +378,7 @@ pub fn draw_shared_composer(
                 } else {
                     "Send"
                 }
-                v.button_box(send_key, submit_lbl, .Hug, .Fixed { pt: CTRL_MD }, send_btn_st, submit_msg)
+                v.button_box(send_key, submit_lbl, .Hug, .Fixed { pt: CTRL_MD }, if can_post { send_btn_st } else { send_btn_disabled_st }, submit_msg)
             }
         }
 

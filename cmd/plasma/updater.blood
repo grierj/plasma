@@ -1,10 +1,13 @@
 namespace plasma
 
 pub const UPDATE_CHECK_INTERVAL_MS: i64 = 86_400_000
+pub const GITHUB_LATEST_RELEASE_WEB_URL: str = "https://github.com/grierj/plasma/releases/latest"
 pub const GITHUB_LATEST_RELEASE_URL: str = "https://api.github.com/repos/grierj/plasma/releases/latest"
 
 priv const ALLOWED_DOWNLOAD_PREFIX: str = "https://github.com/grierj/plasma/releases/download/"
 priv const ALLOWED_RELEASE_PAGE_PREFIX: str = "https://github.com/grierj/plasma/releases/"
+priv const ALLOWED_RELEASE_TAG_PREFIX: str = "https://github.com/grierj/plasma/releases/tag/"
+priv const ALLOWED_RELEASE_TAG_REL_PREFIX: str = "/grierj/plasma/releases/tag/"
 priv const MAX_RELEASE_TARBALL_BYTES: u64 = 128 * 1024 * 1024
 priv const UPDATE_CMD_TIMEOUT_NS: u64 = 30_000_000_000
 
@@ -138,6 +141,48 @@ priv struct GithubLatestRelease {
     tag_name: str = ""
     html_url: str = ""
     assets: Vec<GithubReleaseAsset> = []
+}
+
+/// Parses a `Location` redirect URL from `https://github.com/grierj/plasma/releases/latest`
+/// (e.g. `https://github.com/grierj/plasma/releases/tag/v0.4.0`) into a verified `ReleaseInfo`.
+/// Avoids the 60 req/hr unauthenticated `api.github.com` IP rate limit.
+pub fn parse_github_release_redirect(location: str) -> Option<ReleaseInfo> {
+    let t = location.trim()
+    if !has_clean_url_chars(t) { return .None }
+    let raw_tail: str = if t.starts_with(ALLOWED_RELEASE_TAG_PREFIX) {
+        let v: view str = t[ALLOWED_RELEASE_TAG_PREFIX.len()..]
+        v.to_owned()
+    } else if t.starts_with(ALLOWED_RELEASE_TAG_REL_PREFIX) {
+        let v: view str = t[ALLOWED_RELEASE_TAG_REL_PREFIX.len()..]
+        v.to_owned()
+    } else {
+        return .None
+    }
+    // Strip optional query/fragment while rejecting any nested path segments (`/`).
+    let cut_q = raw_tail.find("?") catch { NotFound => raw_tail.len() }
+    let cut_h = raw_tail.find("#") catch { NotFound => raw_tail.len() }
+    let cut = if cut_q < cut_h { cut_q } else { cut_h }
+    let tag_v: view str = raw_tail[0..cut]
+    let tag_name = tag_v.to_owned()
+    if tag_name.is_empty() || (tag_name.find("/") catch { NotFound => tag_name.len() }) < tag_name.len() {
+        return .None
+    }
+    if parse_semver(tag_name).is_none() { return .None }
+    let version = strip_leading_v(tag_name)
+    let tarball_name = "plasma-v${version}-linux-x86_64.tar.gz"
+    let tarball_url = "${ALLOWED_DOWNLOAD_PREFIX}${tag_name}/${tarball_name}"
+    let checksums_url = "${ALLOWED_DOWNLOAD_PREFIX}${tag_name}/SHA256SUMS"
+    if !is_trusted_download_url(tarball_url) || !is_trusted_download_url(checksums_url) {
+        return .None
+    }
+    .Some(ReleaseInfo {
+        version,
+        tag_name: tag_name.clone(),
+        release_url: "${ALLOWED_RELEASE_TAG_PREFIX}${tag_name}",
+        tarball_url,
+        tarball_name,
+        checksums_url,
+    })
 }
 
 /// Parses a GitHub `/releases/latest` JSON payload into a verified `ReleaseInfo`.
@@ -317,6 +362,12 @@ priv fn http_get_github(
             continue
         }
         if res.status < 200 || res.status >= 300 {
+            if res.status == 403 || res.status == 429 {
+                let rem = res.headers.get("x-ratelimit-remaining") ?? ""
+                if rem.trim() == "0" || res.status == 429 {
+                    fail BridgeError { message: "GitHub API rate limit exceeded; try again shortly" }
+                }
+            }
             fail BridgeError { message: "GitHub returned HTTP ${res.status}" }
         }
         return res.body
@@ -324,8 +375,45 @@ priv fn http_get_github(
     fail BridgeError { message: "Too many redirects while fetching release" }
 }
 
-/// Checks GitHub `/releases/latest` for a newer Plasma release.
+priv fn check_github_latest_via_redirect() -> Option<ReleaseInfo> needs { http.Client } {
+    let req = http.ClientRequest.new(.Get, GITHUB_LATEST_RELEASE_WEB_URL)
+    req.timeout = http.ClientTimeout { connect_ms: 10000, headers_ms: 15000, total_ms: 15000, idle_ms: 15000 }
+    req.max_response_bytes = 64 * 1024
+    let _ = try req.headers.set("User-Agent", "plasma/${APP_VERSION}")
+    let res = (try http.Client.execute(req)).ok()?
+    if res.status == 301 || res.status == 302 || res.status == 303 || res.status == 307 || res.status == 308 {
+        let loc = res.headers.get("location")?
+        return parse_github_release_redirect(loc)
+    }
+    .None
+}
+
+priv fn verify_release_has_linux_asset(info: ReleaseInfo) -> bool needs { http.Client } {
+    let .Some(sums_bytes) = (try http_get_github(info.checksums_url, "", 256 * 1024, 15000, true)).ok() else {
+        return false
+    }
+    let sums_text = std.text.from_utf8(sums_bytes) catch {
+        std.Malformed { .. } => return false
+    }
+    parse_sha256sum_for_file(sums_text, info.tarball_name).is_some()
+}
+
+/// Checks GitHub for a newer Plasma release.
+/// Primary path probes `https://github.com/grierj/plasma/releases/latest` (302 Location redirect)
+/// to avoid the 60 req/hr unauthenticated `api.github.com` IP rate limit, falling back to
+/// `api.github.com` JSON only if the redirect probe does not resolve.
 pub fn check_github_latest_release(current_version: str, exec_path: str) -> UpdateEvent needs { http.Client, std.sys.Fs, std.sys.Process } {
+    if check_github_latest_via_redirect() is .Some(info) {
+        if !is_newer_version(info.version, current_version) {
+            return .UpToDate { checked_version: info.version }
+        }
+        if verify_release_has_linux_asset(info.clone()) {
+            let writable = can_self_install_path(exec_path)
+            return .Available { info, can_self_install: writable }
+        }
+        return .Failed { message: "No Linux x86_64 release asset found for v${info.version}" }
+    }
+
     let bytes = http_get_github(
         GITHUB_LATEST_RELEASE_URL,
         "application/vnd.github+json",

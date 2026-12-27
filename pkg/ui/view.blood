@@ -355,7 +355,7 @@ priv fn draw_message_context_menu(s: PlasmaUiState, menu: MessageContextMenu, p:
             if can_delete {
                 v.rect("mctx_div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
                 v.row("mctx_del", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: danger_item_st }) { mut v =>
-                    v.on_click(.RedactMessage { event_id: menu.event_id.clone() })
+                    v.on_click(.RequestDeleteMessage { event_id: menu.event_id.clone() })
                     v.text("lbl", "Delete message", danger_txt_st)
                 }
             }
@@ -417,6 +417,9 @@ priv fn activate_room(mut s: PlasmaUiState, room_id: str, sync_space: bool, mut 
     let _ = switch_active_room(mut s, room_id.clone(), sync_space)
     s.workspace_view = .Chat
     s.compact_show_sidebar = false
+    if s.search_scope_room_id is .Some(scope_rid) && scope_rid != room_id {
+        s.search_scope_room_id = .None
+    }
     s.actions.push(.SelectRoom { room_id: room_id.clone() })
     // Only mark room read and emit a read receipt when landing at the bottom (no unread divider).
     if s.active_unread_divider_id.is_none() {
@@ -1492,8 +1495,8 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 }
             }
             if field == "send" {
-                draft.events_default = std.num.clamp<i64>(draft.events_default + delta, -10, 100)
-                draft.events.insert("m.room.message", draft.events_default)
+                let cur = draft.event_level("m.room.message", false)
+                draft.events.insert("m.room.message", std.num.clamp<i64>(cur + delta, -10, 100))
             } else if field == "invite" {
                 draft.invite = std.num.clamp<i64>(draft.invite + delta, -10, 100)
             } else if field == "kick" {
@@ -1818,7 +1821,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             let _ = s.backup_pass_input.apply_change(ch)
         }
         .RecoveryKeyChanged(ch) => {
-            let _ = s.recovery_key_input.apply_change(ch)
+            let _ = apply_masked_field_change(mut s.recovery_key_input, ch)
         }
         .BootstrapCrossSigning => {
             let pw_raw = s.backup_pass_input.value.clone()
@@ -1967,6 +1970,12 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         .SendThreadReply => {
             let body = s.thread_composer.value.trim()
             if body.is_empty() { return }
+            let .Some(rix) = active_room_index(s) else { return }
+            let room_pl = s.snapshot.rooms[rix].power_levels
+            if !room_pl.can_send_message(current_user_id(s)) {
+                s.toast_text = .Some("You do not have permission to post in this room.")
+                return
+            }
             let .Some(rid) = s.selected_room_id.clone() else { return }
             let .Some(root_id) = s.active_thread_root_id.clone() else { return }
             let _ = s.drafts_by_context.remove(draft_key(rid, .Some(root_id.clone())))
@@ -2029,6 +2038,11 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         .SubmitAttachment => {
             let path = s.attach_path_field.value.trim()
             if path.is_empty() { return }
+            let .Some(rix) = active_room_index(s) else { return }
+            if !s.snapshot.rooms[rix].power_levels.can_send_message(current_user_id(s)) {
+                s.toast_text = .Some("You do not have permission to post in this room.")
+                return
+            }
             let .Some(rid) = s.selected_room_id.clone() else { return }
             dispatch_attachment_path(mut s, rid, path)
             s.attach_path_field.set("")
@@ -2083,6 +2097,10 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
 
         .JoinCall { room_id, with_video } => {
+            if s.snapshot.active_call is .Some(cur) && cur.active && cur.room_id == room_id && !with_video {
+                s.toast_text = .Some("Already connected to voice in this room")
+                return
+            }
             let r_name = "voice"
             for rix in 0..s.snapshot.rooms.len() {
                 if s.snapshot.rooms[rix].room_id == room_id {
@@ -2384,7 +2402,15 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             cmds.focus(invite_user_id())
         }
         .ContextLeaveRoom { room_id } => {
-            leave_room_local(mut s, room_id)
+            s.room_context_menu = .None
+            if s.selected_room_id != .Some(room_id.clone()) {
+                activate_room(mut s, room_id.clone(), true, mut cmds)
+            }
+            s.workspace_view = .Chat
+            s.active_thread_root_id = .None
+            s.right_panel = .RoomInfo
+            s.show_members = true
+            s.room_info_confirm_leave = true
         }
         .ToggleSecurityUser { user_id } => {
             if s.expanded_security_users.contains(user_id) {
@@ -2514,7 +2540,12 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.workspace_view = view
             match view {
                 .Search => cmds.focus(search_view_input_id())
-                .Explore => cmds.focus(explore_view_input_id())
+                .Explore => {
+                    if !s.demo_mode && s.snapshot.directory_rooms.is_empty() {
+                        s.actions.push(.SearchDirectory { query: s.directory_query_field.value.trim() })
+                    }
+                    cmds.focus(explore_view_input_id())
+                }
                 .Chat => cmds.focus(composer_field_id())
                 .Settings => {}
             }
@@ -2674,7 +2705,10 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                     }
                     s.snapshot.messages_by_room.insert(ps.room_id.clone(), move kept_msgs)
                 }
-                if ps.thread_root_id is .Some(_) {
+                if ps.attachment_path is .Some(ap) {
+                    s.set_staged_attachment_path(ap)
+                    cmds.focus(composer_field_id())
+                } else if ps.thread_root_id is .Some(_) {
                     let next_val = if s.thread_composer.value.trim().is_empty() {
                         ps.body.clone()
                     } else {
@@ -2771,6 +2805,11 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.actions.push(.FetchLinkPreview { room_id: rid, event_id, url })
         }
         .PickAttachmentFile => {
+            let .Some(rix) = active_room_index(s) else { return }
+            if !s.snapshot.rooms[rix].power_levels.can_send_message(current_user_id(s)) {
+                s.toast_text = .Some("You do not have permission to post in this room.")
+                return
+            }
             if s.selected_room_id.clone() is .Some(rid) {
                 s.actions.push(.PickAttachmentFile { room_id: rid })
             }
@@ -2787,6 +2826,11 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             cmds.focus(composer_field_id())
         }
         .SendStagedAttachment => {
+            let .Some(rix) = active_room_index(s) else { return }
+            if !s.snapshot.rooms[rix].power_levels.can_send_message(current_user_id(s)) {
+                s.toast_text = .Some("You do not have permission to post in this room.")
+                return
+            }
             let .Some(rid) = s.selected_room_id.clone() else { return }
             if take_staged_attachment_for(mut s, rid) is .Some(att) {
                 dispatch_attachment_path(mut s, rid, att.file_path)
@@ -3001,6 +3045,8 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.verify_recovery_mode = !s.verify_recovery_mode
             if s.verify_recovery_mode {
                 cmds.focus(verify_recovery_input_id())
+            } else {
+                s.recovery_key_input.set("")
             }
         }
         .ToggleVerifyConfirmReset => {

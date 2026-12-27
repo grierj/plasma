@@ -800,7 +800,7 @@ test "Security and Recovery modal: Bootstrap Cross-Signing, Backup, Restore, and
     let sync_acts = s.drain_actions()
     assert sync_acts.len() == 1 && sync_acts[0] is .SetSlidingSync { enabled } && !enabled
 
-    // Bootstrap Cross-Signing
+    // Bootstrap Cross-Signing (when already initialized, requires explicit reset confirmation)
     let boot_btn = ui.key("plasma_root")
         .child("modal_backdrop")
         .child("modal_card")
@@ -808,6 +808,16 @@ test "Security and Recovery modal: Bootstrap Cross-Signing, Backup, Restore, and
         .child("cs_row")
         .child("bootstrap_cs_btn")
     w.input_with(mut s, .Activate { id: boot_btn }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.verify_confirm_reset
+    assert s.drain_actions().is_empty()
+    let confirm_boot_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("cross_signing_box")
+        .child("cs_reset_confirm_row")
+        .child("confirm_bootstrap_cs_btn")
+    w.input_with(mut s, .Activate { id: confirm_boot_btn }, draw, on_scene)
     let boot_acts = s.drain_actions()
     assert boot_acts.len() == 1 && boot_acts[0] is .BootstrapCrossSigning { .. }
 
@@ -2127,12 +2137,15 @@ test "Room right-click context menu supports Mark all read, Invite to room, and 
     assert inv_acts.len() == 1 && inv_acts[0] is .InviteMember { room_id, user_id }
         && room_id == target_rid && user_id == "@newbie:matrix.org"
 
-    // 3. Leave room removes the room locally and emits UiAction.LeaveRoom
+    // 3. Leave room from context menu opens Room Info confirmation before leaving
     on(mut s, .OpenRoomContextMenu { room_id: target_rid.clone(), x: 160.0, y: 210.0 }, mut cmds)
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     w.input_with(mut s, .Activate { id: ctx_card.child("ctx_leave") }, draw, on_scene)
     assert s.room_context_menu.is_none()
+    assert s.room_info_confirm_leave && s.right_panel is .RoomInfo
+    let _ = s.drain_actions()
+    on(mut s, .ConfirmLeaveRoom { room_id: target_rid.clone() }, mut cmds)
     let still_present = for r in s.snapshot.rooms {
         if r.room_id == target_rid { break true }
     } else {
@@ -2491,8 +2504,23 @@ test "DESIGN.md WCAG AA contrast audit passes across all 7 theme presets in Chat
             assert false
         }
 
-        // Settings -> Notifications view
+        // Settings -> Appearance view (3-col swatch grid + active card subtitle contrast)
         s.workspace_view = .Settings
+        s.settings_section = .Appearance
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert_clean_layout(w, pal.mode)
+        let a_findings: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(w, ui.ContrastConfig { theme: kit_theme_of(pal.mode), min_text: 4.5, min_ui: 3.0 }, mut a_findings)
+        if !a_findings.is_empty() {
+            for fi in 0..a_findings.len() {
+                let f0 = a_findings[fi]
+                let _ = dbg("contrast [${preset} Appearance] node=${f0.node}: ${f0.detail} ratio=${f0.measured} min=${f0.limit}")
+            }
+            assert false
+        }
+
+        // Settings -> Notifications view
         s.settings_section = .Notifications
         w.invalidate()
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
@@ -2537,4 +2565,62 @@ test "DESIGN.md WCAG AA contrast audit passes across all 7 theme presets in Chat
             assert false
         }
     }
+}
+
+test "v0.4.1 UX & safety regression: threshold stepping, empty edit with attachment, context leave confirm, stale search scope, and medium-tier call controls" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    let _ = s.drain_actions()
+
+    // 1. Increasing explicit m.room.message=50 (with events_default=0) by +25 must yield 75, never lower to 25
+    let pl = plasma.model.PowerLevels.default()
+    pl.events_default = 0
+    pl.events.insert("m.room.message", 50)
+    s.perm_draft = .Some(move pl)
+    on(mut s, .PermAdjustThreshold { field: "send", delta: 25 }, mut cmds)
+    assert s.perm_draft is .Some(updated) && updated.event_level("m.room.message", false) == 75 && updated.events_default == 0
+
+    // 2. ContextLeaveRoom opens Room Info confirmation instead of leaving immediately
+    on(mut s, .ContextLeaveRoom { room_id: "!hq_general:plasma.chat" }, mut cmds)
+    assert s.room_info_confirm_leave && s.right_panel is .RoomInfo
+    assert s.drain_actions().is_empty()
+
+    // 3. Switching rooms clears stale room-scoped search filter
+    s.search_scope_room_id = .Some("!hq_general:plasma.chat")
+    on(mut s, .SelectRoom { room_id: "!hq_e2ee:plasma.chat" }, mut cmds)
+    assert s.search_scope_room_id.is_none()
+    let _ = s.drain_actions()
+
+    // 4. EditPendingSend on failed attachment restages the file instead of discarding attachment_path
+    s.pending_sends.push(PendingSend {
+        local_id: 999u64,
+        room_id: "!hq_e2ee:plasma.chat",
+        body: "photo.png",
+        attachment_path: .Some("/tmp/photo.png"),
+        status: .Failed,
+    })
+    on(mut s, .EditPendingSend { local_id: 999u64 }, mut cmds)
+    assert s.staged_attachment is .Some(att) && att.file_path == "/tmp/photo.png"
+
+    // 5. Medium width (900pt) with Room Info open + active call keeps call controls visible in timeline and clean-linted
+    s.right_panel = .RoomInfo
+    s.show_members = true
+    let w = ui.Scene.open<PlasmaMsg>(2048, 900.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+    let call_leave_id = ui.key("plasma_root").child("workspace").child("timeline").child("tl_active_call_bar").child("tl_vc_leave")
+    assert w.rect_of(call_leave_id).is_some()
+
+    // 6. Empty edit with a staged attachment must NOT dispatch SendStagedAttachment on Save click
+    s.set_staged_attachment_path("/tmp/photo.png")
+    s.editing_event_id = .Some(r"$ev_e2_1")
+    s.composer.set("")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let save_id = ui.key("plasma_root").child("workspace").child("timeline").child("composer_wrap").child("composer_shell").child("composer_row").child("send_btn")
+    let _ = s.drain_actions()
+    w.input_with(mut s, .Activate { id: save_id }, draw, on_scene)
+    assert s.drain_actions().is_empty()
+    assert s.staged_attachment.is_some()
 }
