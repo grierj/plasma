@@ -1202,3 +1202,85 @@ test "load_event_context paginates older history and worker emits SendResult, Ro
         }
     }
 }
+
+test "default room & DM notification prefs apply on create/join/invite/DM and Apply-to-all is strictly one-shot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_notif_defaults_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(dir.join("bob.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let _ = alice.login_password(HOME, "alice", "a", "A1")?
+            let b_sess = bob.login_password(HOME, "bob", "b", "B1")?
+
+            // Configure distinct defaults for Bob: rooms = MentionsOnly, DMs = Muted
+            bob.save_ui_prefs(plasma.model.UiPrefs {
+                default_room_push_level: "mentions",
+                default_dm_push_level: "mute",
+            })?
+            // Configure Alice: rooms = Muted, DMs = MentionsOnly
+            alice.save_ui_prefs(plasma.model.UiPrefs {
+                default_room_push_level: "mute",
+                default_dm_push_level: "mentions",
+            })?
+
+            // 1. Alice creates a room -> inherits Alice's room default (Muted)
+            let room_a = alice.create_room("General", "", .None, false, true)?
+            assert find_room(alice.snapshot()?, room_a).get()?.push_level == .Muted
+
+            // 2. Bob joins room_a -> inherits Bob's room default (MentionsOnly)
+            assert bob.join_room(room_a)? == room_a
+            assert find_room(bob.snapshot()?, room_a).get()?.push_level == .MentionsOnly
+
+            // 3. Alice starts a DM with Bob -> Alice's DM inherits MentionsOnly; Bob receives invite & accepts -> inherits Bob's DM default (Muted)
+            let dm_ab = alice.start_direct_chat(b_sess.user_id)?
+            assert find_room(alice.snapshot()?, dm_ab).get()?.push_level == .MentionsOnly
+            bob.sync_once(0)?
+            assert bob.accept_invite(dm_ab)? == dm_ab
+            let bob_dm = find_room(bob.snapshot()?, dm_ab).get()?
+            assert bob_dm.kind == .DirectMessage && bob_dm.push_level == .Muted
+
+            // 4. Bob joins a second room via invite -> inherits MentionsOnly
+            let room_b = alice.create_room("Design", "", .None, false, false)?
+            alice.invite_user(room_b, b_sess.user_id)?
+            bob.sync_once(0)?
+            assert bob.accept_invite(room_b)? == room_b
+            assert find_room(bob.snapshot()?, room_b).get()?.push_level == .MentionsOnly
+
+            // 5. Bob applies All to all rooms (one-shot): both rooms become All, DM stays Muted
+            let n_rooms = bob.apply_push_level_to_scope(.Rooms, .All)?
+            assert n_rooms == 2
+            assert find_room(bob.snapshot()?, room_a).get()?.push_level == .All
+            assert find_room(bob.snapshot()?, room_b).get()?.push_level == .All
+            assert find_room(bob.snapshot()?, dm_ab).get()?.push_level == .Muted
+
+            // 6. Changing Bob's room default to Muted AFTER Apply-to-all does NOT change existing rooms,
+            //    but a newly joined room_c inherits Muted!
+            bob.save_ui_prefs(plasma.model.UiPrefs {
+                default_room_push_level: "mute",
+                default_dm_push_level: "all",
+            })?
+            bob.sync_once(0)?
+            assert find_room(bob.snapshot()?, room_a).get()?.push_level == .All
+            assert find_room(bob.snapshot()?, room_b).get()?.push_level == .All
+            assert find_room(bob.snapshot()?, dm_ab).get()?.push_level == .Muted
+
+            let room_c = alice.create_room("Quiet", "", .None, false, true)?
+            assert bob.join_room(room_c)? == room_c
+            assert find_room(bob.snapshot()?, room_c).get()?.push_level == .Muted
+            // Existing rooms still untouched
+            assert find_room(bob.snapshot()?, room_a).get()?.push_level == .All
+
+            // 7. Apply All to DMs updates Bob's DM only, leaving room_c Muted and room_a All
+            let n_dms = bob.apply_push_level_to_scope(.DirectMessages, .All)?
+            assert n_dms == 1
+            assert find_room(bob.snapshot()?, dm_ab).get()?.push_level == .All
+            assert find_room(bob.snapshot()?, room_c).get()?.push_level == .Muted
+            assert find_room(bob.snapshot()?, room_a).get()?.push_level == .All
+        }
+    }
+}

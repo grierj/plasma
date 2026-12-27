@@ -2847,6 +2847,48 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 }
             }
         }
+        .SetDefaultPushLevel { scope, level } => {
+            let next_prefs = s.prefs.normalized()
+            let pref_str = plasma.model.push_level_to_pref(level)
+            match scope {
+                .Rooms => {
+                    next_prefs.default_room_push_level = pref_str
+                    s.toast_text = .Some("Default for new rooms: ${push_level_label(level)}")
+                }
+                .DirectMessages => {
+                    next_prefs.default_dm_push_level = pref_str
+                    s.toast_text = .Some("Default for new DMs: ${push_level_label(level)}")
+                }
+            }
+            s.apply_prefs(next_prefs)
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+        }
+        .ApplyDefaultPushToAll { scope } => {
+            let norm = s.prefs.normalized()
+            let level = match scope {
+                .Rooms => plasma.model.push_level_from_pref(norm.default_room_push_level)
+                .DirectMessages => plasma.model.push_level_from_pref(norm.default_dm_push_level)
+            }
+            let updated: u64 = 0
+            for rix in 0..s.snapshot.rooms.len() {
+                let kind = s.snapshot.rooms[rix].kind
+                if kind is .Space { continue }
+                let matches = match scope {
+                    .Rooms => !(kind is .DirectMessage)
+                    .DirectMessages => kind is .DirectMessage
+                }
+                if matches {
+                    s.snapshot.rooms[rix].push_level = level
+                    updated += 1
+                }
+            }
+            s.actions.push(.ApplyPushLevelToScope { scope, level })
+            let target_lbl = match scope {
+                .Rooms => if updated == 1 { "room" } else { "rooms" }
+                .DirectMessages => if updated == 1 { "DM" } else { "DMs" }
+            }
+            s.toast_text = .Some("Applied ${push_level_label(level)} to ${updated} ${target_lbl}")
+        }
         .ToggleRoomInfoConfirmLeave => {
             s.room_info_confirm_leave = !s.room_info_confirm_leave
         }

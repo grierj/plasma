@@ -33,6 +33,7 @@ priv struct StoredRoomMeta {
     pub pinned_event_ids: Vec<str> = []
     pub join_rule: str = "invite"
     pub push_level: str = "all"
+    pub push_level_pending_default: bool = false
     pub call_members: Vec<StoredCallMember> = []
     pub pending_knocks: Vec<StoredKnock> = []
     pub favourite: bool = false
@@ -77,6 +78,34 @@ priv fn presence_from_str(s: str) -> plasma.model.Presence {
         "unavailable" => .Unavailable
         _ => .Offline
     }
+}
+
+priv fn stored_invite_is_direct(mut store: plasma.store.PlasmaStore, room_id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let current = load_stored_invites(mut store)?
+    for inv in current {
+        if inv.room_id == room_id && inv.direct {
+            return true
+        }
+    }
+    false
+}
+
+priv fn default_push_level_from_store(mut store: plasma.store.PlasmaStore, is_dm: bool) -> plasma.model.PushLevel needs { std.sys.Fs } fails { Error } {
+    let raw_opt = store.get_meta("ui_prefs") catch { err => fail Error.Store { err } }
+    let prefs = match raw_opt {
+        .Some(raw) => (std.json.decode<plasma.model.UiPrefs>(raw) ?? plasma.model.UiPrefs {}).normalized()
+        .None => plasma.model.UiPrefs {}
+    }
+    if is_dm {
+        plasma.model.push_level_from_pref(prefs.default_dm_push_level)
+    } else {
+        plasma.model.push_level_from_pref(prefs.default_room_push_level)
+    }
+}
+
+priv fn has_room_meta(mut store: plasma.store.PlasmaStore, room_id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let raw_opt = store.get_meta("room_meta:$room_id") catch { err => fail Error.Store { err } }
+    raw_opt.is_some()
 }
 
 priv fn load_room_meta(mut store: plasma.store.PlasmaStore, room_id: str) -> StoredRoomMeta needs { std.sys.Fs } fails { Error } {
@@ -627,7 +656,15 @@ priv fn append_remote(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, roo
     if local.is_some() { store.delete_meta("echo:${ev.event_id}") catch { err => fail Error.Store { err } } }
 }
 
-priv fn apply_join(mut e: PlasmaEngine, mgr: E2eeManager, update: plasma.matrix.JoinedRoomSync) needs { std.sys.Fs } fails { Error } {
+priv fn apply_join(
+    mut e: PlasmaEngine,
+    mgr: E2eeManager,
+    update: plasma.matrix.JoinedRoomSync,
+    direct_rooms: Set<str>,
+    was_direct_invite: bool,
+    mut newly_joined_push_rules: Vec<(str, str)>,
+) needs { std.sys.Fs } fails { Error } {
+    let had_meta = has_room_meta(mut e.store, update.room_id)?
     let room = summary(mut e.store, update.room_id)?
     let meta = load_room_meta(mut e.store, update.room_id)?
     for ev in update.state_events { apply_state(mut e.store, mut room, mut meta, ev)? }
@@ -667,6 +704,21 @@ priv fn apply_join(mut e: PlasmaEngine, mgr: E2eeManager, update: plasma.matrix.
                 meta.favourite = parse_tag_favourite(ad.content_json)
             }
         }
+    }
+    let is_dm = (room.kind is .DirectMessage) || direct_rooms.contains(update.room_id) || was_direct_invite
+    if is_dm && !(room.kind is .Space) {
+        room.kind = .DirectMessage
+    }
+    if (!had_meta || meta.push_level_pending_default) && !(room.kind is .Space) {
+        let def_lvl = default_push_level_from_store(mut e.store, is_dm)?
+        let lbl = push_level_to_str(def_lvl)
+        meta.push_level = lbl.clone()
+        meta.push_level_pending_default = false
+        if !(def_lvl is .All) {
+            newly_joined_push_rules.push((update.room_id.clone(), lbl))
+        }
+    } else if meta.push_level_pending_default {
+        meta.push_level_pending_default = false
     }
     sync_meta_into_room(mut room, meta)
     save_room_meta(mut e.store, update.room_id, meta)?
@@ -783,9 +835,16 @@ priv fn apply_sync_response_inner(
         }
     }
 
+    let direct_rooms = load_direct_room_ids(mut e.store)?
+    let newly_joined_push_rules: Vec<(str, str)> = []
+
     for invite in response.invited {
+        let had_meta = has_room_meta(mut e.store, invite.room_id)?
         let room = summary(mut e.store, invite.room_id)?
         let meta = load_room_meta(mut e.store, invite.room_id)?
+        if !had_meta {
+            meta.push_level_pending_default = true
+        }
         for ev in invite.invite_state { apply_state(mut e.store, mut room, mut meta, ev)? }
         sync_meta_into_room(mut room, meta)
         save_room_meta(mut e.store, invite.room_id, meta)?
@@ -794,16 +853,21 @@ priv fn apply_sync_response_inner(
         upsert_stored_invite(mut e.store, stored_inv)?
     }
     for knocked in response.knocked {
+        let had_meta = has_room_meta(mut e.store, knocked.room_id)?
         let room = summary(mut e.store, knocked.room_id)?
         let meta = load_room_meta(mut e.store, knocked.room_id)?
+        if !had_meta {
+            meta.push_level_pending_default = true
+        }
         for ev in knocked.invite_state { apply_state(mut e.store, mut room, mut meta, ev)? }
         sync_meta_into_room(mut room, meta)
         save_room_meta(mut e.store, knocked.room_id, meta)?
         e.store.upsert_room(room) catch { err => fail Error.Store { err } }
     }
     for joined in response.joined {
+        let was_direct_inv = stored_invite_is_direct(mut e.store, joined.room_id)?
         remove_stored_invite(mut e.store, joined.room_id)?
-        apply_join(mut e, mgr, joined)?
+        apply_join(mut e, mgr, joined, direct_rooms, was_direct_inv, mut newly_joined_push_rules)?
     }
     for left in response.left {
         remove_stored_invite(mut e.store, left.room_id)?
@@ -826,6 +890,10 @@ priv fn apply_sync_response_inner(
 
     e.store.commit_tx() catch { err => fail Error.Store { err } }
     tx_ok = true
+
+    for (rid, lvl) in newly_joined_push_rules {
+        let _ = try plasma.matrix.set_room_push_level(mut e.mc, rid, lvl)
+    }
 
     if used_sliding {
         e.sliding_pos = .Some(response.next_batch.clone())

@@ -2305,3 +2305,91 @@ test "message context menu, Quick Switcher arrow nav, top-level ROOMS, and updat
     on(mut s, .SwitcherConfirmTop, mut cmds)
     assert s.selected_room_id == .Some(s.snapshot.rooms[hits[1]].room_id.clone())
 }
+
+test "Settings Notifications manages separate room & DM defaults and one-shot Apply to all without retroactively altering existing rooms" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    s.workspace_view = .Settings
+    s.settings_section = .Notifications
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let inner = ui.key("plasma_root")
+        .child("workspace")
+        .child("settings_view")
+        .child("settings_scroll")
+        .child("settings_inner")
+
+    // Record initial push_levels so we can prove changing a default does NOT alter existing rooms
+    let initial_general = s.snapshot.rooms[0].push_level
+    assert initial_general == .All
+
+    // 1. Change default for rooms -> MentionsOnly: persists UiPrefs, does NOT modify existing rooms or DMs
+    let rd_men = inner.child("not_default_rooms").child("room_def_btns").child("rd_men")
+    w.input_with(mut s, .Activate { id: rd_men }, draw, on_scene)
+    assert s.prefs.default_room_push_level == "mentions"
+    assert s.prefs.default_dm_push_level == "all"
+    assert s.snapshot.rooms[0].push_level == .All
+    let a1 = s.drain_actions()
+    assert a1.len() == 1 && a1[0] is .SaveUiPrefs { prefs } && prefs.default_room_push_level == "mentions"
+
+    // 2. Click "Apply to all rooms" -> updates all non-DM rooms to MentionsOnly, leaves DMs untouched
+    let apply_rooms = inner.child("not_default_rooms").child("room_apply_row").child("apply_rooms_btn")
+    w.input_with(mut s, .Activate { id: apply_rooms }, draw, on_scene)
+    for r in s.snapshot.rooms {
+        if r.kind is .Space { continue }
+        if r.kind is .DirectMessage {
+            assert r.push_level == .All
+        } else {
+            assert r.push_level == .MentionsOnly
+        }
+    }
+    let a2 = s.drain_actions()
+    assert a2.len() == 1 && a2[0] is .ApplyPushLevelToScope { scope, level }
+        && scope == .Rooms && level == .MentionsOnly
+
+    // 3. Switching the room default AFTER clicking "Apply to all rooms" must NOT alter existing rooms
+    let rd_mut = inner.child("not_default_rooms").child("room_def_btns").child("rd_mut")
+    w.input_with(mut s, .Activate { id: rd_mut }, draw, on_scene)
+    assert s.prefs.default_room_push_level == "mute"
+    for r in s.snapshot.rooms {
+        if !(r.kind is .Space) && !(r.kind is .DirectMessage) {
+            assert r.push_level == .MentionsOnly
+        }
+    }
+    let _ = s.drain_actions()
+
+    // 4. Set default for DMs -> Muted and click "Apply to all DMs" -> updates DMs only, leaves rooms alone
+    let dd_mut = inner.child("not_default_dms").child("dm_def_btns").child("dd_mut")
+    w.input_with(mut s, .Activate { id: dd_mut }, draw, on_scene)
+    assert s.prefs.default_dm_push_level == "mute"
+    let _ = s.drain_actions()
+
+    let apply_dms = inner.child("not_default_dms").child("dm_apply_row").child("apply_dms_btn")
+    w.input_with(mut s, .Activate { id: apply_dms }, draw, on_scene)
+    for r in s.snapshot.rooms {
+        if r.kind is .Space { continue }
+        if r.kind is .DirectMessage {
+            assert r.push_level == .Muted
+        } else {
+            assert r.push_level == .MentionsOnly
+        }
+    }
+    let a4 = s.drain_actions()
+    assert a4.len() == 1 && a4[0] is .ApplyPushLevelToScope { scope, level }
+        && scope == .DirectMessages && level == .Muted
+
+    // 5. Switching DM default back to All afterwards leaves existing DMs Muted
+    let dd_all = inner.child("not_default_dms").child("dm_def_btns").child("dd_all")
+    w.input_with(mut s, .Activate { id: dd_all }, draw, on_scene)
+    assert s.prefs.default_dm_push_level == "all"
+    for r in s.snapshot.rooms {
+        if r.kind is .DirectMessage {
+            assert r.push_level == .Muted
+        }
+    }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+}

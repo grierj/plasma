@@ -366,7 +366,42 @@ pub fn PlasmaEngine.set_room_push_level(mut e: PlasmaEngine, room_id: str, level
     plasma.matrix.set_room_push_level(mut e.mc, room_id, label) catch { err => fail Error.Matrix { err } }
     let meta = load_room_meta(mut e.store, room_id)?
     meta.push_level = label
+    meta.push_level_pending_default = false
     save_room_meta(mut e.store, room_id, meta)?
+}
+
+/// One-shot bulk application of `level` to all currently joined rooms or direct messages.
+/// Changing the default preference afterwards does NOT affect these rooms.
+pub fn PlasmaEngine.apply_push_level_to_scope(
+    mut e: PlasmaEngine,
+    scope: plasma.model.NotificationScope,
+    level: plasma.model.PushLevel,
+) -> u64 needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let direct_rooms = load_direct_room_ids(mut e.store)?
+    let invites = load_stored_invites(mut e.store)?
+    let invite_ids: Set<str> = Set.new()
+    for inv in invites {
+        let _ = invite_ids.insert(inv.room_id.clone())
+    }
+    let rooms = e.store.load_rooms() catch { err => fail Error.Store { err } }
+    let updated: u64 = 0
+    for r in rooms {
+        if r.kind is .Space { continue }
+        if invite_ids.contains(r.room_id) { continue }
+        let is_dm = (r.kind is .DirectMessage) || direct_rooms.contains(r.room_id)
+        let matches = match scope {
+            .Rooms => !is_dm
+            .DirectMessages => is_dm
+        }
+        if !matches { continue }
+        e.set_room_push_level(r.room_id, level)?
+        let r_copy = r.clone()
+        r_copy.push_level = level
+        e.store.upsert_room(r_copy) catch { err => fail Error.Store { err } }
+        updated += 1
+    }
+    updated
 }
 
 pub fn PlasmaEngine.search_public_rooms(mut e: PlasmaEngine, query: str) -> Vec<plasma.model.PublicRoomEntry>

@@ -370,45 +370,115 @@ pub fn draw_settings_view(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pla
                     }
 
                     .Notifications => {
-                        v.col("not_hdr", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                            v.text("t", "Notifications", sec_title_st)
-                            v.text("s", "Control desktop notification levels per room.", sec_sub_st)
-                        }
+                        let narrow_not = v.width() < 760.0
+                        let room_def = plasma.model.push_level_from_pref(prefs.default_room_push_level)
+                        let dm_def = plasma.model.push_level_from_pref(prefs.default_dm_push_level)
+                        let apply_btn_st = v.style(ui.Style {
+                            border_w: 1.0,
+                            border: .Some(p.border),
+                            ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_primary, 8.0, 12.0, 5.0, 11.5, ui.FACE_SEMIBOLD)
+                        })
 
-                        let all_cnt: u64 = 0
-                        let men_cnt: u64 = 0
-                        let mut_cnt: u64 = 0
+                        let rm_tot: u64 = 0
+                        let rm_all: u64 = 0
+                        let rm_men: u64 = 0
+                        let rm_mut: u64 = 0
+                        let dm_tot: u64 = 0
+                        let dm_all: u64 = 0
+                        let dm_men: u64 = 0
+                        let dm_mut: u64 = 0
                         for r in s.snapshot.rooms {
-                            match r.push_level {
-                                .All => { all_cnt += 1 }
-                                .MentionsOnly => { men_cnt += 1 }
-                                .Muted => { mut_cnt += 1 }
-                            }
-                        }
-                        let sum_txt = ""
-                        std.text.push_u64(mut sum_txt, all_cnt)
-                        sum_txt.push(" All · ")
-                        std.text.push_u64(mut sum_txt, men_cnt)
-                        sum_txt.push(" Mentions · ")
-                        std.text.push_u64(mut sum_txt, mut_cnt)
-                        sum_txt.push(" Muted")
-
-                        v.col("not_summary", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
-                            v.text("l", "ROOM NOTIFICATION SUMMARY", lbl_st)
-                            v.text("v", sum_txt, row_lbl_st)
-                            v.text_box("d", "Mentions and direct messages alert you immediately unless a room is muted.", .Fill, .Hug, body_st)
-                        }
-
-                        if active_room_index(s) is .Some(rix) {
-                            let room = s.snapshot.rooms[rix]
-                            v.col("cur_room_not", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
-                                v.text("l", "ACTIVE ROOM · #${ellipsize(room.name, 26)}", lbl_st)
-                                v.row("lvl_btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                                    v.button_box("lv_all", "All Messages", .Hug, .Fixed { pt: 30.0 }, if room.push_level is .All { seg_active_st } else { seg_idle_st }, .SetRoomPushLevel { room_id: room.room_id.clone(), level: .All })
-                                    v.button_box("lv_men", "Mentions Only", .Hug, .Fixed { pt: 30.0 }, if room.push_level is .MentionsOnly { seg_active_st } else { seg_idle_st }, .SetRoomPushLevel { room_id: room.room_id.clone(), level: .MentionsOnly })
-                                    v.button_box("lv_mut", "Muted", .Hug, .Fixed { pt: 30.0 }, if room.push_level is .Muted { seg_active_st } else { seg_idle_st }, .SetRoomPushLevel { room_id: room.room_id.clone(), level: .Muted })
+                            if r.kind is .Space { continue }
+                            if r.kind is .DirectMessage {
+                                dm_tot += 1
+                                match r.push_level {
+                                    .All => { dm_all += 1 }
+                                    .MentionsOnly => { dm_men += 1 }
+                                    .Muted => { dm_mut += 1 }
+                                }
+                            } else {
+                                rm_tot += 1
+                                match r.push_level {
+                                    .All => { rm_all += 1 }
+                                    .MentionsOnly => { rm_men += 1 }
+                                    .Muted => { rm_mut += 1 }
                                 }
                             }
+                        }
+
+                        let rm_sum = ""
+                        std.text.push_u64(mut rm_sum, rm_tot)
+                        rm_sum.push(if rm_tot == 1 { " room · " } else { " rooms · " })
+                        std.text.push_u64(mut rm_sum, rm_all)
+                        rm_sum.push(" All · ")
+                        std.text.push_u64(mut rm_sum, rm_men)
+                        rm_sum.push(" Mentions · ")
+                        std.text.push_u64(mut rm_sum, rm_mut)
+                        rm_sum.push(" Muted")
+
+                        let dm_sum = ""
+                        std.text.push_u64(mut dm_sum, dm_tot)
+                        dm_sum.push(if dm_tot == 1 { " DM · " } else { " DMs · " })
+                        std.text.push_u64(mut dm_sum, dm_all)
+                        dm_sum.push(" All · ")
+                        std.text.push_u64(mut dm_sum, dm_men)
+                        dm_sum.push(" Mentions · ")
+                        std.text.push_u64(mut dm_sum, dm_mut)
+                        dm_sum.push(" Muted")
+
+                        let all_lbl = if narrow_not { "All" } else { "All Messages" }
+                        let men_lbl = if narrow_not { "Mentions" } else { "Mentions Only" }
+
+                        v.col("not_hdr", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            v.text("t", "Notifications", sec_title_st)
+                            v.text_box("s", "Choose default notification levels for new rooms and direct messages, or apply a setting to existing conversations.", .Fill, .Hug, sec_sub_st)
+                        }
+
+                        v.col("not_default_rooms", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                            v.text("l", "DEFAULT FOR ROOMS", lbl_st)
+                            v.text_box("d", "Applied automatically when you join or create a new room.", .Fill, .Hug, body_st)
+                            v.row("room_def_btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                v.button_box("rd_all", all_lbl, .Hug, .Fixed { pt: 30.0 }, if room_def is .All { seg_active_st } else { seg_idle_st }, .SetDefaultPushLevel { scope: .Rooms, level: .All })
+                                v.button_box("rd_men", men_lbl, .Hug, .Fixed { pt: 30.0 }, if room_def is .MentionsOnly { seg_active_st } else { seg_idle_st }, .SetDefaultPushLevel { scope: .Rooms, level: .MentionsOnly })
+                                v.button_box("rd_mut", "Muted", .Hug, .Fixed { pt: 30.0 }, if room_def is .Muted { seg_active_st } else { seg_idle_st }, .SetDefaultPushLevel { scope: .Rooms, level: .Muted })
+                            }
+                            if narrow_not {
+                                v.col("room_apply_row", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                    v.text_box("sum", rm_sum, .Fill, .Hug, sec_sub_st)
+                                    v.button_box("apply_rooms_btn", "Apply to all rooms", .Hug, .Fixed { pt: 30.0 }, apply_btn_st, .ApplyDefaultPushToAll { scope: .Rooms })
+                                }
+                            } else {
+                                v.row("room_apply_row", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                                    v.text_box("sum", rm_sum, .Fill, .Hug, sec_sub_st)
+                                    v.button_box("apply_rooms_btn", "Apply to all rooms", .Hug, .Fixed { pt: 30.0 }, apply_btn_st, .ApplyDefaultPushToAll { scope: .Rooms })
+                                }
+                            }
+                        }
+
+                        v.col("not_default_dms", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                            v.text("l", "DEFAULT FOR DIRECT MESSAGES", lbl_st)
+                            v.text_box("d", "Applied automatically when you start or receive a new direct message.", .Fill, .Hug, body_st)
+                            v.row("dm_def_btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                v.button_box("dd_all", all_lbl, .Hug, .Fixed { pt: 30.0 }, if dm_def is .All { seg_active_st } else { seg_idle_st }, .SetDefaultPushLevel { scope: .DirectMessages, level: .All })
+                                v.button_box("dd_men", men_lbl, .Hug, .Fixed { pt: 30.0 }, if dm_def is .MentionsOnly { seg_active_st } else { seg_idle_st }, .SetDefaultPushLevel { scope: .DirectMessages, level: .MentionsOnly })
+                                v.button_box("dd_mut", "Muted", .Hug, .Fixed { pt: 30.0 }, if dm_def is .Muted { seg_active_st } else { seg_idle_st }, .SetDefaultPushLevel { scope: .DirectMessages, level: .Muted })
+                            }
+                            if narrow_not {
+                                v.col("dm_apply_row", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                    v.text_box("sum", dm_sum, .Fill, .Hug, sec_sub_st)
+                                    v.button_box("apply_dms_btn", "Apply to all DMs", .Hug, .Fixed { pt: 30.0 }, apply_btn_st, .ApplyDefaultPushToAll { scope: .DirectMessages })
+                                }
+                            } else {
+                                v.row("dm_apply_row", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                                    v.text_box("sum", dm_sum, .Fill, .Hug, sec_sub_st)
+                                    v.button_box("apply_dms_btn", "Apply to all DMs", .Hug, .Fixed { pt: 30.0 }, apply_btn_st, .ApplyDefaultPushToAll { scope: .DirectMessages })
+                                }
+                            }
+                        }
+
+                        v.col("not_note", ui.Box { w: .Fill, gap: 4.0, style: card_st }) { mut v =>
+                            v.text("l", "HOW DEFAULTS WORK", lbl_st)
+                            v.text_box("d", "Apply to all updates your currently joined conversations once. Changing a default later only affects future rooms or direct messages — existing per-room settings stay untouched.", .Fill, .Hug, body_st)
                         }
                     }
 

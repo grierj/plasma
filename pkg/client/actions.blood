@@ -180,6 +180,11 @@ pub fn PlasmaEngine.redact_message(mut e: PlasmaEngine, room_id: str, event_id: 
 priv fn create(mut e: PlasmaEngine, req: plasma.matrix.CreateRoomRequest, parent: Option<str>) -> str needs { http.Client, std.sys.Fs } fails { Error } {
     let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
     let id = plasma.matrix.create_room(mut e.mc, req) catch { err => fail Error.Matrix { err } }
+    let default_level = if req.is_space {
+        plasma.model.PushLevel.All
+    } else {
+        default_push_level_from_store(mut e.store, false)?
+    }
     let room = plasma.model.RoomSummary {
         room_id: id.clone(),
         name: req.name.clone(),
@@ -188,12 +193,16 @@ priv fn create(mut e: PlasmaEngine, req: plasma.matrix.CreateRoomRequest, parent
         kind: if req.is_space { .Space } else { .Channel },
         join_rule: if req.is_public { "public" } else { "invite" },
         room_version: "11",
+        push_level: default_level,
     }
     room.power_levels.set_user_level(mgr.user_id, 100)
     room.power_levels.creators.push(mgr.user_id.clone())
     room.power_levels.room_version = "11"
     e.store.upsert_room(room) catch { err => fail Error.Store { err } }
     save_room_meta_from_summary(mut e.store, room)?
+    if !req.is_space && !(default_level is .All) {
+        let _ = try plasma.matrix.set_room_push_level(mut e.mc, id, push_level_to_str(default_level))
+    }
     membership(mut e.store, id, mgr.user_id, .Join, "", .None, 100)?
     if parent is .Some(space) {
         let .Ok(parsed) = try plasma.model.UserId.parse(mgr.user_id) else { fail Error.InvalidState { message: "Invalid MXID" } }
@@ -222,12 +231,35 @@ pub fn PlasmaEngine.join_room(mut e: PlasmaEngine, room_id_or_alias: str) -> str
     if e.e2ee.is_none() { fail .NotLoggedIn }
     let id = plasma.matrix.join_room(mut e.mc, room_id_or_alias) catch { err => fail Error.Matrix { err } }
     let state = plasma.matrix.get_room_state(mut e.mc, id) catch { err => fail Error.Matrix { err } }
+    let had_meta = has_room_meta(mut e.store, id)?
+    let was_direct_inv = stored_invite_is_direct(mut e.store, id)?
+        || (room_id_or_alias != id && stored_invite_is_direct(mut e.store, room_id_or_alias)?)
+    let direct_rooms = load_direct_room_ids(mut e.store)?
     let room = summary(mut e.store, id)?
     let meta = load_room_meta(mut e.store, id)?
     for ev in state { apply_state(mut e.store, mut room, mut meta, ev)? }
+    let is_dm = (room.kind is .DirectMessage) || direct_rooms.contains(id) || was_direct_inv
+    if is_dm && !(room.kind is .Space) {
+        room.kind = .DirectMessage
+    }
+    let push_rule_to_sync: Option<str> = .None
+    if (!had_meta || meta.push_level_pending_default) && !(room.kind is .Space) {
+        let def_lvl = default_push_level_from_store(mut e.store, is_dm)?
+        let lbl = push_level_to_str(def_lvl)
+        meta.push_level = lbl.clone()
+        meta.push_level_pending_default = false
+        if !(def_lvl is .All) {
+            push_rule_to_sync = .Some(lbl)
+        }
+    } else if meta.push_level_pending_default {
+        meta.push_level_pending_default = false
+    }
     sync_meta_into_room(mut room, meta)
     save_room_meta(mut e.store, id, meta)?
     e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+    if push_rule_to_sync is .Some(lbl) {
+        let _ = try plasma.matrix.set_room_push_level(mut e.mc, id, lbl)
+    }
     e.store.delete_meta("history_start:$id") catch { err => fail Error.Store { err } }
     e.store.set_meta("members_complete:$id", "1") catch { err => fail Error.Store { err } }
     remove_stored_invite(mut e.store, id)?
@@ -426,6 +458,7 @@ pub fn PlasmaEngine.start_direct_chat(mut e: PlasmaEngine, user_id: str) -> str 
             if prof.avatar_url is .Some(av) && !av.is_empty() { peer_avatar = .Some(av) }
         }
     }
+    let default_dm_level = default_push_level_from_store(mut e.store, true)?
     let room = plasma.model.RoomSummary {
         room_id: id.clone(),
         name: "",
@@ -434,12 +467,16 @@ pub fn PlasmaEngine.start_direct_chat(mut e: PlasmaEngine, user_id: str) -> str 
         kind: .DirectMessage,
         join_rule: "invite",
         room_version: "11",
+        push_level: default_dm_level,
     }
     room.power_levels.set_user_level(mgr.user_id, 100)
     room.power_levels.creators.push(mgr.user_id.clone())
     room.power_levels.room_version = "11"
     e.store.upsert_room(room) catch { err => fail Error.Store { err } }
     save_room_meta_from_summary(mut e.store, room)?
+    if !(default_dm_level is .All) {
+        let _ = try plasma.matrix.set_room_push_level(mut e.mc, id, push_level_to_str(default_dm_level))
+    }
     membership(mut e.store, id, mgr.user_id, .Join, "", .None, 100)?
     if !is_self {
         membership(mut e.store, id, target, .Invite, peer_name, peer_avatar, 0)?
