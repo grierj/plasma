@@ -25,10 +25,16 @@ pub struct WorkspaceLayout {
     pub timeline_w: f32
 }
 
-pub const RAIL_W: f32 = 68.0
-pub const SIDEBAR_W: f32 = 260.0
-pub const DRAWER_W: f32 = 310.0
+pub const RAIL_W: f32 = 64.0
+pub const SIDEBAR_W: f32 = 256.0
+pub const DRAWER_W: f32 = 320.0
 pub const MIN_CONVERSATION_W: f32 = 420.0
+
+/// Returns whether full-canvas Settings should collapse its left section nav into a
+/// top horizontal tab strip to preserve readable content width.
+pub fn settings_nav_is_stacked(viewport_w: f32) -> bool {
+    viewport_w < 750.0
+}
 
 /// Pure responsive workspace layout engine.
 ///
@@ -143,22 +149,44 @@ pub fn compute_workspace_layout(
                     }
                 }
                 .Medium => {
-                    let rem = std.num.max<f32>(0.0, vw - RAIL_W - SIDEBAR_W - 2.0)
+                    let medium_drawer_min = RAIL_W + MIN_CONVERSATION_W + DRAWER_W + 2.0
                     if right_panel_open {
-                        WorkspaceLayout {
-                            tier,
-                            viewport_w: vw,
-                            rail_w: RAIL_W,
-                            sidebar_w: SIDEBAR_W,
-                            drawer_w: rem,
-                            show_rail: true,
-                            show_sidebar: true,
-                            show_timeline: false,
-                            show_drawer: true,
-                            drawer_replaces_timeline: true,
-                            timeline_w: 0.0,
+                        if vw >= medium_drawer_min {
+                            // M3 Supporting Pane + Apple HIG Focus Priority:
+                            // Auto-collapse the room sidebar so Rail + Timeline + Drawer sit
+                            // side-by-side without hiding the active conversation.
+                            let tl_w = std.num.max<f32>(0.0, vw - RAIL_W - DRAWER_W - 2.0)
+                            WorkspaceLayout {
+                                tier,
+                                viewport_w: vw,
+                                rail_w: RAIL_W,
+                                sidebar_w: 0.0,
+                                drawer_w: DRAWER_W,
+                                show_rail: true,
+                                show_sidebar: false,
+                                show_timeline: true,
+                                show_drawer: true,
+                                drawer_replaces_timeline: false,
+                                timeline_w: tl_w,
+                            }
+                        } else {
+                            let rem = std.num.max<f32>(0.0, vw - RAIL_W - SIDEBAR_W - 2.0)
+                            WorkspaceLayout {
+                                tier,
+                                viewport_w: vw,
+                                rail_w: RAIL_W,
+                                sidebar_w: SIDEBAR_W,
+                                drawer_w: rem,
+                                show_rail: true,
+                                show_sidebar: true,
+                                show_timeline: false,
+                                show_drawer: true,
+                                drawer_replaces_timeline: true,
+                                timeline_w: 0.0,
+                            }
                         }
                     } else {
+                        let rem = std.num.max<f32>(0.0, vw - RAIL_W - SIDEBAR_W - 2.0)
                         WorkspaceLayout {
                             tier,
                             viewport_w: vw,
@@ -261,7 +289,10 @@ test "compute_workspace_layout enforces tier breakpoints and geometric invariant
     assert w_chat.tier == .Wide && w_chat.show_rail && w_chat.show_sidebar && w_chat.show_timeline && w_chat.show_drawer && !w_chat.drawer_replaces_timeline
 
     let m_chat = compute_workspace_layout(900.0, .Chat, true, false)
-    assert m_chat.tier == .Medium && m_chat.show_rail && m_chat.show_sidebar && !m_chat.show_timeline && m_chat.show_drawer && m_chat.drawer_replaces_timeline
+    assert m_chat.tier == .Medium && m_chat.show_rail && !m_chat.show_sidebar && m_chat.show_timeline && m_chat.show_drawer && !m_chat.drawer_replaces_timeline && m_chat.timeline_w >= MIN_CONVERSATION_W
+
+    let m_tight = compute_workspace_layout(760.0, .Chat, true, false)
+    assert m_tight.tier == .Medium && m_tight.show_rail && m_tight.show_sidebar && !m_tight.show_timeline && m_tight.show_drawer && m_tight.drawer_replaces_timeline
 
     let set_lay = compute_workspace_layout(1280.0, .Settings, true, false)
     assert set_lay.show_rail && !set_lay.show_sidebar && set_lay.show_timeline && !set_lay.show_drawer

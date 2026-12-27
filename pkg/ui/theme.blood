@@ -69,14 +69,48 @@ pub fn color_luminance(rgb: u32) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-/// Picks readable dark or white ink over any solid background color `c`.
+/// Computes WCAG 2.1 relative luminance (`0.0..=1.0`) from a linear-RGB `ui.Color`.
+pub fn wcag_luma(c: ui.Color) -> f32 {
+    0.2126 * std.num.clamp<f32>(c.r, 0.0, 1.0)
+        + 0.7152 * std.num.clamp<f32>(c.g, 0.0, 1.0)
+        + 0.0722 * std.num.clamp<f32>(c.b, 0.0, 1.0)
+}
+
+/// Computes the WCAG 2.1 contrast ratio (`1.0..=21.0`) between two linear-RGB `ui.Color` values.
+pub fn wcag_contrast_ratio(a: ui.Color, b: ui.Color) -> f32 {
+    let la = wcag_luma(a)
+    let lb = wcag_luma(b)
+    let hi = std.num.max<f32>(la, lb)
+    let lo = std.num.min<f32>(la, lb)
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Picks WCAG AA readable dark (`#04050a`) or white (`#ffffff`) ink over any solid color `c`,
+/// always selecting the ink with the strictly higher WCAG 2.1 contrast ratio (`>= 4.53:1` over all RGB).
 pub fn contrast_ink_for(c: ui.Color) -> ui.Color {
-    let lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
-    if lum > 0.52 {
-        color_hex(0x111420, 1.0)
+    let white = color_hex(0xffffff, 1.0)
+    let dark = color_hex(0x04050a, 1.0)
+    if wcag_contrast_ratio(white, c) >= wcag_contrast_ratio(dark, c) {
+        white
     } else {
-        color_hex(0xffffff, 1.0)
+        dark
     }
+}
+
+priv fn ensure_contrast_rgb(fg_rgb: u32, bg_rgb: u32, toward_rgb: u32, min_ratio: f32) -> u32 {
+    let bg_col = color_hex(bg_rgb, 1.0)
+    if wcag_contrast_ratio(color_hex(fg_rgb, 1.0), bg_col) >= min_ratio {
+        return fg_rgb
+    }
+    let cur = fg_rgb
+    for step in 1u32..21u32 {
+        let t = step.to_f32() * 0.05
+        cur = mix_rgb(fg_rgb, toward_rgb, t)
+        if wcag_contrast_ratio(color_hex(cur, 1.0), bg_col) >= min_ratio {
+            return cur
+        }
+    }
+    toward_rgb
 }
 
 priv fn mix_channel(a: u32, b: u32, t: f32) -> u32 {
@@ -94,9 +128,15 @@ priv fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
     (r << 16) | (g << 8) | bl
 }
 
+/// Returns a linear-space translucent pill background for `c` tuned so `c` text over `tint_bg(p, c)`
+/// preserves WCAG AA (`>= 4.5:1`) contrast across dark and light surfaces.
+pub fn tint_bg(p: PlasmaPalette, c: ui.Color) -> ui.Color {
+    c.with_alpha(if p.mode is .Light { 0.10 } else { 0.07 })
+}
+
 /// High-contrast dark ink for text placed over bright solid accent fills (`p.amber`, `p.emerald`).
 pub fn on_bright_accent() -> ui.Color {
-    color_hex(0x111420, 1.0)
+    color_hex(0x04050a, 1.0)
 }
 
 /// Lowercases ASCII letters in `raw` while preserving all non-ASCII bytes intact.
@@ -121,113 +161,122 @@ pub fn kit_theme_of(mode: ThemeMode) -> ui.tokens.Theme {
 /// Returns the active `PlasmaPalette` for `mode`.
 pub fn palette(mode: ThemeMode) -> PlasmaPalette {
     match mode {
-        .Dark => PlasmaPalette {
-            mode: .Dark,
-            rail_bg: color_hex(0x0f1117, 1.0),
-            sidebar_bg: color_hex(0x161922, 1.0),
-            canvas_bg: color_hex(0x1d202b, 1.0),
-            elevated_bg: color_hex(0x252938, 1.0),
-            code_bg: color_hex(0x13161f, 1.0),
-            input_bg: color_hex(0x151823, 1.0),
-            hover_bg: color_hex(0x2c3144, 1.0),
-            active_bg: color_hex(0x323850, 1.0),
-            pressed_bg: color_hex(0x3a415c, 1.0),
-            border: color_hex(0x2a2f42, 1.0),
-            accent: color_hex(0x6c72ff, 1.0),
-            accent_hover: color_hex(0x7f84ff, 1.0),
-            accent_tint: color_hex(0x6c72ff, 0.16),
-            accent_border: color_hex(0x6c72ff, 0.45),
-            on_accent: color_hex(0xffffff, 1.0),
-            emerald: color_hex(0x2dc770, 1.0),
-            emerald_tint: color_hex(0x2dc770, 0.16),
-            amber: color_hex(0xf0b232, 1.0),
-            amber_tint: color_hex(0xf0b232, 0.16),
-            coral: color_hex(0xf2555a, 1.0),
-            coral_tint: color_hex(0xf2555a, 0.18),
-            text_primary: color_hex(0xeef1f8, 1.0),
-            text_secondary: color_hex(0xb5bdd2, 1.0),
-            text_muted: color_hex(0x7f87a0, 1.0),
-            link: color_hex(0x7aa2f7, 1.0),
-            link_hover: color_hex(0xa5c4ff, 1.0),
-            role_owner: color_hex(0xf0b232, 1.0),
-            role_admin: color_hex(0xf2555a, 1.0),
-            role_moderator: color_hex(0x6c72ff, 1.0),
-            role_trusted: color_hex(0x2dc770, 1.0),
-            role_member: color_hex(0xb5bdd2, 1.0),
-            role_muted: color_hex(0x646b80, 1.0),
-            scrim: color_hex(0x080a10, 0.74),
+        .Dark => {
+            let acc = color_hex(0x9ca2ff, 1.0)
+            PlasmaPalette {
+                mode: .Dark,
+                rail_bg: color_hex(0x0f1117, 1.0),
+                sidebar_bg: color_hex(0x161922, 1.0),
+                canvas_bg: color_hex(0x1d202b, 1.0),
+                elevated_bg: color_hex(0x252938, 1.0),
+                code_bg: color_hex(0x13161f, 1.0),
+                input_bg: color_hex(0x151823, 1.0),
+                hover_bg: color_hex(0x2c3144, 1.0),
+                active_bg: color_hex(0x323850, 1.0),
+                pressed_bg: color_hex(0x3a415c, 1.0),
+                border: color_hex(0x2a2f42, 1.0),
+                accent: acc,
+                accent_hover: color_hex(0xb0b5ff, 1.0),
+                accent_tint: color_hex(0x9ca2ff, 0.07),
+                accent_border: color_hex(0x9ca2ff, 0.42),
+                on_accent: contrast_ink_for(acc),
+                emerald: color_hex(0x45de88, 1.0),
+                emerald_tint: color_hex(0x45de88, 0.07),
+                amber: color_hex(0xf6be46, 1.0),
+                amber_tint: color_hex(0xf6be46, 0.07),
+                coral: color_hex(0xff8d91, 1.0),
+                coral_tint: color_hex(0xff8d91, 0.07),
+                text_primary: color_hex(0xeef1f8, 1.0),
+                text_secondary: color_hex(0xbcc4da, 1.0),
+                text_muted: color_hex(0x9ba4bf, 1.0),
+                link: color_hex(0x94b8ff, 1.0),
+                link_hover: color_hex(0xb8d2ff, 1.0),
+                role_owner: color_hex(0xf6be46, 1.0),
+                role_admin: color_hex(0xff8d91, 1.0),
+                role_moderator: acc,
+                role_trusted: color_hex(0x45de88, 1.0),
+                role_member: color_hex(0xbcc4da, 1.0),
+                role_muted: color_hex(0x9ba4bf, 1.0),
+                scrim: color_hex(0x080a10, 0.74),
+            }
         }
-        .Light => PlasmaPalette {
-            mode: .Light,
-            rail_bg: color_hex(0xe8ebf2, 1.0),
-            sidebar_bg: color_hex(0xf2f4f9, 1.0),
-            canvas_bg: color_hex(0xffffff, 1.0),
-            elevated_bg: color_hex(0xf5f7fb, 1.0),
-            code_bg: color_hex(0xeef1f7, 1.0),
-            input_bg: color_hex(0xffffff, 1.0),
-            hover_bg: color_hex(0xe6e9f2, 1.0),
-            active_bg: color_hex(0xdbe0ee, 1.0),
-            pressed_bg: color_hex(0xcfd6e8, 1.0),
-            border: color_hex(0xd6dbe8, 1.0),
-            accent: color_hex(0x585ee6, 1.0),
-            accent_hover: color_hex(0x686ef0, 1.0),
-            accent_tint: color_hex(0x585ee6, 0.14),
-            accent_border: color_hex(0x585ee6, 0.42),
-            on_accent: color_hex(0xffffff, 1.0),
-            emerald: color_hex(0x1f9f57, 1.0),
-            emerald_tint: color_hex(0x1f9f57, 0.14),
-            amber: color_hex(0xc98a12, 1.0),
-            amber_tint: color_hex(0xc98a12, 0.15),
-            coral: color_hex(0xdc3b42, 1.0),
-            coral_tint: color_hex(0xdc3b42, 0.15),
-            text_primary: color_hex(0x2a2f42, 1.0),
-            text_secondary: color_hex(0x4e566e, 1.0),
-            text_muted: color_hex(0x747d96, 1.0),
-            link: color_hex(0x1d4ed8, 1.0),
-            link_hover: color_hex(0x1e3a8a, 1.0),
-            role_owner: color_hex(0xc98a12, 1.0),
-            role_admin: color_hex(0xdc3b42, 1.0),
-            role_moderator: color_hex(0x585ee6, 1.0),
-            role_trusted: color_hex(0x1f9f57, 1.0),
-            role_member: color_hex(0x4e566e, 1.0),
-            role_muted: color_hex(0x8890a6, 1.0),
-            scrim: color_hex(0x161922, 0.46),
+        .Light => {
+            let acc = color_hex(0x454ad1, 1.0)
+            PlasmaPalette {
+                mode: .Light,
+                rail_bg: color_hex(0xe8ebf2, 1.0),
+                sidebar_bg: color_hex(0xf2f4f9, 1.0),
+                canvas_bg: color_hex(0xffffff, 1.0),
+                elevated_bg: color_hex(0xf5f7fb, 1.0),
+                code_bg: color_hex(0xeef1f7, 1.0),
+                input_bg: color_hex(0xffffff, 1.0),
+                hover_bg: color_hex(0xe6e9f2, 1.0),
+                active_bg: color_hex(0xdbe0ee, 1.0),
+                pressed_bg: color_hex(0xcfd6e8, 1.0),
+                border: color_hex(0xd6dbe8, 1.0),
+                accent: acc,
+                accent_hover: color_hex(0x3a3fc2, 1.0),
+                accent_tint: color_hex(0x454ad1, 0.10),
+                accent_border: color_hex(0x454ad1, 0.38),
+                on_accent: contrast_ink_for(acc),
+                emerald: color_hex(0x0d6b38, 1.0),
+                emerald_tint: color_hex(0x0d6b38, 0.10),
+                amber: color_hex(0x855300, 1.0),
+                amber_tint: color_hex(0x855300, 0.10),
+                coral: color_hex(0xb32027, 1.0),
+                coral_tint: color_hex(0xb32027, 0.10),
+                text_primary: color_hex(0x222738, 1.0),
+                text_secondary: color_hex(0x444c63, 1.0),
+                text_muted: color_hex(0x555e78, 1.0),
+                link: color_hex(0x1d4ed8, 1.0),
+                link_hover: color_hex(0x1e3a8a, 1.0),
+                role_owner: color_hex(0x855300, 1.0),
+                role_admin: color_hex(0xb32027, 1.0),
+                role_moderator: acc,
+                role_trusted: color_hex(0x0d6b38, 1.0),
+                role_member: color_hex(0x444c63, 1.0),
+                role_muted: color_hex(0x555e78, 1.0),
+                scrim: color_hex(0x161922, 0.46),
+            }
         }
-        .Slop => PlasmaPalette {
-            mode: .Slop,
-            rail_bg: color_hex(0x110627, 1.0),
-            sidebar_bg: color_hex(0x1a0b3b, 1.0),
-            canvas_bg: color_hex(0x150930, 1.0),
-            elevated_bg: color_hex(0x261254, 1.0),
-            code_bg: color_hex(0x1c0c40, 1.0),
-            input_bg: color_hex(0x2d1563, 1.0),
-            hover_bg: color_hex(0x361975, 1.0),
-            active_bg: color_hex(0x472094, 1.0),
-            pressed_bg: color_hex(0x5225ab, 1.0),
-            border: color_hex(0xa855f7, 0.27),
-            accent: color_hex(0xe040fb, 1.0),
-            accent_hover: color_hex(0xff4da6, 1.0),
-            accent_tint: color_hex(0xe040fb, 0.22),
-            accent_border: color_hex(0xff4da6, 0.60),
-            on_accent: color_hex(0xffffff, 1.0),
-            emerald: color_hex(0x38bdf8, 1.0),
-            emerald_tint: color_hex(0x38bdf8, 0.18),
-            amber: color_hex(0xffd166, 1.0),
-            amber_tint: color_hex(0xffd166, 0.18),
-            coral: color_hex(0xff4da6, 1.0),
-            coral_tint: color_hex(0xff4da6, 0.20),
-            text_primary: color_hex(0xf8f5ff, 1.0),
-            text_secondary: color_hex(0xd8c7ff, 1.0),
-            text_muted: color_hex(0x9e86d9, 1.0),
-            link: color_hex(0x38bdf8, 1.0),
-            link_hover: color_hex(0x7dd3fc, 1.0),
-            role_owner: color_hex(0xffd166, 1.0),
-            role_admin: color_hex(0xff4da6, 1.0),
-            role_moderator: color_hex(0xe040fb, 1.0),
-            role_trusted: color_hex(0x38bdf8, 1.0),
-            role_member: color_hex(0xd8c7ff, 1.0),
-            role_muted: color_hex(0x8872bf, 1.0),
-            scrim: color_hex(0x0c041c, 0.78),
+        .Slop => {
+            let acc = color_hex(0xe86bff, 1.0)
+            PlasmaPalette {
+                mode: .Slop,
+                rail_bg: color_hex(0x110627, 1.0),
+                sidebar_bg: color_hex(0x1a0b3b, 1.0),
+                canvas_bg: color_hex(0x150930, 1.0),
+                elevated_bg: color_hex(0x261254, 1.0),
+                code_bg: color_hex(0x1c0c40, 1.0),
+                input_bg: color_hex(0x2d1563, 1.0),
+                hover_bg: color_hex(0x361975, 1.0),
+                active_bg: color_hex(0x472094, 1.0),
+                pressed_bg: color_hex(0x5225ab, 1.0),
+                border: color_hex(0xa855f7, 0.27),
+                accent: acc,
+                accent_hover: color_hex(0xff7ec0, 1.0),
+                accent_tint: color_hex(0xe86bff, 0.08),
+                accent_border: color_hex(0xff7ec0, 0.55),
+                on_accent: contrast_ink_for(acc),
+                emerald: color_hex(0x56cef9, 1.0),
+                emerald_tint: color_hex(0x56cef9, 0.08),
+                amber: color_hex(0xffd670, 1.0),
+                amber_tint: color_hex(0xffd670, 0.08),
+                coral: color_hex(0xff7ab8, 1.0),
+                coral_tint: color_hex(0xff7ab8, 0.08),
+                text_primary: color_hex(0xf8f5ff, 1.0),
+                text_secondary: color_hex(0xdecfff, 1.0),
+                text_muted: color_hex(0xbfa9f0, 1.0),
+                link: color_hex(0x56cef9, 1.0),
+                link_hover: color_hex(0x8ee0fc, 1.0),
+                role_owner: color_hex(0xffd670, 1.0),
+                role_admin: color_hex(0xff7ab8, 1.0),
+                role_moderator: acc,
+                role_trusted: color_hex(0x56cef9, 1.0),
+                role_member: color_hex(0xdecfff, 1.0),
+                role_muted: color_hex(0xbfa9f0, 1.0),
+                scrim: color_hex(0x0c041c, 0.78),
+            }
         }
     }
 }
@@ -238,8 +287,7 @@ pub fn derive_system_palette(sys: SystemPaletteInput) -> PlasmaPalette {
     let mode: ThemeMode = if light { .Light } else { .Dark }
     let bg = sys.background
     let fg = sys.foreground
-    let acc = sys.accent
-    let urg = sys.urgent
+    let toward_hi: u32 = if light { 0x070910 } else { 0xffffff }
 
     let rail = mix_rgb(bg, 0x000000, if light { 0.08 } else { 0.36 })
     let sidebar = mix_rgb(bg, 0x000000, if light { 0.04 } else { 0.18 })
@@ -250,16 +298,22 @@ pub fn derive_system_palette(sys: SystemPaletteInput) -> PlasmaPalette {
     let active = mix_rgb(bg, fg, if light { 0.13 } else { 0.16 })
     let pressed = mix_rgb(bg, fg, if light { 0.18 } else { 0.21 })
     let border = mix_rgb(bg, fg, if light { 0.18 } else { 0.16 })
-    let txt_sec = mix_rgb(bg, fg, 0.78)
-    let txt_mut = mix_rgb(bg, fg, 0.55)
+
+    // Guarantee WCAG AA contrast against the highest-luminance (dark) / lowest-luminance (light) chrome surface (`active`).
+    let txt_pri = ensure_contrast_rgb(fg, active, toward_hi, 7.0)
+    let txt_sec = ensure_contrast_rgb(mix_rgb(bg, fg, 0.82), active, toward_hi, 5.5)
+    let txt_mut = ensure_contrast_rgb(mix_rgb(bg, fg, 0.68), active, toward_hi, 4.7)
+    let muted_role = txt_mut
+    let acc = ensure_contrast_rgb(sys.accent, active, toward_hi, 5.2)
+    let urg = ensure_contrast_rgb(sys.urgent, active, toward_hi, 5.2)
     let acc_hov = mix_rgb(acc, if light { 0x000000 } else { 0xffffff }, 0.14)
-    let link_hov = mix_rgb(acc, fg, 0.25)
+    let link_hov = mix_rgb(acc, txt_pri, 0.25)
 
     let accent_col = color_hex(acc, 1.0)
     let on_acc = contrast_ink_for(accent_col)
-    let emerald_rgb: u32 = if light { 0x1f9f57 } else { 0x34d399 }
-    let amber_rgb: u32 = if light { 0xc98a12 } else { 0xf0b232 }
-    let muted_role = mix_rgb(bg, fg, 0.48)
+    let emerald_rgb: u32 = ensure_contrast_rgb(if light { 0x0d6b38 } else { 0x45de88 }, active, toward_hi, 5.0)
+    let amber_rgb: u32 = ensure_contrast_rgb(if light { 0x855300 } else { 0xf6be46 }, active, toward_hi, 5.0)
+    let tint_a: f32 = if light { 0.10 } else { 0.07 }
 
     PlasmaPalette {
         mode,
@@ -275,16 +329,16 @@ pub fn derive_system_palette(sys: SystemPaletteInput) -> PlasmaPalette {
         border: color_hex(border, 1.0),
         accent: accent_col,
         accent_hover: color_hex(acc_hov, 1.0),
-        accent_tint: color_hex(acc, if light { 0.14 } else { 0.18 }),
-        accent_border: color_hex(acc, 0.45),
+        accent_tint: color_hex(acc, tint_a),
+        accent_border: color_hex(acc, 0.42),
         on_accent: on_acc,
         emerald: color_hex(emerald_rgb, 1.0),
-        emerald_tint: color_hex(emerald_rgb, 0.16),
+        emerald_tint: color_hex(emerald_rgb, tint_a),
         amber: color_hex(amber_rgb, 1.0),
-        amber_tint: color_hex(amber_rgb, 0.16),
+        amber_tint: color_hex(amber_rgb, tint_a),
         coral: color_hex(urg, 1.0),
-        coral_tint: color_hex(urg, 0.17),
-        text_primary: color_hex(fg, 1.0),
+        coral_tint: color_hex(urg, tint_a),
+        text_primary: color_hex(txt_pri, 1.0),
         text_secondary: color_hex(txt_sec, 1.0),
         text_muted: color_hex(txt_mut, 1.0),
         link: accent_col,
@@ -307,7 +361,7 @@ pub fn palette_by_preset(preset: str, system_colors: Option<SystemPaletteInput>)
         return palette(.Light)
     }
     if key == "tokyonight" {
-        let acc = color_hex(0x7aa2f7, 1.0)
+        let acc = color_hex(0x92b6ff, 1.0)
         return PlasmaPalette {
             mode: .Dark,
             rail_bg: color_hex(0x0d0e15, 1.0),
@@ -321,32 +375,32 @@ pub fn palette_by_preset(preset: str, system_colors: Option<SystemPaletteInput>)
             pressed_bg: color_hex(0x3b4261, 1.0),
             border: color_hex(0x292e42, 1.0),
             accent: acc,
-            accent_hover: color_hex(0x8db0ff, 1.0),
-            accent_tint: color_hex(0x7aa2f7, 0.16),
-            accent_border: color_hex(0x7aa2f7, 0.45),
+            accent_hover: color_hex(0xa8c6ff, 1.0),
+            accent_tint: color_hex(0x92b6ff, 0.08),
+            accent_border: color_hex(0x92b6ff, 0.42),
             on_accent: contrast_ink_for(acc),
-            emerald: color_hex(0x9ece6a, 1.0),
-            emerald_tint: color_hex(0x9ece6a, 0.16),
-            amber: color_hex(0xe0af68, 1.0),
-            amber_tint: color_hex(0xe0af68, 0.16),
-            coral: color_hex(0xf7768e, 1.0),
-            coral_tint: color_hex(0xf7768e, 0.18),
-            text_primary: color_hex(0xc0caf5, 1.0),
-            text_secondary: color_hex(0xa9b1d6, 1.0),
-            text_muted: color_hex(0x787c99, 1.0),
-            link: color_hex(0x7aa2f7, 1.0),
+            emerald: color_hex(0xa6d674, 1.0),
+            emerald_tint: color_hex(0xa6d674, 0.08),
+            amber: color_hex(0xebbf7a, 1.0),
+            amber_tint: color_hex(0xebbf7a, 0.08),
+            coral: color_hex(0xff8da1, 1.0),
+            coral_tint: color_hex(0xff8da1, 0.08),
+            text_primary: color_hex(0xc8d2fa, 1.0),
+            text_secondary: color_hex(0xb2badf, 1.0),
+            text_muted: color_hex(0x9ba2c2, 1.0),
+            link: acc,
             link_hover: color_hex(0xb4f9f8, 1.0),
-            role_owner: color_hex(0xe0af68, 1.0),
-            role_admin: color_hex(0xf7768e, 1.0),
-            role_moderator: color_hex(0x7aa2f7, 1.0),
-            role_trusted: color_hex(0x9ece6a, 1.0),
-            role_member: color_hex(0xa9b1d6, 1.0),
-            role_muted: color_hex(0x565f89, 1.0),
+            role_owner: color_hex(0xebbf7a, 1.0),
+            role_admin: color_hex(0xff8da1, 1.0),
+            role_moderator: acc,
+            role_trusted: color_hex(0xa6d674, 1.0),
+            role_member: color_hex(0xb2badf, 1.0),
+            role_muted: color_hex(0x9ba2c2, 1.0),
             scrim: color_hex(0x08090e, 0.76),
         }
     }
     if key == "catppuccin" {
-        let acc = color_hex(0x89b4fa, 1.0)
+        let acc = color_hex(0x99bffc, 1.0)
         return PlasmaPalette {
             mode: .Dark,
             rail_bg: color_hex(0x11111b, 1.0),
@@ -360,32 +414,32 @@ pub fn palette_by_preset(preset: str, system_colors: Option<SystemPaletteInput>)
             pressed_bg: color_hex(0x45475a, 1.0),
             border: color_hex(0x313244, 1.0),
             accent: acc,
-            accent_hover: color_hex(0x9ec2ff, 1.0),
-            accent_tint: color_hex(0x89b4fa, 0.16),
-            accent_border: color_hex(0x89b4fa, 0.45),
+            accent_hover: color_hex(0xb0cfff, 1.0),
+            accent_tint: color_hex(0x99bffc, 0.08),
+            accent_border: color_hex(0x99bffc, 0.42),
             on_accent: contrast_ink_for(acc),
-            emerald: color_hex(0xa6e3a1, 1.0),
-            emerald_tint: color_hex(0xa6e3a1, 0.16),
+            emerald: color_hex(0xade8a8, 1.0),
+            emerald_tint: color_hex(0xade8a8, 0.08),
             amber: color_hex(0xf9e2af, 1.0),
-            amber_tint: color_hex(0xf9e2af, 0.16),
-            coral: color_hex(0xf38ba8, 1.0),
-            coral_tint: color_hex(0xf38ba8, 0.18),
+            amber_tint: color_hex(0xf9e2af, 0.08),
+            coral: color_hex(0xf79cb6, 1.0),
+            coral_tint: color_hex(0xf79cb6, 0.08),
             text_primary: color_hex(0xcdd6f4, 1.0),
             text_secondary: color_hex(0xbac2de, 1.0),
-            text_muted: color_hex(0x8c93b0, 1.0),
-            link: color_hex(0x89b4fa, 1.0),
+            text_muted: color_hex(0xa3aac7, 1.0),
+            link: acc,
             link_hover: color_hex(0xb4befe, 1.0),
             role_owner: color_hex(0xf9e2af, 1.0),
-            role_admin: color_hex(0xf38ba8, 1.0),
-            role_moderator: color_hex(0x89b4fa, 1.0),
-            role_trusted: color_hex(0xa6e3a1, 1.0),
+            role_admin: color_hex(0xf79cb6, 1.0),
+            role_moderator: acc,
+            role_trusted: color_hex(0xade8a8, 1.0),
             role_member: color_hex(0xbac2de, 1.0),
-            role_muted: color_hex(0x6c7086, 1.0),
+            role_muted: color_hex(0xa3aac7, 1.0),
             scrim: color_hex(0x090912, 0.76),
         }
     }
     if key == "gruvbox" {
-        let acc = color_hex(0x83a598, 1.0)
+        let acc = color_hex(0xabcfbf, 1.0)
         return PlasmaPalette {
             mode: .Dark,
             rail_bg: color_hex(0x171819, 1.0),
@@ -399,32 +453,32 @@ pub fn palette_by_preset(preset: str, system_colors: Option<SystemPaletteInput>)
             pressed_bg: color_hex(0x504945, 1.0),
             border: color_hex(0x3c3836, 1.0),
             accent: acc,
-            accent_hover: color_hex(0x96b8ab, 1.0),
-            accent_tint: color_hex(0x83a598, 0.18),
-            accent_border: color_hex(0x83a598, 0.45),
+            accent_hover: color_hex(0xbde0d0, 1.0),
+            accent_tint: color_hex(0xabcfbf, 0.065),
+            accent_border: color_hex(0xabcfbf, 0.42),
             on_accent: contrast_ink_for(acc),
-            emerald: color_hex(0xb8bb26, 1.0),
-            emerald_tint: color_hex(0xb8bb26, 0.16),
-            amber: color_hex(0xfabd2f, 1.0),
-            amber_tint: color_hex(0xfabd2f, 0.16),
-            coral: color_hex(0xfb4934, 1.0),
-            coral_tint: color_hex(0xfb4934, 0.18),
+            emerald: color_hex(0xd0d550, 1.0),
+            emerald_tint: color_hex(0xd0d550, 0.065),
+            amber: color_hex(0xfdc446, 1.0),
+            amber_tint: color_hex(0xfdc446, 0.065),
+            coral: color_hex(0xff9484, 1.0),
+            coral_tint: color_hex(0xff9484, 0.065),
             text_primary: color_hex(0xebdbb2, 1.0),
             text_secondary: color_hex(0xd5c4a1, 1.0),
-            text_muted: color_hex(0xa89984, 1.0),
-            link: color_hex(0x83a598, 1.0),
+            text_muted: color_hex(0xbeb09a, 1.0),
+            link: acc,
             link_hover: color_hex(0x8ec07c, 1.0),
-            role_owner: color_hex(0xfabd2f, 1.0),
-            role_admin: color_hex(0xfb4934, 1.0),
-            role_moderator: color_hex(0x83a598, 1.0),
-            role_trusted: color_hex(0xb8bb26, 1.0),
+            role_owner: color_hex(0xfdc446, 1.0),
+            role_admin: color_hex(0xff9484, 1.0),
+            role_moderator: acc,
+            role_trusted: color_hex(0xd0d550, 1.0),
             role_member: color_hex(0xd5c4a1, 1.0),
-            role_muted: color_hex(0x7c6f64, 1.0),
+            role_muted: color_hex(0xbeb09a, 1.0),
             scrim: color_hex(0x0c0c0c, 0.76),
         }
     }
     if key == "matte" {
-        let acc = color_hex(0xd4a373, 1.0)
+        let acc = color_hex(0xdcaf82, 1.0)
         return PlasmaPalette {
             mode: .Dark,
             rail_bg: color_hex(0x070707, 1.0),
@@ -438,27 +492,27 @@ pub fn palette_by_preset(preset: str, system_colors: Option<SystemPaletteInput>)
             pressed_bg: color_hex(0x383838, 1.0),
             border: color_hex(0x262626, 1.0),
             accent: acc,
-            accent_hover: color_hex(0xe2b78a, 1.0),
-            accent_tint: color_hex(0xd4a373, 0.16),
-            accent_border: color_hex(0xd4a373, 0.45),
+            accent_hover: color_hex(0xe8c29b, 1.0),
+            accent_tint: color_hex(0xdcaf82, 0.08),
+            accent_border: color_hex(0xdcaf82, 0.42),
             on_accent: contrast_ink_for(acc),
-            emerald: color_hex(0x9bb48a, 1.0),
-            emerald_tint: color_hex(0x9bb48a, 0.16),
-            amber: color_hex(0xd4a373, 1.0),
-            amber_tint: color_hex(0xd4a373, 0.16),
-            coral: color_hex(0xcf6a6a, 1.0),
-            coral_tint: color_hex(0xcf6a6a, 0.18),
+            emerald: color_hex(0xa6c096, 1.0),
+            emerald_tint: color_hex(0xa6c096, 0.08),
+            amber: color_hex(0xdcaf82, 1.0),
+            amber_tint: color_hex(0xdcaf82, 0.08),
+            coral: color_hex(0xeb8c8c, 1.0),
+            coral_tint: color_hex(0xeb8c8c, 0.08),
             text_primary: color_hex(0xececec, 1.0),
-            text_secondary: color_hex(0xbababa, 1.0),
-            text_muted: color_hex(0x888888, 1.0),
-            link: color_hex(0xd4a373, 1.0),
-            link_hover: color_hex(0xead0b3, 1.0),
-            role_owner: color_hex(0xd4a373, 1.0),
-            role_admin: color_hex(0xcf6a6a, 1.0),
-            role_moderator: color_hex(0xd4a373, 1.0),
-            role_trusted: color_hex(0x9bb48a, 1.0),
-            role_member: color_hex(0xbababa, 1.0),
-            role_muted: color_hex(0x666666, 1.0),
+            text_secondary: color_hex(0xc2c2c2, 1.0),
+            text_muted: color_hex(0x999999, 1.0),
+            link: acc,
+            link_hover: color_hex(0xf0d6ba, 1.0),
+            role_owner: acc,
+            role_admin: color_hex(0xeb8c8c, 1.0),
+            role_moderator: acc,
+            role_trusted: color_hex(0xa6c096, 1.0),
+            role_member: color_hex(0xc2c2c2, 1.0),
+            role_muted: color_hex(0x999999, 1.0),
             scrim: color_hex(0x040404, 0.78),
         }
     }
@@ -1339,20 +1393,20 @@ pub fn chat_metrics(prefs: plasma.model.UiPrefs) -> ChatMetrics {
     let line_h = std.num.clamp<f32>(prefs.line_spacing, 1.0, 1.8)
     let (feed_gap, head_py, cont_py, group_gap, body_gap, block_gap, av_gap): (f32, f32, f32, f32, f32, f32, f32) =
         if prefs.density == "compact" {
-            (0.0, 2.5, 1.0, 3.0, 2.5, 3.0, 8.0)
+            (SPACE_0, SPACE_2, SPACE_2, SPACE_4, SPACE_2, SPACE_4, SPACE_8)
         } else if prefs.density == "cozy" {
-            (6.0, 8.5, 4.5, 9.0, 8.0, 9.0, 14.0)
+            (SPACE_4, SPACE_8, SPACE_4, SPACE_12, SPACE_8, SPACE_8, SPACE_16)
         } else {
-            (2.0, 5.0, 2.5, 6.0, 5.0, 6.0, 12.0)
+            (SPACE_2, SPACE_4, SPACE_2, SPACE_8, SPACE_4, SPACE_6, SPACE_12)
         }
     ChatMetrics {
         body_pt: body,
         sender_pt: body,
         h1_pt: body + 2.5,
         h2_pt: body + 1.0,
-        code_pt: std.num.max<f32>(body - 1.5, 10.0),
-        quote_pt: std.num.max<f32>(body - 0.5, 10.5),
-        meta_pt: std.num.clamp<f32>(body - 2.5, 9.5, 14.0),
+        code_pt: std.num.max<f32>(body - 1.5, TYPE_MICRO),
+        quote_pt: std.num.max<f32>(body - 0.5, TYPE_MICRO),
+        meta_pt: std.num.clamp<f32>(body - 2.5, TYPE_MICRO, TYPE_HEADER),
         line_h,
         feed_gap,
         head_pad_y: head_py,
@@ -1421,8 +1475,9 @@ pub fn draw_clipped_avatar(
             clip_children: has_img,
         })
     }
+    let mono_ink = if wcag_contrast_ratio(fg, bg) >= 4.5 { fg } else { contrast_ink_for(bg) }
     let av_txt_st = v.style(ui.Style {
-        color: .Some(fg),
+        color: .Some(mono_ink),
         font: ui.Font.aligned(font_pt, ui.FACE_BOLD, .Center),
         text_align: .Some(.Center),
     })

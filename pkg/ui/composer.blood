@@ -18,8 +18,17 @@ pub fn draw_shared_composer(
     mut v: ui.View<PlasmaMsg>,
 ) {
     let is_thread = thread_root.is_some()
-    let vw = v.width()
-    let show_kbd_hints = !is_thread && vw >= 620.0
+    let thread_open = s.active_thread_root_id.is_some() || s.right_panel is .Thread { .. }
+    let right_open = thread_open || s.right_panel is .RoomInfo || s.show_members
+    let lay = compute_workspace_layout(v.width(), s.workspace_view, right_open, s.compact_show_sidebar)
+    let avail_w: f32 = if is_thread {
+        if lay.drawer_replaces_timeline { lay.drawer_w } else { DRAWER_W }
+    } else if lay.timeline_w > 0.0 {
+        lay.timeline_w
+    } else {
+        v.width()
+    }
+    let show_kbd_hints = !is_thread && avail_w >= 560.0
     let cm = chat_metrics(s.prefs)
     let me_id = current_user_id(s)
     let can_post = room.power_levels.can_send_message(me_id)
@@ -33,78 +42,79 @@ pub fn draw_shared_composer(
 
     let outer_st = v.style(ui.Style {
         pad: if is_thread {
-            ui.Insets.all(10.0)
+            ui.Insets.all(SPACE_12)
         } else {
-            ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 12.0, specified: true }
+            ui.Insets { left: SPACE_16, top: SPACE_4, right: SPACE_16, bottom: SPACE_12, specified: true }
         },
     })
     let card_st = v.style(ui.Style {
         bg: .Some(p.elevated_bg),
         border_w: 1.0,
         border: .Some(if card_active { p.accent_border } else { p.border }),
-        radius: 12.0,
-        pad: ui.Insets.xy(11.0, 8.0),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_8),
     })
     let typing_st = v.style(ui.Style {
         color: .Some(p.text_muted),
-        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_MEDIUM),
     })
     let typing_dot_st = v.style(ui.Style {
         bg: .Some(p.accent),
         corners: .Circle,
-        radius: 3.5,
+        radius: 4.0,
     })
     let del_card_st = v.style(ui.Style {
         bg: .Some(p.coral_tint),
         border_w: 1.0,
         border: .Some(p.coral),
-        radius: 10.0,
-        pad: ui.Insets.xy(12.0, 8.0),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_8),
     })
     let del_title_st = v.style(ui.Style {
         color: .Some(p.coral),
-        font: ui.Font.sized(12.0, ui.FACE_BOLD),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_BOLD),
     })
     let del_prev_st = v.style(ui.Style {
         color: .Some(p.text_secondary),
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
     })
     let del_keep_st = v.style(ui.Style {
         border_w: 1.0,
         border: .Some(p.border),
-        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_primary, 7.0, 10.0, 4.0, 11.5, ui.FACE_SEMIBOLD)
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_primary, R_MD, SPACE_12, SPACE_4, TYPE_UI, ui.FACE_SEMIBOLD)
     })
     let del_confirm_st = v.style(pill_button_style(
-        p.coral, p.coral, contrast_ink_for(p.coral), 7.0, 11.0, 4.0, 11.5, ui.FACE_BOLD
+        p.coral, p.coral, contrast_ink_for(p.coral), R_MD, SPACE_12, SPACE_4, TYPE_UI, ui.FACE_BOLD
     ))
     let staged_st = v.style(ui.Style {
         bg: .Some(p.sidebar_bg),
         border_w: 1.0,
         border: .Some(p.accent_border),
-        radius: 8.0,
-        pad: ui.Insets.xy(10.0, 6.0),
+        radius: R_XS,
+        pad: ui.Insets.xy(SPACE_12, SPACE_6),
     })
     let staged_name_st = v.style(ui.Style {
         color: .Some(p.text_primary),
-        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
     })
     let staged_meta_st = v.style(ui.Style {
         color: .Some(p.text_muted),
-        font: ui.Font.sized(10.5, ui.FACE_MONO),
+        font: ui.Font.sized(TYPE_MICRO, ui.FACE_MONO),
     })
     let staged_rm_st = v.style(pill_button_style(
-        p.coral_tint, p.hover_bg, p.coral, 6.0, 8.0, 3.0, 10.5, ui.FACE_BOLD
+        p.coral_tint, p.hover_bg, p.coral, R_SM, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD
     ))
     let banner_rail_st = v.style(ui.Style {
         bg: .Some(if s.editing_event_id is .Some(_) { p.amber } else { p.accent }),
-        radius: 1.5,
+        corners: .Capsule,
+        radius: R_PILL,
     })
     let banner_txt_st = v.style(ui.Style {
         color: .Some(p.text_secondary),
-        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
     })
     let cancel_btn_st = v.style(pill_button_style(
-        p.sidebar_bg, p.hover_bg, p.text_muted, 6.0, 8.0, 3.0, 10.5, ui.FACE_BOLD
+        p.sidebar_bg, p.hover_bg, p.text_muted, R_SM, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD
     ))
     let attach_btn_st = v.style(ui.Style {
         bg: .Some(p.sidebar_bg),
@@ -112,11 +122,11 @@ pub fn draw_shared_composer(
         pressed_bg: .Some(p.active_bg),
         border_w: 1.0,
         border: .Some(p.border),
-        radius: 8.0,
+        radius: R_MD,
     })
     let field_st = v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 7.0),
-        radius: 8.0,
+        pad: ui.Insets.xy(SPACE_12, SPACE_6),
+        radius: R_MD,
         bg: .Some(p.input_bg),
         border_w: 1.0,
         border: .Some(p.border),
@@ -127,46 +137,46 @@ pub fn draw_shared_composer(
         font: ui.Font.sized(cm.body_pt, ui.FACE_REGULAR),
     })
     let send_btn_st = v.style(pill_button_style(
-        p.accent, p.accent_hover, p.on_accent, 9.0, 13.0, 7.0, 12.5, ui.FACE_BOLD
+        p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_BOLD
     ))
     let ac_card_st = v.style(ui.Style {
         bg: .Some(p.elevated_bg),
         border_w: 1.0,
         border: .Some(p.accent_border),
-        radius: 10.0,
-        pad: ui.Insets.xy(8.0, 6.0),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_6),
     })
     let ac_item_st = v.style(ui.Style {
         bg: .Some(p.sidebar_bg),
         hover_bg: .Some(p.accent_tint),
         border_w: 1.0,
         border: .Some(p.border),
-        radius: 7.0,
-        pad: ui.Insets.xy(10.0, 4.0),
+        radius: R_SM,
+        pad: ui.Insets.xy(SPACE_12, SPACE_4),
     })
     let ac_item_sel_st = v.style(ui.Style {
         bg: .Some(p.accent_tint),
         hover_bg: .Some(p.hover_bg),
         border_w: 1.0,
         border: .Some(p.accent_border),
-        radius: 7.0,
-        pad: ui.Insets.xy(10.0, 4.0),
+        radius: R_SM,
+        pad: ui.Insets.xy(SPACE_12, SPACE_4),
     })
     let ac_txt_st = v.style(ui.Style {
         color: .Some(p.text_primary),
-        font: ui.Font.sized(12.0, ui.FACE_MONO),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_MONO),
     })
     let hint_txt_st = v.style(ui.Style {
         color: .Some(p.text_muted),
-        font: ui.Font.sized(10.5, ui.FACE_REGULAR),
+        font: ui.Font.sized(TYPE_MICRO, ui.FACE_REGULAR),
     })
     let enc_ok_st = v.style(ui.Style {
         color: .Some(p.emerald),
-        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(TYPE_MICRO, ui.FACE_SEMIBOLD),
     })
     let enc_warn_st = v.style(ui.Style {
         color: .Some(p.amber),
-        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
+        font: ui.Font.sized(TYPE_MICRO, ui.FACE_SEMIBOLD),
     })
 
     let outer_key = if is_thread { "thread_composer_outer" } else { "composer_outer" }
@@ -175,14 +185,14 @@ pub fn draw_shared_composer(
     let input_key = if is_thread { "thread_input" } else { "composer_input" }
     let send_key = if is_thread { "thread_send_btn" } else { "send_btn" }
 
-    v.col(outer_key, ui.Box { w: .Fill, gap: 6.0, style: outer_st }) { mut v =>
+    v.col(outer_key, ui.Box { w: .Fill, gap: SPACE_6, style: outer_st }) { mut v =>
         if !is_thread && s.show_autocomplete && !s.autocomplete_items.is_empty() {
-            v.row("autocomplete_popup", ui.Box { w: .Fill, align: .Center, gap: 6.0, style: ac_card_st }) { mut v =>
+            v.row("autocomplete_popup", ui.Box { w: .Fill, align: .Center, gap: SPACE_6, style: ac_card_st }) { mut v =>
                 let cap = if s.autocomplete_items.len() > 5 { 5 } else { s.autocomplete_items.len() }
                 let sel_ix = if s.autocomplete_selected_ix < cap { s.autocomplete_selected_ix } else { 0u64 }
                 for ac_i in 0..cap {
                     let item_str = s.autocomplete_items[ac_i]
-                    v.row_at("ac_item", ac_i, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: if ac_i == sel_ix { ac_item_sel_st } else { ac_item_st } }) { mut v =>
+                    v.row_at("ac_item", ac_i, ui.Box { w: .Hug, h: .Fixed { pt: CTRL_SM }, align: .Center, justify: .Center, style: if ac_i == sel_ix { ac_item_sel_st } else { ac_item_st } }) { mut v =>
                         v.on_click(.PickAutocomplete { item: item_str.clone() })
                         v.text("t", ellipsize(item_str, 18), ac_txt_st)
                     }
@@ -197,23 +207,25 @@ pub fn draw_shared_composer(
             } else {
                 t_line.push(" are typing...")
             }
-            v.row("typing_bar", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                v.rect("tdot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: typing_dot_st })
-                v.text("tline", ellipsize(t_line, 56), typing_st)
+            let t_cap: u64 = if avail_w < 500.0 { 36 } else { 56 }
+            v.row("typing_bar", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                v.rect("tdot", ui.Box { w: .Fixed { pt: SPACE_8 }, h: .Fixed { pt: SPACE_8 }, style: typing_dot_st })
+                v.text("tline", ellipsize(t_line, t_cap), typing_st)
             }
         }
 
         if s.confirm_delete is .Some(del) && del.room_id == room.room_id && del.thread_root_id == thread_root {
-            v.row("confirm_delete_card", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: del_card_st }) { mut v =>
+            let del_cap: u64 = if is_thread { 20 } else if avail_w < 500.0 { 30 } else { 64 }
+            v.row("confirm_delete_card", ui.Box { w: .Fill, align: .Center, gap: SPACE_12, style: del_card_st }) { mut v =>
                 v.canvas_static("del_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
                     paint_trash_icon(p.coral, 14.0, mut c)
                 }
-                v.col("del_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                v.col("del_txt", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
                     v.text("hdr", if is_thread { "Delete reply?" } else { "Delete this message?" }, del_title_st)
-                    v.text("prev", ellipsize(del.preview, if is_thread { 22 } else { 72 }), del_prev_st)
+                    v.text("prev", ellipsize(del.preview, del_cap), del_prev_st)
                 }
-                v.button_box("del_keep_btn", "Keep", .Hug, .Fixed { pt: 26.0 }, del_keep_st, .CancelDeleteMessage)
-                v.button_box("del_confirm_btn", "Delete", .Hug, .Fixed { pt: 26.0 }, del_confirm_st, .ConfirmDeleteMessage)
+                v.button_box("del_keep_btn", "Keep", .Hug, .Fixed { pt: CTRL_SM }, del_keep_st, .CancelDeleteMessage)
+                v.button_box("del_confirm_btn", "Delete", .Hug, .Fixed { pt: CTRL_SM }, del_confirm_st, .ConfirmDeleteMessage)
             }
         }
 
@@ -221,51 +233,52 @@ pub fn draw_shared_composer(
             let chip_st = v.style(ui.Style {
                 border_w: 1.0,
                 border: .Some(p.accent_border),
-                ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 999.0, 7.0, 3.0, 10.0, ui.FACE_SEMIBOLD)
+                corners: .Capsule,
+                ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, R_PILL, SPACE_8, SPACE_4, TYPE_MICRO, ui.FACE_SEMIBOLD)
             })
-            v.row("slop_chips_row", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
-                v.button_box("slop_chip_linkedin", "Make it more LinkedIn", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .LinkedIn })
-                v.button_box("slop_chip_longer", "Make it longer", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .Longer })
-                v.button_box("slop_chip_empathy", "Add empathy", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .Empathy })
-                v.button_box("slop_chip_emdashes", "More em dashes --", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .EmDashes })
-                v.button_box("slop_chip_hype", "Add hype", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .Hype })
+            v.row("slop_chips_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                v.button_box("slop_chip_linkedin", "Make it more LinkedIn", .Hug, .Fixed { pt: CTRL_SM }, chip_st, .ApplySlopTransform { kind: .LinkedIn })
+                v.button_box("slop_chip_longer", "Make it longer", .Hug, .Fixed { pt: CTRL_SM }, chip_st, .ApplySlopTransform { kind: .Longer })
+                v.button_box("slop_chip_empathy", "Add empathy", .Hug, .Fixed { pt: CTRL_SM }, chip_st, .ApplySlopTransform { kind: .Empathy })
+                v.button_box("slop_chip_emdashes", "More em dashes --", .Hug, .Fixed { pt: CTRL_SM }, chip_st, .ApplySlopTransform { kind: .EmDashes })
+                v.button_box("slop_chip_hype", "Add hype", .Hug, .Fixed { pt: CTRL_SM }, chip_st, .ApplySlopTransform { kind: .Hype })
             }
         }
 
-        v.col(card_key, ui.Box { w: .Fill, gap: 7.0, style: card_st }) { mut v =>
+        v.col(card_key, ui.Box { w: .Fill, gap: SPACE_8, style: card_st }) { mut v =>
             if !is_thread && s.editing_event_id is .Some(_) {
-                v.row("compose_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                    v.stack("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: banner_rail_st }) { _ => {} }
+                v.row("compose_banner", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                    v.stack("rail", ui.Box { w: .Fixed { pt: SPACE_2 }, h: .Fixed { pt: SPACE_16 }, style: banner_rail_st }) { _ => {} }
                     v.text("lbl", "Editing message", banner_txt_st)
                     v.space()
-                    v.button_box("cancel_ctx", "Cancel", .Hug, .Fixed { pt: 24.0 }, cancel_btn_st, .CancelComposeContext)
+                    v.button_box("cancel_ctx", "Cancel", .Hug, .Fixed { pt: CTRL_SM }, cancel_btn_st, .CancelComposeContext)
                 }
             } else if !is_thread && s.reply_to is .Some(rep) {
-                v.row("compose_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                    v.stack("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: banner_rail_st }) { _ => {} }
+                v.row("compose_banner", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                    v.stack("rail", ui.Box { w: .Fixed { pt: SPACE_2 }, h: .Fixed { pt: SPACE_16 }, style: banner_rail_st }) { _ => {} }
                     let r_lbl = "Replying to "
                     r_lbl.push(ellipsize(rep.sender_name, 16))
                     r_lbl.push(": ")
-                    r_lbl.push(ellipsize(rep.preview, 32))
+                    r_lbl.push(ellipsize(rep.preview, if avail_w < 500.0 { 18 } else { 32 }))
                     v.text("lbl", r_lbl, banner_txt_st)
                     v.space()
-                    v.button_box("cancel_ctx", "Cancel", .Hug, .Fixed { pt: 24.0 }, cancel_btn_st, .CancelComposeContext)
+                    v.button_box("cancel_ctx", "Cancel", .Hug, .Fixed { pt: CTRL_SM }, cancel_btn_st, .CancelComposeContext)
                 }
             }
 
             if active_staged is .Some(att) {
-                v.row("staged_attach_strip", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: staged_st }) { mut v =>
-                    v.canvas_static("st_ico", ui.Size { w: 15.0, h: 15.0 }) { mut c =>
-                        paint_file_icon(p.accent, 15.0, mut c)
+                v.row("staged_attach_strip", ui.Box { w: .Fill, align: .Center, gap: SPACE_8, style: staged_st }) { mut v =>
+                    v.canvas_static("st_ico", ui.Size { w: SPACE_16, h: SPACE_16 }) { mut c =>
+                        paint_file_icon(p.accent, SPACE_16, mut c)
                     }
-                    v.col("st_info", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
-                        v.text("st_name", ellipsize(att.filename, 36), staged_name_st)
+                    v.col("st_info", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                        v.text("st_name", ellipsize(att.filename, if avail_w < 500.0 { 24 } else { 36 }), staged_name_st)
                         let meta_s = att.mime.clone()
                         if att.is_image { meta_s.push(" · Image") }
                         if room.is_encrypted { meta_s.push(" · AES-256-CTR encrypted") }
                         v.text("st_meta", meta_s, staged_meta_st)
                     }
-                    v.button_box("staged_rm_btn", "Remove", .Hug, .Fixed { pt: 24.0 }, staged_rm_st, .ClearStagedAttachment)
+                    v.button_box("staged_rm_btn", "Remove", .Hug, .Fixed { pt: CTRL_SM }, staged_rm_st, .ClearStagedAttachment)
                 }
             }
 
@@ -302,9 +315,9 @@ pub fn draw_shared_composer(
                 .SendComposer
             }
 
-            v.row(row_key, ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.row(row_key, ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
                 if !is_thread {
-                    v.col("attach_btn", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: attach_btn_st }) { mut v =>
+                    v.col("attach_btn", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: attach_btn_st }) { mut v =>
                         v.on_click(.PickAttachmentFile)
                         v.canvas_static("clip_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
                             paint_clip_icon(p.text_secondary, 14.0, mut c)
@@ -338,9 +351,10 @@ pub fn draw_shared_composer(
                     let model_btn_st = v.style(ui.Style {
                         border_w: 1.0,
                         border: .Some(p.emerald.with_alpha(0.50)),
-                        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.emerald, 999.0, 9.0, 5.0, 10.0, ui.FACE_BOLD)
+                        corners: .Capsule,
+                        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.emerald, R_PILL, SPACE_8, SPACE_4, TYPE_MICRO, ui.FACE_BOLD)
                     })
-                    v.button_box("slop_model_btn", slop_model_label(s.slop_model_idx), .Hug, .Fixed { pt: 34.0 }, model_btn_st, .CycleSlopModel)
+                    v.button_box("slop_model_btn", slop_model_label(s.slop_model_idx), .Hug, .Fixed { pt: CTRL_MD }, model_btn_st, .CycleSlopModel)
                 }
 
                 let submit_lbl = if !is_thread && s.editing_event_id is .Some(_) {
@@ -352,20 +366,20 @@ pub fn draw_shared_composer(
                 } else {
                     "Send"
                 }
-                v.button_box(send_key, submit_lbl, .Hug, .Fixed { pt: 36.0 }, send_btn_st, submit_msg)
+                v.button_box(send_key, submit_lbl, .Hug, .Fixed { pt: CTRL_MD }, send_btn_st, submit_msg)
             }
         }
 
         // Compact keyboard hints + encryption status strip
-        v.row("composer_foot", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+        v.row("composer_foot", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
             if show_kbd_hints {
                 v.text("kbd_hint", "Enter send · Shift+Enter newline · Up edit last", hint_txt_st)
             }
             v.space()
             if !room.bridge_name.is_empty() && room.is_encrypted {
-                v.row("enc_note", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-                    v.canvas_static("br_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
-                        paint_bridge_icon(p.amber, 11.0, mut c)
+                v.row("enc_note", ui.Box { w: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                    v.canvas_static("br_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                        paint_bridge_icon(p.amber, 12.0, mut c)
                     }
                     let bn = "Encrypted to "
                     bn.push(ellipsize(room.bridge_name, 16))
@@ -373,7 +387,7 @@ pub fn draw_shared_composer(
                     v.text("enc_txt", bn, enc_warn_st)
                 }
             } else if room.is_encrypted {
-                v.row("enc_note", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                v.row("enc_note", ui.Box { w: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
                     v.canvas_static("lk_ico", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
                         paint_lock_icon(p.emerald, 10.0, mut c)
                     }
@@ -387,7 +401,7 @@ pub fn draw_shared_composer(
         if !is_thread && s.mode is .Slop {
             let slop_foot_st = v.style(ui.Style {
                 color: .Some(p.text_muted),
-                font: ui.Font.aligned(10.0, ui.FACE_REGULAR, .Center),
+                font: ui.Font.aligned(TYPE_MICRO, ui.FACE_REGULAR, .Center),
                 text_align: .Some(.Center),
             })
             v.text_box(
@@ -435,7 +449,7 @@ test "shared multiline composer renders cleanly across multiline, staged attachm
         theme: active_kit_theme(s),
         check_viewport_read: false,
         check_text_below_6pt: true,
-        flags: ui.LINT_REDUNDANT_OVERDRAW,
+        flags: ui.LINT_REDUNDANT_OVERDRAW | ui.LINT_CONCENTRIC_RADIUS,
     }
     let findings = ui.lint_layout(w, cfg)
     if !findings.is_empty() {
@@ -445,6 +459,16 @@ test "shared multiline composer renders cleanly across multiline, staged attachm
         }
         assert false
     }
+
+    // Responsive check uses composer's available timeline width (not global window width):
+    // at 1064pt with sidebar + right drawer open, timeline_w = 421pt < 560pt -> hides kbd_hint
+    s.show_members = true
+    s.right_panel = .RoomInfo
+    let w_tight = ui.Scene.open<PlasmaMsg>(256, 1064.0, 640.0)
+    let _ = w_tight.step_with(s, mut sh, ui.OutlineText {}, draw_composer_harness)
+    let kbd_id = ui.key("comp_root").child("composer_outer").child("composer_foot").child("kbd_hint")
+    assert w_tight.rect_of(kbd_id).is_none()
+    assert ui.lint_layout(w_tight, cfg).is_empty()
 
     // Thread mode audit
     s.active_thread_root_id = .Some(r"$ev_hq_4")

@@ -13,7 +13,7 @@ priv fn assert_clean_layout(w: ui.Scene<PlasmaMsg>, mode: ThemeMode) {
         theme: kit_theme_of(mode),
         check_viewport_read: false, // Responsive layout intentionally reads v.width() for breakpoints.
         check_text_below_6pt: true,
-        flags: ui.LINT_REDUNDANT_OVERDRAW,
+        flags: ui.LINT_REDUNDANT_OVERDRAW | ui.LINT_CONCENTRIC_RADIUS,
     }
     let findings = ui.lint_layout(w, cfg)
     if !findings.is_empty() {
@@ -532,6 +532,7 @@ test "Security modal SAS Confirm and Cancel update state and emit UiAction" {
     let adv_sec_btn = ui.key("plasma_root")
         .child("workspace")
         .child("settings_view")
+        .child("settings_body")
         .child("settings_scroll")
         .child("settings_inner")
         .child("verify_card")
@@ -777,6 +778,7 @@ test "Security and Recovery modal: Bootstrap Cross-Signing, Backup, Restore, and
     let adv_sec_btn = ui.key("plasma_root")
         .child("workspace")
         .child("settings_view")
+        .child("settings_body")
         .child("settings_scroll")
         .child("settings_inner")
         .child("verify_card")
@@ -909,7 +911,9 @@ test "Search Ctrl+F, Pins, Directory, and Attach File modals render cleanly and 
         .child("workspace")
         .child("explore_view")
         .child("ev_rooms_scroll")
-        .child("ev_room").index(3)
+        .child("ev_grid_row").index(1)
+        .child("ev_card").index(3)
+        .child("c_foot")
         .child("ev_act_btn")
     w.input_with(mut s, .Activate { id: knock_btn }, draw, on_scene)
     let dir_acts = s.drain_actions()
@@ -2159,6 +2163,7 @@ test "Security modal rolls up sessions per user, sorts by last activity, expands
     let adv_sec_btn = ui.key("plasma_root")
         .child("workspace")
         .child("settings_view")
+        .child("settings_body")
         .child("settings_scroll")
         .child("settings_inner")
         .child("verify_card")
@@ -2317,6 +2322,7 @@ test "Settings Notifications manages separate room & DM defaults and one-shot Ap
     let inner = ui.key("plasma_root")
         .child("workspace")
         .child("settings_view")
+        .child("settings_body")
         .child("settings_scroll")
         .child("settings_inner")
 
@@ -2452,4 +2458,83 @@ test "Highlighting or selecting head and continuation messages causes 0.0pt layo
     let cont_after_head_sel = w.rect_of(cont_id).get()?
     assert head_sel.y == head_idle.y && head_sel.h == head_idle.h
     assert cont_after_head_sel.y == cont_idle.y && cont_after_head_sel.h == cont_idle.h
+}
+
+test "DESIGN.md WCAG AA contrast audit passes across all 7 theme presets in Chat and Settings views" {
+    let presets: [str; 7] = ["obsidian", "alabaster", "tokyonight", "catppuccin", "gruvbox", "matte", "system"]
+    let sys_dark = SystemPaletteInput {
+        background: 0x181a24,
+        foreground: 0xe6e9f2,
+        accent: 0x7aa2f7,
+        urgent: 0xf7768e,
+        source: "omarchy",
+    }
+    for pi in 0..7u64 {
+        let preset = presets[pi].clone()
+        let pal = palette_by_preset(preset.clone(), .Some(sys_dark.clone()))
+        let s = PlasmaUiState.new_demo(pal.mode)
+        s.system_theme_colors = .Some(sys_dark.clone())
+        s.prefs.theme_preset = preset.clone()
+        let w = ui.Scene.open<PlasmaMsg>(2048, 1440.0, 900.0)
+        let sh = ui.FakeShell {}
+
+        // Chat view
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert_clean_layout(w, pal.mode)
+        let c_findings: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(w, ui.ContrastConfig { theme: kit_theme_of(pal.mode), min_text: 4.5, min_ui: 3.0 }, mut c_findings)
+        if !c_findings.is_empty() {
+            for fi in 0..c_findings.len() {
+                let f0 = c_findings[fi]
+                let _ = dbg("contrast [${preset} Chat] node=${f0.node}: ${f0.detail} ratio=${f0.measured} min=${f0.limit}")
+            }
+            assert false
+        }
+
+        // Settings -> Notifications view
+        s.workspace_view = .Settings
+        s.settings_section = .Notifications
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert_clean_layout(w, pal.mode)
+        let s_findings: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(w, ui.ContrastConfig { theme: kit_theme_of(pal.mode), min_text: 4.5, min_ui: 3.0 }, mut s_findings)
+        if !s_findings.is_empty() {
+            for fi in 0..s_findings.len() {
+                let f0 = s_findings[fi]
+                let _ = dbg("contrast [${preset} Settings] node=${f0.node}: ${f0.detail} ratio=${f0.measured} min=${f0.limit}")
+            }
+            assert false
+        }
+
+        // Explore view
+        s.workspace_view = .Explore
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert_clean_layout(w, pal.mode)
+        let e_findings: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(w, ui.ContrastConfig { theme: kit_theme_of(pal.mode), min_text: 4.5, min_ui: 3.0 }, mut e_findings)
+        if !e_findings.is_empty() {
+            for fi in 0..e_findings.len() {
+                let f0 = e_findings[fi]
+                let _ = dbg("contrast [${preset} Explore] node=${f0.node}: ${f0.detail} ratio=${f0.measured} min=${f0.limit}")
+            }
+            assert false
+        }
+
+        // Search view
+        s.workspace_view = .Search
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert_clean_layout(w, pal.mode)
+        let q_findings: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(w, ui.ContrastConfig { theme: kit_theme_of(pal.mode), min_text: 4.5, min_ui: 3.0 }, mut q_findings)
+        if !q_findings.is_empty() {
+            for fi in 0..q_findings.len() {
+                let f0 = q_findings[fi]
+                let _ = dbg("contrast [${preset} Search] node=${f0.node}: ${f0.detail} ratio=${f0.measured} min=${f0.limit}")
+            }
+            assert false
+        }
+    }
 }
