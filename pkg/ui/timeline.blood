@@ -820,6 +820,7 @@ priv fn is_grouped_continuation(prev: plasma.model.TimelineItem, cur: plasma.mod
     if cur.reply_to is .Some(_) { return false }
     if prev.redacted || cur.redacted { return false }
     if prev.sender != cur.sender { return false }
+    if prev.via != cur.via { return false }
     if utc_day_number(prev.origin_server_ts) != utc_day_number(cur.origin_server_ts) { return false }
     let diff = if cur.origin_server_ts >= prev.origin_server_ts {
         cur.origin_server_ts - prev.origin_server_ts
@@ -827,10 +828,6 @@ priv fn is_grouped_continuation(prev: plasma.model.TimelineItem, cur: plasma.mod
         prev.origin_server_ts - cur.origin_server_ts
     }
     diff <= 300000
-}
-
-priv fn on_composer_change(move ch: ui.FieldChange) -> PlasmaMsg {
-    .ComposerChanged(move ch)
 }
 
 priv fn sender_trust_of(item: plasma.model.TimelineItem) -> plasma.model.DeviceTrust {
@@ -854,90 +851,281 @@ priv fn scaled_image_dims(w: u32, h: u32, max_w: f32, max_h: f32) -> (f32, f32) 
     (std.num.max<f32>(48.0, fw * scale), std.num.max<f32>(48.0, fh * scale))
 }
 
-priv fn draw_message_actions(
+priv const QUICK_REACT_EMOJIS: [str; 8] = [
+    "👍", "❤️", "😂", "🔥", "🎉", "👀", "✅", "🚀",
+]
+
+/// Draws quiet E2EE anomaly-only indicators (never stamps "Verified" on every message):
+/// - Amber `"Unencrypted"` badge if an encrypted room contains an unencrypted settled message.
+/// - Coral `"Blocked"` badge if the sender device trust is `.Blacklisted`.
+pub fn draw_e2ee_anomaly_badges(
+    room: plasma.model.RoomSummary,
     item: plasma.model.TimelineItem,
-    can_edit: bool,
-    can_delete: bool,
-    is_selected: bool,
     p: PlasmaPalette,
     mut v: ui.View<PlasmaMsg>,
 ) {
-    if item.redacted || item.kind is .Redacted { return }
+    let is_sending = item.delivery_status is .Sending
+    if room.is_encrypted && !item.encrypted && !item.redacted && !is_sending {
+        let warn_pill_st = v.style(ui.Style {
+            bg: .Some(p.amber_tint),
+            border_w: 1.0,
+            border: .Some(p.amber.with_alpha(0.45)),
+            corners: .Capsule,
+            radius: 999.0,
+            pad: ui.Insets.xy(6.0, 1.5),
+        })
+        let warn_txt_st = v.style(ui.Style {
+            color: .Some(p.amber),
+            font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+            text_align: .Some(.Center),
+        })
+        v.row("unenc_warn", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: warn_pill_st }) { mut v =>
+            v.text("ul", "Unencrypted", warn_txt_st)
+        }
+    }
+    if sender_trust_of(item) is .Blacklisted {
+        let blk_pill_st = v.style(ui.Style {
+            bg: .Some(p.coral_tint),
+            border_w: 1.0,
+            border: .Some(p.coral.with_alpha(0.45)),
+            corners: .Capsule,
+            radius: 999.0,
+            pad: ui.Insets.xy(6.0, 1.5),
+        })
+        let blk_txt_st = v.style(ui.Style {
+            color: .Some(p.coral),
+            font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+            text_align: .Some(.Center),
+        })
+        v.row("blocked_warn", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: blk_pill_st }) { mut v =>
+            v.text("bl", "Blocked", blk_txt_st)
+        }
+    }
+}
 
-    let act_btn_st = v.style(ui.Style {
-        border_w: 1.0,
-        border: .Some(p.border),
-        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 6.0, 7.0, 2.5, 10.5, ui.FACE_SEMIBOLD)
-    })
-    let del_btn_st = v.style(ui.Style {
-        border_w: 1.0,
-        border: .Some(p.coral.with_alpha(0.45)),
-        ..pill_button_style(p.coral_tint, p.hover_bg, p.coral, 6.0, 7.0, 2.5, 10.5, ui.FACE_SEMIBOLD)
-    })
-
-    let react_btn_st = v.style(ui.Style {
+/// Draws a sleek 1-click quick-react emoji strip with 8 curated emojis plus a `+` full picker trigger.
+pub fn draw_quick_react_strip(
+    event_id: str,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let bar_st = v.style(ui.Style {
         bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: 9.0,
+        pad: ui.Insets.xy(5.0, 3.0),
+    })
+    let tile_st = v.style(ui.Style {
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: 6.0,
+    })
+    let more_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
         hover_bg: .Some(p.hover_bg),
         pressed_bg: .Some(p.active_bg),
         border_w: 1.0,
         border: .Some(p.border),
         radius: 6.0,
-        pad: ui.Insets.xy(6.0, 0.0),
     })
-    let react_lbl_st = v.style(ui.Style {
+    let more_txt_st = v.style(ui.Style {
         color: .Some(p.text_secondary),
-        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
+        font: ui.Font.aligned(12.5, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
     })
 
-    v.row("msg_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-        v.row("act_react", ui.Box { w: .Hug, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, gap: 4.0, style: react_btn_st }) { mut v =>
-            v.on_click(.OpenEmojiPicker { event_id: item.event_id.clone() })
-            v.canvas_static("em_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
-                paint_smiley_icon(p.text_secondary, 12.0, mut c)
+    v.row("quick_react_bar", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 3.0, style: bar_st }) { mut v =>
+        for ei in 0..8u64 {
+            let em = QUICK_REACT_EMOJIS[ei]
+            v.col("qr_${ei}", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: tile_st }) { mut v =>
+                v.on_click(.QuickReact { event_id: event_id.clone(), key: em.clone() })
+                v.canvas_static("em", ui.Size { w: 15.0, h: 15.0 }) { mut c =>
+                    paint_reaction_emoji(em, p, 15.0, mut c)
+                }
             }
-            v.text("lbl", "React", react_lbl_st)
         }
-        v.button_box("act_reply", "Reply", .Hug, .Fixed { pt: 22.0 }, act_btn_st, .StartReply { event_id: item.event_id.clone() })
-        if is_selected && can_edit {
-            v.button_box("act_edit", "Edit", .Hug, .Fixed { pt: 22.0 }, act_btn_st, .StartEdit { event_id: item.event_id.clone() })
-        }
-        if is_selected && can_delete {
-            v.button_box("act_del", "Delete", .Hug, .Fixed { pt: 22.0 }, del_btn_st, .RedactMessage { event_id: item.event_id.clone() })
+        v.col("qr_more_btn", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: more_st }) { mut v =>
+            v.on_click(.OpenEmojiPicker { event_id: event_id.clone() })
+            v.text("plus", "+", more_txt_st)
         }
     }
 }
 
-priv fn draw_selected_extra_actions(
+priv fn draw_message_actions(
     item: plasma.model.TimelineItem,
+    can_edit: bool,
+    can_delete: bool,
+    quick_react_open: bool,
     p: PlasmaPalette,
     mut v: ui.View<PlasmaMsg>,
 ) {
     if item.redacted || item.kind is .Redacted { return }
-    let act_btn_st = v.style(ui.Style {
+
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
         border_w: 1.0,
         border: .Some(p.border),
-        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 6.0, 8.0, 2.5, 10.5, ui.FACE_SEMIBOLD)
+        radius: 8.0,
+        pad: ui.Insets.xy(3.0, 2.0),
     })
-    let pin_btn_st = v.style(ui.Style {
-        border_w: 1.0,
-        border: .Some(if item.pinned { p.amber } else { p.border }),
-        ..pill_button_style(
-            if item.pinned { p.amber_tint } else { p.elevated_bg },
-            p.hover_bg,
-            if item.pinned { p.amber } else { p.text_secondary },
-            6.0, 8.0, 2.5, 10.5, ui.FACE_SEMIBOLD
-        )
+    let ico_btn_st = v.style(ui.Style {
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: 6.0,
+    })
+    let ico_active_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: 6.0,
+    })
+    let pin_active_st = v.style(ui.Style {
+        bg: .Some(p.amber_tint),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: 6.0,
+    })
+    let del_ico_st = v.style(ui.Style {
+        hover_bg: .Some(p.coral_tint),
+        pressed_bg: .Some(p.coral_tint),
+        radius: 6.0,
     })
 
-    v.row("sel_tools_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-        v.button_box("act_thread", "Thread", .Hug, .Fixed { pt: 22.0 }, act_btn_st, .OpenThread { root_event_id: item.event_id.clone() })
-        v.button_box("act_pin", if item.pinned { "Unpin" } else { "Pin" }, .Hug, .Fixed { pt: 22.0 }, pin_btn_st, .TogglePinEvent { event_id: item.event_id.clone() })
+    v.row("msg_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0, style: bar_st }) { mut v =>
+        v.col("act_react", ui.Box {
+            w: .Fixed { pt: 24.0 },
+            h: .Fixed { pt: 22.0 },
+            align: .Center,
+            justify: .Center,
+            style: if quick_react_open { ico_active_st } else { ico_btn_st },
+        }) { mut v =>
+            v.on_click(.ToggleQuickReact { event_id: item.event_id.clone() })
+            v.canvas_static("em_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                paint_smiley_icon(if quick_react_open { p.accent } else { p.text_secondary }, 12.0, mut c)
+            }
+        }
+        v.col("act_reply", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: ico_btn_st }) { mut v =>
+            v.on_click(.StartReply { event_id: item.event_id.clone() })
+            v.canvas_static("rep_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                paint_reply_icon(p.text_secondary, 12.0, mut c)
+            }
+        }
+        v.col("act_thread", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: ico_btn_st }) { mut v =>
+            v.on_click(.OpenThread { root_event_id: item.event_id.clone() })
+            v.canvas_static("th_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                paint_thread_icon(p.text_secondary, 12.0, mut c)
+            }
+        }
+        v.col("act_pin", ui.Box {
+            w: .Fixed { pt: 24.0 },
+            h: .Fixed { pt: 22.0 },
+            align: .Center,
+            justify: .Center,
+            style: if item.pinned { pin_active_st } else { ico_btn_st },
+        }) { mut v =>
+            v.on_click(.TogglePinEvent { event_id: item.event_id.clone() })
+            v.canvas_static("pin_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                paint_pin_icon(if item.pinned { p.amber } else { p.text_secondary }, 12.0, mut c)
+            }
+        }
+        if can_edit {
+            v.col("act_edit", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: ico_btn_st }) { mut v =>
+                v.on_click(.StartEdit { event_id: item.event_id.clone() })
+                v.canvas_static("ed_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                    paint_edit_icon(p.text_secondary, 12.0, mut c)
+                }
+            }
+        }
+        if can_delete {
+            v.col("act_del", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: del_ico_st }) { mut v =>
+                v.on_click(.RequestDeleteMessage { event_id: item.event_id.clone() })
+                v.canvas_static("del_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                    paint_trash_icon(p.coral, 12.0, mut c)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_delivery_status_strip(
+    item: plasma.model.TimelineItem,
+    avail_w: f32,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let is_failed = item.delivery_status is .Failed || item.send_failed
+    if !is_failed { return }
+
+    let strip_st = v.style(ui.Style {
+        bg: .Some(p.coral_tint),
+        border_w: 1.0,
+        border: .Some(p.coral.with_alpha(0.55)),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let err_hdr_st = v.style(ui.Style {
+        color: .Some(p.coral),
+        font: ui.Font.sized(11.0, ui.FACE_BOLD),
+    })
+    let err_sub_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(10.5, ui.FACE_REGULAR),
+    })
+    let retry_btn_st = v.style(pill_button_style(
+        p.coral, p.coral, contrast_ink_for(p.coral), 6.0, 9.0, 3.0, 10.5, ui.FACE_BOLD
+    ))
+    let edit_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_primary, 6.0, 9.0, 3.0, 10.5, ui.FACE_SEMIBOLD)
+    })
+    let discard_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.coral.with_alpha(0.45)),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.coral, 6.0, 9.0, 3.0, 10.5, ui.FACE_SEMIBOLD)
+    })
+
+    let err_detail: str = match item.send_error {
+        .Some(e) if !e.trim().is_empty() => ellipsize(e.trim(), if avail_w < 340.0 { 32 } else { 44 })
+        _ => ""
+    }
+
+    if avail_w < 380.0 {
+        v.col("delivery_failed_bar", ui.Box { w: .Fill, min_w: 0.0, gap: 6.0, style: strip_st }) { mut v =>
+            v.col("df_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                v.text("df_hdr", "Failed to send", err_hdr_st)
+                if !err_detail.is_empty() {
+                    v.text_box("df_err", err_detail, .Fill, .Hug, err_sub_st)
+                }
+            }
+            v.row("df_btns", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.button_box("retry_send_btn", "Retry", .Hug, .Fixed { pt: 24.0 }, retry_btn_st, .RetryPendingSend { local_id: item.local_send_id })
+                v.button_box("edit_send_btn", "Edit", .Hug, .Fixed { pt: 24.0 }, edit_btn_st, .EditPendingSend { local_id: item.local_send_id })
+                v.button_box("discard_send_btn", "Discard", .Hug, .Fixed { pt: 24.0 }, discard_btn_st, .DiscardPendingSend { local_id: item.local_send_id })
+            }
+        }
+    } else {
+        v.row("delivery_failed_bar", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 8.0, style: strip_st }) { mut v =>
+            v.text("df_hdr", "Failed to send", err_hdr_st)
+            if !err_detail.is_empty() {
+                v.text("df_err", "· ${err_detail}", err_sub_st)
+            }
+            v.space()
+            v.button_box("retry_send_btn", "Retry", .Hug, .Fixed { pt: 24.0 }, retry_btn_st, .RetryPendingSend { local_id: item.local_send_id })
+            v.button_box("edit_send_btn", "Edit", .Hug, .Fixed { pt: 24.0 }, edit_btn_st, .EditPendingSend { local_id: item.local_send_id })
+            v.button_box("discard_send_btn", "Discard", .Hug, .Fixed { pt: 24.0 }, discard_btn_st, .DiscardPendingSend { local_id: item.local_send_id })
+        }
     }
 }
 
 priv fn draw_message_media_and_reactions(
     s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
     item: plasma.model.TimelineItem,
+    avail_w: f32,
+    show_thread_chip: bool,
+    show_read_receipts: bool,
     p: PlasmaPalette,
     mut v: ui.View<PlasmaMsg>,
 ) {
@@ -986,10 +1174,12 @@ priv fn draw_message_media_and_reactions(
             || (s.hidden_image_set.is_empty() && s.prefs.hidden_image_events.contains(item.event_id))
         )
         let uploaded_img = lookup_image(s, .Some(media.url.clone()))
-        let fname = if media.filename.is_empty() { "attachment" } else { ellipsize(media.filename, 28) }
+        let compact_media = avail_w < 340.0
+        let fname_cap: u64 = if compact_media { 18 } else { 28 }
+        let fname = if media.filename.is_empty() { "attachment" } else { ellipsize(media.filename, fname_cap) }
         let meta_desc: str = ""
         if !media.mime.is_empty() {
-            meta_desc.push(ellipsize(media.mime, 22))
+            meta_desc.push(ellipsize(media.mime, if compact_media { 16 } else { 22 }))
         }
         let sz_s = format_byte_size(media.size)
         if !sz_s.is_empty() {
@@ -1011,38 +1201,69 @@ priv fn draw_message_media_and_reactions(
         })
 
         if image_hidden {
-            v.row("media_box", ui.Box { w: .Hug, align: .Center, gap: 10.0, style: media_card_st }) { mut v =>
-                v.canvas_static("hid_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
-                    paint_eye_icon(p.text_muted, 14.0, true, mut c)
-                }
-                v.text("hid_lbl", "Image hidden · $fname", media_sub_st)
-                v.row("show_img_btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, style: sub_act_st }) { mut v =>
-                    v.on_click(.ToggleHideImage { event_id: item.event_id.clone() })
-                    v.canvas_static("sh_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
-                        paint_eye_icon(p.text_secondary, 11.0, false, mut c)
-                    }
-                    v.text("lbl", "Show", sub_act_txt)
-                }
-                if !media.url.is_empty() {
-                    v.row("dl_media_btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, style: sub_act_st }) { mut v =>
-                        v.on_click(.DownloadMedia { event_id: item.event_id.clone() })
-                        v.canvas_static("dl_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
-                            paint_download_icon(p.text_secondary, 11.0, mut c)
+            if compact_media {
+                v.col("media_box", ui.Box { w: .Fill, min_w: 0.0, gap: 6.0, style: media_card_st }) { mut v =>
+                    v.row("hid_top", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        v.canvas_static("hid_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                            paint_eye_icon(p.text_muted, 14.0, true, mut c)
                         }
-                        v.text("lbl", "Download", sub_act_txt)
+                        v.text("hid_lbl", "Hidden · $fname", media_sub_st)
+                    }
+                    v.row("hid_btns", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        v.row("show_img_btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, style: sub_act_st }) { mut v =>
+                            v.on_click(.ToggleHideImage { event_id: item.event_id.clone() })
+                            v.canvas_static("sh_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                                paint_eye_icon(p.text_secondary, 11.0, false, mut c)
+                            }
+                            v.text("lbl", "Show", sub_act_txt)
+                        }
+                        if !media.url.is_empty() {
+                            v.row("dl_media_btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, style: sub_act_st }) { mut v =>
+                                v.on_click(.DownloadMedia { event_id: item.event_id.clone() })
+                                v.canvas_static("dl_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                                    paint_download_icon(p.text_secondary, 11.0, mut c)
+                                }
+                                v.text("lbl", "Download", sub_act_txt)
+                            }
+                        }
+                    }
+                }
+            } else {
+                v.row("media_box", ui.Box { w: .Hug, align: .Center, gap: 10.0, style: media_card_st }) { mut v =>
+                    v.canvas_static("hid_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                        paint_eye_icon(p.text_muted, 14.0, true, mut c)
+                    }
+                    v.text("hid_lbl", "Image hidden · $fname", media_sub_st)
+                    v.row("show_img_btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, style: sub_act_st }) { mut v =>
+                        v.on_click(.ToggleHideImage { event_id: item.event_id.clone() })
+                        v.canvas_static("sh_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                            paint_eye_icon(p.text_secondary, 11.0, false, mut c)
+                        }
+                        v.text("lbl", "Show", sub_act_txt)
+                    }
+                    if !media.url.is_empty() {
+                        v.row("dl_media_btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, style: sub_act_st }) { mut v =>
+                            v.on_click(.DownloadMedia { event_id: item.event_id.clone() })
+                            v.canvas_static("dl_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                                paint_download_icon(p.text_secondary, 11.0, mut c)
+                            }
+                            v.text("lbl", "Download", sub_act_txt)
+                        }
                     }
                 }
             }
         } else {
-            v.col("media_box", ui.Box { w: .Hug, gap: 6.0, style: media_card_st }) { mut v =>
+            let max_img_w = std.num.min<f32>(360.0, std.num.max<f32>(120.0, avail_w - 24.0))
+            let max_img_h = std.num.min<f32>(260.0, max_img_w * 0.75)
+            v.col("media_box", ui.Box { w: if compact_media { .Fill } else { .Hug }, min_w: 0.0, gap: 6.0, style: media_card_st }) { mut v =>
                 if is_image_media && uploaded_img is .Some(img_id) {
-                    let (iw, ih) = scaled_image_dims(media.w, media.h, 360.0, 260.0)
+                    let (iw, ih) = scaled_image_dims(media.w, media.h, max_img_w, max_img_h)
                     v.col("inline_img_btn", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: ih }, style: v.style(ui.Style { radius: 8.0, clip_children: true }) }) { mut v =>
                         v.on_click(.OpenImageLightbox { event_id: item.event_id.clone() })
                         v.image("inline_img", ui.Size { w: iw, h: ih }, img_id)
                     }
                 }
-                v.row("media_meta", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.row("media_meta", ui.Box { w: if compact_media { .Fill } else { .Hug }, align: .Center, gap: 8.0 }) { mut v =>
                     v.col("media_ico_box", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: icon_box_st }) { mut v =>
                         match item.kind {
                             .Audio => {
@@ -1062,7 +1283,7 @@ priv fn draw_message_media_and_reactions(
                             }
                         }
                     }
-                    v.col("media_text", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                    v.col("media_text", ui.Box { w: if compact_media { .Fill } else { .Hug }, min_w: 0.0, gap: 2.0 }) { mut v =>
                         v.row("m_top", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                             v.text("fname", fname, media_lbl_st)
                             if is_enc_media {
@@ -1078,26 +1299,54 @@ priv fn draw_message_media_and_reactions(
                             v.text("msub", meta_desc, media_sub_st)
                         }
                     }
-                    if !media.url.is_empty() && uploaded_img is .None && is_image_media {
-                        let btn_lbl = if is_enc_media { "Decrypt" } else { "Load" }
-                        v.button_box("load_media", btn_lbl, .Hug, .Fixed { pt: 24.0 }, fetch_btn_st, .FetchDecryptedMedia { event_id: item.event_id.clone() })
-                    }
-                    if !media.url.is_empty() {
-                        v.row("dl_media_btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, style: sub_act_st }) { mut v =>
-                            v.on_click(.DownloadMedia { event_id: item.event_id.clone() })
-                            v.canvas_static("dl_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
-                                paint_download_icon(p.text_secondary, 11.0, mut c)
+                    if !compact_media {
+                        if !media.url.is_empty() && uploaded_img is .None && is_image_media {
+                            let btn_lbl = if is_enc_media { "Decrypt" } else { "Load" }
+                            v.button_box("load_media", btn_lbl, .Hug, .Fixed { pt: 24.0 }, fetch_btn_st, .FetchDecryptedMedia { event_id: item.event_id.clone() })
+                        }
+                        if !media.url.is_empty() {
+                            v.row("dl_media_btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, style: sub_act_st }) { mut v =>
+                                v.on_click(.DownloadMedia { event_id: item.event_id.clone() })
+                                v.canvas_static("dl_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                                    paint_download_icon(p.text_secondary, 11.0, mut c)
+                                }
+                                v.text("lbl", "Download", sub_act_txt)
                             }
-                            v.text("lbl", "Download", sub_act_txt)
+                        }
+                        if is_image_media {
+                            v.row("hide_img_btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, style: sub_act_st }) { mut v =>
+                                v.on_click(.ToggleHideImage { event_id: item.event_id.clone() })
+                                v.canvas_static("hd_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                                    paint_eye_icon(p.text_secondary, 11.0, true, mut c)
+                                }
+                                v.text("lbl", "Hide", sub_act_txt)
+                            }
                         }
                     }
-                    if is_image_media {
-                        v.row("hide_img_btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, style: sub_act_st }) { mut v =>
-                            v.on_click(.ToggleHideImage { event_id: item.event_id.clone() })
-                            v.canvas_static("hd_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
-                                paint_eye_icon(p.text_secondary, 11.0, true, mut c)
+                }
+                if compact_media {
+                    v.row("media_actions", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        if !media.url.is_empty() && uploaded_img is .None && is_image_media {
+                            let btn_lbl = if is_enc_media { "Decrypt" } else { "Load" }
+                            v.button_box("load_media", btn_lbl, .Hug, .Fixed { pt: 24.0 }, fetch_btn_st, .FetchDecryptedMedia { event_id: item.event_id.clone() })
+                        }
+                        if !media.url.is_empty() {
+                            v.row("dl_media_btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, style: sub_act_st }) { mut v =>
+                                v.on_click(.DownloadMedia { event_id: item.event_id.clone() })
+                                v.canvas_static("dl_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                                    paint_download_icon(p.text_secondary, 11.0, mut c)
+                                }
+                                v.text("lbl", "Download", sub_act_txt)
                             }
-                            v.text("lbl", "Hide", sub_act_txt)
+                        }
+                        if is_image_media {
+                            v.row("hide_img_btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, style: sub_act_st }) { mut v =>
+                                v.on_click(.ToggleHideImage { event_id: item.event_id.clone() })
+                                v.canvas_static("hd_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                                    paint_eye_icon(p.text_secondary, 11.0, true, mut c)
+                                }
+                                v.text("lbl", "Hide", sub_act_txt)
+                            }
                         }
                     }
                 }
@@ -1105,66 +1354,105 @@ priv fn draw_message_media_and_reactions(
         }
     }
 
-    // Link Preview Embed Card (3pt left accent bar)
-    if !item.redacted && item.link_preview is .Some(lp) {
-        let lp_clickable = s.prefs.clickable_urls && is_valid_http_url(lp.url)
-        let lp_card_st = v.style(ui.Style {
-            bg: .Some(p.elevated_bg),
-            hover_bg: if lp_clickable { .Some(p.hover_bg) } else { .None },
-            pressed_bg: if lp_clickable { .Some(p.active_bg) } else { .None },
-            border_w: 1.0,
-            border: .Some(if lp_clickable { p.accent_border } else { p.border }),
-            radius: 9.0,
-            pad: ui.Insets.xy(10.0, 8.0),
-        })
-        let lp_bar_st = v.style(ui.Style {
-            bg: .Some(p.accent),
-            radius: 1.5,
-        })
-        let lp_site_st = v.style(ui.Style {
-            color: .Some(p.accent),
-            font: ui.Font.sized(10.5, ui.FACE_BOLD),
-        })
-        let lp_title_st = v.style(ui.Style {
-            color: .Some(p.text_primary),
-            font: ui.Font.sized(12.5, ui.FACE_BOLD),
-        })
-        let lp_desc_st = v.style(ui.Style {
-            color: .Some(p.text_secondary),
-            font: ui.Font.sized(11.5, ui.FACE_REGULAR),
-        })
+    // On-Demand E2EE Link Previews (respects `s.prefs.link_previews_enabled`)
+    if !item.redacted && s.prefs.link_previews_enabled {
+        let lp_revealed = !room.is_encrypted || s.reveal_link_preview_events.contains(item.event_id)
+        let resolved_lp: Option<plasma.model.LinkPreview> = match item.link_preview {
+            .Some(lp) => .Some(lp.clone())
+            .None => s.cached_link_previews.get_cloned(link_preview_cache_key(room.room_id, item.event_id))
+        }
+        if lp_revealed && resolved_lp is .Some(lp) {
+            let lp_clickable = s.prefs.clickable_urls && is_valid_http_url(lp.url)
+            let lp_card_st = v.style(ui.Style {
+                bg: .Some(p.elevated_bg),
+                hover_bg: if lp_clickable { .Some(p.hover_bg) } else { .None },
+                pressed_bg: if lp_clickable { .Some(p.active_bg) } else { .None },
+                border_w: 1.0,
+                border: .Some(if lp_clickable { p.accent_border } else { p.border }),
+                radius: 9.0,
+                pad: ui.Insets.xy(10.0, 8.0),
+            })
+            let lp_bar_st = v.style(ui.Style {
+                bg: .Some(p.accent),
+                radius: 1.5,
+            })
+            let lp_site_st = v.style(ui.Style {
+                color: .Some(p.accent),
+                font: ui.Font.sized(10.5, ui.FACE_BOLD),
+            })
+            let lp_title_st = v.style(ui.Style {
+                color: .Some(p.text_primary),
+                font: ui.Font.sized(12.5, ui.FACE_BOLD),
+            })
+            let lp_desc_st = v.style(ui.Style {
+                color: .Some(p.text_secondary),
+                font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+            })
 
-        v.row("link_preview", ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: 10.0, style: lp_card_st }) { mut v =>
-            if lp_clickable {
-                v.on_click(.OpenExternalUrl { url: lp.url.clone() })
-            }
-            v.rect("lp_accent", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 46.0 }, style: lp_bar_st })
-            v.col("lp_body", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
-                if !lp.site_name.is_empty() || lp_clickable {
-                    v.row("lp_site_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                        if !lp.site_name.is_empty() {
-                            v.text("site", ellipsize(lp.site_name, 30), lp_site_st)
-                        }
-                        v.space()
-                        if lp_clickable {
-                            v.canvas_static("lp_ext", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
-                                paint_external_link_icon(p.accent, 11.0, mut c)
+            v.row("link_preview", ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: 10.0, style: lp_card_st }) { mut v =>
+                if lp_clickable {
+                    v.on_click(.OpenExternalUrl { url: lp.url.clone() })
+                }
+                v.rect("lp_accent", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 46.0 }, style: lp_bar_st })
+                v.col("lp_body", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                    if !lp.site_name.is_empty() || lp_clickable {
+                        v.row("lp_site_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                            if !lp.site_name.is_empty() {
+                                v.text("site", ellipsize(lp.site_name, 30), lp_site_st)
+                            }
+                            v.space()
+                            if lp_clickable {
+                                v.canvas_static("lp_ext", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                                    paint_external_link_icon(p.accent, 11.0, mut c)
+                                }
                             }
                         }
                     }
+                    if !lp.title.is_empty() {
+                        v.text_box("title", ellipsize(lp.title, 64), .Fill, .Hug, lp_title_st)
+                    }
+                    if !lp.description.is_empty() {
+                        v.text_box("desc", ellipsize(lp.description, 110), .Fill, .Hug, lp_desc_st)
+                    }
                 }
-                if !lp.title.is_empty() {
-                    v.text_box("title", ellipsize(lp.title, 64), .Fill, .Hug, lp_title_st)
+            }
+        } else if room.is_encrypted && !lp_revealed {
+            let opt_url: Option<str> = match resolved_lp {
+                .Some(lp) if is_valid_http_url(lp.url) => .Some(lp.url.clone())
+                _ => {
+                    let links = extract_message_links(item.body)
+                    if !links.is_empty() { .Some(links[0].url.clone()) } else { .None }
                 }
-                if !lp.description.is_empty() {
-                    v.text_box("desc", ellipsize(lp.description, 110), .Fill, .Hug, lp_desc_st)
+            }
+            if opt_url is .Some(lp_url) {
+                let chip_st = v.style(ui.Style {
+                    bg: .Some(p.elevated_bg),
+                    hover_bg: .Some(p.hover_bg),
+                    pressed_bg: .Some(p.active_bg),
+                    border_w: 1.0,
+                    border: .Some(p.border),
+                    radius: 7.0,
+                    pad: ui.Insets.xy(8.0, 0.0),
+                })
+                let chip_txt_st = v.style(ui.Style {
+                    color: .Some(p.text_secondary),
+                    font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
+                })
+                v.row("lp_reveal_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                    v.row("show_lp_btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 5.0, style: chip_st }) { mut v =>
+                        v.on_click(.RequestLinkPreview { event_id: item.event_id.clone(), url: lp_url.clone() })
+                        v.canvas_static("lp_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                            paint_external_link_icon(p.text_muted, 11.0, mut c)
+                        }
+                        v.text("lbl", "Show link preview", chip_txt_st)
+                    }
                 }
             }
         }
     }
 
-    // Thread reply pill ("N replies" -> opens right Thread Side Panel)
-    if !item.redacted && item.thread_reply_count > 0 {
+    // Rich Thread Root Chip ("N replies · <latest_sender> · <relative_time>")
+    if show_thread_chip && !item.redacted && item.thread_reply_count > 0 {
         let th_pill_st = v.style(ui.Style {
             bg: .Some(p.accent_tint),
             hover_bg: .Some(p.hover_bg),
@@ -1178,12 +1466,34 @@ priv fn draw_message_media_and_reactions(
             color: .Some(p.accent),
             font: ui.Font.sized(11.0, ui.FACE_BOLD),
         })
+        let th_meta_st = v.style(ui.Style {
+            color: .Some(p.text_secondary),
+            font: ui.Font.sized(10.5, ui.FACE_REGULAR),
+        })
         let th_lbl: str = ""
         std.text.push_u64(mut th_lbl, item.thread_reply_count)
         if item.thread_reply_count == 1 {
             th_lbl.push(" reply")
         } else {
             th_lbl.push(" replies")
+        }
+        let th_tail: str = ""
+        if s.snapshot.threads_by_room.get_view(room.room_id) is .Some(threads) {
+            for ti in 0..threads.len() {
+                if threads[ti].root_event_id == item.event_id {
+                    let th = threads[ti]
+                    if !th.latest_sender_name.is_empty() {
+                        th_tail.push("· ")
+                        th_tail.push(ellipsize(th.latest_sender_name, 16))
+                    }
+                    let rel = format_relative_time(th.latest_ts, s.now_ms)
+                    if !rel.is_empty() {
+                        if !th_tail.is_empty() { th_tail.push(" · ") } else { th_tail.push("· ") }
+                        th_tail.push(rel)
+                    }
+                    break
+                }
+            }
         }
         v.row("thread_pill_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
             v.row("thread_pill", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 5.0, style: th_pill_st }) { mut v =>
@@ -1192,6 +1502,9 @@ priv fn draw_message_media_and_reactions(
                     paint_thread_icon(p.accent, 11.0, mut c)
                 }
                 v.text("lbl", th_lbl, th_txt_st)
+                if !th_tail.is_empty() && avail_w >= 280.0 {
+                    v.text("meta", th_tail, th_meta_st)
+                }
             }
         }
     }
@@ -1236,14 +1549,13 @@ priv fn draw_message_media_and_reactions(
         }
     }
 
-    // Read Receipt Strip (compact avatar or initials chips)
-    if !item.redacted && !item.read_by.is_empty() {
+    // Read Receipt Strip (compact avatar chips + "+N" overflow + "read" suffix)
+    if show_read_receipts && !item.redacted && !item.read_by.is_empty() {
         let rr_lbl_st = v.style(ui.Style {
             color: .Some(p.text_muted),
             font: ui.Font.sized(10.0, ui.FACE_REGULAR),
         })
         v.row("read_receipts_row", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
-            v.text("rr_lbl", "Seen by", rr_lbl_st)
             let cap = if item.read_by.len() > 5 { 5 } else { item.read_by.len() }
             for r_i in 0..cap {
                 let rr = item.read_by[r_i]
@@ -1270,11 +1582,36 @@ priv fn draw_message_media_and_reactions(
                 std.text.push_u64(mut extra, item.read_by.len() - 5)
                 v.text("rr_more", extra, rr_lbl_st)
             }
+            v.text("rr_lbl", "read", rr_lbl_st)
         }
     }
 }
 
-/// Draws the main chat canvas: 54pt header, scrollable grouped timeline, typing bar, and elevated Composer.
+/// Shared message body + extras renderer used by both the main timeline and the Thread Side Panel.
+/// Renders full Markdown, optional Slop annotations, recoverable delivery status (`Failed` +
+/// `Retry` / `Edit` / `Discard`), media attachments, on-demand E2EE link previews, thread root
+/// chip, reactions, and read receipts identically across surfaces.
+pub fn draw_message_body_and_extras(
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
+    item: plasma.model.TimelineItem,
+    cm: ChatMetrics,
+    avail_w: f32,
+    show_thread_chip: bool,
+    show_read_receipts: bool,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let me_id = current_user_id(s)
+    draw_markdown_body(item, cm, s.prefs.clickable_urls, avail_w, p, mut v)
+    if s.mode is .Slop {
+        draw_slop_message_annotations(item, me_id, p, mut v)
+    }
+    draw_delivery_status_strip(item, avail_w, p, mut v)
+    draw_message_media_and_reactions(s, room, item, avail_w, show_thread_chip, show_read_receipts, p, mut v)
+}
+
+/// Draws the main chat canvas: de-cluttered 2-line 54pt header, scrollable grouped timeline, and shared multiline Composer.
 pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
     let canvas_st = v.style(ui.Style {
         bg: .Some(p.canvas_bg),
@@ -1304,39 +1641,45 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
     let room = s.snapshot.rooms[room_ix]
     let me_id = current_user_id(s)
     let cm = chat_metrics(s.prefs)
-    let right_pane_w: f32 = if s.active_thread_root_id is .Some(_) {
-        301.0
-    } else if s.show_members {
-        241.0
-    } else {
-        0.0
-    }
-    let body_avail_w = std.num.max<f32>(180.0, v.vp().w - 72.0 - 1.0 - 248.0 - 1.0 - right_pane_w - 32.0 - 20.0 - 40.0 - cm.avatar_gap - 12.0)
+    let thread_open = s.active_thread_root_id.is_some() || s.right_panel is .Thread { .. }
+    let right_open = thread_open || s.right_panel is .RoomInfo || s.show_members
+    let lay = compute_workspace_layout(v.width(), s.workspace_view, right_open, s.compact_show_sidebar)
+    let tl_w = if lay.timeline_w > 0.0 { lay.timeline_w } else { std.num.max<f32>(320.0, v.width()) }
+    let body_avail_w = std.num.max<f32>(180.0, tl_w - 32.0 - 20.0 - 40.0 - cm.avatar_gap - 12.0)
 
     let header_st = v.style(ui.Style {
-        pad: ui.Insets.xy(12.0, 10.0),
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let emblem_box_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 9.0,
     })
     let sigil_st = v.style(ui.Style {
         color: .Some(p.accent),
-        font: ui.Font.sized(17.0, ui.FACE_BOLD),
+        font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
     })
     let rname_st = v.style(ui.Style {
         color: .Some(p.text_primary),
-        font: ui.Font.sized(14.5, ui.FACE_BOLD),
+        font: ui.Font.sized(14.0, ui.FACE_BOLD),
     })
     let topic_st = v.style(ui.Style {
         color: .Some(p.text_muted),
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
     })
-    let e2ee_chip_st = v.style(ui.Style {
-        bg: .Some(if room.is_encrypted { p.emerald_tint } else { p.elevated_bg }),
+    let via_chip_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
         corners: .Capsule,
         radius: 999.0,
-        pad: ui.Insets.xy(7.0, 2.5),
+        pad: ui.Insets.xy(6.0, 1.5),
     })
-    let e2ee_chip_txt = v.style(ui.Style {
-        color: .Some(if room.is_encrypted { p.emerald } else { p.text_muted }),
-        font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center),
+    let via_txt_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.aligned(9.5, ui.FACE_MONO, .Center),
         text_align: .Some(.Center),
     })
 
@@ -1345,17 +1688,20 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         border: .Some(p.border),
         ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 8.0, 8.0, 4.0, 11.0, ui.FACE_SEMIBOLD)
     })
-    let hdr_pill_active_st = v.style(ui.Style {
-        border_w: 1.0,
-        border: .Some(p.accent_border),
-        ..pill_button_style(p.accent_tint, p.hover_bg, p.accent, 8.0, 8.0, 4.0, 11.0, ui.FACE_BOLD)
-    })
     let hdr_icon_st = v.style(ui.Style {
         bg: .Some(p.elevated_bg),
         hover_bg: .Some(p.hover_bg),
         pressed_bg: .Some(p.active_bg),
         border_w: 1.0,
         border: .Some(p.border),
+        radius: 8.0,
+    })
+    let hdr_icon_active_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
         radius: 8.0,
     })
     let call_in_room = s.snapshot.active_call is .Some(c) && c.active && c.room_id == room.room_id
@@ -1379,36 +1725,69 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         pad: ui.Insets.xy(7.0, 0.0),
     })
 
-    let right_pane_open = s.active_thread_root_id is .Some(_) || s.show_members
     let pin_count = room.pinned_event_ids.len()
+    let info_active = s.right_panel is .RoomInfo && s.active_thread_root_id.is_none()
+    let is_compact_tier = lay.tier is .Narrow | .Compact
+    let name_cap: u64 = if tl_w >= 620.0 { 28 } else if tl_w >= 480.0 { 20 } else { 14 }
+    let topic_cap: u64 = if tl_w >= 660.0 { 58 } else if tl_w >= 500.0 { 36 } else { 24 }
+    let subtitle_raw: str = if !room.topic.is_empty() {
+        room.topic.clone()
+    } else if !room.bridge_name.is_empty() {
+        let b = "Bridged via "
+        b.push(ellipsize(room.bridge_name, 16))
+        b.push(" · encrypted to bridge")
+        b
+    } else if room.is_encrypted {
+        "End-to-end encrypted"
+    } else {
+        "Not encrypted"
+    }
 
     v.col("timeline", ui.Box { w: .Fill, h: .Fill, min_w: 0.0, style: canvas_st }) { mut v =>
-        // 54pt Top Channel Header
-        v.row("tl_header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 6.0, style: header_st }) { mut v =>
+        // De-cluttered 2-line 54pt Top Room Header
+        v.row("tl_header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 8.0, style: header_st }) { mut v =>
+            if is_compact_tier {
+                v.button_box("hdr_rooms_btn", "Rooms", .Hug, .Fixed { pt: 28.0 }, hdr_pill_st, .ToggleCompactSidebar)
+            }
             if lookup_image(s, room.avatar_mxc) is .Some(hdr_img) {
-                draw_clipped_avatar("hdr_room_av", 24.0, 7.0, false, user_color(p, room.room_id), p.on_accent, room.name, 10.0, .Some(hdr_img), mut v)
+                draw_clipped_avatar("hdr_room_av", 30.0, 9.0, false, user_color(p, room.room_id), p.on_accent, room.name, 11.0, .Some(hdr_img), mut v)
             } else {
                 let sigil = if room.kind is .DirectMessage { "@" } else { "#" }
-                v.text("sigil", sigil, sigil_st)
-            }
-            v.text("rname", ellipsize(room.name, 14), rname_st)
-            v.row("e2ee_chip", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, gap: 3.0, style: e2ee_chip_st }) { mut v =>
-                if room.is_encrypted {
-                    v.canvas_static("lk", ui.Size { w: 9.0, h: 9.0 }) { mut c =>
-                        paint_lock_icon(p.emerald, 9.0, mut c)
-                    }
-                    v.text("lbl", "E2EE", e2ee_chip_txt)
-                } else {
-                    v.text("lbl", if room.join_rule == "public" { "Public" } else { "Unencrypted" }, e2ee_chip_txt)
+                v.col("hdr_room_emblem", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: emblem_box_st }) { mut v =>
+                    v.text("sigil", sigil, sigil_st)
                 }
             }
-            if !room.topic.is_empty() && s.active_thread_root_id is .None {
-                v.rect("hdr_vsep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: div_st })
-                let max_topic: u64 = if right_pane_open { 16 } else { 44 }
-                v.text("rtopic", ellipsize(room.topic, max_topic), topic_st)
+            v.col("hdr_title_col", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                v.row("hdr_line1", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("rname", ellipsize(room.name, name_cap), rname_st)
+                    if room.is_encrypted {
+                        v.canvas_static("hdr_lk", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                            paint_lock_icon(p.emerald, 11.0, mut c)
+                        }
+                    }
+                    if room.favourite {
+                        v.canvas_static("hdr_fav", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                            paint_star_icon(p.amber, 11.0, true, mut c)
+                        }
+                    }
+                    if !room.bridge_name.is_empty() {
+                        v.row("hdr_bridge_chip", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: via_chip_st }) { mut v =>
+                            v.text("via", "via ${ellipsize(room.bridge_name, 12)}", via_txt_st)
+                        }
+                    }
+                }
+                v.text("rtopic", ellipsize(subtitle_raw, topic_cap), topic_st)
             }
-            v.space()
-            v.row("hdr_pins_btn", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, gap: 4.0, style: hdr_pins_st }) { mut v =>
+
+            // Quiet Right Controls (no redundant Ctrl+K button)
+            v.row("hdr_pins_btn", ui.Box {
+                w: if pin_count > 0 { .Hug } else { .Fixed { pt: 28.0 } },
+                h: .Fixed { pt: 28.0 },
+                align: .Center,
+                justify: .Center,
+                gap: 4.0,
+                style: if pin_count > 0 { hdr_pins_st } else { hdr_icon_st },
+            }) { mut v =>
                 v.on_click(.OpenPins)
                 v.canvas_static("pin_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
                     paint_pin_icon(if pin_count > 0 { p.amber } else { p.text_secondary }, 12.0, mut c)
@@ -1420,7 +1799,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                 }
             }
             v.col("hdr_search_btn", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: hdr_icon_st }) { mut v =>
-                v.on_click(.OpenSearch)
+                v.on_click(.SetWorkspaceView { view: .Search })
                 v.canvas_static("srch_ico", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
                     paint_search_icon(p.text_secondary, 13.0, mut c)
                 }
@@ -1431,19 +1810,47 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                     paint_headset_icon(if call_in_room { p.emerald } else { p.text_secondary }, 13.0, mut c)
                 }
             }
-            v.button_box("hdr_jump_btn", "Ctrl+K", .Hug, .Fixed { pt: 28.0 }, hdr_pill_st, .OpenQuickSwitcher)
             v.button_box("hdr_roles_btn", "Roles", .Hug, .Fixed { pt: 28.0 }, hdr_pill_st, .OpenPermissions)
-            v.button_box(
-                "hdr_members_btn",
-                "Members",
-                .Hug,
-                .Fixed { pt: 28.0 },
-                if s.show_members && s.active_thread_root_id is .None { hdr_pill_active_st } else { hdr_pill_st },
-                .ToggleMembers,
-            )
+            v.col("hdr_members_btn", ui.Box {
+                w: .Fixed { pt: 28.0 },
+                h: .Fixed { pt: 28.0 },
+                align: .Center,
+                justify: .Center,
+                style: if info_active { hdr_icon_active_st } else { hdr_icon_st },
+            }) { mut v =>
+                v.on_click(.ToggleRoomInfo)
+                v.canvas_static("info_ico", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+                    paint_info_icon(if info_active { p.accent } else { p.text_secondary }, 13.0, mut c)
+                }
+            }
         }
 
         v.rect("tl_div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        // Pending Event Jump Banner (context loading or error)
+        if s.pending_jump is .Some(pj) && pj.room_id == room.room_id {
+            let pj_failed = !pj.loading && pj.error.is_some()
+            let pj_bar_st = v.style(ui.Style {
+                bg: .Some(if pj_failed { p.coral_tint } else { p.accent_tint }),
+                border_w: 1.0,
+                border: .Some(if pj_failed { p.coral.with_alpha(0.55) } else { p.accent_border }),
+                pad: ui.Insets.xy(16.0, 6.0),
+            })
+            let pj_txt_st = v.style(ui.Style {
+                color: .Some(if pj_failed { p.coral } else { p.text_primary }),
+                font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+            })
+            let pj_msg: str = if pj.loading {
+                "Loading message context…"
+            } else if pj.error is .Some(err) && !err.is_empty() {
+                ellipsize(err, 72)
+            } else {
+                "Unable to load message context."
+            }
+            v.row("pending_jump_banner", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, style: pj_bar_st }) { mut v =>
+                v.text("pj_msg", pj_msg, pj_txt_st)
+            }
+        }
 
         // Compact In-Client Update Banner (when a newer GitHub release is available or ready to restart)
         match s.update_status {
@@ -1542,24 +1949,34 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                     border: .Some(p.border),
                     ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, 7.0, 10.0, 4.0, 11.0, ui.FACE_SEMIBOLD)
                 })
-                let b_msg = match sas.stage {
-                    .ShowingSas => "Verification ready with ${ellipsize(sas.peer_device_id, 14)} — compare codes"
-                    .Requested => "Verification pending with ${ellipsize(sas.peer_device_id, 14)}..."
-                    _ => "Verification handshake in progress with ${ellipsize(sas.peer_device_id, 14)}..."
+                let narrow_banner = lay.tier is .Narrow | .Compact
+                let b_msg = if narrow_banner {
+                    match sas.stage {
+                        .ShowingSas => "Verify ${ellipsize(sas.peer_device_id, 10)} — compare"
+                        .Requested => "Verify pending…"
+                        _ => "Verifying…"
+                    }
+                } else {
+                    match sas.stage {
+                        .ShowingSas => "Verification ready with ${ellipsize(sas.peer_device_id, 14)} — compare codes"
+                        .Requested => "Verification pending with ${ellipsize(sas.peer_device_id, 14)}..."
+                        _ => "Verification handshake in progress with ${ellipsize(sas.peer_device_id, 14)}..."
+                    }
                 }
-                v.row("sas_banner", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0, style: banner_st }) { mut v =>
+                v.row("sas_banner", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0, style: banner_st }) { mut v =>
                     v.canvas_static("sb_lk", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
                         paint_lock_icon(p.amber, 12.0, mut c)
                     }
                     v.text("sb_msg", b_msg, b_txt_st)
                     v.space()
-                    v.button_box("sb_open_btn", "Open Verification", .Hug, .Fixed { pt: 26.0 }, b_open_st, .OpenSecurity)
+                    v.button_box("sb_open_btn", if narrow_banner { "Open" } else { "Open Verification" }, .Hug, .Fixed { pt: 26.0 }, b_open_st, .OpenSecurity)
                     v.button_box("sb_cancel_btn", "Cancel", .Hug, .Fixed { pt: 26.0 }, b_cancel_st, .CancelSas)
                 }
             }
         }
 
-        // Scrollable Grouped Message Feed (borrowed via get_view to avoid cloning every frame)
+        // Scrollable Grouped Message Feed (main-feed items only + unreconciled pending sends)
+        let messages = main_timeline_items(s, room.room_id)
 
         let welcome_card_st = v.style(ui.Style {
             bg: .Some(p.elevated_bg),
@@ -1595,6 +2012,14 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             radius: 10.0,
             pad: ui.Insets.xy(10.0, cm.head_pad_y),
         })
+        let msg_head_flash_st = v.style(ui.Style {
+            bg: .Some(p.accent_tint),
+            hover_bg: .Some(p.accent_tint),
+            border_w: 1.0,
+            border: .Some(p.accent),
+            radius: 10.0,
+            pad: ui.Insets.xy(10.0, cm.head_pad_y),
+        })
         let msg_cont_idle_st = v.style(ui.Style {
             hover_bg: .Some(p.hover_bg.with_alpha(0.55)),
             radius: 8.0,
@@ -1605,6 +2030,14 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             hover_bg: .Some(p.active_bg),
             border_w: 1.0,
             border: .Some(p.accent_border),
+            radius: 8.0,
+            pad: ui.Insets.xy(10.0, cm.cont_pad_y),
+        })
+        let msg_cont_flash_st = v.style(ui.Style {
+            bg: .Some(p.accent_tint),
+            hover_bg: .Some(p.accent_tint),
+            border_w: 1.0,
+            border: .Some(p.accent),
             radius: 8.0,
             pad: ui.Insets.xy(10.0, cm.cont_pad_y),
         })
@@ -1619,18 +2052,6 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             text_align: .Some(.Center),
         })
         let edited_st = v.style(ui.Style {
-            color: .Some(p.text_muted),
-            font: ui.Font.sized(10.5, ui.FACE_REGULAR),
-        })
-        let verified_st = v.style(ui.Style {
-            color: .Some(p.emerald),
-            font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
-        })
-        let local_ver_st = v.style(ui.Style {
-            color: .Some(p.accent),
-            font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
-        })
-        let unverified_enc_st = v.style(ui.Style {
             color: .Some(p.text_muted),
             font: ui.Font.sized(10.5, ui.FACE_REGULAR),
         })
@@ -1658,6 +2079,12 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             color: .Some(p.on_accent),
             font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
             text_align: .Some(.Center),
+        })
+        let reply_ref_st = v.style(ui.Style {
+            hover_bg: .Some(p.hover_bg),
+            pressed_bg: .Some(p.active_bg),
+            radius: 6.0,
+            pad: ui.Insets.xy(4.0, 2.0),
         })
         let reply_rail_st = v.style(ui.Style {
             bg: .Some(p.accent),
@@ -1699,14 +2126,12 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             .PageDown => ui.ScrollTarget.PageDelta { pages: 0.85 }
             .ToEvent { event_id } => {
                 let target_node: Option<ui.Id> = .None
-                if s.snapshot.messages_by_room.get_view(room.room_id) is .Some(msgs) {
-                    for mi in 0..msgs.len() {
-                        if msgs[mi].event_id == event_id {
-                            let is_cont = mi > 0 && is_grouped_continuation(msgs[mi - 1], msgs[mi])
-                            let key_nm = if is_cont { "msg_cont" } else { "msg_group" }
-                            target_node = .Some(scroll_id.child(key_nm).index(mi))
-                            break
-                        }
+                for mi in 0..messages.len() {
+                    if messages[mi].event_id == event_id {
+                        let is_cont = mi > 0 && is_grouped_continuation(messages[mi - 1], messages[mi])
+                        let key_nm = if is_cont { "msg_cont" } else { "msg_group" }
+                        target_node = .Some(scroll_id.child(key_nm).index(mi))
+                        break
                     }
                 }
                 match target_node {
@@ -1747,7 +2172,6 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                     v.button_box("load_older_btn", "Load Older", .Hug, .Fixed { pt: 28.0 }, older_btn_st, .LoadOlder)
                 }
 
-                if s.snapshot.messages_by_room.get_view(room.room_id) is .Some(messages) {
                 for i in 0..messages.len() {
                     let item = messages[i]
                     let cur_day = utc_day_number(item.origin_server_ts)
@@ -1773,166 +2197,186 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                             v.rect("ul_r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: unread_line_st })
                         }
                     }
-                let cont = if i > 0 {
-                    is_grouped_continuation(messages[i - 1], item)
-                } else {
-                    false
-                }
-                let is_selected = match s.selected_event_id {
-                    .Some(sel_ev) => sel_ev == item.event_id
-                    .None => false
-                }
-                let can_edit = item.sender == me_id && !item.redacted
-                let can_delete = (item.sender == me_id || room.power_levels.can_redact(me_id)) && !item.redacted
+                    let cont = if i > 0 {
+                        is_grouped_continuation(messages[i - 1], item)
+                    } else {
+                        false
+                    }
+                    let is_selected = match s.selected_event_id {
+                        .Some(sel_ev) => sel_ev == item.event_id
+                        .None => false
+                    }
+                    let quick_react_open = match s.quick_react_event_id {
+                        .Some(qr_ev) => qr_ev == item.event_id
+                        .None => false
+                    }
+                    let is_flashed = match s.flash_event_id {
+                        .Some(fl_ev) => fl_ev == item.event_id
+                        .None => false
+                    }
+                    let row_id = v.id_at(if !cont { "msg_group" } else { "msg_cont" }, i)
+                    let is_sending = item.delivery_status is .Sending || (item.pending_local_echo && !(item.delivery_status is .Failed) && !item.send_failed)
+                    let is_failed = item.delivery_status is .Failed || item.send_failed
+                    let show_actions = (v.hover_within(row_id) || is_selected || quick_react_open)
+                        && !item.redacted
+                        && !(item.kind is .Redacted)
+                        && !is_failed
+                    let can_edit = item.sender == me_id && !item.redacted && !is_failed
+                    let can_delete = (item.sender == me_id || room.power_levels.can_redact(me_id)) && !item.redacted && !is_failed
 
-                if !cont {
-                    let s_tier = sender_role_in_room(s, room, item.sender)
-                    let s_col = role_color(p, s_tier)
-                    let sender_name_st = v.style(ui.Style {
-                        color: .Some(s_col),
-                        font: ui.Font.sized(cm.sender_pt, ui.FACE_BOLD),
-                    })
-                    let role_pill_st = v.style(ui.Style {
-                        bg: .Some(s_col.with_alpha(0.16)),
-                        corners: .Capsule,
-                        radius: 999.0,
-                        pad: ui.Insets.xy(6.0, 1.5),
-                    })
-                    let role_pill_txt = v.style(ui.Style {
-                        color: .Some(s_col),
-                        font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
-                        text_align: .Some(.Center),
-                    })
-                    let disp = if item.sender_name.is_empty() { item.sender } else { item.sender_name }
-                    let ctx_ev_id = item.event_id.clone()
-
-                    v.col_at("msg_group", i, ui.Box { w: .Fill, min_w: 0.0, gap: cm.group_gap, style: if is_selected { msg_head_sel_st } else { msg_head_idle_st } }) { mut v =>
-                        v.on_click(.SelectMessage { event_id: item.event_id.clone() })
-                        v.on_input { move ev =>
-                            match ev.kind {
-                                .Down { button: .Right, .. } => .Send(.OpenMessageContextMenu {
-                                    event_id: ctx_ev_id.clone(),
-                                    x: ev.rect.x + ev.x,
-                                    y: ev.rect.y + ev.y,
-                                })
-                                _ => .Pass
-                            }
+                    if !cont {
+                        let s_tier = sender_role_in_room(s, room, item.sender)
+                        let s_col = role_color(p, s_tier)
+                        let sender_name_st = v.style(ui.Style {
+                            color: .Some(s_col),
+                            font: ui.Font.sized(cm.sender_pt, ui.FACE_BOLD),
+                        })
+                        let role_pill_st = v.style(ui.Style {
+                            bg: .Some(s_col.with_alpha(0.16)),
+                            corners: .Capsule,
+                            radius: 999.0,
+                            pad: ui.Insets.xy(6.0, 1.5),
+                        })
+                        let role_pill_txt = v.style(ui.Style {
+                            color: .Some(s_col),
+                            font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+                            text_align: .Some(.Center),
+                        })
+                        let disp = if item.sender_name.is_empty() { item.sender } else { item.sender_name }
+                        let ctx_ev_id = item.event_id.clone()
+                        let row_st = if is_flashed {
+                            msg_head_flash_st
+                        } else if is_selected {
+                            msg_head_sel_st
+                        } else {
+                            msg_head_idle_st
                         }
 
-                        // Optional Quote / Reply Reference Bar (3pt Plasma Indigo left stripe)
-                        if item.reply_to is .Some(rep) {
-                            v.row("reply_ref", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 8.0 }) { mut v =>
-                                v.stack("reply_rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: reply_rail_st }) { _ => {} }
-                                let who = "@"
-                                who.push(ellipsize(rep.sender_name, 16))
-                                v.text("r_who", who, reply_who_st)
-                                let max_prev: u64 = if s.show_members { 42 } else { 62 }
-                                v.text("r_prev", ellipsize(rep.preview, max_prev), reply_prev_st)
+                        v.col_at("msg_group", i, ui.Box { w: .Fill, min_w: 0.0, gap: cm.group_gap, style: row_st }) { mut v =>
+                            v.on_click(.SelectMessage { event_id: item.event_id.clone() })
+                            v.on_input { move ev =>
+                                match ev.kind {
+                                    .Down { button: .Right, .. } => .Send(.OpenMessageContextMenu {
+                                        event_id: ctx_ev_id.clone(),
+                                        x: ev.rect.x + ev.x,
+                                        y: ev.rect.y + ev.y,
+                                    })
+                                    _ => .Pass
+                                }
+                            }
+
+                            // Clickable Quote / Reply Reference Bar (3pt accent left stripe -> jumps to target)
+                            if item.reply_to is .Some(rep) {
+                                v.row("reply_ref", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 8.0, style: reply_ref_st }) { mut v =>
+                                    v.on_click(.JumpToEvent { room_id: room.room_id.clone(), event_id: rep.event_id.clone() })
+                                    v.stack("reply_rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: reply_rail_st }) { _ => {} }
+                                    let who = "@"
+                                    who.push(ellipsize(rep.sender_name, 16))
+                                    v.text("r_who", who, reply_who_st)
+                                    let max_prev: u64 = if body_avail_w < 380.0 { 26 } else if right_open { 40 } else { 58 }
+                                    v.text("r_prev", ellipsize(rep.preview, max_prev), reply_prev_st)
+                                }
+                            }
+
+                            v.row("head_row", ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: cm.avatar_gap }) { mut v =>
+                                draw_clipped_avatar("avatar", 40.0, 14.0, false, user_color(p, item.sender), p.on_accent, disp, 13.0, lookup_image(s, item.sender_avatar), mut v)
+
+                                v.col("body_col", ui.Box { w: .Fill, min_w: 0.0, gap: cm.body_gap }) { mut v =>
+                                    v.row("meta_bar", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 6.0 }) { mut v =>
+                                        let sname = if item.sender_name.is_empty() { item.sender.clone() } else { item.sender_name.clone() }
+                                        let sname_cap: u64 = if body_avail_w < 360.0 { 14 } else { 20 }
+                                        v.text("sender", ellipsize(sname, sname_cap), sender_name_st)
+                                        if !item.via.is_empty() {
+                                            v.row("via_chip", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: via_chip_st }) { mut v =>
+                                                v.text("vl", "via ${ellipsize(item.via, 12)}", via_txt_st)
+                                            }
+                                        }
+                                        if !(s_tier is .Member) {
+                                            v.row("role_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: role_pill_st }) { mut v =>
+                                                v.text("rl", s_tier.label(), role_pill_txt)
+                                            }
+                                        }
+                                        v.text("ts", format_timestamp(item.origin_server_ts), ts_st)
+                                        draw_e2ee_anomaly_badges(room, item, p, mut v)
+                                        if item.pinned && !item.redacted {
+                                            v.row("pin_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: pinned_pill_st }) { mut v =>
+                                                v.text("pl", "Pinned", pinned_txt_st)
+                                            }
+                                        }
+                                        if item.edited {
+                                            v.text("edited", "(edited)", edited_st)
+                                        }
+                                        if is_sending {
+                                            v.text("sending_tag", "Sending…", edited_st)
+                                        }
+                                        v.space()
+                                        if show_actions {
+                                            draw_message_actions(item, can_edit, can_delete, quick_react_open, p, mut v)
+                                        }
+                                    }
+
+                                    if quick_react_open && !item.redacted {
+                                        draw_quick_react_strip(item.event_id.clone(), p, mut v)
+                                    }
+
+                                    draw_message_body_and_extras(s, room, item, cm, body_avail_w, true, true, p, mut v)
+                                }
                             }
                         }
+                    } else {
+                        // Compact Continuation Row
+                        let ctx_ev_id = item.event_id.clone()
+                        let cont_st = if is_flashed {
+                            msg_cont_flash_st
+                        } else if is_selected {
+                            msg_cont_sel_st
+                        } else {
+                            msg_cont_idle_st
+                        }
+                        v.row_at("msg_cont", i, ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: cm.avatar_gap, style: cont_st }) { mut v =>
+                            v.on_click(.SelectMessage { event_id: item.event_id.clone() })
+                            v.on_input { move ev =>
+                                match ev.kind {
+                                    .Down { button: .Right, .. } => .Send(.OpenMessageContextMenu {
+                                        event_id: ctx_ev_id.clone(),
+                                        x: ev.rect.x + ev.x,
+                                        y: ev.rect.y + ev.y,
+                                    })
+                                    _ => .Pass
+                                }
+                            }
 
-                        v.row("head_row", ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: cm.avatar_gap }) { mut v =>
-                            draw_clipped_avatar("avatar", 40.0, 14.0, false, user_color(p, item.sender), p.on_accent, disp, 13.0, lookup_image(s, item.sender_avatar), mut v)
+                            v.col("gutter", ui.Box { w: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
+                                v.text("ts", format_timestamp(item.origin_server_ts), ts_gutter_st)
+                            }
 
                             v.col("body_col", ui.Box { w: .Fill, min_w: 0.0, gap: cm.body_gap }) { mut v =>
-                                v.row("meta_bar", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 7.0 }) { mut v =>
-                                    let sname = if item.sender_name.is_empty() { item.sender.clone() } else { item.sender_name.clone() }
-                                    v.text("sender", ellipsize(sname, 20), sender_name_st)
-                                    if !(s_tier is .Member) {
-                                        v.row("role_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: role_pill_st }) { mut v =>
-                                            v.text("rl", s_tier.label(), role_pill_txt)
+                                let has_cont_meta = item.edited || is_sending || show_actions
+                                    || (room.is_encrypted && !item.encrypted && !item.redacted && !is_sending)
+                                    || (sender_trust_of(item) is .Blacklisted)
+                                if has_cont_meta {
+                                    v.row("cont_bar", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                                        draw_e2ee_anomaly_badges(room, item, p, mut v)
+                                        if item.edited {
+                                            v.text("edited", "(edited)", edited_st)
+                                        }
+                                        if is_sending {
+                                            v.text("sending_tag", "Sending…", edited_st)
+                                        }
+                                        v.space()
+                                        if show_actions {
+                                            draw_message_actions(item, can_edit, can_delete, quick_react_open, p, mut v)
                                         }
                                     }
-                                    v.text("ts", format_timestamp(item.origin_server_ts), ts_st)
-                                    if item.encrypted {
-                                        let trust = sender_trust_of(item)
-                                        let lk_col = match trust {
-                                            .VerifiedCrossSigned => p.emerald
-                                            .VerifiedLocal => p.accent
-                                            .Blacklisted => p.coral
-                                            .Unverified => p.text_muted
-                                        }
-                                        v.row("e2e", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 3.0 }) { mut v =>
-                                            v.canvas_static("lk", ui.Size { w: 9.0, h: 9.0 }) { mut c =>
-                                                paint_lock_icon(lk_col, 9.0, mut c)
-                                            }
-                                            match trust {
-                                                .VerifiedCrossSigned => v.text("lbl", "Verified", verified_st)
-                                                .VerifiedLocal => v.text("lbl", "Local", local_ver_st)
-                                                .Blacklisted => v.text("lbl", "Blocked", unverified_enc_st)
-                                                .Unverified => v.text("lbl", "E2EE", unverified_enc_st)
-                                            }
-                                        }
-                                    }
-                                    if item.pinned && !item.redacted {
-                                        v.row("pin_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: pinned_pill_st }) { mut v =>
-                                            v.text("pl", "Pinned", pinned_txt_st)
-                                        }
-                                    }
-                                    if item.edited {
-                                        v.text("edited", "(edited)", edited_st)
-                                    }
-                                    if item.pending_local_echo {
-                                        v.text("echo", "· local", edited_st)
-                                    }
-                                    v.space()
-                                    draw_message_actions(item, can_edit, can_delete, is_selected, p, mut v)
                                 }
-
-                                draw_markdown_body(item, cm, s.prefs.clickable_urls, body_avail_w, p, mut v)
-                                if s.mode is .Slop {
-                                    draw_slop_message_annotations(item, me_id, p, mut v)
+                                if quick_react_open && !item.redacted {
+                                    draw_quick_react_strip(item.event_id.clone(), p, mut v)
                                 }
-                                if is_selected {
-                                    draw_selected_extra_actions(item, p, mut v)
-                                }
-                                draw_message_media_and_reactions(s, item, p, mut v)
+                                draw_message_body_and_extras(s, room, item, cm, body_avail_w, true, true, p, mut v)
                             }
-                        }
-                    }
-                } else {
-                    // Compact Continuation Row
-                    let ctx_ev_id = item.event_id.clone()
-                    v.row_at("msg_cont", i, ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: cm.avatar_gap, style: if is_selected { msg_cont_sel_st } else { msg_cont_idle_st } }) { mut v =>
-                        v.on_click(.SelectMessage { event_id: item.event_id.clone() })
-                        v.on_input { move ev =>
-                            match ev.kind {
-                                .Down { button: .Right, .. } => .Send(.OpenMessageContextMenu {
-                                    event_id: ctx_ev_id.clone(),
-                                    x: ev.rect.x + ev.x,
-                                    y: ev.rect.y + ev.y,
-                                })
-                                _ => .Pass
-                            }
-                        }
-
-                        v.col("gutter", ui.Box { w: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
-                            v.text("ts", format_timestamp(item.origin_server_ts), ts_gutter_st)
-                        }
-
-                        v.col("body_col", ui.Box { w: .Fill, min_w: 0.0, gap: cm.body_gap }) { mut v =>
-                            draw_markdown_body(item, cm, s.prefs.clickable_urls, body_avail_w, p, mut v)
-                            if s.mode is .Slop {
-                                draw_slop_message_annotations(item, me_id, p, mut v)
-                            }
-                            if item.edited || is_selected {
-                                v.row("cont_bar", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                                    if item.edited {
-                                        v.text("edited", "(edited)", edited_st)
-                                    }
-                                    v.space()
-                                    draw_message_actions(item, can_edit, can_delete, is_selected, p, mut v)
-                                }
-                            }
-                            if is_selected {
-                                draw_selected_extra_actions(item, p, mut v)
-                            }
-                            draw_message_media_and_reactions(s, item, p, mut v)
                         }
                     }
                 }
-            }
-            }
             }
 
             if show_jump_latest {
@@ -1993,259 +2437,120 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             }
         }
 
-        // Typing Indicator + Elevated Composer Card
-        draw_composer_area(s, room, p, mut v)
+        // Shared Multiline Composer (main timeline mode)
+        draw_shared_composer(s, room, .None, p, mut v)
     }
 }
 
-priv fn draw_composer_area(
-    s: PlasmaUiState,
-    room: plasma.model.RoomSummary,
-    p: PlasmaPalette,
-    mut v: ui.View<PlasmaMsg>,
-) {
-    let outer_st = v.style(ui.Style {
-        pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 14.0, specified: true },
-    })
-    let typing_st = v.style(ui.Style {
-        color: .Some(p.text_muted),
-        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
-    })
-    let card_st = v.style(ui.Style {
-        bg: .Some(p.elevated_bg),
-        border_w: 1.0,
-        border: .Some(p.border),
-        radius: 12.0,
-        pad: ui.Insets.xy(12.0, 8.0),
-    })
-    let banner_rail_st = v.style(ui.Style {
-        bg: .Some(if s.editing_event_id is .Some(_) { p.amber } else { p.accent }),
-        radius: 1.5,
-    })
-    let banner_txt_st = v.style(ui.Style {
-        color: .Some(p.text_secondary),
-        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
-    })
-    let cancel_btn_st = v.style(pill_button_style(
-        p.sidebar_bg, p.hover_bg, p.text_muted, 6.0, 8.0, 3.0, 10.5, ui.FACE_BOLD
-    ))
-    let lock_badge_st = v.style(ui.Style {
-        bg: .Some(if room.is_encrypted { p.emerald_tint } else { p.sidebar_bg }),
-        radius: 8.0,
-        pad: ui.Insets.xy(8.0, 6.0),
-    })
-    let lock_txt_st = v.style(ui.Style {
-        color: .Some(if room.is_encrypted { p.emerald } else { p.text_muted }),
-        font: ui.Font.aligned(11.5, ui.FACE_BOLD, .Center),
-        text_align: .Some(.Center),
-    })
-    let cm = chat_metrics(s.prefs)
-    let field_st = v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 7.0),
-        radius: 8.0,
-        bg: .Some(p.input_bg),
-        border_w: 1.0,
-        border: .Some(p.border),
-        hover_border: .Some(p.accent_border),
-        pressed_border: .Some(p.accent),
-        color: .Some(p.text_primary),
-        caret_ink: .Some(p.accent),
-        font: ui.Font.sized(cm.body_pt, ui.FACE_REGULAR),
-    })
-    let send_btn_st = v.style(pill_button_style(
-        p.accent, p.accent_hover, p.on_accent, 9.0, 14.0, 7.0, 13.0, ui.FACE_BOLD
-    ))
-
-    let typing_dot_st = v.style(ui.Style {
-        bg: .Some(p.accent),
-        corners: .Circle,
-        radius: 3.5,
-    })
-    let attach_btn_st = v.style(ui.Style {
-        bg: .Some(p.sidebar_bg),
-        hover_bg: .Some(p.hover_bg),
-        pressed_bg: .Some(p.active_bg),
-        border_w: 1.0,
-        border: .Some(p.border),
-        radius: 8.0,
-    })
-    let ac_card_st = v.style(ui.Style {
-        bg: .Some(p.elevated_bg),
-        border_w: 1.0,
-        border: .Some(p.accent_border),
-        radius: 10.0,
-        pad: ui.Insets.xy(8.0, 6.0),
-    })
-    let ac_item_st = v.style(ui.Style {
-        bg: .Some(p.sidebar_bg),
-        hover_bg: .Some(p.accent_tint),
-        border_w: 1.0,
-        border: .Some(p.border),
-        radius: 7.0,
-        pad: ui.Insets.xy(10.0, 4.0),
-    })
-    let ac_item_sel_st = v.style(ui.Style {
-        bg: .Some(p.accent_tint),
-        hover_bg: .Some(p.hover_bg),
-        border_w: 1.0,
-        border: .Some(p.accent_border),
-        radius: 7.0,
-        pad: ui.Insets.xy(10.0, 4.0),
-    })
-    let ac_txt_st = v.style(ui.Style {
-        color: .Some(p.text_primary),
-        font: ui.Font.sized(12.0, ui.FACE_MONO),
-    })
-
-    let me_id = current_user_id(s)
-    let can_post = room.power_levels.can_send_message(me_id)
-
-    v.col("composer_outer", ui.Box { w: .Fill, gap: 6.0, style: outer_st }) { mut v =>
-        if s.show_autocomplete && !s.autocomplete_items.is_empty() {
-            v.row("autocomplete_popup", ui.Box { w: .Fill, align: .Center, gap: 6.0, style: ac_card_st }) { mut v =>
-                let cap = if s.autocomplete_items.len() > 5 { 5 } else { s.autocomplete_items.len() }
-                let sel_ix = if s.autocomplete_selected_ix < cap { s.autocomplete_selected_ix } else { 0u64 }
-                for ac_i in 0..cap {
-                    let item_str = s.autocomplete_items[ac_i]
-                    v.row_at("ac_item", ac_i, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: if ac_i == sel_ix { ac_item_sel_st } else { ac_item_st } }) { mut v =>
-                        v.on_click(.PickAutocomplete { item: item_str.clone() })
-                        v.text("t", ellipsize(item_str, 18), ac_txt_st)
-                    }
-                }
-            }
+priv fn draw_timeline_stage3_harness(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
+    let p = palette_for(s)
+    v.stack("plasma_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_timeline(s, p, mut v)
         }
+    }
+}
 
-        if !room.typing_users.is_empty() {
-            let t_line = std.text.join(room.typing_users.clone(), ", ")
-            if room.typing_users.len() == 1 {
-                t_line.push(" is typing...")
-            } else {
-                t_line.push(" are typing...")
-            }
-            v.row("typing_bar", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                v.rect("tdot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: typing_dot_st })
-                v.text("tline", ellipsize(t_line, 56), typing_st)
-            }
+test "timeline Stage 3: 2-line header, pending jump, quick-react, E2EE anomaly & link preview, failed send recovery, and responsive tiers audit cleanly" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    s.now_ms = 1735081900000
+    let rid = "!hq_general:plasma.chat"
+    for r in mut s.snapshot.rooms {
+        if r.room_id == rid {
+            r.bridge_name = "Signal"
+            r.favourite = true
+            break
         }
+    }
+    if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
+        // Add an unencrypted anomaly + bridged sender + blocked sender + failed pending send
+        msgs.push(plasma.model.TimelineItem {
+            event_id: r"$ev_anom_1",
+            room_id: rid.clone(),
+            sender: "@bridge_alice:plasma.chat",
+            sender_name: "Alice (Signal)",
+            origin_server_ts: 1735081800000,
+            kind: .Text,
+            body: "Bridged unencrypted alert with https://plasma.chat/status",
+            encrypted: false,
+            sender_trust: .Blacklisted,
+            via: "Signal",
+        })
+        s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
+    }
+    s.pending_sends.push(PendingSend {
+        local_id: 99,
+        room_id: rid.clone(),
+        body: "Failed outbound message awaiting retry",
+        status: .Failed,
+        error: .Some("Homeserver 502 timeout"),
+        created_ts: 1735081860000,
+    })
+    s.pending_jump = .Some(PendingJump {
+        room_id: rid.clone(),
+        event_id: r"$ev_old_missing",
+        loading: true,
+        error: .None,
+    })
+    s.selected_event_id = .Some(r"$ev_hq_1")
+    s.quick_react_event_id = .Some(r"$ev_hq_1")
+    s.flash_event_id = .Some(r"$ev_hq_2")
 
-        if s.mode is .Slop {
-            let chip_st = v.style(ui.Style {
-                border_w: 1.0,
-                border: .Some(p.accent_border),
-                ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 999.0, 7.0, 3.0, 10.0, ui.FACE_SEMIBOLD)
-            })
-            v.row("slop_chips_row", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
-                v.button_box("slop_chip_linkedin", "Make it more LinkedIn", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .LinkedIn })
-                v.button_box("slop_chip_longer", "Make it longer", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .Longer })
-                v.button_box("slop_chip_empathy", "Add empathy", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .Empathy })
-                v.button_box("slop_chip_emdashes", "More em dashes --", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .EmDashes })
-                v.button_box("slop_chip_hype", "Add hype", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .Hype })
-            }
+    let widths: [f32; 4] = [1440.0, 960.0, 620.0, 420.0]
+    let sh = ui.FakeShell {}
+    for wi in 0..4u64 {
+        let w = ui.Scene.open<PlasmaMsg>(1024, widths[wi], 800.0)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_timeline_stage3_harness)
+        let cfg = ui.LayoutLintConfig {
+            theme: active_kit_theme(s),
+            check_viewport_read: false,
+            check_text_below_6pt: true,
+            flags: ui.LINT_REDUNDANT_OVERDRAW,
         }
-
-        v.col("composer_card", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
-            if s.editing_event_id is .Some(_) {
-                v.row("compose_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                    v.stack("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: banner_rail_st }) { _ => {} }
-                    v.text("lbl", "Editing message", banner_txt_st)
-                    v.space()
-                    v.button_box("cancel_ctx", "Cancel", .Hug, .Fixed { pt: 22.0 }, cancel_btn_st, .CancelComposeContext)
-                }
-            } else if s.reply_to is .Some(rep) {
-                v.row("compose_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                    v.stack("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: banner_rail_st }) { _ => {} }
-                    let r_lbl = "Replying to "
-                    r_lbl.push(ellipsize(rep.sender_name, 16))
-                    r_lbl.push(": ")
-                    r_lbl.push(ellipsize(rep.preview, 32))
-                    v.text("lbl", r_lbl, banner_txt_st)
-                    v.space()
-                    v.button_box("cancel_ctx", "Cancel", .Hug, .Fixed { pt: 22.0 }, cancel_btn_st, .CancelComposeContext)
-                }
+        let findings = ui.lint_layout(w, cfg)
+        if !findings.is_empty() {
+            for fi in 0..findings.len() {
+                let f0 = findings[fi]
+                let _ = dbg("timeline w=${widths[wi]} finding [${f0.rule.slug()}] node=${f0.node}: ${f0.detail} measured=${f0.measured} limit=${f0.limit}")
             }
-
-            let placeholder = if !can_post {
-                "You do not have permission to post in this room"
-            } else if s.mode is .Slop {
-                "What would you like to manifest today?"
-            } else if room.kind is .DirectMessage {
-                let ph = "Message @"
-                ph.push(ellipsize(room.name, 20))
-                ph
-            } else {
-                let ph = "Message #"
-                ph.push(ellipsize(room.name, 20))
-                if room.is_encrypted { ph.push(" (Megolm E2EE)") }
-                ph
-            }
-
-            let spec = ui.FieldSpec {
-                w: .Fill,
-                h: .Fixed { pt: std.num.max<f32>(36.0, cm.body_pt + 22.0) },
-                font: .Some(ui.Font.sized(cm.body_pt, ui.FACE_REGULAR)),
-                style: field_st,
-            }
-
-            v.row("composer_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                v.col("attach_btn", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: attach_btn_st }) { mut v =>
-                    v.on_click(.OpenAttachFile)
-                    v.canvas_static("clip_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
-                        paint_clip_icon(p.text_secondary, 14.0, mut c)
-                    }
-                }
-                v.row("e2ee_ind", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: lock_badge_st }) { mut v =>
-                    if room.is_encrypted {
-                        v.canvas_static("lk", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
-                            paint_lock_icon(p.emerald, 12.0, mut c)
-                        }
-                    } else {
-                        v.text("lk", "#", lock_txt_st)
-                    }
-                }
-                v.text_field("composer_input", placeholder, s.composer, spec, on_composer_change)
-                if s.show_autocomplete && !s.autocomplete_items.is_empty() {
-                    v.on_key(ui.KeyIn.Tab, ui.Mods {}, .AutocompleteConfirm)
-                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .AutocompleteConfirm)
-                    v.on_key(ui.KeyIn.Up, ui.Mods {}, .AutocompleteMoveSelection { delta: -1 })
-                    v.on_key(ui.KeyIn.Down, ui.Mods {}, .AutocompleteMoveSelection { delta: 1 })
-                } else {
-                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendComposer)
-                    if s.composer.value.is_empty() && s.editing_event_id.is_none() {
-                        v.on_key(ui.KeyIn.Up, ui.Mods {}, .EditLastOwnMessage)
-                    }
-                }
-                if s.mode is .Slop {
-                    let model_btn_st = v.style(ui.Style {
-                        border_w: 1.0,
-                        border: .Some(p.emerald.with_alpha(0.50)),
-                        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.emerald, 999.0, 9.0, 5.0, 10.0, ui.FACE_BOLD)
-                    })
-                    v.button_box("slop_model_btn", slop_model_label(s.slop_model_idx), .Hug, .Fixed { pt: 32.0 }, model_btn_st, .CycleSlopModel)
-                }
-                let submit_lbl = if s.editing_event_id is .Some(_) {
-                    "Save"
-                } else if s.mode is .Slop {
-                    "Send with AI"
-                } else {
-                    "Send"
-                }
-                v.button_box("send_btn", submit_lbl, .Hug, .Fixed { pt: 36.0 }, send_btn_st, .SendComposer)
-            }
+            assert false
         }
-
-        if s.mode is .Slop {
-            let slop_foot_st = v.style(ui.Style {
-                color: .Some(p.text_muted),
-                font: ui.Font.aligned(10.0, ui.FACE_REGULAR, .Center),
-                text_align: .Some(.Center),
-            })
-            v.text_box(
-                "slop_composer_footer",
-                "PlasmaAI can make mistakes, including friends.  Trusted by 10,000+ rooms worldwide",
-                .Fill,
-                .Hug,
-                slop_foot_st,
-            )
+        // Ctrl+K header button removed; pending jump banner present; Rooms back button only on Narrow/Compact
+        let hdr = ui.key("plasma_root").child("workspace").child("timeline").child("tl_header")
+        assert w.rect_of(hdr.child("hdr_jump_btn")).is_none()
+        assert w.rect_of(ui.key("plasma_root").child("workspace").child("timeline").child("pending_jump_banner")).is_some()
+        if widths[wi] < 750.0 {
+            assert w.rect_of(hdr.child("hdr_rooms_btn")).is_some()
+        } else {
+            assert w.rect_of(hdr.child("hdr_rooms_btn")).is_none()
         }
+    }
+
+    // Light mode + revealed E2EE link preview + failed pending jump banner
+    s.mode = .Light
+    s.prefs.theme_preset = "alabaster"
+    let _ = s.reveal_link_preview_events.insert(r"$ev_hq_2")
+    s.pending_jump = .Some(PendingJump {
+        room_id: rid.clone(),
+        event_id: r"$ev_old_missing",
+        loading: false,
+        error: .Some("Message could not be loaded."),
+    })
+    let w_light = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let _ = w_light.step_with(s, mut sh, ui.OutlineText {}, draw_timeline_stage3_harness)
+    let cfg_l = ui.LayoutLintConfig {
+        theme: active_kit_theme(s),
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW,
+    }
+    let findings_l = ui.lint_layout(w_light, cfg_l)
+    if !findings_l.is_empty() {
+        for fi in 0..findings_l.len() {
+            let f0 = findings_l[fi]
+            let _ = dbg("timeline light finding [${f0.rule.slug()}] node=${f0.node}: ${f0.detail}")
+        }
+        assert false
     }
 }

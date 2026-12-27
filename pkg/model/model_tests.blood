@@ -144,6 +144,8 @@ test "demo workspace invariants" {
     for r in snap.rooms {
         assert snap.messages_by_room.contains(r.room_id)
         assert snap.members_by_room.contains(r.room_id)
+        assert !r.last_message_preview.is_empty()
+        assert r.last_activity_ts > 0
     }
 
     // Phase 1-4 enriched demo workspace invariants
@@ -153,6 +155,8 @@ test "demo workspace invariants" {
     assert !snap.directory_rooms.is_empty()
     assert snap.keyring_active
     assert snap.sync_mode == "sliding"
+    assert !snap.invites.is_empty()
+    assert snap.invites[0].inviter == "@aria:matrix.org"
 
     // Active call matches channel active_call_count
     let .Some(call) = snap.active_call else {
@@ -162,11 +166,18 @@ test "demo workspace invariants" {
     assert call.active
     assert call.participants.len() == 3
 
-    // Verify #general demo room carries roles, pins, knocks, v12 creator, call count, threads, audit, receipts, and link preview
+    // Verify #general demo room carries roles, pins, knocks, v12 creator, call count, favourite, threads, audit, receipts, and link preview
     let found_general = false
+    let found_favourite = false
+    let found_bridged = false
     for r in snap.rooms {
+        if r.favourite { found_favourite = true }
+        if !r.bridge_name.is_empty() && !r.bridge_protocol.is_empty() && !r.bridge_bot.is_empty() {
+            found_bridged = true
+        }
         if r.room_id == "!hq_general:plasma.chat" {
             found_general = true
+            assert r.favourite
             assert !r.custom_roles.is_empty()
             assert r.pinned_event_ids.len() == 2
             assert !r.pending_knocks.is_empty()
@@ -177,9 +188,26 @@ test "demo workspace invariants" {
         }
     }
     assert found_general
+    assert found_favourite
+    assert found_bridged
 
     assert snap.threads_by_room.contains("!hq_general:plasma.chat")
     assert snap.audit_by_room.contains("!hq_general:plasma.chat")
+
+    let general_threads = snap.threads_by_room.get("!hq_general:plasma.chat")?
+    assert !general_threads.is_empty()
+    assert !general_threads[0].latest_sender_name.is_empty()
+
+    let e2ee_threads = snap.threads_by_room.get("!hq_e2ee:plasma.chat")?
+    assert !e2ee_threads.is_empty()
+    assert !e2ee_threads[0].latest_sender_name.is_empty()
+
+    let bridged_msgs = snap.messages_by_room.get("!dm_maya_wa:matrix.org")?
+    assert !bridged_msgs.is_empty()
+    assert bridged_msgs[0].via == "WhatsApp"
+    assert bridged_msgs[0].delivery_status == .Sent
+    assert bridged_msgs[0].local_send_id == 0
+    assert bridged_msgs[0].send_error.is_none()
 
     let general_msgs = snap.messages_by_room.get("!hq_general:plasma.chat")?
     let pinned_count: u64 = 0

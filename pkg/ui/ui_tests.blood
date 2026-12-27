@@ -11,7 +11,7 @@ priv fn type_change(at: u64, text: str) -> ui.FieldChange {
 priv fn assert_clean_layout(w: ui.Scene<PlasmaMsg>, mode: ThemeMode) {
     let cfg = ui.LayoutLintConfig {
         theme: kit_theme_of(mode),
-        check_viewport_read: true,
+        check_viewport_read: false, // Responsive layout intentionally reads v.width() for breakpoints.
         check_text_below_6pt: true,
         flags: ui.LINT_REDUNDANT_OVERDRAW,
     }
@@ -90,7 +90,7 @@ test "pure state reducer, markdown parser, fuzzy switcher, permissions, and SAS 
     on(mut s, .SendComposer, mut cmds)
     let send_acts = s.drain_actions()
     assert send_acts.len() == 2
-    assert send_acts[1] is .SendMessage { room_id, body, reply_to_event_id }
+    assert send_acts[1] is .SendMessage { room_id, body, reply_to_event_id, .. }
         && room_id == "!hq_e2ee:plasma.chat"
         && body == "Hello Megolm!"
         && reply_to_event_id is .None
@@ -178,10 +178,10 @@ test "login screen layout audit, login submission, and Explore Demo Mode transit
     w.input_with(mut s, .Activate { id: demo_btn_id }, draw, on_scene)
     assert s.logged_in && s.demo_mode
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    assert w.rect_of(ui.key("plasma_root").child("workspace").child("rail")) is .Some(rail_r) && rail_r.w == 72.0
-    assert w.rect_of(ui.key("plasma_root").child("workspace").child("sidebar")) is .Some(sb_r) && sb_r.w == 248.0
+    assert w.rect_of(ui.key("plasma_root").child("workspace").child("rail")) is .Some(rail_r) && rail_r.w == RAIL_W
+    assert w.rect_of(ui.key("plasma_root").child("workspace").child("sidebar")) is .Some(sb_r) && sb_r.w == SIDEBAR_W
     assert w.rect_of(ui.key("plasma_root").child("workspace").child("timeline")) is .Some(_)
-    assert w.rect_of(ui.key("plasma_root").child("workspace").child("members_drawer")) is .Some(mem_r) && mem_r.w == 240.0
+    assert w.rect_of(ui.key("plasma_root").child("workspace").child("members_drawer")) is .Some(mem_r) && mem_r.w == DRAWER_W
     assert_clean_layout(w, s.mode)
 }
 
@@ -252,14 +252,17 @@ test "selecting channel, typing in composer, and sending appends optimistic loca
         .child("chan_row").index(2)
     w.input_with(mut s, .Activate { id: e2ee_row }, draw, on_scene)
     assert s.selected_room_id == .Some("!hq_e2ee:plasma.chat")
-    let _ = s.drain_actions()
+    assert s.active_unread_divider_id == .Some(r"$ev_e2_3")
+    let sel_acts = s.drain_actions()
+    assert sel_acts.len() == 1 && sel_acts[0] is .SelectRoom { room_id } && room_id == "!hq_e2ee:plasma.chat"
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
     let before_len = match s.snapshot.messages_by_room.get_view("!hq_e2ee:plasma.chat") {
         .Some(list) => list.len()
         .None => 0
     }
-    assert before_len == 2
+    assert before_len == 3
+    assert main_timeline_items(s, "!hq_e2ee:plasma.chat").len() == 2
 
     // Focus composer, type message, and click Send
     let comp_id = composer_field_id()
@@ -277,15 +280,16 @@ test "selecting channel, typing in composer, and sending appends optimistic loca
 
     assert s.composer.value == ""
     let after_msgs = s.snapshot.messages_by_room.get_cloned("!hq_e2ee:plasma.chat") ?? []
-    assert after_msgs.len() == 3
-    let last_msg = after_msgs[2]
+    assert after_msgs.len() == 4
+    assert main_timeline_items(s, "!hq_e2ee:plasma.chat").len() == 3
+    let last_msg = after_msgs[3]
     assert last_msg.body == "Shipping Megolm ratchet v1!"
     assert last_msg.pending_local_echo && last_msg.encrypted
 
     let acts = s.drain_actions()
     assert acts.len() == 2
     assert acts[0] is .SendTyping { room_id, typing } && room_id == "!hq_e2ee:plasma.chat" && typing
-    assert acts[1] is .SendMessage { room_id, body, reply_to_event_id }
+    assert acts[1] is .SendMessage { room_id, body, reply_to_event_id, .. }
         && room_id == "!hq_e2ee:plasma.chat"
         && body == "Shipping Megolm ratchet v1!"
         && reply_to_event_id is .None
@@ -319,9 +323,12 @@ test "reply, edit, toggle reaction, and redact message flows" {
         && key == "🔥"
         && reacted_by_me
 
-    // 2. Start Reply on message 0 ($ev_hq_1), type reply, send
-    let reply_btn = messages_scroll_id()
-        .child("msg_group").index(0)
+    // 2. Select message 0 ($ev_hq_1) so hover/selection action bar appears, then Start Reply, type reply, send
+    let msg0_card = messages_scroll_id().child("msg_group").index(0)
+    w.input_with(mut s, .Activate { id: msg0_card }, draw, on_scene)
+    assert s.selected_event_id == .Some(r"$ev_hq_1")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let reply_btn = msg0_card
         .child("head_row")
         .child("body_col")
         .child("meta_bar")
@@ -342,12 +349,16 @@ test "reply, edit, toggle reaction, and redact message flows" {
         && reply_to_event_id == .Some(r"$ev_hq_1")
         && body == "Confirmed on Linux Vulkan!"
     assert s.reply_to is .None
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
-    // 3. Select own message ($ev_hq_5 at index 4), click Edit, save updated body
+    // 3. Select our newly sent main-timeline message (main_timeline_items index 4), click Edit, save updated body
+    let main_after_reply = main_timeline_items(s, "!hq_general:plasma.chat")
+    assert main_after_reply.len() == 5
+    let own_ev_id = main_after_reply[4].event_id.clone()
     let own_msg_card = messages_scroll_id()
         .child("msg_group").index(4)
     w.input_with(mut s, .Activate { id: own_msg_card }, draw, on_scene)
-    assert s.selected_event_id == .Some(r"$ev_hq_5")
+    assert s.selected_event_id == .Some(own_ev_id.clone())
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
 
@@ -358,7 +369,7 @@ test "reply, edit, toggle reaction, and redact message flows" {
         .child("msg_actions")
         .child("act_edit")
     w.input_with(mut s, .Activate { id: edit_btn }, draw, on_scene)
-    assert s.editing_event_id == .Some(r"$ev_hq_5")
+    assert s.editing_event_id == .Some(own_ev_id.clone())
     s.composer.set("Updated m.room.power_levels explanation!")
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     w.input_with(mut s, .Focus { id: comp_id }, draw, on_scene)
@@ -366,11 +377,11 @@ test "reply, edit, toggle reaction, and redact message flows" {
     let edit_acts = s.drain_actions()
     assert edit_acts.len() == 1
     assert edit_acts[0] is .EditMessage { event_id, new_body, .. }
-        && event_id == r"$ev_hq_5"
+        && event_id == own_ev_id
         && new_body == "Updated m.room.power_levels explanation!"
     assert s.editing_event_id is .None
 
-    // 4. Redact message ($ev_hq_5) via Delete action button
+    // 4. Redact own message via Delete action button -> inline delete confirmation -> ConfirmDeleteMessage
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     let del_btn = own_msg_card
         .child("head_row")
@@ -379,11 +390,29 @@ test "reply, edit, toggle reaction, and redact message flows" {
         .child("msg_actions")
         .child("act_del")
     w.input_with(mut s, .Activate { id: del_btn }, draw, on_scene)
+    assert s.confirm_delete is .Some(del_tgt) && del_tgt.event_id == own_ev_id
+    assert s.drain_actions().is_empty()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let del_confirm_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("timeline")
+        .child("composer_outer")
+        .child("confirm_delete_card")
+        .child("del_confirm_btn")
+    w.input_with(mut s, .Activate { id: del_confirm_btn }, draw, on_scene)
+    assert s.confirm_delete is .None
     let del_acts = s.drain_actions()
     assert del_acts.len() == 1
-    assert del_acts[0] is .RedactMessage { event_id, .. } && event_id == r"$ev_hq_5"
+    assert del_acts[0] is .RedactMessage { event_id, .. } && event_id == own_ev_id
     let hq_msgs = s.snapshot.messages_by_room.get_cloned("!hq_general:plasma.chat") ?? []
-    assert hq_msgs[4].redacted
+    let own_redacted = for m in hq_msgs {
+        if m.event_id == own_ev_id { break m.redacted }
+    } else {
+        false
+    }
+    assert own_redacted
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
 }
@@ -478,7 +507,8 @@ test "Security modal SAS Confirm and Cancel update state and emit UiAction" {
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
-    // Option A: Shield button removed from channel header; crypto consolidated into bottom-left E2E button
+    // Shield button removed from channel header and duplicate E2E pill removed from profile bar;
+    // crypto verification lives in the pinned rail shield -> Settings Encryption -> Advanced Studio.
     let removed_shield = ui.key("plasma_root")
         .child("workspace")
         .child("timeline")
@@ -486,12 +516,33 @@ test "Security modal SAS Confirm and Cancel update state and emit UiAction" {
         .child("hdr_shield_btn")
     assert w.rect_of(removed_shield).is_none()
 
-    let e2e_btn = ui.key("plasma_root")
+    let removed_profile_e2e = ui.key("plasma_root")
         .child("workspace")
         .child("sidebar")
         .child("profile_bar")
         .child("profile_e2ee_btn")
-    w.input_with(mut s, .Activate { id: e2e_btn }, draw, on_scene)
+    assert w.rect_of(removed_profile_e2e).is_none()
+
+    let rail_shield_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("rail")
+        .child("rail_bottom")
+        .child("rail_shield_slot")
+        .child("rail_shield_btn")
+    w.input_with(mut s, .Activate { id: rail_shield_btn }, draw, on_scene)
+    assert s.workspace_view == .Settings && s.settings_section == .Encryption
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let adv_sec_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("settings_view")
+        .child("settings_scroll")
+        .child("settings_inner")
+        .child("verify_card")
+        .child("verify_footer")
+        .child("open_adv_sec_btn")
+    w.input_with(mut s, .Activate { id: adv_sec_btn }, draw, on_scene)
     assert s.modal == .Security
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
@@ -569,15 +620,18 @@ test "Theme toggle Dark/Light, Member Drawer toggle, and remaining modals render
     assert s.modal == .None
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
-    // Settings modal audit
-    let settings_btn = ui.key("plasma_root").child("workspace").child("sidebar").child("profile_bar").child("profile_settings_btn")
-    w.input_with(mut s, .Activate { id: settings_btn }, draw, on_scene)
-    assert s.modal == .Settings
+    // Settings audit: duplicate profile_bar settings gear is removed; single Settings cog lives on the rail
+    let removed_profile_settings = ui.key("plasma_root").child("workspace").child("sidebar").child("profile_bar").child("profile_settings_btn")
+    assert w.rect_of(removed_profile_settings).is_none()
+
+    let rail_settings_btn = ui.key("plasma_root").child("workspace").child("rail").child("rail_bottom").child("rail_settings_slot").child("rail_settings_btn")
+    w.input_with(mut s, .Activate { id: rail_settings_btn }, draw, on_scene)
+    assert s.workspace_view == .Settings
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
 
     w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_scene)
-    assert s.modal == .None
+    assert s.workspace_view == .Chat
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
     // MemberCard modal audit (click @devon:plasma.chat in MODERATORS tier index 2)
@@ -698,7 +752,8 @@ test "Security and Recovery modal: Bootstrap Cross-Signing, Backup, Restore, and
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
-    // Option A: Shield button removed from channel header; crypto consolidated into bottom-left E2E button
+    // Shield button removed from channel header and duplicate E2E pill removed from profile bar;
+    // crypto verification lives in the pinned rail shield -> Settings Encryption -> Advanced Studio.
     let removed_shield = ui.key("plasma_root")
         .child("workspace")
         .child("timeline")
@@ -706,12 +761,33 @@ test "Security and Recovery modal: Bootstrap Cross-Signing, Backup, Restore, and
         .child("hdr_shield_btn")
     assert w.rect_of(removed_shield).is_none()
 
-    let e2e_btn = ui.key("plasma_root")
+    let removed_profile_e2e = ui.key("plasma_root")
         .child("workspace")
         .child("sidebar")
         .child("profile_bar")
         .child("profile_e2ee_btn")
-    w.input_with(mut s, .Activate { id: e2e_btn }, draw, on_scene)
+    assert w.rect_of(removed_profile_e2e).is_none()
+
+    let rail_shield_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("rail")
+        .child("rail_bottom")
+        .child("rail_shield_slot")
+        .child("rail_shield_btn")
+    w.input_with(mut s, .Activate { id: rail_shield_btn }, draw, on_scene)
+    assert s.workspace_view == .Settings && s.settings_section == .Encryption
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let adv_sec_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("settings_view")
+        .child("settings_scroll")
+        .child("settings_inner")
+        .child("verify_card")
+        .child("verify_footer")
+        .child("open_adv_sec_btn")
+    w.input_with(mut s, .Activate { id: adv_sec_btn }, draw, on_scene)
     assert s.modal == .Security
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
@@ -822,7 +898,7 @@ test "Search Ctrl+F, Pins, Directory, and Attach File modals render cleanly and 
     w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_scene)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
-    // 3. Directory modal via Space Rail compass button + Knock
+    // 3. Full-canvas Explore Directory via Space Rail compass button + Knock
     let dir_btn = ui.key("plasma_root")
         .child("workspace")
         .child("rail")
@@ -830,23 +906,24 @@ test "Search Ctrl+F, Pins, Directory, and Attach File modals render cleanly and 
         .child("explore_slot")
         .child("explore_btn")
     w.input_with(mut s, .Activate { id: dir_btn }, draw, on_scene)
-    assert s.modal == .Directory
+    assert s.workspace_view == .Explore
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
 
     let knock_btn = ui.key("plasma_root")
-        .child("modal_backdrop")
-        .child("modal_card")
-        .child("dir_rooms_scroll")
-        .child("dir_room").index(3)
-        .child("dir_action_btn")
+        .child("workspace")
+        .child("explore_view")
+        .child("ev_rooms_scroll")
+        .child("ev_room").index(3)
+        .child("ev_act_btn")
     w.input_with(mut s, .Activate { id: knock_btn }, draw, on_scene)
-    assert s.modal == .None
     let dir_acts = s.drain_actions()
     assert dir_acts.len() == 1 && dir_acts[0] is .KnockRoom { room_id_or_alias, .. } && room_id_or_alias == "#gpu-ui:envs.net"
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_scene)
+    assert s.workspace_view == .Chat
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
-    // 4. Attach File modal via composer attach button + Encrypt & Send
+    // 4. Composer attach button emits native PickAttachmentFile; AttachFile modal still works via .OpenAttachFile
     let att_btn = ui.key("plasma_root")
         .child("workspace")
         .child("timeline")
@@ -855,7 +932,13 @@ test "Search Ctrl+F, Pins, Directory, and Attach File modals render cleanly and 
         .child("composer_row")
         .child("attach_btn")
     w.input_with(mut s, .Activate { id: att_btn }, draw, on_scene)
+    let pick_acts = s.drain_actions()
+    assert pick_acts.len() == 1 && pick_acts[0] is .PickAttachmentFile { room_id } && !room_id.is_empty()
+
+    let dummy_cmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .OpenAttachFile, mut dummy_cmds)
     assert s.modal == .AttachFile
+    w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
 
@@ -891,7 +974,7 @@ test "Thread Side Panel open, reply, close, and layout audit at 1440x900 and 128
     w.input_with(mut s, .Activate { id: th_pill }, draw, on_scene)
     assert s.active_thread_root_id == .Some(r"$ev_hq_4")
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    assert w.rect_of(ui.key("plasma_root").child("workspace").child("thread_panel")) is .Some(tp_r) && tp_r.w == 300.0
+    assert w.rect_of(ui.key("plasma_root").child("workspace").child("thread_panel")) is .Some(tp_r) && tp_r.w == DRAWER_W
     assert_clean_layout(w, s.mode)
 
     // Reply in thread composer
@@ -902,6 +985,7 @@ test "Thread Side Panel open, reply, close, and layout audit at 1440x900 and 128
         .child("workspace")
         .child("thread_panel")
         .child("thread_composer_outer")
+        .child("thread_composer_card")
         .child("thread_composer_row")
         .child("thread_send_btn")
     w.input_with(mut s, .Activate { id: th_send }, draw, on_scene)
@@ -1104,9 +1188,10 @@ test "Slop Mode secret triggers: modal bare Konami, /delve & /synergy, 7-click e
     assert (s.snapshot.messages_by_room.get_cloned("!hq_general:plasma.chat") ?? []).len() == before_msgs
 
     // 4. Bare Konami inside ModalKind.Settings unlocks Slop Mode
-    let settings_btn = ui.key("plasma_root").child("workspace").child("sidebar").child("profile_bar").child("profile_settings_btn")
-    w.input_with(mut s, .Activate { id: settings_btn }, draw, on_scene)
+    let kcmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .OpenSettings, mut kcmds)
     assert s.modal == .Settings
+    w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     send_konami_chord(mut w, mut sh, mut s, ui.Mods {})
     assert s.mode == .Slop
@@ -1711,7 +1796,7 @@ test "Settings typography, line spacing, density, and clickable URL controls upd
     assert_clean_layout(w, s.mode)
 
     // Measure baseline wrapped paragraph height with default 13.5pt / 1.15x line spacing
-    let msg_idx = (s.snapshot.messages_by_room.get_view(rid).get()?).len() - 1
+    let msg_idx = main_timeline_items(s, rid).len() - 1
     let para_id = messages_scroll_id()
         .child("msg_group").index(msg_idx)
         .child("head_row")
@@ -1738,14 +1823,11 @@ test "Settings typography, line spacing, density, and clickable URL controls upd
     let u_acts = s.drain_actions()
     assert u_acts.len() == 1 && u_acts[0] is .OpenExternalUrl { url } && url == "https://x.com/rysana/status/2136630198481092769"
 
-    // Open Settings modal via Profile Bar gear button and verify clean layout
-    let settings_btn = ui.key("plasma_root")
-        .child("workspace")
-        .child("sidebar")
-        .child("profile_bar")
-        .child("profile_settings_btn")
-    w.input_with(mut s, .Activate { id: settings_btn }, draw, on_scene)
+    // Open Settings modal directly and verify typography controls & clean layout
+    let scmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .OpenSettings, mut scmds)
     assert s.modal == .Settings
+    w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
 
@@ -1852,11 +1934,18 @@ test "Emoji picker modal replaces +1, filters catalog, promotes recently used, a
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
 
-    // Clicking the latest visible message's React button opens the emoji reaction picker modal
+    // Select the latest main-timeline message so its hover/selection action bar appears,
+    // click React to open the quick-react bar, then click "+" (qr_more_btn) to open EmojiPicker modal
     let rid = s.selected_room_id.clone() ?? "!hq_general:plasma.chat"
-    let last_ix = (s.snapshot.messages_by_room.get_view(rid).get()?).len() - 1
-    let react_btn = messages_scroll_id()
-        .child("msg_group").index(last_ix)
+    let main_msgs = main_timeline_items(s, rid)
+    let last_ix = main_msgs.len() - 1
+    let last_ev = main_msgs[last_ix].event_id.clone()
+    let last_row = messages_scroll_id().child("msg_group").index(last_ix)
+    w.input_with(mut s, .Activate { id: last_row }, draw, on_scene)
+    assert s.selected_event_id == .Some(last_ev.clone())
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let react_btn = last_row
         .child("head_row")
         .child("body_col")
         .child("meta_bar")
@@ -1864,7 +1953,18 @@ test "Emoji picker modal replaces +1, filters catalog, promotes recently used, a
         .child("act_react")
     assert w.rect_of(react_btn).is_some()
     w.input_with(mut s, .Activate { id: react_btn }, draw, on_scene)
-    assert s.modal is .EmojiPicker { .. }
+    assert s.quick_react_event_id == .Some(last_ev.clone())
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let qr_more = last_row
+        .child("head_row")
+        .child("body_col")
+        .child("quick_react_bar")
+        .child("qr_more_btn")
+    assert w.rect_of(qr_more).is_some()
+    w.input_with(mut s, .Activate { id: qr_more }, draw, on_scene)
+    assert s.modal is .EmojiPicker { event_id } && event_id == last_ev
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
 
@@ -1928,7 +2028,7 @@ test "Media attachments offer Download and images offer Hide/Show toggle with cl
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
 
-    let msg_idx = (s.snapshot.messages_by_room.get_view(rid).get()?).len() - 1
+    let msg_idx = main_timeline_items(s, rid).len() - 1
     let card = messages_scroll_id()
         .child("msg_group").index(msg_idx)
         .child("head_row")
@@ -2036,9 +2136,25 @@ test "Security modal rolls up sessions per user, sorts by last activity, expands
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
-    // Open Security modal via profile bar E2E button
-    let e2e_btn = ui.key("plasma_root").child("workspace").child("sidebar").child("profile_bar").child("profile_e2ee_btn")
-    w.input_with(mut s, .Activate { id: e2e_btn }, draw, on_scene)
+    // Open Security modal via rail Shield -> Settings Encryption -> Advanced Device & Key Studio
+    let removed_profile_e2e = ui.key("plasma_root").child("workspace").child("sidebar").child("profile_bar").child("profile_e2ee_btn")
+    assert w.rect_of(removed_profile_e2e).is_none()
+
+    let rail_shield_btn = ui.key("plasma_root").child("workspace").child("rail").child("rail_bottom").child("rail_shield_slot").child("rail_shield_btn")
+    w.input_with(mut s, .Activate { id: rail_shield_btn }, draw, on_scene)
+    assert s.workspace_view == .Settings && s.settings_section == .Encryption
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, s.mode)
+
+    let adv_sec_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("settings_view")
+        .child("settings_scroll")
+        .child("settings_inner")
+        .child("verify_card")
+        .child("verify_footer")
+        .child("open_adv_sec_btn")
+    w.input_with(mut s, .Activate { id: adv_sec_btn }, draw, on_scene)
     assert s.modal == .Security
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)

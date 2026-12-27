@@ -1,0 +1,157 @@
+namespace plasma.platform
+
+priv const FILE_PICKER_TIMEOUT_NS: u64 = 120_000_000_000
+
+@derive(Eq, Show)
+priv enum PickerAttempt {
+    Selected(str)
+    Cancelled
+    Unavailable
+}
+
+pub fn is_safe_picked_path(path: str) -> bool {
+    if path.is_empty() || path.byte(0) == '-' {
+        return false
+    }
+    let has_non_space = false
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        if b != ' ' {
+            has_non_space = true
+        }
+    }
+    has_non_space
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn starts_with_ignore_ascii_case(text: str, prefix_lower: str) -> bool {
+    if text.len() < prefix_lower.len() {
+        return false
+    }
+    for i in 0u64..prefix_lower.len() {
+        if ascii_lower_byte(text.byte(i)) != prefix_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn percent_decode_uri_path(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '%' {
+            if i + 2u64 >= raw.len() {
+                return .None
+            }
+            let hi = std.enc.hex_nibble(raw.byte(i + 1u64))
+            let lo = std.enc.hex_nibble(raw.byte(i + 2u64))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte((h << 4u8) | l)
+                i += 3u64
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn decode_file_uri(uri: str) -> Option<str> {
+    let rest_view: view str = uri[7u64..]
+    let rest = rest_view.to_owned()
+    if rest.starts_with("/") {
+        return percent_decode_uri_path(rest)
+    }
+    if starts_with_ignore_ascii_case(rest, "localhost/") {
+        let local_view: view str = rest[9u64..]
+        return percent_decode_uri_path(local_view.to_owned())
+    }
+    .None
+}
+
+pub fn parse_file_picker_output(stdout: str) -> Option<str>
+    ensures { r => match r { .Some(p) => is_safe_picked_path(p), .None => true } } {
+    let end = stdout.len()
+    if end >= 2u64 && stdout.byte(end - 2u64) == '\r' && stdout.byte(end - 1u64) == '\n' {
+        end -= 2u64
+    } else if end >= 1u64 && stdout.byte(end - 1u64) == '\n' {
+        end -= 1u64
+    }
+    let selected_view: view str = stdout[0u64..end]
+    let selected = selected_view.to_owned()
+    if selected.is_empty() || selected.contains("\n") || selected.contains("\r") {
+        return .None
+    }
+    let candidate = if starts_with_ignore_ascii_case(selected, "file://") {
+        let .Some(decoded) = decode_file_uri(selected) else {
+            return .None
+        }
+        decoded
+    } else {
+        selected
+    }
+    if !is_safe_picked_path(candidate) {
+        return .None
+    }
+    .Some(candidate)
+}
+
+priv fn run_picker_command(cmd: std.sys.Command) -> PickerAttempt needs { std.sys.Process } {
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Unavailable
+    }
+    if out.timed_out {
+        return .Cancelled
+    }
+    if exit_is_zero(out.status) {
+        if parse_file_picker_output(out.stdout) is .Some(path) {
+            return .Selected(path)
+        }
+        return .Cancelled
+    }
+    match exit_code(out.status) {
+        .Some(126u8) => .Unavailable
+        .Some(127u8) => .Unavailable
+        _ => .Cancelled
+    }
+}
+
+pub fn pick_attachment_file() -> Option<str> needs { std.sys.Process } {
+    let zenity_cmd = std.sys.command("zenity")
+    std.sys.arg(mut zenity_cmd, "--file-selection")
+    std.sys.arg(mut zenity_cmd, "--title=Attach file to Plasma")
+    std.sys.timeout(mut zenity_cmd, FILE_PICKER_TIMEOUT_NS)
+    match run_picker_command(zenity_cmd) {
+        .Selected(path) => return .Some(path)
+        .Cancelled => return .None
+        .Unavailable => {}
+    }
+
+    let kdialog_cmd = std.sys.command("kdialog")
+    std.sys.arg(mut kdialog_cmd, "--title")
+    std.sys.arg(mut kdialog_cmd, "Attach file to Plasma")
+    std.sys.arg(mut kdialog_cmd, "--getopenfilename")
+    std.sys.timeout(mut kdialog_cmd, FILE_PICKER_TIMEOUT_NS)
+    match run_picker_command(kdialog_cmd) {
+        .Selected(path) => .Some(path)
+        .Cancelled => .None
+        .Unavailable => .None
+    }
+}

@@ -16,6 +16,17 @@ priv struct StoredKnock {
 }
 
 @derive(std.Json)
+priv struct StoredInvite {
+    pub room_id: str
+    pub name: str = ""
+    pub inviter: str = ""
+    pub inviter_name: str = ""
+    pub direct: bool = false
+    pub topic: str = ""
+    pub is_encrypted: bool = false
+}
+
+@derive(std.Json)
 priv struct StoredRoomMeta {
     pub room_version: str = "11"
     pub creators: Vec<str> = []
@@ -24,6 +35,10 @@ priv struct StoredRoomMeta {
     pub push_level: str = "all"
     pub call_members: Vec<StoredCallMember> = []
     pub pending_knocks: Vec<StoredKnock> = []
+    pub favourite: bool = false
+    pub bridge_name: str = ""
+    pub bridge_protocol: str = ""
+    pub bridge_bot: str = ""
 }
 
 @derive(std.Json)
@@ -92,6 +107,10 @@ priv fn sync_meta_into_room(mut room: plasma.model.RoomSummary, meta: StoredRoom
         })
     }
     room.pending_knocks = knocks
+    room.favourite = meta.favourite
+    room.bridge_name = meta.bridge_name.clone()
+    room.bridge_protocol = meta.bridge_protocol.clone()
+    room.bridge_bot = meta.bridge_bot.clone()
 }
 
 priv fn save_room_meta_from_summary(mut store: plasma.store.PlasmaStore, room: plasma.model.RoomSummary) needs { std.sys.Fs } fails { Error } {
@@ -101,7 +120,230 @@ priv fn save_room_meta_from_summary(mut store: plasma.store.PlasmaStore, room: p
     meta.pinned_event_ids = room.pinned_event_ids.clone()
     meta.join_rule = if room.join_rule.is_empty() { "invite" } else { room.join_rule.clone() }
     meta.push_level = push_level_to_str(room.push_level)
+    meta.favourite = room.favourite
+    meta.bridge_name = room.bridge_name.clone()
+    meta.bridge_protocol = room.bridge_protocol.clone()
+    meta.bridge_bot = room.bridge_bot.clone()
     save_room_meta(mut store, room.room_id, meta)?
+}
+
+priv fn sanitize_bridge_field(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = std.bytes.Bytes.new()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 { continue }
+        out.push_byte(b)
+        if out.len() >= 128 { break }
+    }
+    out.into_str_lossy().trim()
+}
+
+/// Parses MSC2346 `m.bridge` or `uk.half-shot.bridge` content JSON safely.
+/// Returns `(bridge_name, bridge_protocol, bridge_bot)`.
+pub fn parse_bridge_metadata(content_json: str, fallback_sender: str) -> (str, str, str) {
+    let .Ok(doc) = try document(content_json) else { return ("", "", "") }
+    let root = doc.root()
+    if !root.is_object() { return ("", "", "") }
+
+    let proto_id = ""
+    let proto_display = ""
+    if root.get("protocol") is .Some(pnode) {
+        if pnode.is_object() {
+            proto_id = sanitize_bridge_field(value(pnode, "id"))
+            let pd = sanitize_bridge_field(value(pnode, "displayname"))
+            if pd.is_empty() { pd = sanitize_bridge_field(value(pnode, "name")) }
+            proto_display = pd
+        } else if pnode.as_str() is .Some(ps) {
+            let clean = sanitize_bridge_field(ps)
+            proto_id = clean.clone()
+            proto_display = clean
+        }
+    }
+
+    let net_name = ""
+    if root.get("network") is .Some(nnode) && nnode.is_object() {
+        net_name = sanitize_bridge_field(value(nnode, "displayname"))
+        if net_name.is_empty() { net_name = sanitize_bridge_field(value(nnode, "name")) }
+        if net_name.is_empty() { net_name = sanitize_bridge_field(value(nnode, "id")) }
+    }
+
+    let chan_name = ""
+    if root.get("channel") is .Some(cnode) && cnode.is_object() {
+        chan_name = sanitize_bridge_field(value(cnode, "displayname"))
+        if chan_name.is_empty() { chan_name = sanitize_bridge_field(value(cnode, "name")) }
+    }
+
+    let explicit_bot = sanitize_bridge_field(value(root, "bridgebot"))
+    if explicit_bot.is_empty() {
+        explicit_bot = sanitize_bridge_field(value(root, "bot"))
+    }
+    let root_name = sanitize_bridge_field(value(root, "name"))
+
+    let has_any = !proto_id.is_empty() || !proto_display.is_empty() || !net_name.is_empty()
+        || !chan_name.is_empty() || !explicit_bot.is_empty() || !root_name.is_empty()
+    if !has_any {
+        return ("", "", "")
+    }
+
+    let bridge_protocol = if !proto_id.is_empty() {
+        proto_id.clone()
+    } else if !proto_display.is_empty() {
+        proto_display.clone()
+    } else {
+        net_name.clone()
+    }
+
+    let bridge_name = if !proto_display.is_empty() {
+        proto_display
+    } else if !net_name.is_empty() {
+        net_name
+    } else if !proto_id.is_empty() {
+        proto_id
+    } else if !chan_name.is_empty() {
+        chan_name
+    } else {
+        root_name
+    }
+
+    let bridge_bot = if !explicit_bot.is_empty() {
+        explicit_bot
+    } else {
+        sanitize_bridge_field(fallback_sender)
+    }
+
+    (bridge_name, bridge_protocol, bridge_bot)
+}
+
+priv fn parse_tag_favourite(content_json: str) -> bool {
+    let .Ok(doc) = try document(content_json) else { return false }
+    let .Some(tags) = doc.root().get("tags") else { return false }
+    if !tags.is_object() { return false }
+    tags.get("m.favourite").is_some()
+}
+
+priv fn load_stored_invites(mut store: plasma.store.PlasmaStore) -> Vec<StoredInvite> needs { std.sys.Fs } fails { Error } {
+    let raw_opt = store.get_meta("invites_json") catch { err => fail Error.Store { err } }
+    let .Some(raw) = raw_opt else { return [] }
+    std.json.decode<Vec<StoredInvite>>(raw) ?? []
+}
+
+priv fn save_stored_invites(mut store: plasma.store.PlasmaStore, invites: Vec<StoredInvite>) needs { std.sys.Fs } fails { Error } {
+    store.set_meta("invites_json", std.json.encode(invites)) catch { err => fail Error.Store { err } }
+}
+
+priv fn upsert_stored_invite(mut store: plasma.store.PlasmaStore, entry: StoredInvite) needs { std.sys.Fs } fails { Error } {
+    let current = load_stored_invites(mut store)?
+    let next: Vec<StoredInvite> = []
+    let replaced = false
+    for inv in current {
+        if inv.room_id == entry.room_id {
+            next.push(entry.clone())
+            replaced = true
+        } else {
+            next.push(inv.clone())
+        }
+    }
+    if !replaced {
+        next.push(entry.clone())
+    }
+    save_stored_invites(mut store, next)?
+}
+
+priv fn remove_stored_invite(mut store: plasma.store.PlasmaStore, room_id: str) needs { std.sys.Fs } fails { Error } {
+    let current = load_stored_invites(mut store)?
+    let next: Vec<StoredInvite> = []
+    let changed = false
+    for inv in current {
+        if inv.room_id == room_id {
+            changed = true
+        } else {
+            next.push(inv.clone())
+        }
+    }
+    if changed {
+        save_stored_invites(mut store, next)?
+    }
+}
+
+priv fn build_stored_invite(
+    invite: plasma.matrix.InvitedRoomSync,
+    my_user_id: str,
+    room: plasma.model.RoomSummary,
+) -> StoredInvite {
+    let name = ""
+    let alias = ""
+    let topic = ""
+    let is_encrypted = room.is_encrypted
+    let inviter = ""
+    let direct = false
+    let member_names: Map<str, str> = Map.new()
+
+    for ev in invite.invite_state {
+        let .Ok(doc) = try document(ev.content_json) else { continue }
+        let n = doc.root()
+        match ev.event_type {
+            "m.room.name" => {
+                let v = value(n, "name")
+                if !v.is_empty() { name = v }
+            }
+            "m.room.topic" => {
+                let v = value(n, "topic")
+                if !v.is_empty() { topic = v }
+            }
+            "m.room.canonical_alias" => {
+                let v = value(n, "alias")
+                if !v.is_empty() { alias = v }
+            }
+            "m.room.encryption" => { is_encrypted = true }
+            "m.room.member" => {
+                let sk = ev.state_key.clone() ?? ""
+                let disp = value(n, "displayname")
+                if !sk.is_empty() && !disp.is_empty() {
+                    member_names.insert(sk.clone(), disp)
+                }
+                if value(n, "membership") == "invite" {
+                    if sk == my_user_id || inviter.is_empty() {
+                        if !ev.sender.is_empty() { inviter = ev.sender.clone() }
+                        if n.get("is_direct") is .Some(flag) {
+                            direct = flag.as_bool() ?? false
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if name.is_empty() && !room.name.is_empty() && room.name != room.room_id {
+        name = room.name.clone()
+    }
+    if topic.is_empty() && !room.topic.is_empty() {
+        topic = room.topic.clone()
+    }
+    let inviter_name = if !inviter.is_empty() {
+        member_names.get_cloned(inviter) ?? inviter.clone()
+    } else {
+        ""
+    }
+    if name.is_empty() {
+        if !alias.is_empty() {
+            name = alias
+        } else if !inviter_name.is_empty() {
+            name = inviter_name.clone()
+        } else {
+            name = invite.room_id.clone()
+        }
+    }
+    StoredInvite {
+        room_id: invite.room_id.clone(),
+        name,
+        inviter,
+        inviter_name,
+        direct,
+        topic,
+        is_encrypted,
+    }
 }
 
 priv fn hydrate_room(mut store: plasma.store.PlasmaStore, mut room: plasma.model.RoomSummary) needs { std.sys.Fs } fails { Error } {
@@ -339,6 +581,15 @@ priv fn apply_state(mut store: plasma.store.PlasmaStore, mut room: plasma.model.
             }
         }
         "m.space.parent" => { if n.get("via").is_some() { room.parent_space_id = .Some(key.clone()) } }
+        "m.bridge" | "uk.half-shot.bridge" => {
+            let (bname, bproto, bbot) = parse_bridge_metadata(ev.content_json, ev.sender)
+            meta.bridge_name = bname.clone()
+            meta.bridge_protocol = bproto.clone()
+            meta.bridge_bot = bbot.clone()
+            room.bridge_name = bname
+            room.bridge_protocol = bproto
+            room.bridge_bot = bbot
+        }
         _ => {}
     }
 }
@@ -412,6 +663,9 @@ priv fn apply_join(mut e: PlasmaEngine, mgr: E2eeManager, update: plasma.matrix.
     for ad in update.account_data_events {
         if !ad.event_type.is_empty() {
             e.store.set_account_data(update.room_id, ad.event_type, ad.content_json) catch { err => fail Error.Store { err } }
+            if ad.event_type == "m.tag" {
+                meta.favourite = parse_tag_favourite(ad.content_json)
+            }
         }
     }
     sync_meta_into_room(mut room, meta)
@@ -536,6 +790,8 @@ priv fn apply_sync_response_inner(
         sync_meta_into_room(mut room, meta)
         save_room_meta(mut e.store, invite.room_id, meta)?
         e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+        let stored_inv = build_stored_invite(invite, mgr.user_id, room)
+        upsert_stored_invite(mut e.store, stored_inv)?
     }
     for knocked in response.knocked {
         let room = summary(mut e.store, knocked.room_id)?
@@ -545,8 +801,14 @@ priv fn apply_sync_response_inner(
         save_room_meta(mut e.store, knocked.room_id, meta)?
         e.store.upsert_room(room) catch { err => fail Error.Store { err } }
     }
-    for joined in response.joined { apply_join(mut e, mgr, joined)? }
-    for left in response.left { forget_room(mut e, left.room_id)? }
+    for joined in response.joined {
+        remove_stored_invite(mut e.store, joined.room_id)?
+        apply_join(mut e, mgr, joined)?
+    }
+    for left in response.left {
+        remove_stored_invite(mut e.store, left.room_id)?
+        forget_room(mut e, left.room_id)?
+    }
 
     if received {
         let rooms = e.store.load_rooms() catch { err => fail Error.Store { err } }

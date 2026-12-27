@@ -202,6 +202,8 @@ priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.
                 if items[i].origin_server_ts >= threads[tidx].latest_ts {
                     threads[tidx].latest_ts = items[i].origin_server_ts
                     threads[tidx].latest_preview = items[i].body.clone()
+                    threads[tidx].latest_sender_name = items[i].sender_name.clone()
+                    threads[tidx].latest_sender_avatar = items[i].sender_avatar.clone()
                 }
                 if sender_is_me { threads[tidx].participated = true }
             }
@@ -224,6 +226,8 @@ priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.
                     latest_ts: items[i].origin_server_ts,
                     latest_preview: items[i].body.clone(),
                     participated: root_participated,
+                    latest_sender_name: items[i].sender_name.clone(),
+                    latest_sender_avatar: items[i].sender_avatar.clone(),
                 })
             }
         }
@@ -293,6 +297,10 @@ priv fn fallback_dm_avatar(room: plasma.model.RoomSummary, members: [plasma.mode
     .None
 }
 
+priv fn is_main_feed_unread_candidate(item: plasma.model.TimelineItem, me: str) -> bool {
+    item.sender != me && !item.redacted && !(item.kind is .Redacted) && item.thread_root_id.is_none()
+}
+
 priv fn compute_unread_divider(
     mut store: plasma.store.PlasmaStore,
     room_id: str,
@@ -336,7 +344,7 @@ priv fn compute_unread_divider(
     }
     if read_idx is .Some(idx) {
         for j in (idx + 1)..items.len {
-            if items[j].sender != me && !items[j].redacted {
+            if is_main_feed_unread_candidate(items[j], me) {
                 return .Some(items[j].event_id.clone())
             }
         }
@@ -348,7 +356,7 @@ priv fn compute_unread_divider(
         let k = items.len
         while k > 0 {
             k -= 1
-            if items[k].sender != me && !items[k].redacted {
+            if is_main_feed_unread_candidate(items[k], me) {
                 first_unread = .Some(items[k].event_id.clone())
                 seen += 1
                 if seen >= unread_count { break }
@@ -401,6 +409,7 @@ pub fn project_snapshot_with_presence(
     }
     let rooms = store.load_rooms() catch { err => fail Error.Store { err } }
     let children = store.load_all_space_children() catch { err => fail Error.Store { err } }
+    let joined_room_ids: Set<str> = Set.new()
     for room in mut rooms {
         hydrate_room(mut store, mut room)?
         if room.kind == .Space {
@@ -424,7 +433,12 @@ pub fn project_snapshot_with_presence(
                 member.presence = pres
                 member.status_msg = sm
             }
-            if member.membership == .Join { room.member_count += 1 }
+            if member.membership == .Join {
+                room.member_count += 1
+                if !me.is_empty() && member.user_id == me {
+                    let _ = joined_room_ids.insert(room.room_id.clone())
+                }
+            }
         }
         if direct_rooms.contains(room.room_id) { room.kind = .DirectMessage }
         room.name = fallback_room_name(room, members, me)
@@ -458,6 +472,19 @@ pub fn project_snapshot_with_presence(
                 space.highlight_count += room.highlight_count
             }
         }
+    }
+    let stored_invites = load_stored_invites(mut store)?
+    for inv in stored_invites {
+        if joined_room_ids.contains(inv.room_id) { continue }
+        snap.invites.push(plasma.model.RoomInvite {
+            room_id: inv.room_id.clone(),
+            name: inv.name.clone(),
+            inviter: inv.inviter.clone(),
+            inviter_name: inv.inviter_name.clone(),
+            direct: inv.direct,
+            topic: inv.topic.clone(),
+            is_encrypted: inv.is_encrypted,
+        })
     }
     snap
 }

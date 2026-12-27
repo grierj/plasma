@@ -1,0 +1,326 @@
+namespace plasma.ui
+
+priv fn on_verify_recovery_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .RecoveryKeyChanged(move ch)
+}
+
+priv fn draw_verify_stat(
+    key: str,
+    label: str,
+    value: str,
+    val_col: ui.Color,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let tile_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 10.0,
+        pad: ui.Insets.xy(11.0, 9.0),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.0, ui.FACE_BOLD),
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(val_col),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+    })
+    v.col(key, ui.Box { w: .Fill, min_w: 0.0, gap: 3.0, style: tile_st }) { mut v =>
+        v.text("lbl", label, lbl_st)
+        v.text("val", value, val_st)
+    }
+}
+
+/// Task-oriented Encryption Verification & Recovery card used inside Settings -> Encryption
+/// and compact verification surfaces.
+pub fn draw_verification_card(
+    s: PlasmaUiState,
+    p: PlasmaPalette,
+    compact: bool,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let cs = s.snapshot.cross_signing
+    let verified = cs.initialized && cs.self_signed_device
+
+    let action_box_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(if verified { p.emerald.with_alpha(0.45) } else { p.border }),
+        radius: 12.0,
+        pad: ui.Insets.all(16.0),
+    })
+    let verified_box_st = v.style(ui.Style {
+        bg: .Some(p.emerald_tint),
+        border_w: 1.0,
+        border: .Some(p.emerald.with_alpha(0.45)),
+        radius: 12.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let reset_warn_st = v.style(ui.Style {
+        bg: .Some(p.amber_tint),
+        border_w: 1.0,
+        border: .Some(p.amber.with_alpha(0.55)),
+        radius: 10.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let rk_box_st = v.style(ui.Style {
+        bg: .Some(p.code_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 9.0,
+        pad: ui.Insets.xy(12.0, 9.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(14.5, ui.FACE_BOLD),
+    })
+    let ok_title_st = v.style(ui.Style {
+        color: .Some(p.emerald),
+        font: ui.Font.sized(14.0, ui.FACE_BOLD),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+    })
+    let mono_st = v.style(ui.Style {
+        color: .Some(p.emerald),
+        font: ui.Font.sized(12.0, ui.FACE_MONO),
+    })
+    let dec_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.aligned(12.5, ui.FACE_MONO, .Center),
+        text_align: .Some(.Center),
+    })
+    let primary_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 8.0, 14.0, 6.0, 12.0, ui.FACE_BOLD
+    ))
+    let secondary_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_primary, 8.0, 12.0, 6.0, 12.0, ui.FACE_SEMIBOLD)
+    })
+    let match_btn_st = v.style(pill_button_style(
+        p.emerald, p.accent_hover, contrast_ink_for(p.emerald), 8.0, 14.0, 6.0, 12.0, ui.FACE_BOLD
+    ))
+    let danger_btn_st = v.style(pill_button_style(
+        p.coral_tint, p.hover_bg, p.coral, 8.0, 12.0, 6.0, 12.0, ui.FACE_BOLD
+    ))
+    let emoji_card_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 10.0,
+        pad: ui.Insets.xy(5.0, 7.0),
+    })
+    let emoji_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let input_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 7.0),
+        radius: 8.0,
+        bg: .Some(p.input_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        hover_border: .Some(p.accent_border),
+        pressed_border: .Some(p.accent),
+        color: .Some(p.text_primary),
+        caret_ink: .Some(p.accent),
+        font: ui.Font.sized(12.0, ui.FACE_MONO),
+    })
+    let rk_spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: 34.0 },
+        font: .Some(ui.Font.sized(12.0, ui.FACE_MONO)),
+        style: input_st,
+    }
+
+    let sas_active = match s.snapshot.sas {
+        .Some(sas) => match sas.stage {
+            .Requested | .Ready | .Started | .Accepted | .KeyExchanged | .ShowingSas | .Confirmed => true
+            _ => false
+        }
+        .None => false
+    }
+
+    v.col("verify_card", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+        // 4-stat overview row (full view)
+        if !compact {
+            let bk_val = if cs.backup_enabled {
+                let s_bk = "On ("
+                std.text.push_u64(mut s_bk, cs.backed_up_count)
+                s_bk.push(")")
+                s_bk
+            } else {
+                "Off"
+            }
+            v.row("verify_stats_row", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                draw_verify_stat("st_dev", "THIS DEVICE", if verified { "Verified" } else { "Unverified" }, if verified { p.emerald } else { p.amber }, p, mut v)
+                draw_verify_stat("st_cs", "CROSS-SIGNING", if cs.initialized { "Ready" } else { "Not set up" }, if cs.initialized { p.emerald } else { p.amber }, p, mut v)
+                draw_verify_stat("st_bk", "KEY BACKUP", bk_val, if cs.backup_enabled { p.emerald } else { p.text_muted }, p, mut v)
+                draw_verify_stat("st_kr", "KEYRING", if s.snapshot.keyring_active { "Sealed" } else { "Unsealed" }, if s.snapshot.keyring_active { p.emerald } else { p.amber }, p, mut v)
+            }
+        }
+
+        // Contextual task card
+        if sas_active {
+            if s.snapshot.sas is .Some(sas) {
+                v.col("verify_action_box", ui.Box { w: .Fill, gap: 10.0, style: action_box_st }) { mut v =>
+                    v.row("sas_hdr", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                        v.canvas_static("sh_ico", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+                            paint_shield_icon(p.accent, 18.0, false, mut c)
+                        }
+                        v.col("sas_hdr_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                            v.text_box("ttl", "Device Verification in Progress", .Fill, .Hug, title_st)
+                            v.text("peer", ellipsize(sas.peer_user_id, 24), muted_st)
+                        }
+                    }
+
+                    match sas.stage {
+                        .ShowingSas => {
+                            v.text_box("hint", "Confirm that these 7 symbols match what is shown on your other device.", .Fill, .Hug, body_st)
+                            if !sas.emojis.is_empty() {
+                                v.row("sas_grid", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                                    for e_i in 0..sas.emojis.len() {
+                                        let em = sas.emojis[e_i]
+                                        v.col_at("em", e_i, ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 4.0, style: emoji_card_st }) { mut v =>
+                                            v.canvas_static("ico", ui.Size { w: 26.0, h: 26.0 }) { mut c =>
+                                                paint_sas_emoji(em.description, p, 26.0, mut c)
+                                            }
+                                            v.text_box("lbl", ellipsize(em.description, 10), .Fill, .Hug, emoji_lbl_st)
+                                        }
+                                    }
+                                }
+                            }
+                            if sas.has_decimals {
+                                let d_str = "Decimal: "
+                                std.text.push_u64(mut d_str, sas.decimal_a.to_u64())
+                                d_str.push("  ")
+                                std.text.push_u64(mut d_str, sas.decimal_b.to_u64())
+                                d_str.push("  ")
+                                std.text.push_u64(mut d_str, sas.decimal_c.to_u64())
+                                v.text_box("dec", d_str, .Fill, .Hug, dec_st)
+                            }
+                            v.row("sas_btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                v.button_box("sas_yes", "They match", .Hug, .Fixed { pt: 32.0 }, match_btn_st, .ConfirmSas)
+                                v.button_box("sas_no", "They don't match", .Hug, .Fixed { pt: 32.0 }, danger_btn_st, .CancelSas)
+                            }
+                        }
+                        .Confirmed => {
+                            v.text_box("wait", "Waiting for the other device to confirm...", .Fill, .Hug, body_st)
+                        }
+                        _ => {
+                            v.text_box("wait", "Waiting for another signed-in device to accept this verification request...", .Fill, .Hug, body_st)
+                            v.row("wait_btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                v.button_box("sas_cancel", "Cancel request", .Hug, .Fixed { pt: 30.0 }, danger_btn_st, .CancelSas)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if verified {
+            v.col("verify_action_box", ui.Box { w: .Fill, gap: 10.0, style: verified_box_st }) { mut v =>
+                v.row("ver_hdr", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                    v.canvas_static("sh_ok", ui.Size { w: 20.0, h: 20.0 }) { mut c =>
+                        paint_shield_icon(p.emerald, 20.0, true, mut c)
+                    }
+                    v.col("ver_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                        v.text("ttl", "This device is verified", ok_title_st)
+                        let sub = if cs.backup_enabled && cs.backed_up_count > 0 {
+                            let s_cnt = "Encrypted history backed up ("
+                            std.text.push_u64(mut s_cnt, cs.backed_up_count)
+                            s_cnt.push(" sessions).")
+                            s_cnt
+                        } else if cs.backup_enabled {
+                            "Key backup is enabled on this account."
+                        } else {
+                            "Device identity is cross-signed. Set up key backup to protect room history."
+                        }
+                        v.text_box("sub", sub, .Fill, .Hug, body_st)
+                    }
+                }
+
+                if !cs.recovery_key_display.is_empty() {
+                    v.row("rk_box", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: rk_box_st }) { mut v =>
+                        v.col("rk_col", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                            v.text("rk_lbl", "Save this recovery key in a safe place:", muted_st)
+                            v.text_box("rk_val", cs.recovery_key_display, .Fill, .Hug, mono_st)
+                        }
+                        v.button_box("copy_rk_btn", "Copy", .Hug, .Fixed { pt: 28.0 }, secondary_btn_st, .CopyRecoveryKey)
+                    }
+                }
+
+                v.row("ver_actions", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    if cs.backup_enabled {
+                        v.button_box("backup_btn", "Back up now", .Hug, .Fixed { pt: 30.0 }, primary_btn_st, .BackupSessions)
+                    } else {
+                        v.button_box("backup_btn", "Set up key backup", .Hug, .Fixed { pt: 30.0 }, primary_btn_st, .BootstrapCrossSigning)
+                    }
+                    v.button_box("reset_toggle_btn", "Reset encryption...", .Hug, .Fixed { pt: 30.0 }, secondary_btn_st, .ToggleVerifyConfirmReset)
+                }
+
+                if s.verify_confirm_reset {
+                    v.col("reset_confirm_box", ui.Box { w: .Fill, gap: 8.0, style: reset_warn_st }) { mut v =>
+                        v.text_box("warn", "Resetting encryption generates a new cross-signing identity and recovery key. Other devices will need to re-verify.", .Fill, .Hug, body_st)
+                        v.row("rst_btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                            v.button_box("confirm_rst_btn", "Confirm Reset", .Hug, .Fixed { pt: 28.0 }, danger_btn_st, .BootstrapCrossSigning)
+                            v.button_box("cancel_rst_btn", "Cancel", .Hug, .Fixed { pt: 28.0 }, secondary_btn_st, .ToggleVerifyConfirmReset)
+                        }
+                    }
+                }
+            }
+        } else {
+            v.col("verify_action_box", ui.Box { w: .Fill, gap: 10.0, style: action_box_st }) { mut v =>
+                v.row("unver_hdr", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                    v.canvas_static("sh_warn", ui.Size { w: 20.0, h: 20.0 }) { mut c =>
+                        paint_shield_icon(p.amber, 20.0, false, mut c)
+                    }
+                    v.col("unver_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                        v.text("ttl", if cs.initialized { "Verify this device" } else { "Set up encryption" }, title_st)
+                        let desc = if cs.initialized {
+                            "Approve this session from another logged-in Matrix client or enter your recovery key to decrypt message history."
+                        } else {
+                            "Create your cross-signing identity and recovery key so you can verify devices and safely back up encrypted messages."
+                        }
+                        v.text_box("desc", desc, .Fill, .Hug, body_st)
+                    }
+                }
+
+                v.row("unver_btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    if cs.initialized {
+                        v.button_box("verify_other_dev_btn", "Use another device", .Hug, .Fixed { pt: 32.0 }, primary_btn_st, .StartSelfVerification)
+                    } else {
+                        v.button_box("setup_enc_btn", "Set up encryption", .Hug, .Fixed { pt: 32.0 }, primary_btn_st, .BootstrapCrossSigning)
+                    }
+                    v.button_box("use_rk_btn", if s.verify_recovery_mode { "Hide recovery key" } else { "Use recovery key" }, .Hug, .Fixed { pt: 32.0 }, secondary_btn_st, .ToggleVerifyRecoveryMode)
+                }
+
+                if s.verify_recovery_mode {
+                    v.row("verify_recovery_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text_field("verify_recovery_input", "Enter recovery key or passphrase...", s.recovery_key_input, rk_spec, on_verify_recovery_change)
+                        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .RestoreRecoveryKey)
+                        v.button_box("verify_rk_submit", "Verify", .Hug, .Fixed { pt: 34.0 }, primary_btn_st, .RestoreRecoveryKey)
+                    }
+                }
+            }
+        }
+
+        // Power-user link to Advanced Device & Key Studio
+        v.row("verify_footer", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            let dev_cnt_s: str = ""
+            std.text.push_u64(mut dev_cnt_s, s.snapshot.devices.len())
+            dev_cnt_s.push(" known sessions")
+            v.text("dev_cnt", dev_cnt_s, muted_st)
+            v.space()
+            let adv_lbl = if v.width() < 760.0 { "Advanced Studio" } else { "Advanced Device & Key Studio" }
+            v.button_box("open_adv_sec_btn", adv_lbl, .Hug, .Fixed { pt: 28.0 }, secondary_btn_st, .ToggleAdvancedSecurity)
+        }
+    }
+}

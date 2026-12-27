@@ -51,6 +51,67 @@ pub fn rank_switcher_rooms(s: PlasmaUiState, query: str) -> Vec<u64> {
     out
 }
 
+/// Unified ordered entry in the Quick Switcher list (rooms + keyboard-accessible intents).
+@derive(Eq, Show)
+pub struct SwitcherEntry {
+    pub kind: str
+    pub label: str
+    pub target: str
+    pub room_ix: Option<u64> = .None
+}
+
+/// Builds the exact ordered Quick Switcher entries for `query`, shared by rendering and keyboard navigation.
+pub fn build_switcher_entries(s: PlasmaUiState, query: str) -> Vec<SwitcherEntry> {
+    let out: Vec<SwitcherEntry> = []
+    let q = query.trim()
+    let is_join_intent = q.starts_with("#") || q.starts_with("!")
+    let is_dm_intent = !is_join_intent && q.starts_with("@") && q.contains(":")
+
+    if is_join_intent {
+        out.push(SwitcherEntry {
+            kind: "join",
+            label: "Join room ${ellipsize(q, 30)}",
+            target: q.clone(),
+            room_ix: .None,
+        })
+    } else if is_dm_intent {
+        out.push(SwitcherEntry {
+            kind: "dm",
+            label: "Start direct chat with ${ellipsize(q, 28)}",
+            target: q.clone(),
+            room_ix: .None,
+        })
+    }
+
+    let hits = rank_switcher_rooms(s, query)
+    for idx in 0..hits.len() {
+        let rix = hits[idx]
+        let r = s.snapshot.rooms[rix]
+        out.push(SwitcherEntry {
+            kind: "room",
+            label: r.name.clone(),
+            target: r.room_id.clone(),
+            room_ix: .Some(rix),
+        })
+    }
+
+    if !q.is_empty() && !is_join_intent && !is_dm_intent {
+        out.push(SwitcherEntry {
+            kind: "search",
+            label: "Search messages for '${ellipsize(q, 24)}'",
+            target: q.clone(),
+            room_ix: .None,
+        })
+        out.push(SwitcherEntry {
+            kind: "explore",
+            label: "Explore public rooms for '${ellipsize(q, 24)}'",
+            target: q.clone(),
+            room_ix: .None,
+        })
+    }
+    out
+}
+
 priv fn on_switcher_change(move ch: ui.FieldChange) -> PlasmaMsg {
     .SwitcherQueryChanged(move ch)
 }
@@ -222,51 +283,97 @@ priv fn draw_quick_switcher_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.V
         text_align: .Some(.Center),
     })
 
-    let hits = rank_switcher_rooms(s, s.switcher_query.value)
-    let sel_ix = if hits.is_empty() { 0u64 } else if s.switcher_selected_ix < hits.len() { s.switcher_selected_ix } else { hits.len() - 1 }
+    let entries = build_switcher_entries(s, s.switcher_query.value)
+    let sel_ix = if entries.is_empty() { 0u64 } else if s.switcher_selected_ix < entries.len() { s.switcher_selected_ix } else { entries.len() - 1 }
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: 500.0 }, gap: 14.0, style: card_st }) { mut v =>
         v.on_click(.Noop)
-        draw_modal_header("Quick Switcher", "Fuzzy search channels, Spaces, and Direct Messages", p, mut v)
+        draw_modal_header("Quick Switcher", "Jump to rooms, join #aliases, start @dms, or search", p, mut v)
 
         v.col("switcher_search", ui.Box { w: .Fill }) { mut v =>
-            v.text_field("switcher_input", "Type a channel, person, or topic...", s.switcher_query, spec, on_switcher_change)
+            v.text_field("switcher_input", "Type a room, #alias:server, @user:server, or search...", s.switcher_query, spec, on_switcher_change)
             v.on_key(ui.KeyIn.Up, ui.Mods {}, .SwitcherMoveSelection { delta: -1 })
             v.on_key(ui.KeyIn.Down, ui.Mods {}, .SwitcherMoveSelection { delta: 1 })
             v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SwitcherConfirmTop)
         }
 
         v.col("switcher_results", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-            if hits.is_empty() {
+            if entries.is_empty() {
                 v.text_box("no_hits", "No matching rooms found", .Fill, .Hug, empty_st)
             } else {
-                for idx in 0..hits.len() {
-                    let r = s.snapshot.rooms[hits[idx]]
-                    let sp_label: str = match r.parent_space_id {
-                        .Some(sid) => {
-                            let n: str = "Space"
-                            for sp in s.snapshot.spaces {
-                                if sp.space_id == sid { n = sp.name.clone(); break }
+                let room_hit_idx: u64 = 0
+                for e_ix in 0..entries.len() {
+                    let entry = entries[e_ix]
+                    let is_sel = e_ix == sel_ix
+                    let st = if is_sel { row_top_st } else { row_idle_st }
+                    if entry.kind == "join" {
+                        let alias_opt: Option<str> = if entry.target.starts_with("#") { .Some(entry.target.clone()) } else { .None }
+                        v.row("intent_join", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
+                            v.on_click(.JoinOrKnockDirectoryRoom { room_id: entry.target.clone(), alias: alias_opt, join_rule: "public" })
+                            v.text("sig", "+", sigil_st)
+                            v.text("nm", entry.label.clone(), name_st)
+                            v.space()
+                            v.text("sp", "Join", meta_st)
+                        }
+                    } else if entry.kind == "dm" {
+                        v.row("intent_dm", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
+                            v.on_click(.SwitcherRunIntent { intent: "dm", target: entry.target.clone() })
+                            v.text("sig", "@", sigil_st)
+                            v.text("nm", entry.label.clone(), name_st)
+                            v.space()
+                            v.text("sp", "DM", meta_st)
+                        }
+                    } else if entry.kind == "room" {
+                        if entry.room_ix is .Some(rix) && rix < s.snapshot.rooms.len() {
+                            let r = s.snapshot.rooms[rix]
+                            let sp_label: str = match r.parent_space_id {
+                                .Some(sid) => {
+                                    let n: str = "Space"
+                                    for sp in s.snapshot.spaces {
+                                        if sp.space_id == sid { n = sp.name.clone(); break }
+                                    }
+                                    n
+                                }
+                                .None => if r.kind is .DirectMessage { "Direct Message" } else { "Room" }
                             }
-                            n
-                        }
-                        .None => if r.kind is .DirectMessage { "Direct Message" } else { "Room" }
-                    }
-                    v.row_at("hit", idx, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 8.0, style: if idx == sel_ix { row_top_st } else { row_idle_st } }) { mut v =>
-                        v.on_click(.SwitcherPickRoom { room_id: r.room_id.clone() })
-                        if lookup_image(s, r.avatar_mxc) is .Some(img_id) {
-                            draw_clipped_avatar("r_av", 20.0, 6.0, false, user_color(p, r.room_id), p.on_accent, r.name, 9.0, .Some(img_id), mut v)
-                        } else {
-                            v.text("sig", if r.kind is .DirectMessage { "@" } else { "#" }, sigil_st)
-                        }
-                        v.text("nm", ellipsize(r.name, 20), name_st)
-                        if r.is_encrypted {
-                            v.canvas_static("enc", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
-                                paint_lock_icon(p.emerald, 10.0, mut c)
+                            v.row_at("hit", room_hit_idx, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
+                                v.on_click(.SwitcherPickRoom { room_id: r.room_id.clone() })
+                                if lookup_image(s, r.avatar_mxc) is .Some(img_id) {
+                                    draw_clipped_avatar("r_av", 20.0, 6.0, false, user_color(p, r.room_id), p.on_accent, r.name, 9.0, .Some(img_id), mut v)
+                                } else {
+                                    v.text("sig", if r.kind is .DirectMessage { "@" } else { "#" }, sigil_st)
+                                }
+                                v.text("nm", ellipsize(r.name, 20), name_st)
+                                if r.is_encrypted {
+                                    v.canvas_static("enc", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+                                        paint_lock_icon(p.emerald, 10.0, mut c)
+                                    }
+                                }
+                                v.space()
+                                v.text("sp", ellipsize(sp_label, 18), meta_st)
                             }
+                            room_hit_idx += 1
                         }
-                        v.space()
-                        v.text("sp", ellipsize(sp_label, 18), meta_st)
+                    } else if entry.kind == "search" {
+                        v.row("intent_search", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
+                            v.on_click(.SwitcherRunIntent { intent: "search", target: entry.target.clone() })
+                            v.canvas_static("sr_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                                paint_search_icon(p.accent, 12.0, mut c)
+                            }
+                            v.text("nm", entry.label.clone(), name_st)
+                            v.space()
+                            v.text("sp", "Search", meta_st)
+                        }
+                    } else if entry.kind == "explore" {
+                        v.row("intent_explore", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
+                            v.on_click(.SwitcherRunIntent { intent: "explore", target: entry.target.clone() })
+                            v.canvas_static("ex_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                                paint_compass_icon(p.accent, 12.0, mut c)
+                            }
+                            v.text("nm", entry.label.clone(), name_st)
+                            v.space()
+                            v.text("sp", "Explore", meta_st)
+                        }
                     }
                 }
             }
@@ -337,14 +444,20 @@ priv fn draw_create_card(s: PlasmaUiState, p: PlasmaPalette, is_space: bool, mut
         }
 
         if !is_space {
-            v.row("enc_toggle_row", ui.Box { w: .Fill, align: .Center, style: toggle_row_st }) { mut v =>
-                v.row("enc_lbl_row", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    v.canvas_static("lk", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
-                        paint_lock_icon(p.emerald, 11.0, mut c)
+            let t_sub_st = v.style(ui.Style {
+                color: .Some(p.text_muted),
+                font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+            })
+            v.row("enc_toggle_row", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: toggle_row_st }) { mut v =>
+                v.col("enc_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                    v.row("enc_lbl_row", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.canvas_static("lk", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                            paint_lock_icon(p.emerald, 11.0, mut c)
+                        }
+                        v.text("t", "End-to-End Encryption (Megolm)", t_title_st)
                     }
-                    v.text("t", "End-to-End Encryption (Megolm)", t_title_st)
+                    v.text_box("enc_sub", "Only members can read it, not even the server. Cannot be turned off later.", .Fill, .Hug, t_sub_st)
                 }
-                v.space()
                 v.button_box(
                     "toggle_enc_btn",
                     if s.create_encrypted { "ON" } else { "OFF" },
@@ -355,9 +468,11 @@ priv fn draw_create_card(s: PlasmaUiState, p: PlasmaPalette, is_space: bool, mut
                 )
             }
 
-            v.row("pub_toggle_row", ui.Box { w: .Fill, align: .Center, style: toggle_row_st }) { mut v =>
-                v.text("t", "Public Room Visibility", t_title_st)
-                v.space()
+            v.row("pub_toggle_row", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: toggle_row_st }) { mut v =>
+                v.col("pub_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                    v.text("t", "Public Room Visibility", t_title_st)
+                    v.text_box("pub_sub", "Invite only when Private; anyone can find and join when Public.", .Fill, .Hug, t_sub_st)
+                }
                 v.button_box(
                     "toggle_pub_btn",
                     if s.create_public { "Public" } else { "Private" },
@@ -476,13 +591,13 @@ priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pl
             }
         }
 
-        v.row("appearance_row", ui.Box { w: .Fill, align: .Center, style: box_st }) { mut v =>
+        v.row("appearance_row", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: box_st }) { mut v =>
             v.col("ap_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
                 v.text("t", "APPEARANCE", lbl_st)
-                let cur_theme = match p.mode {
-                    .Dark => "Plasma Obsidian (Dark)"
-                    .Light => "Plasma Alabaster (Light)"
-                    .Slop => "PlasmaAI PRO MAX (Synergy Overdrive)"
+                let cur_theme = if s.mode is .Slop {
+                    "PlasmaAI PRO MAX (Synergy Overdrive)"
+                } else {
+                    "${theme_preset_label(s.prefs.theme_preset)} · 7 presets in Full Settings"
                 }
                 v.text("m", cur_theme, sub_st)
             }
@@ -580,6 +695,7 @@ priv fn draw_settings_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pl
         v.row("settings_footer", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
             v.button_box("logout_btn", "Sign Out", .Hug, .Fixed { pt: 36.0 }, logout_btn_st, .Logout)
             v.space()
+            v.button_box("open_full_settings_btn", "Open Full Settings View", .Hug, .Fixed { pt: 36.0 }, theme_btn_st, .SetWorkspaceView { view: .Settings })
             if s.mode is .Slop {
                 let escape_btn_st = v.style(ui.Style {
                     border_w: 1.0,
@@ -993,4 +1109,60 @@ priv fn draw_image_lightbox_modal(
             v.button_box("lightbox_dl_btn", "Download", .Hug, .Fixed { pt: 32.0 }, dl_btn_st, .DownloadMedia { event_id: event_id.clone() })
         }
     }
+}
+
+test "Quick Switcher explicit intents, Create Room subtitles, and Settings full-view button audit cleanly" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let cfg = ui.LayoutLintConfig {
+        theme: kit_theme_of(s.mode),
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW,
+    }
+
+    // 1. Quick Switcher join intent (#alias:server)
+    s.modal = .QuickSwitcher
+    s.switcher_query.set("#blood:matrix.org")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let res = ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("switcher_results")
+    assert w.rect_of(res.child("intent_join")).is_some()
+    assert ui.lint_layout(w, cfg).is_empty()
+
+    // Click Join intent emits UiAction.JoinRoom
+    w.input_with(mut s, .Activate { id: res.child("intent_join") }, draw, on_scene)
+    assert s.modal == .None
+    let j_acts = s.drain_actions()
+    assert j_acts.len() == 1 && j_acts[0] is .JoinRoom { room_id_or_alias } && room_id_or_alias == "#blood:matrix.org"
+
+    // 2. Quick Switcher DM intent (@user:server)
+    s.modal = .QuickSwitcher
+    s.switcher_query.set("@alice:matrix.org")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(res.child("intent_dm")).is_some()
+    assert ui.lint_layout(w, cfg).is_empty()
+    w.input_with(mut s, .Activate { id: res.child("intent_dm") }, draw, on_scene)
+    let dm_acts = s.drain_actions()
+    assert dm_acts.len() == 1 && dm_acts[0] is .StartDirectChat { user_id } && user_id == "@alice:matrix.org"
+
+    // 3. Quick Switcher keyword query shows Search + Explore intent rows below fuzzy matches
+    s.modal = .QuickSwitcher
+    s.switcher_query.set("e2ee")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(res.child("intent_search")).is_some()
+    assert w.rect_of(res.child("intent_explore")).is_some()
+    assert ui.lint_layout(w, cfg).is_empty()
+
+    // 4. Settings modal Open Full Settings View button switches workspace_view to .Settings
+    s.modal = .Settings
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg).is_empty()
+    let full_btn = ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("settings_footer").child("open_full_settings_btn")
+    w.input_with(mut s, .Activate { id: full_btn }, draw, on_scene)
+    assert s.modal == .None && s.workspace_view == .Settings
 }

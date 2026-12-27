@@ -230,13 +230,236 @@ pub fn PlasmaEngine.join_room(mut e: PlasmaEngine, room_id_or_alias: str) -> str
     e.store.upsert_room(room) catch { err => fail Error.Store { err } }
     e.store.delete_meta("history_start:$id") catch { err => fail Error.Store { err } }
     e.store.set_meta("members_complete:$id", "1") catch { err => fail Error.Store { err } }
+    remove_stored_invite(mut e.store, id)?
+    if room_id_or_alias != id {
+        remove_stored_invite(mut e.store, room_id_or_alias)?
+    }
     id
+}
+
+pub fn PlasmaEngine.accept_invite(mut e: PlasmaEngine, room_id: str) -> str needs { http.Client, std.sys.Fs } fails { Error } {
+    let joined_id = e.join_room(room_id)?
+    remove_stored_invite(mut e.store, room_id)?
+    if joined_id != room_id {
+        remove_stored_invite(mut e.store, joined_id)?
+    }
+    joined_id
+}
+
+pub fn PlasmaEngine.decline_invite(mut e: PlasmaEngine, room_id: str) needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    plasma.matrix.leave_room(mut e.mc, room_id) catch {
+        // Some servers (and the mock homeserver) return M_FORBIDDEN/M_NOT_FOUND when leaving a non-joined invite.
+        plasma.matrix.Error.Api { status, errcode, .. }
+            if status == 403 || status == 404 || errcode == "M_FORBIDDEN" || errcode == "M_NOT_FOUND" => {}
+        err => fail Error.Matrix { err }
+    }
+    remove_stored_invite(mut e.store, room_id)?
+    forget_room(mut e, room_id)?
 }
 
 pub fn PlasmaEngine.leave_room(mut e: PlasmaEngine, room_id: str) needs { http.Client, std.sys.Fs } fails { Error } {
     if e.e2ee.is_none() { fail .NotLoggedIn }
     plasma.matrix.leave_room(mut e.mc, room_id) catch { err => fail Error.Matrix { err } }
+    remove_stored_invite(mut e.store, room_id)?
     forget_room(mut e, room_id)?
+}
+
+pub fn PlasmaEngine.set_room_name(mut e: PlasmaEngine, room_id: str, name: str) needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    plasma.matrix.set_room_name(mut e.mc, room_id, name) catch { err => fail Error.Matrix { err } }
+    let room = summary(mut e.store, room_id)?
+    room.name = name.clone()
+    e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+}
+
+pub fn PlasmaEngine.set_room_topic(mut e: PlasmaEngine, room_id: str, topic: str) needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    plasma.matrix.set_room_topic(mut e.mc, room_id, topic) catch { err => fail Error.Matrix { err } }
+    let room = summary(mut e.store, room_id)?
+    room.topic = topic.clone()
+    e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+}
+
+priv fn parse_m_direct_map_strict(raw: str) -> Option<Map<str, Vec<str>>> {
+    let .Ok(doc) = try document(raw) else { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let out: Map<str, Vec<str>> = Map.new()
+    let it = root.fields()
+    while it.next(root) is .Some(entry) {
+        let arr = entry.value
+        if !arr.is_array() { continue }
+        let ids: Vec<str> = []
+        let eit = arr.elems()
+        while eit.next(arr) is .Some(el) {
+            if el.as_str() is .Some(rid) && !rid.is_empty() && !ids.contains(rid) {
+                ids.push(rid)
+            }
+        }
+        out.insert(entry.key_str(), ids)
+    }
+    .Some(out)
+}
+
+priv fn encode_m_direct_map(direct_map: Map<str, Vec<str>>) -> str {
+    let entries: Vec<str> = []
+    direct_map.for_each { uid, rids =>
+        entries.push("${q(uid)}:${std.json.encode(rids)}")
+    }
+    "{${std.text.join(entries, ",")}}"
+}
+
+priv fn is_joined_dm_with(
+    mut store: plasma.store.PlasmaStore,
+    room_id: str,
+    my_user_id: str,
+    target_user_id: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(room) = lookup_room(mut store, room_id)? else { return false }
+    if room.kind == .Space { return false }
+    let members = store.load_members(room_id) catch { err => fail Error.Store { err } }
+    let me_joined = false
+    let peer_present = false
+    let joined_count: u64 = 0
+    let active_count: u64 = 0
+    for m in members {
+        if m.membership == .Join {
+            joined_count += 1
+            active_count += 1
+            if m.user_id == my_user_id { me_joined = true }
+            if m.user_id == target_user_id { peer_present = true }
+        } else if m.membership == .Invite {
+            active_count += 1
+            if m.user_id == target_user_id { peer_present = true }
+        }
+    }
+    if target_user_id == my_user_id {
+        return me_joined && joined_count == 1 && active_count == 1
+    }
+    members.len() >= 2 && me_joined && peer_present && active_count == 2
+}
+
+pub fn PlasmaEngine.start_direct_chat(mut e: PlasmaEngine, user_id: str) -> str needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let target = user_id.trim()
+    let _ = plasma.model.UserId.parse(target) catch {
+        _ => fail Error.InvalidState { message: "Invalid Matrix user ID: $target" }
+    }
+    let is_self = target == mgr.user_id
+
+    let local_raw_opt = e.store.get_account_data("", "m.direct") catch { err => fail Error.Store { err } }
+    let remote_res = try plasma.matrix.get_account_data(e.mc, "m.direct")
+
+    let direct_map: Map<str, Vec<str>> = Map.new()
+    let can_update_remote = false
+    let can_update_local = false
+    match remote_res {
+        .Ok(.Some(server_raw)) => {
+            if parse_m_direct_map_strict(server_raw) is .Some(parsed) {
+                direct_map = move parsed
+                can_update_remote = true
+                can_update_local = true
+            }
+        }
+        .Ok(.None) => {
+            if local_raw_opt is .Some(local_raw) {
+                if parse_m_direct_map_strict(local_raw) is .Some(parsed) {
+                    direct_map = move parsed
+                    can_update_remote = true
+                    can_update_local = true
+                }
+            } else {
+                can_update_remote = true
+                can_update_local = true
+            }
+        }
+        .Err(_) => {
+            // Fail closed on remote m.direct when fetch fails with a real error.
+            if local_raw_opt is .Some(local_raw) {
+                if parse_m_direct_map_strict(local_raw) is .Some(parsed) {
+                    direct_map = move parsed
+                    can_update_local = true
+                }
+            } else {
+                can_update_local = true
+            }
+        }
+    }
+
+    if direct_map.get_cloned(target) is .Some(candidate_rooms) {
+        for rid in candidate_rooms {
+            if is_joined_dm_with(mut e.store, rid, mgr.user_id, target)? {
+                return rid.clone()
+            }
+        }
+    }
+
+    // Fallback scan over local DM rooms in case m.direct has not synced yet.
+    // Self-DMs must be explicitly listed in m.direct so we never match another DM.
+    if !is_self {
+        let all_rooms = e.store.load_rooms() catch { err => fail Error.Store { err } }
+        for r in all_rooms {
+            if r.kind == .DirectMessage && is_joined_dm_with(mut e.store, r.room_id, mgr.user_id, target)? {
+                return r.room_id.clone()
+            }
+        }
+    }
+
+    // Create a fresh encrypted private DM room and invite the peer (skip self-invite).
+    let invites: Vec<str> = if is_self { [] } else { [target.clone()] }
+    let req = plasma.matrix.CreateRoomRequest {
+        name: "",
+        topic: "",
+        is_public: false,
+        is_direct: true,
+        is_space: false,
+        enable_encryption: true,
+        invite: invites,
+    }
+    let id = plasma.matrix.create_room(mut e.mc, req) catch { err => fail Error.Matrix { err } }
+    let peer_name = target.clone()
+    let peer_avatar: Option<str> = .None
+    if !is_self {
+        if (try plasma.matrix.get_profile(mut e.mc, target)) is .Ok(prof) {
+            if prof.display_name is .Some(dn) && !dn.is_empty() { peer_name = dn }
+            if prof.avatar_url is .Some(av) && !av.is_empty() { peer_avatar = .Some(av) }
+        }
+    }
+    let room = plasma.model.RoomSummary {
+        room_id: id.clone(),
+        name: "",
+        topic: "",
+        is_encrypted: true,
+        kind: .DirectMessage,
+        join_rule: "invite",
+        room_version: "11",
+    }
+    room.power_levels.set_user_level(mgr.user_id, 100)
+    room.power_levels.creators.push(mgr.user_id.clone())
+    room.power_levels.room_version = "11"
+    e.store.upsert_room(room) catch { err => fail Error.Store { err } }
+    save_room_meta_from_summary(mut e.store, room)?
+    membership(mut e.store, id, mgr.user_id, .Join, "", .None, 100)?
+    if !is_self {
+        membership(mut e.store, id, target, .Invite, peer_name, peer_avatar, 0)?
+    }
+
+    if can_update_remote || can_update_local {
+        let updated_list = direct_map.get_cloned(target) ?? []
+        if !updated_list.contains(id) {
+            updated_list.push(id.clone())
+        }
+        direct_map.insert(target.clone(), updated_list)
+        let encoded_direct = encode_m_direct_map(direct_map)
+        if can_update_remote {
+            plasma.matrix.set_account_data(mut e.mc, "m.direct", encoded_direct) catch { err => fail Error.Matrix { err } }
+        }
+        if can_update_local {
+            e.store.set_account_data("", "m.direct", encoded_direct) catch { err => fail Error.Store { err } }
+        }
+    }
+    id
 }
 
 pub fn PlasmaEngine.invite_user(mut e: PlasmaEngine, room_id: str, user_id: str) needs { http.Client } fails { Error } {

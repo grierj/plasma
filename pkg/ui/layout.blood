@@ -1,0 +1,271 @@
+namespace plasma.ui
+
+/// Responsive workspace width tier.
+@derive(Copy, Eq, Show)
+pub enum LayoutTier {
+    Wide
+    Medium
+    Narrow
+    Compact
+}
+
+/// Computed pane visibility and widths for a given viewport width and workspace view.
+@derive(Copy, Eq, Show)
+pub struct WorkspaceLayout {
+    pub tier: LayoutTier
+    pub viewport_w: f32
+    pub rail_w: f32
+    pub sidebar_w: f32
+    pub drawer_w: f32
+    pub show_rail: bool
+    pub show_sidebar: bool
+    pub show_timeline: bool
+    pub show_drawer: bool
+    pub drawer_replaces_timeline: bool
+    pub timeline_w: f32
+}
+
+pub const RAIL_W: f32 = 68.0
+pub const SIDEBAR_W: f32 = 260.0
+pub const DRAWER_W: f32 = 310.0
+pub const MIN_CONVERSATION_W: f32 = 420.0
+
+/// Pure responsive workspace layout engine.
+///
+/// Guarantees:
+/// - `timeline_w >= 0.0`, `rail_w >= 0.0`, `sidebar_w >= 0.0`, `drawer_w >= 0.0`
+/// - When both `show_timeline` and `show_drawer` are true, `timeline_w >= MIN_CONVERSATION_W`
+/// - Sum of visible pane widths never exceeds `viewport_w`
+pub fn compute_workspace_layout(
+    viewport_w: f32,
+    view: WorkspaceView,
+    right_panel_open: bool,
+    compact_show_sidebar: bool,
+) -> WorkspaceLayout {
+    let vw = if std.f32.is_finite(viewport_w) && viewport_w > 0.0 {
+        viewport_w
+    } else {
+        0.0
+    }
+
+    let wide_min = RAIL_W + SIDEBAR_W + MIN_CONVERSATION_W + DRAWER_W + 4.0
+    let medium_min = RAIL_W + SIDEBAR_W + MIN_CONVERSATION_W + 2.0
+    let narrow_min = RAIL_W + MIN_CONVERSATION_W + 1.0
+
+    let tier: LayoutTier = if vw >= wide_min {
+        .Wide
+    } else if vw >= medium_min {
+        .Medium
+    } else if vw >= narrow_min {
+        .Narrow
+    } else {
+        .Compact
+    }
+
+    match view {
+        .Settings => {
+            let show_rail = vw >= RAIL_W
+            let rail_w = if show_rail { RAIL_W } else { 0.0 }
+            let div = if show_rail { 1.0 } else { 0.0 }
+            let timeline_w = std.num.max<f32>(0.0, vw - rail_w - div)
+            WorkspaceLayout {
+                tier,
+                viewport_w: vw,
+                rail_w,
+                sidebar_w: 0.0,
+                drawer_w: 0.0,
+                show_rail,
+                show_sidebar: false,
+                show_timeline: true,
+                show_drawer: false,
+                drawer_replaces_timeline: false,
+                timeline_w,
+            }
+        }
+        .Search | .Explore => {
+            match tier {
+                .Wide | .Medium => {
+                    let timeline_w = std.num.max<f32>(0.0, vw - RAIL_W - SIDEBAR_W - 2.0)
+                    WorkspaceLayout {
+                        tier,
+                        viewport_w: vw,
+                        rail_w: RAIL_W,
+                        sidebar_w: SIDEBAR_W,
+                        drawer_w: 0.0,
+                        show_rail: true,
+                        show_sidebar: true,
+                        show_timeline: true,
+                        show_drawer: false,
+                        drawer_replaces_timeline: false,
+                        timeline_w,
+                    }
+                }
+                .Narrow | .Compact => {
+                    let show_rail = vw >= RAIL_W
+                    let rail_w = if show_rail { RAIL_W } else { 0.0 }
+                    let div = if show_rail { 1.0 } else { 0.0 }
+                    let timeline_w = std.num.max<f32>(0.0, vw - rail_w - div)
+                    WorkspaceLayout {
+                        tier,
+                        viewport_w: vw,
+                        rail_w,
+                        sidebar_w: 0.0,
+                        drawer_w: 0.0,
+                        show_rail,
+                        show_sidebar: false,
+                        show_timeline: true,
+                        show_drawer: false,
+                        drawer_replaces_timeline: false,
+                        timeline_w,
+                    }
+                }
+            }
+        }
+        .Chat => {
+            match tier {
+                .Wide => {
+                    let show_drawer = right_panel_open
+                    let drawer_w = if show_drawer { DRAWER_W } else { 0.0 }
+                    let divs = if show_drawer { 3.0 } else { 2.0 }
+                    let timeline_w = std.num.max<f32>(0.0, vw - RAIL_W - SIDEBAR_W - drawer_w - divs)
+                    WorkspaceLayout {
+                        tier,
+                        viewport_w: vw,
+                        rail_w: RAIL_W,
+                        sidebar_w: SIDEBAR_W,
+                        drawer_w,
+                        show_rail: true,
+                        show_sidebar: true,
+                        show_timeline: true,
+                        show_drawer,
+                        drawer_replaces_timeline: false,
+                        timeline_w,
+                    }
+                }
+                .Medium => {
+                    let rem = std.num.max<f32>(0.0, vw - RAIL_W - SIDEBAR_W - 2.0)
+                    if right_panel_open {
+                        WorkspaceLayout {
+                            tier,
+                            viewport_w: vw,
+                            rail_w: RAIL_W,
+                            sidebar_w: SIDEBAR_W,
+                            drawer_w: rem,
+                            show_rail: true,
+                            show_sidebar: true,
+                            show_timeline: false,
+                            show_drawer: true,
+                            drawer_replaces_timeline: true,
+                            timeline_w: 0.0,
+                        }
+                    } else {
+                        WorkspaceLayout {
+                            tier,
+                            viewport_w: vw,
+                            rail_w: RAIL_W,
+                            sidebar_w: SIDEBAR_W,
+                            drawer_w: 0.0,
+                            show_rail: true,
+                            show_sidebar: true,
+                            show_timeline: true,
+                            show_drawer: false,
+                            drawer_replaces_timeline: false,
+                            timeline_w: rem,
+                        }
+                    }
+                }
+                .Narrow | .Compact => {
+                    let show_rail = vw >= RAIL_W
+                    let rail_w = if show_rail { RAIL_W } else { 0.0 }
+                    let div = if show_rail { 1.0 } else { 0.0 }
+                    let rem = std.num.max<f32>(0.0, vw - rail_w - div)
+                    if compact_show_sidebar {
+                        WorkspaceLayout {
+                            tier,
+                            viewport_w: vw,
+                            rail_w,
+                            sidebar_w: rem,
+                            drawer_w: 0.0,
+                            show_rail,
+                            show_sidebar: true,
+                            show_timeline: false,
+                            show_drawer: false,
+                            drawer_replaces_timeline: false,
+                            timeline_w: 0.0,
+                        }
+                    } else if right_panel_open {
+                        WorkspaceLayout {
+                            tier,
+                            viewport_w: vw,
+                            rail_w,
+                            sidebar_w: 0.0,
+                            drawer_w: rem,
+                            show_rail,
+                            show_sidebar: false,
+                            show_timeline: false,
+                            show_drawer: true,
+                            drawer_replaces_timeline: true,
+                            timeline_w: 0.0,
+                        }
+                    } else {
+                        WorkspaceLayout {
+                            tier,
+                            viewport_w: vw,
+                            rail_w,
+                            sidebar_w: 0.0,
+                            drawer_w: 0.0,
+                            show_rail,
+                            show_sidebar: false,
+                            show_timeline: true,
+                            show_drawer: false,
+                            drawer_replaces_timeline: false,
+                            timeline_w: rem,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "compute_workspace_layout enforces tier breakpoints and geometric invariants" {
+    let widths: [f32; 8] = [0.0, 320.0, 488.0, 560.0, 749.0, 750.0, 960.0, 1280.0]
+    let views: [WorkspaceView; 4] = [.Chat, .Settings, .Search, .Explore]
+    for wi in 0..8u64 {
+        let vw = widths[wi]
+        for vi in 0..4u64 {
+            let vw_kind = views[vi]
+            for ri in 0..2u64 {
+                let right_open = ri == 1u64
+                for ci in 0..2u64 {
+                    let show_sb = ci == 1u64
+                    let lay = compute_workspace_layout(vw, vw_kind, right_open, show_sb)
+                    assert lay.timeline_w >= 0.0
+                    assert lay.rail_w >= 0.0
+                    assert lay.sidebar_w >= 0.0
+                    assert lay.drawer_w >= 0.0
+                    if lay.show_timeline && lay.show_drawer {
+                        assert lay.timeline_w >= MIN_CONVERSATION_W
+                    }
+                    let sum = (if lay.show_rail { lay.rail_w } else { 0.0 })
+                        + (if lay.show_sidebar { lay.sidebar_w } else { 0.0 })
+                        + (if lay.show_timeline { lay.timeline_w } else { 0.0 })
+                        + (if lay.show_drawer { lay.drawer_w } else { 0.0 })
+                    assert sum <= vw + 0.001
+                }
+            }
+        }
+    }
+
+    let w_chat = compute_workspace_layout(1280.0, .Chat, true, false)
+    assert w_chat.tier == .Wide && w_chat.show_rail && w_chat.show_sidebar && w_chat.show_timeline && w_chat.show_drawer && !w_chat.drawer_replaces_timeline
+
+    let m_chat = compute_workspace_layout(900.0, .Chat, true, false)
+    assert m_chat.tier == .Medium && m_chat.show_rail && m_chat.show_sidebar && !m_chat.show_timeline && m_chat.show_drawer && m_chat.drawer_replaces_timeline
+
+    let set_lay = compute_workspace_layout(1280.0, .Settings, true, false)
+    assert set_lay.show_rail && !set_lay.show_sidebar && set_lay.show_timeline && !set_lay.show_drawer
+
+    let nar_search = compute_workspace_layout(600.0, .Search, false, false)
+    assert nar_search.show_rail && !nar_search.show_sidebar && nar_search.show_timeline
+}

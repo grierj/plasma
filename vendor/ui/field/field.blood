@@ -110,6 +110,30 @@ pub fn field_single_line(text: str) -> str {
     out
 }
 
+/// Preserves newlines (normalizing CRLF, CR, and Unicode line breaks to LF) and expands
+/// tabs to four spaces while keeping printable UTF-8 and Unicode format characters
+/// (notably ZWJ and variation selectors) and stripping unsafe control characters.
+pub fn field_multiline(text: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, text.len)
+    let at: u64 = 0
+    let cr = false
+    while at < text.len {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        if c.c == '\n' && cr { cr = false; continue }
+        cr = c.c == '\r'
+        if cr || c.c == '\n' || c.c == 0x2028 || c.c == 0x2029 || c.c == 0x85 {
+            out.push("\n")
+        } else if c.c == '\t' {
+            out.push("    ")
+        } else if c.c >= 32 && (c.c < 127 || c.c >= 160) {
+            out.push_char(c.c)
+        }
+    }
+    out
+}
+
 /// Reset is a new document. The previous document cannot leak through Undo.
 pub fn TextField.set(mut f: TextField, text: str) {
     f.rev += 1
@@ -119,6 +143,27 @@ pub fn TextField.set(mut f: TextField, text: str) {
     f.redo_stack = FieldStack {}
     f.blur()
     f.line = FieldLine {}
+}
+
+/// Reset is a new multiline document. The previous document cannot leak through Undo.
+pub fn TextField.set_multiline(mut f: TextField, text: str) {
+    f.rev += 1
+    f.value = field_multiline(text)
+    f.selection = FieldSelection { anchor: f.value.len, caret: f.value.len }
+    f.undo_stack = FieldStack {}
+    f.redo_stack = FieldStack {}
+    f.blur()
+    f.line = FieldLine {}
+}
+
+/// Number of logical lines in `f.value` (`1 + count of '\n'`).
+@budget(max_heap_allocs: 0)
+pub fn TextField.line_count(f: TextField) -> u64 {
+    let n: u64 = 1u64
+    for i in 0u64..f.value.len {
+        if f.value.byte(i) == '\n' { n += 1u64 }
+    }
+    n
 }
 
 pub fn TextField.selected(f: TextField) -> str {
@@ -225,6 +270,22 @@ pub fn TextField.paste(mut f: TextField, text: str) -> FieldAction {
     field_edit(mut f, s.start(), s.end(), clean, .Separate, 0)
 }
 
+/// Like [[TextField.paste]], preserving newlines via [[field_multiline]].
+pub fn TextField.paste_multiline(mut f: TextField, text: str) -> FieldAction {
+    let clean = field_multiline(text)
+    if clean.len == 0 { return .Handled }
+    let s = f.selection
+    field_edit(mut f, s.start(), s.end(), clean, .Separate, 0)
+}
+
+/// Inserts a newline at the current selection (replacing any selected range) as its own
+/// undoable edit step.
+pub fn TextField.insert_newline(mut f: TextField, ns: u64 = 0) -> FieldAction {
+    if f.read_only { return .Handled }
+    let s = f.selection
+    field_edit(mut f, s.start(), s.end(), "\n", .Separate, ns)
+}
+
 /// Call only after the host successfully copies `selected()` to the clipboard.
 pub fn TextField.cut(mut f: TextField) -> FieldAction {
     let s = f.selection
@@ -251,6 +312,27 @@ pub fn TextField.commit_ime(mut f: TextField, text: str, ns: u64) -> FieldAction
     f.group = .Separate
     f.ended_preedit = true
     f.commit(text, ns)
+}
+
+/// Like [[TextField.commit]], preserving newlines via [[field_multiline]].
+pub fn TextField.commit_multiline(mut f: TextField, text: str, ns: u64) -> FieldAction {
+    if f.read_only { return .Handled }
+    let composed = f.marked_line.len > 0 || f.ended_preedit
+    f.ended_preedit = false
+    f.unmark()
+    let clean = field_multiline(text)
+    if clean.len == 0 { return .Handled }
+    let s = f.selection
+    let kind = if composed || clean == "\n" || clean.next_grapheme(0) < clean.len { FieldEdit.Separate } else { FieldEdit.Typing }
+    field_edit(mut f, s.start(), s.end(), clean, kind, ns)
+}
+
+/// Like [[TextField.commit_ime]], preserving newlines via [[field_multiline]].
+pub fn TextField.commit_ime_multiline(mut f: TextField, text: str, ns: u64) -> FieldAction {
+    if f.read_only { return .Handled }
+    f.group = .Separate
+    f.ended_preedit = true
+    f.commit_multiline(text, ns)
 }
 
 fn field_history(mut f: TextField, redo: bool) -> FieldAction {

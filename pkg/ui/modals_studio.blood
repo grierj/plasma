@@ -810,7 +810,7 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
         border_w: 1.0,
         border: .Some(p.border),
         radius: 14.0,
-        pad: ui.Insets.all(16.0),
+        pad: ui.Insets.all(14.0),
         shadow_blur: 28.0,
         shadow_dy: 10.0,
         shadow_alpha: 0.42,
@@ -820,7 +820,7 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
         border_w: 1.0,
         border: .Some(p.border),
         radius: 10.0,
-        pad: ui.Insets.all(10.0),
+        pad: ui.Insets.all(9.0),
     })
     let input_st = modal_input_style(p, mut v)
     let spec = ui.FieldSpec {
@@ -913,12 +913,82 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
     })
 
     let cs = s.snapshot.cross_signing
+    let dev_verified = cs.initialized && cs.self_signed_device
+    let sas_in_progress = match s.snapshot.sas {
+        .Some(sas) => match sas.stage {
+            .Requested | .Ready | .Started | .Accepted | .KeyExchanged | .ShowingSas | .Confirmed => true
+            _ => false
+        }
+        .None => false
+    }
+    let lead_col = if sas_in_progress {
+        p.accent
+    } else if dev_verified {
+        p.emerald
+    } else {
+        p.amber
+    }
+    let lead_bg = if sas_in_progress {
+        p.accent_tint
+    } else if dev_verified {
+        p.emerald_tint
+    } else {
+        p.amber_tint
+    }
+    let lead_box_st = v.style(ui.Style {
+        bg: .Some(lead_bg),
+        border_w: 1.0,
+        border: .Some(lead_col.with_alpha(0.45)),
+        radius: 10.0,
+        pad: ui.Insets.xy(11.0, 8.0),
+    })
+    let lead_title_st = v.style(ui.Style {
+        color: .Some(lead_col),
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+    })
     let sliding_on = s.sliding_sync_active || s.snapshot.sync_mode == "sliding"
     let user_groups = group_security_devices(s)
 
-    v.col("modal_card", ui.Box { w: .Fixed { pt: 680.0 }, gap: 9.0, style: card_st }) { mut v =>
+    v.col("modal_card", ui.Box { w: .Fixed { pt: 680.0 }, gap: 7.0, style: card_st }) { mut v =>
         v.on_click(.Noop)
         studio_header("Security, Cross-Signing & Recovery", "Olm v3 · Megolm v1 · SSSS Key Backup · SAS Verification", p, mut v)
+
+        // Verification-first plain-English summary & quick link to Guided Verification view
+        v.row("verify_lead_box", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: lead_box_st }) { mut v =>
+            v.canvas_static("lead_sh", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+                paint_shield_icon(lead_col, 18.0, dev_verified && !sas_in_progress, mut c)
+            }
+            v.col("lead_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                let lead_ttl = if sas_in_progress {
+                    "Device verification in progress"
+                } else if dev_verified {
+                    "This device is verified"
+                } else if cs.initialized {
+                    "Verify this device to unlock encrypted history"
+                } else {
+                    "Set up encryption & recovery key"
+                }
+                let lead_sub = if sas_in_progress {
+                    "Compare the 7 verification symbols below with your other device."
+                } else if dev_verified && cs.backup_enabled {
+                    "Cross-signing and encrypted key backup are active."
+                } else if dev_verified {
+                    "Cross-signing is active — enable key backup to protect room history."
+                } else {
+                    "Approve from another signed-in device or restore with your recovery key."
+                }
+                v.text("ttl", lead_ttl, lead_title_st)
+                v.text("sub", lead_sub, muted_st)
+            }
+            v.button_box(
+                "open_verify_guide_btn",
+                if dev_verified { "Guided View" } else { "Guided Setup" },
+                .Hug,
+                .Fixed { pt: 26.0 },
+                if dev_verified { sub_btn_st } else { act_btn_st },
+                .OpenVerifyFlow,
+            )
+        }
 
         // OS Keyring & Sync Mode bar
         v.row("sec_status_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
@@ -1063,7 +1133,7 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
                 radius: 7.0,
                 pad: ui.Insets.xy(10.0, 4.0),
             })
-            let scroll_h: f32 = if s.snapshot.sas is .Some(_) { 196.0 } else { 376.0 }
+            let scroll_h: f32 = if s.snapshot.sas is .Some(_) { 148.0 } else { 346.0 }
             v.scroll("devices_scroll", ui.Box { w: .Fill, h: .Fixed { pt: scroll_h }, gap: 5.0 }) { mut v =>
                 if user_groups.is_empty() {
                     v.text("no_devices", "No session devices discovered yet.", muted_st)
@@ -1502,6 +1572,11 @@ pub fn draw_attach_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plas
             }
         }
 
+        v.col("attach_picker_box", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.button_box("attach_choose_btn", "Choose File…", .Fill, .Fixed { pt: 38.0 }, primary_btn_st, .PickAttachmentFile)
+            v.text_box("picker_hint", "Opens your desktop file chooser, or paste a local path below.", .Fill, .Hug, pub_txt_st)
+        }
+
         v.col("attach_group", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
             v.text("lbl", "LOCAL FILE PATH", lbl_st)
             v.text_field("attach_input", "/home/user/screenshot.png", s.attach_path_field, spec, on_attach_path_change)
@@ -1543,4 +1618,39 @@ pub fn draw_audit_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plasm
 priv fn contains_ignore_ascii_case(haystack: str, needle: str) -> bool {
     if needle.is_empty() { return true }
     ascii_lower(haystack).contains(ascii_lower(needle))
+}
+
+test "Attach File Choose File button and Security verification-first lead banner audit cleanly" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let cfg = ui.LayoutLintConfig {
+        theme: kit_theme_of(s.mode),
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW,
+    }
+
+    // 1. Attach File modal renders Choose File… primary button + manual path fallback cleanly
+    s.modal = .AttachFile
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let choose_btn = ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("attach_picker_box").child("attach_choose_btn")
+    assert w.rect_of(choose_btn).is_some()
+    assert w.rect_of(attach_path_id()).is_some()
+    assert ui.lint_layout(w, cfg).is_empty()
+    w.input_with(mut s, .Activate { id: choose_btn }, draw, on_scene)
+    let pick_acts = s.drain_actions()
+    assert pick_acts.len() == 1 && pick_acts[0] is .PickAttachmentFile { room_id } && room_id == "!hq_general:plasma.chat"
+
+    // 2. Security modal verification-first lead banner + Guided View button (Dark & Light, verified & unverified)
+    s.modal = .Security
+    s.snapshot.cross_signing.self_signed_device = false
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let lead_btn = ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("verify_lead_box").child("open_verify_guide_btn")
+    assert w.rect_of(lead_btn).is_some()
+    assert ui.lint_layout(w, cfg).is_empty()
+    w.input_with(mut s, .Activate { id: lead_btn }, draw, on_scene)
+    assert s.modal == .None && s.workspace_view == .Settings && s.settings_section == .Encryption
 }

@@ -85,43 +85,13 @@ pub fn infer_attachment_media(file_path: str) -> (str, str) {
     }
 }
 
-priv fn build_attachment_upload(move room_id: str, file_path: str) -> plasma.client.AttachmentUpload needs { std.sys.Fs } fails { BridgeError } {
-    let trimmed = file_path.trim()
-    if trimmed.is_empty() {
-        fail BridgeError { message: "Attachment path is empty" }
-    }
-    let data = std.sys.Fs.read(trimmed) catch {
-        err => fail BridgeError { message: "Failed to read attachment '$trimmed': $err" }
-    }
-    let filename = basename_of_path(trimmed)
-    let (mime, msgtype) = infer_attachment_media(trimmed)
-    let width: u32 = 0
-    let height: u32 = 0
-    if msgtype == "m.image" {
-        let decoded = try image.decode(data.view_of(), image.Caps.default())
-        if move decoded is .Ok(img) {
-            width = img.w
-            height = img.h
-        }
-    }
-    plasma.client.AttachmentUpload {
-        room_id,
-        data,
-        filename,
-        mime,
-        msgtype,
-        width,
-        height,
-    }
-}
-
-pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.EngineCmd> needs { std.sys.Env, std.sys.Fs } fails { BridgeError } {
+pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.EngineCmd> needs { std.sys.Env } fails { BridgeError } {
     match move act {
         .Login { homeserver, username, password } =>
             .Some(.Login { homeserver, username, password })
         .Logout => .Some(.Logout)
-        .SendMessage { room_id, body, reply_to_event_id } =>
-            .Some(.SendMessage { room_id, body, reply_to: reply_to_event_id })
+        .SendMessage { local_id, room_id, body, reply_to_event_id } =>
+            .Some(.SendMessage { local_id, room_id, body, reply_to: reply_to_event_id })
         .EditMessage { room_id, event_id, new_body } =>
             .Some(.EditMessage { room_id, event_id, new_body })
         .ToggleReaction { room_id, event_id, key, reacted_by_me, my_event_id } =>
@@ -147,15 +117,13 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .SendTyping { room_id, typing } => .Some(.SendTyping { room_id, typing })
         .FetchMedia { mxc_uri } => .Some(.FetchMedia { mxc_uri })
         .SendReadReceipt { room_id, event_id } => .Some(.SendReadReceipt { room_id, event_id })
-        .SendThreadReply { room_id, thread_root_id, body } =>
-            .Some(.SendThreadReply { room_id, thread_root_id, body })
+        .SendThreadReply { local_id, room_id, thread_root_id, body } =>
+            .Some(.SendThreadReply { local_id, room_id, thread_root_id, body })
         .PinEvent { room_id, event_id } => .Some(.PinEvent { room_id, event_id })
         .UnpinEvent { room_id, event_id } => .Some(.UnpinEvent { room_id, event_id })
         .SearchMessages { query, room_id } => .Some(.SearchMessages { query, room_id })
-        .SendAttachment { room_id, file_path } => {
-            let req = build_attachment_upload(move room_id, file_path)?
-            .Some(.SendAttachment { req })
-        }
+        .SendAttachment { local_id, room_id, file_path } =>
+            .Some(.SendAttachmentPath { local_id, room_id, file_path })
         .FetchDecryptedMedia { media } => .Some(.FetchDecryptedMedia { media })
         .BootstrapCrossSigning { password } => .Some(.BootstrapCrossSigning { password })
         .BackupSessions => .Some(.BackupSessions)
@@ -182,6 +150,15 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .CheckForUpdate => .None
         .DownloadAndInstallUpdate => .None
         .RestartApp => .None
+        .AcceptInvite { room_id } => .Some(.AcceptInvite { room_id })
+        .DeclineInvite { room_id } => .Some(.DeclineInvite { room_id })
+        .SetFavourite { room_id, favourite } => .Some(.SetFavourite { room_id, favourite })
+        .SetRoomName { room_id, name } => .Some(.SetRoomName { room_id, name })
+        .SetRoomTopic { room_id, topic } => .Some(.SetRoomTopic { room_id, topic })
+        .StartDirectChat { user_id } => .Some(.StartDirectChat { user_id })
+        .PickAttachmentFile { .. } => .None
+        .FetchLinkPreview { room_id, event_id, url } => .Some(.FetchLinkPreview { room_id, event_id, url })
+        .LoadEventContext { room_id, event_id } => .Some(.LoadEventContext { room_id, event_id })
     }
 }
 
@@ -315,6 +292,28 @@ pub fn apply_engine_event(
         }
         .UiPrefsLoaded { prefs } => {
             s.apply_prefs(prefs)
+            if !(s.mode is .Slop) {
+                let resolved = plasma.ui.palette_by_preset(s.prefs.theme_preset, s.system_theme_colors)
+                s.mode = resolved.mode
+            }
+            true
+        }
+        .SendResult { local_id, room_id, event_id, error } => {
+            s.apply_send_result(local_id, room_id, event_id, error)
+            true
+        }
+        .LinkPreviewReady { room_id, event_id, preview } => {
+            s.apply_link_preview(room_id, event_id, preview)
+            true
+        }
+        .EventContextResult { room_id, event_id, found, message } => {
+            s.apply_event_context_result(room_id, event_id, found, message)
+            true
+        }
+        .RoomOpened { room_id } => {
+            let _ = plasma.ui.switch_active_room(mut s, room_id, true)
+            s.workspace_view = .Chat
+            s.modal = .None
             true
         }
         .VibeSynergy { enabled } => {
@@ -330,12 +329,14 @@ pub fn apply_engine_event(
             let mode = s.mode
             let pre_slop = s.pre_slop_mode
             let prefs = s.prefs.clone()
+            let sys_colors = s.system_theme_colors.clone()
             let hs = s.login_homeserver.value.clone()
             let upd = s.update_status.clone()
             let ver = s.app_version.clone()
             let fresh = plasma.ui.PlasmaUiState.new_login(hs)
             fresh.mode = mode
             fresh.pre_slop_mode = pre_slop
+            fresh.system_theme_colors = move sys_colors
             fresh.apply_prefs(prefs)
             fresh.update_status = move upd
             fresh.app_version = move ver
@@ -574,6 +575,7 @@ pub fn apply_render_modal(mut state: plasma.ui.PlasmaUiState, modal_name: str) {
                 if state.snapshot.threads_by_room.get_view(rid) is .Some(threads) {
                     if threads.get_view(0) is .Some(first) {
                         state.active_thread_root_id = .Some(first.root_event_id.clone())
+                        state.right_panel = .Thread { root_id: first.root_event_id.clone() }
                         return
                     }
                 }
@@ -583,6 +585,7 @@ pub fn apply_render_modal(mut state: plasma.ui.PlasmaUiState, modal_name: str) {
                     if threads.get_view(0) is .Some(first) {
                         state.selected_room_id = .Some(room.room_id.clone())
                         state.active_thread_root_id = .Some(first.root_event_id.clone())
+                        state.right_panel = .Thread { root_id: first.root_event_id.clone() }
                         return
                     }
                 }
@@ -590,6 +593,127 @@ pub fn apply_render_modal(mut state: plasma.ui.PlasmaUiState, modal_name: str) {
         }
         _ => {}
     }
+}
+
+pub fn to_system_palette_input(c: plasma.platform.SystemThemeColors) -> plasma.ui.SystemPaletteInput {
+    plasma.ui.SystemPaletteInput {
+        background: c.background,
+        foreground: c.foreground,
+        accent: c.accent,
+        urgent: c.urgent,
+        source: c.source.clone(),
+    }
+}
+
+pub fn apply_theme_preset(mut state: plasma.ui.PlasmaUiState, preset: str) {
+    let norm = plasma.model.normalize_theme_preset(preset)
+    let next = state.prefs.normalized()
+    next.theme_preset = norm.clone()
+    state.apply_prefs(next)
+    if !(state.mode is .Slop) {
+        let resolved = plasma.ui.palette_by_preset(norm, state.system_theme_colors)
+        state.mode = resolved.mode
+    }
+}
+
+pub fn apply_render_view(mut state: plasma.ui.PlasmaUiState, view_name: str) {
+    let name = ascii_lower(view_name.trim())
+    match name {
+        "chat" => {
+            state.workspace_view = .Chat
+            state.modal = .None
+            state.active_thread_root_id = .None
+            state.right_panel = .None
+            state.show_members = false
+        }
+        "settings" => {
+            state.workspace_view = .Settings
+            state.modal = .None
+        }
+        "search" => {
+            state.workspace_view = .Search
+            state.modal = .None
+        }
+        "explore" => {
+            state.workspace_view = .Explore
+            state.modal = .None
+        }
+        "roominfo" | "room-info" => {
+            state.workspace_view = .Chat
+            state.modal = .None
+            state.active_thread_root_id = .None
+            state.right_panel = .RoomInfo
+            state.show_members = true
+        }
+        "thread" => {
+            state.workspace_view = .Chat
+            state.modal = .None
+            apply_render_modal(mut state, "thread")
+        }
+        _ => {}
+    }
+}
+
+priv fn clear_room_unreads_state(mut s: plasma.ui.PlasmaUiState, room_id: str) {
+    let parent_sp: Option<str> = .None
+    for i in 0..s.snapshot.rooms.len() {
+        if s.snapshot.rooms[i].room_id == room_id {
+            s.snapshot.rooms[i].unread_count = 0
+            s.snapshot.rooms[i].highlight_count = 0
+            s.snapshot.rooms[i].unread_divider_event_id = .None
+            parent_sp = s.snapshot.rooms[i].parent_space_id.clone()
+            break
+        }
+    }
+    if parent_sp is .Some(sid) {
+        let u_sum: u64 = 0
+        let h_sum: u64 = 0
+        for r in s.snapshot.rooms {
+            if r.parent_space_id is .Some(ps) && ps == sid {
+                u_sum += r.unread_count
+                h_sum += r.highlight_count
+            }
+        }
+        for j in 0..s.snapshot.spaces.len() {
+            if s.snapshot.spaces[j].space_id == sid {
+                s.snapshot.spaces[j].unread_count = u_sum
+                s.snapshot.spaces[j].highlight_count = h_sum
+                break
+            }
+        }
+    }
+}
+
+pub fn reconcile_bottom_read_receipt(
+    mut s: plasma.ui.PlasmaUiState,
+    viewport_w: f32,
+    scrolled_up: bool,
+) -> Option<(str, str)> {
+    if !s.logged_in || s.demo_mode || !(s.workspace_view is .Chat) {
+        return .None
+    }
+    let thread_open = s.active_thread_root_id.is_some() || s.right_panel is .Thread { .. }
+    let right_open = thread_open || s.right_panel is .RoomInfo || s.show_members
+    let lay = plasma.ui.compute_workspace_layout(viewport_w, s.workspace_view, right_open, s.compact_show_sidebar)
+    if !lay.show_timeline {
+        return .None
+    }
+    s.timeline_scrolled_up = scrolled_up
+    if scrolled_up {
+        return .None
+    }
+    let .Some(rid) = s.selected_room_id.clone() else { return .None }
+    let .Some(last_ev) = plasma.ui.latest_main_event_id_in_room(s.snapshot, rid) else { return .None }
+    if s.unread_below_count > 0 || s.active_unread_divider_id.is_some() || last_ev != s.last_receipt_event_id {
+        s.unread_below_count = 0
+        s.active_unread_divider_id = .None
+        clear_room_unreads_state(mut s, rid)
+        if last_ev != s.last_receipt_event_id {
+            s.last_receipt_event_id = last_ev.clone()
+            return .Some((rid, last_ev))
+        }
+    }
+    .None
 }
 
 priv const MAX_GPU_IMAGES: u64 = 192

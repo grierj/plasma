@@ -46,9 +46,52 @@ pub struct PlasmaPalette {
     pub scrim: ui.Color
 }
 
+/// System theme input colors sampled from the desktop environment (e.g. Omarchy, GTK, KDE).
+@derive(Eq, Show)
+pub struct SystemPaletteInput {
+    pub background: u32
+    pub foreground: u32
+    pub accent: u32
+    pub urgent: u32
+    pub source: str = ""
+}
+
 /// Converts a 24-bit `0xRRGGBB` literal and alpha `a` (`0.0..=1.0`) into an sRGB `ui.Color`.
 pub fn color_hex(rgb: u32, a: f32) -> ui.Color {
     ui.Color.from_rgb(rgb, a)
+}
+
+/// Computes perceptual luminance (`0.0..=1.0`) of a 24-bit `0xRRGGBB` color.
+pub fn color_luminance(rgb: u32) -> f32 {
+    let r = ((rgb >> 16) & 0xffu32).to_f32() / 255.0
+    let g = ((rgb >> 8) & 0xffu32).to_f32() / 255.0
+    let b = (rgb & 0xffu32).to_f32() / 255.0
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Picks readable dark or white ink over any solid background color `c`.
+pub fn contrast_ink_for(c: ui.Color) -> ui.Color {
+    let lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+    if lum > 0.52 {
+        color_hex(0x111420, 1.0)
+    } else {
+        color_hex(0xffffff, 1.0)
+    }
+}
+
+priv fn mix_channel(a: u32, b: u32, t: f32) -> u32 {
+    let ct = std.num.clamp<f32>(t, 0.0, 1.0)
+    let af = a.to_f32()
+    let bf = b.to_f32()
+    let v = af + (bf - af) * ct + 0.5
+    std.num.clamp<f32>(v, 0.0, 255.0).to_u32()
+}
+
+priv fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let r = mix_channel((a >> 16) & 0xffu32, (b >> 16) & 0xffu32, t)
+    let g = mix_channel((a >> 8) & 0xffu32, (b >> 8) & 0xffu32, t)
+    let bl = mix_channel(a & 0xffu32, b & 0xffu32, t)
+    (r << 16) | (g << 8) | bl
 }
 
 /// High-contrast dark ink for text placed over bright solid accent fills (`p.amber`, `p.emerald`).
@@ -187,6 +230,278 @@ pub fn palette(mode: ThemeMode) -> PlasmaPalette {
             scrim: color_hex(0x0c041c, 0.78),
         }
     }
+}
+
+/// Derives a full `PlasmaPalette` from desktop system colors using luminance & RGB mixing math.
+pub fn derive_system_palette(sys: SystemPaletteInput) -> PlasmaPalette {
+    let light = color_luminance(sys.background) > 0.5
+    let mode: ThemeMode = if light { .Light } else { .Dark }
+    let bg = sys.background
+    let fg = sys.foreground
+    let acc = sys.accent
+    let urg = sys.urgent
+
+    let rail = mix_rgb(bg, 0x000000, if light { 0.08 } else { 0.36 })
+    let sidebar = mix_rgb(bg, 0x000000, if light { 0.04 } else { 0.18 })
+    let elevated = mix_rgb(bg, fg, if light { 0.05 } else { 0.07 })
+    let code = mix_rgb(bg, 0x000000, if light { 0.06 } else { 0.24 })
+    let input = mix_rgb(bg, if light { 0xffffff } else { 0x000000 }, if light { 0.55 } else { 0.22 })
+    let hover = mix_rgb(bg, fg, if light { 0.08 } else { 0.11 })
+    let active = mix_rgb(bg, fg, if light { 0.13 } else { 0.16 })
+    let pressed = mix_rgb(bg, fg, if light { 0.18 } else { 0.21 })
+    let border = mix_rgb(bg, fg, if light { 0.18 } else { 0.16 })
+    let txt_sec = mix_rgb(bg, fg, 0.78)
+    let txt_mut = mix_rgb(bg, fg, 0.55)
+    let acc_hov = mix_rgb(acc, if light { 0x000000 } else { 0xffffff }, 0.14)
+    let link_hov = mix_rgb(acc, fg, 0.25)
+
+    let accent_col = color_hex(acc, 1.0)
+    let on_acc = contrast_ink_for(accent_col)
+    let emerald_rgb: u32 = if light { 0x1f9f57 } else { 0x34d399 }
+    let amber_rgb: u32 = if light { 0xc98a12 } else { 0xf0b232 }
+    let muted_role = mix_rgb(bg, fg, 0.48)
+
+    PlasmaPalette {
+        mode,
+        rail_bg: color_hex(rail, 1.0),
+        sidebar_bg: color_hex(sidebar, 1.0),
+        canvas_bg: color_hex(bg, 1.0),
+        elevated_bg: color_hex(elevated, 1.0),
+        code_bg: color_hex(code, 1.0),
+        input_bg: color_hex(input, 1.0),
+        hover_bg: color_hex(hover, 1.0),
+        active_bg: color_hex(active, 1.0),
+        pressed_bg: color_hex(pressed, 1.0),
+        border: color_hex(border, 1.0),
+        accent: accent_col,
+        accent_hover: color_hex(acc_hov, 1.0),
+        accent_tint: color_hex(acc, if light { 0.14 } else { 0.18 }),
+        accent_border: color_hex(acc, 0.45),
+        on_accent: on_acc,
+        emerald: color_hex(emerald_rgb, 1.0),
+        emerald_tint: color_hex(emerald_rgb, 0.16),
+        amber: color_hex(amber_rgb, 1.0),
+        amber_tint: color_hex(amber_rgb, 0.16),
+        coral: color_hex(urg, 1.0),
+        coral_tint: color_hex(urg, 0.17),
+        text_primary: color_hex(fg, 1.0),
+        text_secondary: color_hex(txt_sec, 1.0),
+        text_muted: color_hex(txt_mut, 1.0),
+        link: accent_col,
+        link_hover: color_hex(link_hov, 1.0),
+        role_owner: color_hex(amber_rgb, 1.0),
+        role_admin: color_hex(urg, 1.0),
+        role_moderator: accent_col,
+        role_trusted: color_hex(emerald_rgb, 1.0),
+        role_member: color_hex(txt_sec, 1.0),
+        role_muted: color_hex(muted_role, 1.0),
+        scrim: color_hex(if light { 0x161922 } else { 0x080a10 }, if light { 0.46 } else { 0.74 }),
+    }
+}
+
+/// Resolves a curated theme preset name (`"obsidian"`, `"alabaster"`, `"tokyonight"`, `"catppuccin"`,
+/// `"gruvbox"`, `"matte"`, `"system"`) into a full `PlasmaPalette`.
+pub fn palette_by_preset(preset: str, system_colors: Option<SystemPaletteInput>) -> PlasmaPalette {
+    let key = plasma.model.normalize_theme_preset(preset)
+    if key == "alabaster" {
+        return palette(.Light)
+    }
+    if key == "tokyonight" {
+        let acc = color_hex(0x7aa2f7, 1.0)
+        return PlasmaPalette {
+            mode: .Dark,
+            rail_bg: color_hex(0x0d0e15, 1.0),
+            sidebar_bg: color_hex(0x16161e, 1.0),
+            canvas_bg: color_hex(0x1a1b26, 1.0),
+            elevated_bg: color_hex(0x24283b, 1.0),
+            code_bg: color_hex(0x13141c, 1.0),
+            input_bg: color_hex(0x14151f, 1.0),
+            hover_bg: color_hex(0x292e42, 1.0),
+            active_bg: color_hex(0x313752, 1.0),
+            pressed_bg: color_hex(0x3b4261, 1.0),
+            border: color_hex(0x292e42, 1.0),
+            accent: acc,
+            accent_hover: color_hex(0x8db0ff, 1.0),
+            accent_tint: color_hex(0x7aa2f7, 0.16),
+            accent_border: color_hex(0x7aa2f7, 0.45),
+            on_accent: contrast_ink_for(acc),
+            emerald: color_hex(0x9ece6a, 1.0),
+            emerald_tint: color_hex(0x9ece6a, 0.16),
+            amber: color_hex(0xe0af68, 1.0),
+            amber_tint: color_hex(0xe0af68, 0.16),
+            coral: color_hex(0xf7768e, 1.0),
+            coral_tint: color_hex(0xf7768e, 0.18),
+            text_primary: color_hex(0xc0caf5, 1.0),
+            text_secondary: color_hex(0xa9b1d6, 1.0),
+            text_muted: color_hex(0x787c99, 1.0),
+            link: color_hex(0x7aa2f7, 1.0),
+            link_hover: color_hex(0xb4f9f8, 1.0),
+            role_owner: color_hex(0xe0af68, 1.0),
+            role_admin: color_hex(0xf7768e, 1.0),
+            role_moderator: color_hex(0x7aa2f7, 1.0),
+            role_trusted: color_hex(0x9ece6a, 1.0),
+            role_member: color_hex(0xa9b1d6, 1.0),
+            role_muted: color_hex(0x565f89, 1.0),
+            scrim: color_hex(0x08090e, 0.76),
+        }
+    }
+    if key == "catppuccin" {
+        let acc = color_hex(0x89b4fa, 1.0)
+        return PlasmaPalette {
+            mode: .Dark,
+            rail_bg: color_hex(0x11111b, 1.0),
+            sidebar_bg: color_hex(0x181825, 1.0),
+            canvas_bg: color_hex(0x1e1e2e, 1.0),
+            elevated_bg: color_hex(0x28283c, 1.0),
+            code_bg: color_hex(0x141420, 1.0),
+            input_bg: color_hex(0x171724, 1.0),
+            hover_bg: color_hex(0x313244, 1.0),
+            active_bg: color_hex(0x3b3c52, 1.0),
+            pressed_bg: color_hex(0x45475a, 1.0),
+            border: color_hex(0x313244, 1.0),
+            accent: acc,
+            accent_hover: color_hex(0x9ec2ff, 1.0),
+            accent_tint: color_hex(0x89b4fa, 0.16),
+            accent_border: color_hex(0x89b4fa, 0.45),
+            on_accent: contrast_ink_for(acc),
+            emerald: color_hex(0xa6e3a1, 1.0),
+            emerald_tint: color_hex(0xa6e3a1, 0.16),
+            amber: color_hex(0xf9e2af, 1.0),
+            amber_tint: color_hex(0xf9e2af, 0.16),
+            coral: color_hex(0xf38ba8, 1.0),
+            coral_tint: color_hex(0xf38ba8, 0.18),
+            text_primary: color_hex(0xcdd6f4, 1.0),
+            text_secondary: color_hex(0xbac2de, 1.0),
+            text_muted: color_hex(0x8c93b0, 1.0),
+            link: color_hex(0x89b4fa, 1.0),
+            link_hover: color_hex(0xb4befe, 1.0),
+            role_owner: color_hex(0xf9e2af, 1.0),
+            role_admin: color_hex(0xf38ba8, 1.0),
+            role_moderator: color_hex(0x89b4fa, 1.0),
+            role_trusted: color_hex(0xa6e3a1, 1.0),
+            role_member: color_hex(0xbac2de, 1.0),
+            role_muted: color_hex(0x6c7086, 1.0),
+            scrim: color_hex(0x090912, 0.76),
+        }
+    }
+    if key == "gruvbox" {
+        let acc = color_hex(0x83a598, 1.0)
+        return PlasmaPalette {
+            mode: .Dark,
+            rail_bg: color_hex(0x171819, 1.0),
+            sidebar_bg: color_hex(0x1d2021, 1.0),
+            canvas_bg: color_hex(0x282828, 1.0),
+            elevated_bg: color_hex(0x32302f, 1.0),
+            code_bg: color_hex(0x1b1d1e, 1.0),
+            input_bg: color_hex(0x202020, 1.0),
+            hover_bg: color_hex(0x3c3836, 1.0),
+            active_bg: color_hex(0x46413e, 1.0),
+            pressed_bg: color_hex(0x504945, 1.0),
+            border: color_hex(0x3c3836, 1.0),
+            accent: acc,
+            accent_hover: color_hex(0x96b8ab, 1.0),
+            accent_tint: color_hex(0x83a598, 0.18),
+            accent_border: color_hex(0x83a598, 0.45),
+            on_accent: contrast_ink_for(acc),
+            emerald: color_hex(0xb8bb26, 1.0),
+            emerald_tint: color_hex(0xb8bb26, 0.16),
+            amber: color_hex(0xfabd2f, 1.0),
+            amber_tint: color_hex(0xfabd2f, 0.16),
+            coral: color_hex(0xfb4934, 1.0),
+            coral_tint: color_hex(0xfb4934, 0.18),
+            text_primary: color_hex(0xebdbb2, 1.0),
+            text_secondary: color_hex(0xd5c4a1, 1.0),
+            text_muted: color_hex(0xa89984, 1.0),
+            link: color_hex(0x83a598, 1.0),
+            link_hover: color_hex(0x8ec07c, 1.0),
+            role_owner: color_hex(0xfabd2f, 1.0),
+            role_admin: color_hex(0xfb4934, 1.0),
+            role_moderator: color_hex(0x83a598, 1.0),
+            role_trusted: color_hex(0xb8bb26, 1.0),
+            role_member: color_hex(0xd5c4a1, 1.0),
+            role_muted: color_hex(0x7c6f64, 1.0),
+            scrim: color_hex(0x0c0c0c, 0.76),
+        }
+    }
+    if key == "matte" {
+        let acc = color_hex(0xd4a373, 1.0)
+        return PlasmaPalette {
+            mode: .Dark,
+            rail_bg: color_hex(0x070707, 1.0),
+            sidebar_bg: color_hex(0x0e0e0e, 1.0),
+            canvas_bg: color_hex(0x141414, 1.0),
+            elevated_bg: color_hex(0x1d1d1d, 1.0),
+            code_bg: color_hex(0x0b0b0b, 1.0),
+            input_bg: color_hex(0x101010, 1.0),
+            hover_bg: color_hex(0x252525, 1.0),
+            active_bg: color_hex(0x2e2e2e, 1.0),
+            pressed_bg: color_hex(0x383838, 1.0),
+            border: color_hex(0x262626, 1.0),
+            accent: acc,
+            accent_hover: color_hex(0xe2b78a, 1.0),
+            accent_tint: color_hex(0xd4a373, 0.16),
+            accent_border: color_hex(0xd4a373, 0.45),
+            on_accent: contrast_ink_for(acc),
+            emerald: color_hex(0x9bb48a, 1.0),
+            emerald_tint: color_hex(0x9bb48a, 0.16),
+            amber: color_hex(0xd4a373, 1.0),
+            amber_tint: color_hex(0xd4a373, 0.16),
+            coral: color_hex(0xcf6a6a, 1.0),
+            coral_tint: color_hex(0xcf6a6a, 0.18),
+            text_primary: color_hex(0xececec, 1.0),
+            text_secondary: color_hex(0xbababa, 1.0),
+            text_muted: color_hex(0x888888, 1.0),
+            link: color_hex(0xd4a373, 1.0),
+            link_hover: color_hex(0xead0b3, 1.0),
+            role_owner: color_hex(0xd4a373, 1.0),
+            role_admin: color_hex(0xcf6a6a, 1.0),
+            role_moderator: color_hex(0xd4a373, 1.0),
+            role_trusted: color_hex(0x9bb48a, 1.0),
+            role_member: color_hex(0xbababa, 1.0),
+            role_muted: color_hex(0x666666, 1.0),
+            scrim: color_hex(0x040404, 0.78),
+        }
+    }
+    if key == "system" {
+        if system_colors is .Some(sys) {
+            return derive_system_palette(sys)
+        }
+        return palette(.Dark)
+    }
+    palette(.Dark)
+}
+
+/// Resolves the active `PlasmaPalette` for `s`, honoring `ThemeMode.Slop`, `prefs.theme_preset`,
+/// `system_theme_colors`, and direct `s.mode` overrides.
+pub fn palette_for(s: PlasmaUiState) -> PlasmaPalette {
+    if s.mode is .Slop {
+        return palette(.Slop)
+    }
+    let preset = plasma.model.normalize_theme_preset(s.prefs.theme_preset)
+    if s.mode is .Light && preset == "obsidian" {
+        return palette(.Light)
+    }
+    if s.mode is .Dark && preset == "alabaster" {
+        return palette(.Dark)
+    }
+    palette_by_preset(preset, s.system_theme_colors)
+}
+
+/// Returns the `ui.tokens.Theme` (`.Light` or `.Dark`) matching the active palette of `s`.
+pub fn active_kit_theme(s: PlasmaUiState) -> ui.tokens.Theme {
+    kit_theme_of(palette_for(s).mode)
+}
+
+/// Human-readable display label for a theme preset identifier.
+pub fn theme_preset_label(preset: str) -> str {
+    let key = plasma.model.normalize_theme_preset(preset)
+    if key == "alabaster" { "Alabaster Light" }
+    else if key == "tokyonight" { "Tokyo Night" }
+    else if key == "catppuccin" { "Catppuccin Mocha" }
+    else if key == "gruvbox" { "Gruvbox Dark" }
+    else if key == "matte" { "Matte Black" }
+    else if key == "system" { "System Theme" }
+    else { "Obsidian Dark" }
 }
 
 /// Semantic color for a Matrix room `RoleTier`.
@@ -582,20 +897,41 @@ pub fn paint_theme_icon(ink: ui.Color, size: f32, mode: ThemeMode, mut c: ui.can
     }
 }
 
-/// Draws a crisp vector gear icon for Settings.
+/// Draws a crisp machined 6-tooth mechanical cog icon for Settings (thick annular ring + trapezoidal teeth).
 pub fn paint_gear_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
     let cx = size * 0.5
     let cy = size * 0.5
-    let st = ui.canvas.StrokeStyle { width: 1.4, ink, caps: ui.CAP_ROUND }
-    c.arc(ui.canvas.Pt.new(cx, cy), size * 0.23, 0.0, 6.28318, st)
-    c.line(ui.canvas.Pt.new(cx, size * 0.09), ui.canvas.Pt.new(cx, size * 0.22), st)
-    c.line(ui.canvas.Pt.new(cx, size * 0.78), ui.canvas.Pt.new(cx, size * 0.91), st)
-    c.line(ui.canvas.Pt.new(size * 0.09, cy), ui.canvas.Pt.new(size * 0.22, cy), st)
-    c.line(ui.canvas.Pt.new(size * 0.78, cy), ui.canvas.Pt.new(size * 0.91, cy), st)
-    c.line(ui.canvas.Pt.new(size * 0.21, size * 0.21), ui.canvas.Pt.new(size * 0.30, size * 0.30), st)
-    c.line(ui.canvas.Pt.new(size * 0.70, size * 0.70), ui.canvas.Pt.new(size * 0.79, size * 0.79), st)
-    c.line(ui.canvas.Pt.new(size * 0.79, size * 0.21), ui.canvas.Pt.new(size * 0.70, size * 0.30), st)
-    c.line(ui.canvas.Pt.new(size * 0.30, size * 0.70), ui.canvas.Pt.new(size * 0.21, size * 0.79), st)
+    let center = ui.canvas.Pt.new(cx, cy)
+
+    // Solid annular gear body leaving a clear hollow center bore hole.
+    let ring_w = std.num.max<f32>(1.8, size * 0.145)
+    let r_body = size * 0.275
+    let body_st = ui.canvas.StrokeStyle { width: ring_w, ink, caps: 0u32 }
+    c.arc(center, r_body, 0.0, 6.28318, body_st)
+
+    // 6 wide, flat-topped trapezoidal cog teeth spaced every 60 degrees (top/bottom aligned).
+    let r_in = size * 0.305
+    let r_out = size * 0.455
+    let half_in: f32 = 0.235
+    let half_out: f32 = 0.155
+    let step: f32 = 1.0471976 // pi / 3
+    let base_off: f32 = 0.5235988 // pi / 6 (vertical top/bottom teeth)
+
+    for k in 0u64..6u64 {
+        let ang = base_off + k.to_f32() * step
+        let a_il = ang - half_in
+        let a_ir = ang + half_in
+        let a_ol = ang - half_out
+        let a_or = ang + half_out
+
+        let p_il = ui.canvas.Pt.new(cx + r_in * std.f32.cos(a_il), cy + r_in * std.f32.sin(a_il))
+        let p_ir = ui.canvas.Pt.new(cx + r_in * std.f32.cos(a_ir), cy + r_in * std.f32.sin(a_ir))
+        let p_ol = ui.canvas.Pt.new(cx + r_out * std.f32.cos(a_ol), cy + r_out * std.f32.sin(a_ol))
+        let p_or = ui.canvas.Pt.new(cx + r_out * std.f32.cos(a_or), cy + r_out * std.f32.sin(a_or))
+
+        c.tri_solid(p_il, p_ir, p_ol, ink, 0u32)
+        c.tri_solid(p_ir, p_or, p_ol, ink, 0u32)
+    }
 }
 
 /// Draws a crisp vector compass icon for Room Directory / Explore.
@@ -1106,4 +1442,195 @@ pub fn next_push_level(level: plasma.model.PushLevel) -> plasma.model.PushLevel 
         .MentionsOnly => .Muted
         .Muted => .All
     }
+}
+
+priv fn short_month_name(m: u64) -> str {
+    match m {
+        1 => "Jan"
+        2 => "Feb"
+        3 => "Mar"
+        4 => "Apr"
+        5 => "May"
+        6 => "Jun"
+        7 => "Jul"
+        8 => "Aug"
+        9 => "Sep"
+        10 => "Oct"
+        11 => "Nov"
+        12 => "Dec"
+        _ => "Jan"
+    }
+}
+
+/// Formats `ts_ms` relative to `now_ms`: `HH:MM` on the same UTC day (or when `now_ms == 0`),
+/// `"Yesterday"` for the previous UTC day, and `"DD Mon"` otherwise.
+pub fn format_relative_time(ts_ms: i64, now_ms: i64) -> str {
+    if ts_ms <= 0 { return "" }
+    let ts_day = utc_day_number(ts_ms)
+    if now_ms <= 0 {
+        return format_timestamp(ts_ms)
+    }
+    let now_day = utc_day_number(now_ms)
+    if ts_day == now_day {
+        return format_timestamp(ts_ms)
+    }
+    if now_day - ts_day == 1 {
+        return "Yesterday"
+    }
+    let (_, m, d) = civil_ymd_from_days(ts_day)
+    let out: str = ""
+    if d < 10 { out.push("0") }
+    std.text.push_u64(mut out, d)
+    out.push(" ")
+    out.push(short_month_name(m))
+    out
+}
+
+/// Draws a crisp 5-point star icon (filled or outlined) for Favourites.
+pub fn paint_star_icon(ink: ui.Color, size: f32, filled: bool, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.35, ink, caps: ui.CAP_ROUND }
+    let top = ui.canvas.Pt.new(size * 0.50, size * 0.12)
+    let r_out = ui.canvas.Pt.new(size * 0.88, size * 0.39)
+    let r_bot = ui.canvas.Pt.new(size * 0.73, size * 0.86)
+    let l_bot = ui.canvas.Pt.new(size * 0.27, size * 0.86)
+    let l_out = ui.canvas.Pt.new(size * 0.12, size * 0.39)
+    let ctr = ui.canvas.Pt.new(size * 0.50, size * 0.54)
+    let ri = ui.canvas.Pt.new(size * 0.61, size * 0.39)
+    let rbi = ui.canvas.Pt.new(size * 0.65, size * 0.57)
+    let bi = ui.canvas.Pt.new(size * 0.50, size * 0.69)
+    let lbi = ui.canvas.Pt.new(size * 0.35, size * 0.57)
+    let li = ui.canvas.Pt.new(size * 0.39, size * 0.39)
+    if filled {
+        c.tri_solid(top, ri, ctr, ink, 0u32)
+        c.tri_solid(top, ctr, li, ink, 0u32)
+        c.tri_solid(r_out, rbi, ctr, ink, 0u32)
+        c.tri_solid(r_out, ctr, ri, ink, 0u32)
+        c.tri_solid(r_bot, bi, ctr, ink, 0u32)
+        c.tri_solid(r_bot, ctr, rbi, ink, 0u32)
+        c.tri_solid(l_bot, lbi, ctr, ink, 0u32)
+        c.tri_solid(l_bot, ctr, bi, ink, 0u32)
+        c.tri_solid(l_out, li, ctr, ink, 0u32)
+        c.tri_solid(l_out, ctr, lbi, ink, 0u32)
+    } else {
+        c.line(top, ri, st)
+        c.line(ri, r_out, st)
+        c.line(r_out, rbi, st)
+        c.line(rbi, r_bot, st)
+        c.line(r_bot, bi, st)
+        c.line(bi, l_bot, st)
+        c.line(l_bot, lbi, st)
+        c.line(lbi, l_out, st)
+        c.line(l_out, li, st)
+        c.line(li, top, st)
+    }
+}
+
+/// Draws a crisp circled-i icon for Room Info.
+pub fn paint_info_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.4, ink, caps: ui.CAP_ROUND }
+    let dot = ui.canvas.StrokeStyle { width: 1.8, ink, caps: ui.CAP_ROUND }
+    let cx = size * 0.50
+    c.arc(ui.canvas.Pt.new(cx, size * 0.50), size * 0.40, 0.0, 6.28318, st)
+    c.line(ui.canvas.Pt.new(cx, size * 0.30), ui.canvas.Pt.new(cx, size * 0.31), dot)
+    c.line(ui.canvas.Pt.new(cx, size * 0.46), ui.canvas.Pt.new(cx, size * 0.72), st)
+}
+
+/// Draws a crisp two-person silhouette icon for Members.
+pub fn paint_users_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.35, ink, caps: ui.CAP_ROUND }
+    c.arc(ui.canvas.Pt.new(size * 0.38, size * 0.34), size * 0.14, 0.0, 6.28318, st)
+    c.arc(ui.canvas.Pt.new(size * 0.38, size * 0.80), size * 0.26, 3.35, 6.08, st)
+    c.arc(ui.canvas.Pt.new(size * 0.70, size * 0.38), size * 0.11, 0.0, 6.28318, st)
+    c.arc(ui.canvas.Pt.new(size * 0.70, size * 0.80), size * 0.21, 3.70, 5.95, st)
+}
+
+/// Draws a crisp shield icon (with checkmark when `verified`, exclamation when unverified).
+pub fn paint_shield_icon(ink: ui.Color, size: f32, verified: bool, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.45, ink, caps: ui.CAP_ROUND }
+    let top = ui.canvas.Pt.new(size * 0.50, size * 0.12)
+    let tl = ui.canvas.Pt.new(size * 0.18, size * 0.24)
+    let tr = ui.canvas.Pt.new(size * 0.82, size * 0.24)
+    let ml = ui.canvas.Pt.new(size * 0.20, size * 0.54)
+    let mr = ui.canvas.Pt.new(size * 0.80, size * 0.54)
+    let bot = ui.canvas.Pt.new(size * 0.50, size * 0.88)
+    c.line(top, tl, st)
+    c.line(top, tr, st)
+    c.line(tl, ml, st)
+    c.line(tr, mr, st)
+    c.line(ml, bot, st)
+    c.line(mr, bot, st)
+    if verified {
+        c.line(ui.canvas.Pt.new(size * 0.34, size * 0.52), ui.canvas.Pt.new(size * 0.46, size * 0.64), st)
+        c.line(ui.canvas.Pt.new(size * 0.46, size * 0.64), ui.canvas.Pt.new(size * 0.68, size * 0.40), st)
+    } else {
+        c.line(ui.canvas.Pt.new(size * 0.50, size * 0.35), ui.canvas.Pt.new(size * 0.50, size * 0.56), st)
+        let dot = ui.canvas.StrokeStyle { width: 1.8, ink, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(size * 0.50, size * 0.68), ui.canvas.Pt.new(size * 0.50, size * 0.69), dot)
+    }
+}
+
+/// Draws a crisp overlapping-pages Copy icon.
+pub fn paint_copy_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.35, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.36, size * 0.34), ui.canvas.Pt.new(size * 0.82, size * 0.34), st)
+    c.line(ui.canvas.Pt.new(size * 0.82, size * 0.34), ui.canvas.Pt.new(size * 0.82, size * 0.84), st)
+    c.line(ui.canvas.Pt.new(size * 0.82, size * 0.84), ui.canvas.Pt.new(size * 0.36, size * 0.84), st)
+    c.line(ui.canvas.Pt.new(size * 0.36, size * 0.84), ui.canvas.Pt.new(size * 0.36, size * 0.34), st)
+    c.line(ui.canvas.Pt.new(size * 0.18, size * 0.66), ui.canvas.Pt.new(size * 0.18, size * 0.16), st)
+    c.line(ui.canvas.Pt.new(size * 0.18, size * 0.16), ui.canvas.Pt.new(size * 0.64, size * 0.16), st)
+}
+
+/// Draws a crisp trash-can Delete icon.
+pub fn paint_trash_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.35, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.18, size * 0.28), ui.canvas.Pt.new(size * 0.82, size * 0.28), st)
+    c.line(ui.canvas.Pt.new(size * 0.38, size * 0.16), ui.canvas.Pt.new(size * 0.62, size * 0.16), st)
+    c.line(ui.canvas.Pt.new(size * 0.26, size * 0.28), ui.canvas.Pt.new(size * 0.30, size * 0.84), st)
+    c.line(ui.canvas.Pt.new(size * 0.74, size * 0.28), ui.canvas.Pt.new(size * 0.70, size * 0.84), st)
+    c.line(ui.canvas.Pt.new(size * 0.30, size * 0.84), ui.canvas.Pt.new(size * 0.70, size * 0.84), st)
+    c.line(ui.canvas.Pt.new(size * 0.43, size * 0.42), ui.canvas.Pt.new(size * 0.44, size * 0.70), st)
+    c.line(ui.canvas.Pt.new(size * 0.57, size * 0.42), ui.canvas.Pt.new(size * 0.56, size * 0.70), st)
+}
+
+/// Draws a crisp diagonal pencil Edit icon.
+pub fn paint_edit_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.35, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.22, size * 0.78), ui.canvas.Pt.new(size * 0.30, size * 0.56), st)
+    c.line(ui.canvas.Pt.new(size * 0.30, size * 0.56), ui.canvas.Pt.new(size * 0.66, size * 0.20), st)
+    c.line(ui.canvas.Pt.new(size * 0.66, size * 0.20), ui.canvas.Pt.new(size * 0.80, size * 0.34), st)
+    c.line(ui.canvas.Pt.new(size * 0.80, size * 0.34), ui.canvas.Pt.new(size * 0.44, size * 0.70), st)
+    c.line(ui.canvas.Pt.new(size * 0.44, size * 0.70), ui.canvas.Pt.new(size * 0.22, size * 0.78), st)
+}
+
+/// Draws a crisp curved-arrow Reply icon.
+pub fn paint_reply_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.4, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.40, size * 0.24), ui.canvas.Pt.new(size * 0.18, size * 0.44), st)
+    c.line(ui.canvas.Pt.new(size * 0.18, size * 0.44), ui.canvas.Pt.new(size * 0.40, size * 0.64), st)
+    c.line(ui.canvas.Pt.new(size * 0.20, size * 0.44), ui.canvas.Pt.new(size * 0.60, size * 0.44), st)
+    c.arc(ui.canvas.Pt.new(size * 0.60, size * 0.64), size * 0.20, 4.71239, 6.28318, st)
+    c.line(ui.canvas.Pt.new(size * 0.80, size * 0.64), ui.canvas.Pt.new(size * 0.80, size * 0.80), st)
+}
+
+/// Draws a crisp paper-plane Send icon.
+pub fn paint_send_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.45, ink, caps: ui.CAP_ROUND }
+    let tip = ui.canvas.Pt.new(size * 0.86, size * 0.50)
+    let tl = ui.canvas.Pt.new(size * 0.16, size * 0.20)
+    let bl = ui.canvas.Pt.new(size * 0.16, size * 0.80)
+    let mid = ui.canvas.Pt.new(size * 0.34, size * 0.50)
+    c.line(tl, tip, st)
+    c.line(tip, bl, st)
+    c.line(bl, mid, st)
+    c.line(mid, tl, st)
+    c.line(mid, tip, st)
+}
+
+/// Draws a crisp bridge-arch icon for bridged rooms.
+pub fn paint_bridge_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.4, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.12, size * 0.42), ui.canvas.Pt.new(size * 0.88, size * 0.42), st)
+    c.line(ui.canvas.Pt.new(size * 0.22, size * 0.42), ui.canvas.Pt.new(size * 0.22, size * 0.80), st)
+    c.line(ui.canvas.Pt.new(size * 0.78, size * 0.42), ui.canvas.Pt.new(size * 0.78, size * 0.80), st)
+    c.arc(ui.canvas.Pt.new(size * 0.50, size * 0.80), size * 0.28, 3.14159, 6.28318, st)
 }

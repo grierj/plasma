@@ -9,6 +9,17 @@ priv struct AppHost {
     height: f32
 }
 
+priv struct PickRequest {
+    session_gen: u64
+    room_id: str
+}
+
+priv struct PickResult {
+    session_gen: u64
+    room_id: str
+    path: Option<str>
+}
+
 priv linear struct WorkerStart {
     db_path: str
     homeserver: str
@@ -24,7 +35,7 @@ priv fn live_shell(app: AppHost, mut sh: ui.app.Shell<u8, plasma.ui.PlasmaMsg>) 
             initial_size: ui.app.Size { w: app.width, h: app.height },
             min: .Some(ui.app.Size { w: 960.0, h: 640.0 }),
         },
-        theme: plasma.ui.kit_theme_of(app.ui.mode),
+        theme: plasma.ui.active_kit_theme(app.ui),
         motion: .Full,
         capacity: 1024u64,
     }
@@ -42,6 +53,8 @@ priv fn live_update(mut app: AppHost, move msg: plasma.ui.PlasmaMsg, mut cmds: u
 priv fn drop_cmd(move _c: plasma.client.EngineCmd) {}
 priv fn drop_evt(move _e: plasma.client.EngineEvent) {}
 priv fn drop_str(move _s: str) {}
+priv fn drop_pick_req(move _r: PickRequest) {}
+priv fn drop_pick_res(move _r: PickResult) {}
 priv fn drop_notif(move _n: plasma.platform.NotificationRequest) {}
 priv fn drop_upd_cmd(move _c: UpdateCmd) {}
 priv fn drop_upd_evt(move _e: UpdateEvent) {}
@@ -81,13 +94,7 @@ priv fn run_install_desktop(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs
     0u8
 }
 
-priv fn run_headless_render(args: CliArgs, out_path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
-    let theme = plasma.ui.kit_theme_of(args.mode)
-    let sh = ui.Window.open(args.width, args.height, "Plasma", theme, ui.SurfaceMode.Headless { scale: .Retina2x })
-    if !sh.is_open() {
-        std.sys.Stdio.eprintln("plasma: failed to open headless Vulkan window (check wgpu-native and Vulkan drivers)")
-        return 2u8
-    }
+priv fn run_headless_render(args: CliArgs, out_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, ui.WindowHost, std.sys.Stdio } {
     let state = if args.login_screen {
         let ls = plasma.ui.PlasmaUiState.new_login(args.homeserver)
         ls.mode = args.mode
@@ -95,8 +102,23 @@ priv fn run_headless_render(args: CliArgs, out_path: str) -> u8 needs { ui.Windo
     } else {
         plasma.ui.PlasmaUiState.new_demo(args.mode)
     }
+    if plasma.platform.load_system_theme_colors() is .Some(sc) {
+        state.system_theme_colors = .Some(to_system_palette_input(sc))
+    }
+    if args.preset is .Some(preset) {
+        apply_theme_preset(mut state, preset)
+    }
+    if args.render_view is .Some(view_name) {
+        apply_render_view(mut state, view_name)
+    }
     if args.render_modal is .Some(modal_name) {
         apply_render_modal(mut state, modal_name)
+    }
+    let theme = plasma.ui.active_kit_theme(state)
+    let sh = ui.Window.open(args.width, args.height, "Plasma", theme, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("plasma: failed to open headless Vulkan window (check wgpu-native and Vulkan drivers)")
+        return 2u8
     }
     let w = ui.Scene.open<plasma.ui.PlasmaMsg>(1024, args.width, args.height)
     let f: u64 = 0
@@ -138,6 +160,10 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
     let upd_cmd_sink = upd_cmd_ch.sink()
     let upd_evt_ch = std.sync.Channel.unbounded<UpdateEvent>()
     let upd_evt_sink = upd_evt_ch.sink()
+    let pick_req_ch = std.sync.Channel.unbounded<PickRequest>()
+    let pick_req_sink = pick_req_ch.sink()
+    let pick_res_ch = std.sync.Channel.unbounded<PickResult>()
+    let pick_res_sink = pick_res_ch.sink()
 
     let self_exec = (try std.sys.Process.self_path()).ok() ?? ""
     let upd_exec = self_exec.clone()
@@ -161,10 +187,14 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
             std.sync.Sink.release(move notif_sink)
             std.sync.Sink.release(move upd_cmd_sink)
             std.sync.Sink.release(move upd_evt_sink)
+            std.sync.Sink.release(move pick_req_sink)
+            std.sync.Sink.release(move pick_res_sink)
             std.sync.Channel.close_drain(move url_ch, drop_str)
             std.sync.Channel.close_drain(move notif_ch, drop_notif)
             std.sync.Channel.close_drain(move upd_cmd_ch, drop_upd_cmd)
             std.sync.Channel.close_drain(move upd_evt_ch, drop_upd_evt)
+            std.sync.Channel.close_drain(move pick_req_ch, drop_pick_req)
+            std.sync.Channel.close_drain(move pick_res_ch, drop_pick_res)
             std.sync.Channel.close_drain(move evt_ch, drop_evt)
             std.sync.Channel.close_drain(move start_q, drop_worker_start)
             std.sys.Stdio.eprintln("plasma: failed to initialize worker queue")
@@ -178,6 +208,12 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
 
     let initial_ui = plasma.ui.PlasmaUiState.new_login(args.homeserver)
     initial_ui.mode = args.mode
+    if plasma.platform.load_system_theme_colors() is .Some(sc) {
+        initial_ui.system_theme_colors = .Some(to_system_palette_input(sc))
+    }
+    if args.preset is .Some(preset) {
+        apply_theme_preset(mut initial_ui, preset)
+    }
     initial_ui.sliding_sync_active = args.sliding_sync
     initial_ui.app_version = APP_VERSION
     let app = AppHost { ui: move initial_ui, width: args.width, height: args.height }
@@ -193,6 +229,10 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
     let needs_media_scan = true
     let last_toast_seen: Option<str> = .None
     let toast_shown_ms: i64 = 0
+    let pick_in_flight = false
+    let session_gen: u64 = 1u64
+    let timeline_laid_out = false
+    let last_presented_scroll_gen: u64 = 0u64
     let wants_restart = false
 
     // Schedule startup GitHub release check once right away.
@@ -239,6 +279,21 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                 }
             }
         }
+        let file_picker = fork {
+            loop {
+                match try pick_req_ch.recv() {
+                    .Ok(req) => {
+                        let picked = plasma.platform.pick_attachment_file()
+                        let _ = pick_res_sink.try_send(PickResult {
+                            session_gen: req.session_gen,
+                            room_id: req.room_id,
+                            path: move picked,
+                        })
+                    }
+                    .Err(_) => break
+                }
+            }
+        }
         let worker = fork {
             let start_res = try start_q.recv()
             if move start_res is .Ok(start) {
@@ -260,29 +315,33 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
         loop {
             let dirty = false
             let now_ms = std.sys.Clock.wall().ns / 1_000_000
+            app.ui.now_ms = now_ms
+            if app.ui.flash_event_id.is_some() && app.ui.flash_until_ms > 0 && now_ms >= app.ui.flash_until_ms {
+                app.ui.flash_event_id = .None
+                app.ui.flash_until_ms = 0
+                dirty = true
+            }
+
+            // Drain background file-picker results bound to (session_gen, room_id).
+            loop {
+                match pick_res_ch.try_recv() {
+                    .Ok(res) => {
+                        pick_in_flight = false
+                        if res.session_gen == session_gen && app.ui.logged_in {
+                            if res.path is .Some(p) {
+                                app.ui.set_staged_attachment_path_for(res.room_id, p)
+                                dirty = true
+                            }
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
 
             // Check for GitHub updates at most once every 24 hours while long-running.
             if should_run_update_check(last_update_check_ms, now_ms, false) {
                 last_update_check_ms = now_ms
                 let _ = upd_cmd_sink.try_send(.Check { force: false })
-            }
-
-            if app.ui.logged_in {
-                let scrolled_up = r.is_scrolled_up(MAIN_WIN_ID, plasma.ui.messages_scroll_id(), 80.0)
-                app.ui.timeline_scrolled_up = scrolled_up
-                if !scrolled_up && app.ui.unread_below_count > 0 {
-                    app.ui.unread_below_count = 0
-                    dirty = true
-                    if !app.ui.demo_mode && app.ui.selected_room_id is .Some(rid) {
-                        if app.ui.snapshot.messages_by_room.get_view(rid) is .Some(msgs) && !msgs.is_empty() {
-                            let last_ev = msgs[msgs.len() - 1].event_id.clone()
-                            if last_ev != app.ui.last_receipt_event_id {
-                                app.ui.last_receipt_event_id = last_ev.clone()
-                                let _ = cmd_sink.try_send(.SendReadReceipt { room_id: rid.clone(), event_id: last_ev })
-                            }
-                        }
-                    }
-                }
             }
 
             // Auto-dismiss transient toasts after 4.5s.
@@ -350,6 +409,9 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                             needs_media_scan = true
                         }
                         if is_logout {
+                            session_gen += 1
+                            timeline_laid_out = false
+                            last_presented_scroll_gen = 0u64
                             let _ = r.with_window(MAIN_WIN_ID) { mut win =>
                                 release_all_gpu_images(mut app.ui, mut win, mut gpu_cache)
                             }
@@ -358,6 +420,29 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                         }
                     }
                     .Err(_) => break
+                }
+            }
+            if app.ui.logged_in && !app.ui.demo_mode && timeline_laid_out && last_presented_scroll_gen == app.ui.scroll_req_gen {
+                if r.window(MAIN_WIN_ID) is .Some(win_info) {
+                    let viewport_w = if win_info.w > 0.0 { win_info.w } else { app.width }
+                    let scrolled_up = if app.ui.workspace_view is .Chat {
+                        r.is_scrolled_up(MAIN_WIN_ID, plasma.ui.messages_scroll_id(), 80.0)
+                    } else {
+                        app.ui.timeline_scrolled_up
+                    }
+                    let prev_unread_below = app.ui.unread_below_count
+                    let prev_has_div = app.ui.active_unread_divider_id.is_some()
+                    let prev_scrolled = app.ui.timeline_scrolled_up
+                    if reconcile_bottom_read_receipt(mut app.ui, viewport_w, scrolled_up) is .Some((rid, ev_id)) {
+                        let _ = cmd_sink.try_send(.SendReadReceipt { room_id: rid, event_id: ev_id })
+                        dirty = true
+                    }
+                    if app.ui.unread_below_count != prev_unread_below
+                        || app.ui.active_unread_divider_id.is_some() != prev_has_div
+                        || app.ui.timeline_scrolled_up != prev_scrolled
+                    {
+                        dirty = true
+                    }
                 }
             }
             if !pending_notifs.is_empty() {
@@ -388,15 +473,44 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                     let _ = cmd_sink.try_send(.LoadOlder { room_id: rid })
                 }
             }
+            let cur_viewport_w = match r.window(MAIN_WIN_ID) {
+                .Some(info) if info.w > 0.0 => info.w
+                _ => app.width
+            }
+            let pre_step_timeline_visible = app.ui.logged_in && app.ui.workspace_view is .Chat && {
+                let th_open = app.ui.active_thread_root_id.is_some() || app.ui.right_panel is .Thread { .. }
+                let r_open = th_open || app.ui.right_panel is .RoomInfo || app.ui.show_members
+                plasma.ui.compute_workspace_layout(cur_viewport_w, app.ui.workspace_view, r_open, app.ui.compact_show_sidebar).show_timeline
+            }
+            let pre_step_scroll_gen = app.ui.scroll_req_gen
+            if pre_step_timeline_visible && last_presented_scroll_gen != pre_step_scroll_gen {
+                dirty = true
+            }
             if dirty { r.invalidate_all() }
 
             if !r.next(mut app, live_shell, live_draw, live_update) {
                 break
             }
+            timeline_laid_out = pre_step_timeline_visible
+            if pre_step_timeline_visible {
+                last_presented_scroll_gen = pre_step_scroll_gen
+            }
 
             let actions = app.ui.drain_actions()
             for act in move actions {
                 match move act {
+                    .PickAttachmentFile { room_id } => {
+                        if !pick_in_flight {
+                            pick_in_flight = true
+                            let _ = pick_req_sink.try_send(PickRequest { session_gen, room_id })
+                        }
+                    }
+                    .Logout => {
+                        session_gen += 1
+                        if !app.ui.demo_mode {
+                            let _ = cmd_sink.try_send(.Logout)
+                        }
+                    }
                     .OpenExternalUrl { url } => {
                         let _ = url_sink.try_send(url.clone())
                     }
@@ -454,16 +568,22 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
         let _ = upd_cmd_sink.try_send(.Shutdown)
         upd_cmd_sink.close()
         std.sync.Sink.release(move upd_cmd_sink)
+        pick_req_sink.close()
+        std.sync.Sink.release(move pick_req_sink)
         worker.join()
         url_opener.join()
         notif_sender.join()
         upd_worker.join()
+        file_picker.join()
         std.sync.Sink.release(move upd_evt_sink)
+        std.sync.Sink.release(move pick_res_sink)
     }
     std.sync.Channel.close_drain(move url_ch, drop_str)
     std.sync.Channel.close_drain(move notif_ch, drop_notif)
     std.sync.Channel.close_drain(move upd_cmd_ch, drop_upd_cmd)
     std.sync.Channel.close_drain(move upd_evt_ch, drop_upd_evt)
+    std.sync.Channel.close_drain(move pick_req_ch, drop_pick_req)
+    std.sync.Channel.close_drain(move pick_res_ch, drop_pick_res)
     std.sync.Channel.close_drain(move evt_ch, drop_evt)
     std.sync.Channel.close_drain(move start_q, drop_worker_start)
     0u8
@@ -508,6 +628,15 @@ pub fn main() -> u8 {
         }
         if args.demo {
             let demo_state = plasma.ui.PlasmaUiState.new_demo(args.mode)
+            if plasma.platform.load_system_theme_colors() is .Some(sc) {
+                demo_state.system_theme_colors = .Some(to_system_palette_input(sc))
+            }
+            if args.preset is .Some(preset) {
+                apply_theme_preset(mut demo_state, preset)
+            }
+            if args.render_view is .Some(view_name) {
+                apply_render_view(mut demo_state, view_name)
+            }
             if args.render_modal is .Some(modal_name) {
                 apply_render_modal(mut demo_state, modal_name)
             }

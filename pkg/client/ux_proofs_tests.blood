@@ -1,0 +1,767 @@
+namespace plasma.client
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 1. Send Delivery Lifecycle Formal Proof
+//    (`Model` + `explore` + `verify.breaks`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum LocalSendPhase {
+    Idle
+    Sending
+    Failed
+    Confirmed
+    Discarded
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct SendDeliveryState {
+    phase: LocalSendPhase
+    text_intact: bool
+    has_local_echo: bool
+    server_has_event: bool
+    visible_copies: u8
+    dropped_pending_on_snapshot: bool
+    duplicated_after_confirm: bool
+    lost_text_on_fail: bool
+    phantom_after_discard: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum SendDeliveryAct {
+    BeginSend
+    ApplySnapshot
+    RecvSendResultOk
+    RecvSendResultErr
+    RetrySend
+    DiscardSend
+}
+
+@derive(Copy)
+priv struct SendDeliveryModel {
+    bug_drop_pending_on_snapshot: bool = false
+    bug_duplicate_on_ok: bool = false
+    bug_lose_text_on_fail: bool = false
+}
+
+impl verify.Named<SendDeliveryAct> for SendDeliveryModel {
+    fn action_name(_m: Self, a: SendDeliveryAct) -> str {
+        match a {
+            .BeginSend => "begin_send"
+            .ApplySnapshot => "apply_snapshot"
+            .RecvSendResultOk => "recv_send_result_ok"
+            .RecvSendResultErr => "recv_send_result_err"
+            .RetrySend => "retry_send"
+            .DiscardSend => "discard_send"
+        }
+    }
+}
+
+impl verify.Model<SendDeliveryState, SendDeliveryAct> for SendDeliveryModel {
+    fn init(_m: Self, mut out: Vec<SendDeliveryState>) {
+        out.push(SendDeliveryState {
+            phase: .Idle,
+            text_intact: false,
+            has_local_echo: false,
+            server_has_event: false,
+            visible_copies: 0u8,
+            dropped_pending_on_snapshot: false,
+            duplicated_after_confirm: false,
+            lost_text_on_fail: false,
+            phantom_after_discard: false,
+        })
+    }
+
+    fn actions(_m: Self, s: SendDeliveryState, mut out: Vec<SendDeliveryAct>) {
+        match s.phase {
+            .Idle => {
+                out.push(.BeginSend)
+                out.push(.ApplySnapshot)
+            }
+            .Sending => {
+                out.push(.ApplySnapshot)
+                out.push(.RecvSendResultOk)
+                out.push(.RecvSendResultErr)
+            }
+            .Failed => {
+                out.push(.ApplySnapshot)
+                out.push(.RetrySend)
+                out.push(.DiscardSend)
+            }
+            .Confirmed => {
+                out.push(.ApplySnapshot)
+            }
+            .Discarded => {
+                out.push(.ApplySnapshot)
+            }
+        }
+    }
+
+    fn step(m: Self, s: SendDeliveryState, a: SendDeliveryAct) -> Option<SendDeliveryState> {
+        let next = s
+        match a {
+            .BeginSend => {
+                if s.phase != .Idle { return .None }
+                next.phase = .Sending
+                next.text_intact = true
+                next.has_local_echo = true
+                next.server_has_event = false
+                next.visible_copies = 1u8
+                .Some(next)
+            }
+            .ApplySnapshot => {
+                // Arbitrary intervening snapshots can arrive during any phase.
+                if s.phase == .Sending || s.phase == .Failed {
+                    if m.bug_drop_pending_on_snapshot {
+                        next.has_local_echo = false
+                        next.visible_copies = if s.server_has_event { 1u8 } else { 0u8 }
+                        next.dropped_pending_on_snapshot = true
+                    } else {
+                        // Pending / failed local sends MUST survive snapshots intact.
+                        next.has_local_echo = true
+                        next.visible_copies = 1u8
+                    }
+                } else if s.phase == .Confirmed {
+                    next.server_has_event = true
+                    let copies: u8 = (if s.has_local_echo { 1u8 } else { 0u8 }) + 1u8
+                    next.visible_copies = copies
+                    if copies > 1u8 { next.duplicated_after_confirm = true }
+                } else if s.phase == .Discarded {
+                    next.visible_copies = if s.has_local_echo { 1u8 } else { 0u8 }
+                    if next.visible_copies != 0u8 { next.phantom_after_discard = true }
+                }
+                .Some(next)
+            }
+            .RecvSendResultOk => {
+                if s.phase != .Sending { return .None }
+                next.phase = .Confirmed
+                next.server_has_event = true
+                if m.bug_duplicate_on_ok {
+                    // Forgetting to clear local echo when server event arrives causes duplicate item.
+                    next.has_local_echo = true
+                    next.visible_copies = 2u8
+                    next.duplicated_after_confirm = true
+                } else {
+                    next.has_local_echo = false
+                    next.visible_copies = 1u8
+                }
+                .Some(next)
+            }
+            .RecvSendResultErr => {
+                if s.phase != .Sending { return .None }
+                next.phase = .Failed
+                next.has_local_echo = true
+                next.visible_copies = 1u8
+                if m.bug_lose_text_on_fail {
+                    next.text_intact = false
+                    next.lost_text_on_fail = true
+                }
+                .Some(next)
+            }
+            .RetrySend => {
+                if s.phase != .Failed { return .None }
+                next.phase = .Sending
+                next.has_local_echo = true
+                next.visible_copies = 1u8
+                .Some(next)
+            }
+            .DiscardSend => {
+                if s.phase != .Failed { return .None }
+                next.phase = .Discarded
+                next.has_local_echo = false
+                next.text_intact = false
+                next.visible_copies = 0u8
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SendDeliveryState, mut broken: Vec<verify.FailureId>) {
+        if s.dropped_pending_on_snapshot || ((s.phase == .Sending || s.phase == .Failed) && (!s.has_local_echo || s.visible_copies != 1u8)) {
+            broken.push(verify.FailureId.invariant("send_snapshot_survival", .Custom("pending_dropped_by_snapshot")))
+        }
+        if s.duplicated_after_confirm || (s.phase == .Confirmed && s.visible_copies != 1u8) {
+            broken.push(verify.FailureId.invariant("send_no_duplicate", .Custom("duplicated_after_reconcile")))
+        }
+        if s.lost_text_on_fail || ((s.phase == .Sending || s.phase == .Failed) && !s.text_intact) {
+            broken.push(verify.FailureId.invariant("send_text_preserved", .Custom("text_lost_on_failure")))
+        }
+        if s.phantom_after_discard || (s.phase == .Discarded && s.visible_copies != 0u8) {
+            broken.push(verify.FailureId.invariant("send_discard_clean", .Custom("phantom_after_discard")))
+        }
+    }
+}
+
+test "formal proof: send delivery lifecycle survives snapshots, never duplicates, and preserves failed text" {
+    let sp = verify.spec<SendDeliveryModel, SendDeliveryState, SendDeliveryAct>(SendDeliveryModel {})
+    let space = sp.explore(.{ name: "send_delivery_lifecycle", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 5
+
+    let m_drop = verify.spec<SendDeliveryModel, SendDeliveryState, SendDeliveryAct>(SendDeliveryModel { bug_drop_pending_on_snapshot: true })
+        .try_explore(.{ name: "send_mut_drop_snapshot" }).verdict
+    let m_dup = verify.spec<SendDeliveryModel, SendDeliveryState, SendDeliveryAct>(SendDeliveryModel { bug_duplicate_on_ok: true })
+        .try_explore(.{ name: "send_mut_duplicate" }).verdict
+    let m_text = verify.spec<SendDeliveryModel, SendDeliveryState, SendDeliveryAct>(SendDeliveryModel { bug_lose_text_on_fail: true })
+        .try_explore(.{ name: "send_mut_lose_text" }).verdict
+    verify.assert_all_break([
+        verify.breaks("drop_pending_on_snapshot", m_drop, op: .Some("send_snapshot_survival"), kind: .Some(.Custom("pending_dropped_by_snapshot"))),
+        verify.breaks("duplicate_on_ok", m_dup, op: .Some("send_no_duplicate"), kind: .Some(.Custom("duplicated_after_reconcile"))),
+        verify.breaks("lose_text_on_fail", m_text, op: .Some("send_text_preserved"), kind: .Some(.Custom("text_lost_on_failure"))),
+    ])
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2. Invite Lifecycle Formal Proof
+//    (`Model` + `explore` + `verify.breaks`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct InviteLifecycleState {
+    in_invites: bool
+    in_joined: bool
+    in_left: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum InviteLifecycleAct {
+    SyncInvited
+    AcceptInvite
+    DeclineInvite
+    SyncJoined
+    SyncLeft
+}
+
+@derive(Copy)
+priv struct InviteLifecycleModel {
+    bug_keep_invite_on_accept: bool = false
+    bug_keep_invite_on_decline: bool = false
+    bug_keep_invite_on_sync_join: bool = false
+}
+
+impl verify.Named<InviteLifecycleAct> for InviteLifecycleModel {
+    fn action_name(_m: Self, a: InviteLifecycleAct) -> str {
+        match a {
+            .SyncInvited => "sync_invited"
+            .AcceptInvite => "accept_invite"
+            .DeclineInvite => "decline_invite"
+            .SyncJoined => "sync_joined"
+            .SyncLeft => "sync_left"
+        }
+    }
+}
+
+impl verify.Model<InviteLifecycleState, InviteLifecycleAct> for InviteLifecycleModel {
+    fn init(_m: Self, mut out: Vec<InviteLifecycleState>) {
+        out.push(InviteLifecycleState {
+            in_invites: false,
+            in_joined: false,
+            in_left: false,
+        })
+    }
+
+    fn actions(_m: Self, s: InviteLifecycleState, mut out: Vec<InviteLifecycleAct>) {
+        out.push(.SyncInvited)
+        if s.in_invites {
+            out.push(.AcceptInvite)
+            out.push(.DeclineInvite)
+        }
+        out.push(.SyncJoined)
+        out.push(.SyncLeft)
+    }
+
+    fn step(m: Self, s: InviteLifecycleState, a: InviteLifecycleAct) -> Option<InviteLifecycleState> {
+        let next = s
+        match a {
+            .SyncInvited => {
+                // Only enters invites if not already joined (or projector filters joined rooms).
+                if s.in_joined { return .Some(s) }
+                next.in_invites = true
+                next.in_left = false
+                .Some(next)
+            }
+            .AcceptInvite => {
+                if !s.in_invites { return .None }
+                next.in_joined = true
+                next.in_left = false
+                if !m.bug_keep_invite_on_accept {
+                    next.in_invites = false
+                }
+                .Some(next)
+            }
+            .DeclineInvite => {
+                if !s.in_invites { return .None }
+                next.in_joined = false
+                next.in_left = true
+                if !m.bug_keep_invite_on_decline {
+                    next.in_invites = false
+                }
+                .Some(next)
+            }
+            .SyncJoined => {
+                next.in_joined = true
+                next.in_left = false
+                if !m.bug_keep_invite_on_sync_join {
+                    next.in_invites = false
+                }
+                .Some(next)
+            }
+            .SyncLeft => {
+                next.in_invites = false
+                next.in_joined = false
+                next.in_left = true
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: InviteLifecycleState, mut broken: Vec<verify.FailureId>) {
+        if s.in_invites && s.in_joined {
+            broken.push(verify.FailureId.invariant("invite_join_disjoint", .Custom("room_in_both_invites_and_joined")))
+        }
+        if s.in_invites && s.in_left {
+            broken.push(verify.FailureId.invariant("invite_left_disjoint", .Custom("room_in_both_invites_and_left")))
+        }
+        if s.in_joined && s.in_left {
+            broken.push(verify.FailureId.invariant("joined_left_disjoint", .Custom("room_in_both_joined_and_left")))
+        }
+    }
+}
+
+test "formal proof: invite lifecycle keeps invites disjoint from joined and left rooms" {
+    let sp = verify.spec<InviteLifecycleModel, InviteLifecycleState, InviteLifecycleAct>(InviteLifecycleModel {})
+    let space = sp.explore(.{ name: "invite_lifecycle", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 4
+
+    let m_acc = verify.spec<InviteLifecycleModel, InviteLifecycleState, InviteLifecycleAct>(InviteLifecycleModel { bug_keep_invite_on_accept: true })
+        .try_explore(.{ name: "invite_mut_accept" }).verdict
+    let m_dec = verify.spec<InviteLifecycleModel, InviteLifecycleState, InviteLifecycleAct>(InviteLifecycleModel { bug_keep_invite_on_decline: true })
+        .try_explore(.{ name: "invite_mut_decline" }).verdict
+    let m_syn = verify.spec<InviteLifecycleModel, InviteLifecycleState, InviteLifecycleAct>(InviteLifecycleModel { bug_keep_invite_on_sync_join: true })
+        .try_explore(.{ name: "invite_mut_sync_join" }).verdict
+    verify.assert_all_break([
+        verify.breaks("keep_invite_on_accept", m_acc, op: .Some("invite_join_disjoint"), kind: .Some(.Custom("room_in_both_invites_and_joined"))),
+        verify.breaks("keep_invite_on_decline", m_dec, op: .Some("invite_left_disjoint"), kind: .Some(.Custom("room_in_both_invites_and_left"))),
+        verify.breaks("keep_invite_on_sync_join", m_syn, op: .Some("invite_join_disjoint"), kind: .Some(.Custom("room_in_both_invites_and_joined"))),
+    ])
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3. Bridge Metadata Parsing Property Proof (`m.bridge` & `uk.half-shot.bridge`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+priv fn clean_bridge_token(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' {
+            out.push_byte(b)
+            if out.len() >= 24 { break }
+        }
+    }
+    let s = out.into_str_lossy()
+    if s.is_empty() { "proto" } else { s }
+}
+
+priv fn has_no_control_bytes(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+test "formal proof: parse_bridge_metadata extracts protocol/name/bot cleanly and never panics on arbitrary input" {
+    // Empty object clears bridge metadata cleanly without leaking fallback sender.
+    assert parse_bridge_metadata("{}", "@bridgebot:matrix.test") == ("", "", "")
+    assert parse_bridge_metadata("not json at all", "@bridgebot:matrix.test") == ("", "", "")
+    assert parse_bridge_metadata("[]", "@bridgebot:matrix.test") == ("", "", "")
+
+    verify.property(.{ name: "bridge_metadata_parsing_safety", seed: 502601, trials: 300 }) { mut t =>
+        let proto_id = clean_bridge_token(t.ascii(20))
+        let proto_disp = clean_bridge_token(t.ascii(20))
+        let bot_local = clean_bridge_token(t.ascii(16))
+        let bot_id = "@$bot_local:bridge.test"
+        let fallback_bot = "@fallback:bridge.test"
+
+        // Standard MSC2346 object protocol form
+        let standard_json = "{\"bridgebot\":${q(bot_id)},\"protocol\":{\"id\":${q(proto_id)},\"displayname\":${q(proto_disp)}}}"
+        let (bname, bproto, bbot) = parse_bridge_metadata(standard_json, fallback_bot)
+        if bname != proto_disp || bproto != proto_id || bbot != bot_id {
+            return false
+        }
+
+        // Object protocol without explicit bridgebot falls back to event sender
+        let fallback_json = "{\"protocol\":{\"id\":${q(proto_id)},\"displayname\":${q(proto_disp)}}}"
+        let (fn_name, fn_proto, fn_bot) = parse_bridge_metadata(fallback_json, fallback_bot)
+        if fn_name != proto_disp || fn_proto != proto_id || fn_bot != fallback_bot {
+            return false
+        }
+
+        // String protocol form (legacy / non-standard bridges)
+        let str_proto_json = "{\"protocol\":${q(proto_id)},\"bridgebot\":${q(bot_id)}}"
+        let (sp_name, sp_proto, sp_bot) = parse_bridge_metadata(str_proto_json, fallback_bot)
+        if sp_name != proto_id || sp_proto != proto_id || sp_bot != bot_id {
+            return false
+        }
+
+        // Network fallback when protocol.displayname is absent
+        let net_name = clean_bridge_token(t.ascii(20))
+        let net_json = "{\"protocol\":{\"id\":${q(proto_id)}},\"network\":{\"displayname\":${q(net_name)}},\"bridgebot\":${q(bot_id)}}"
+        let (nn_name, nn_proto, nn_bot) = parse_bridge_metadata(net_json, fallback_bot)
+        if nn_name != net_name || nn_proto != proto_id || nn_bot != bot_id {
+            return false
+        }
+
+        // Arbitrary UTF-8 fuzz: total panic-freedom, bounded length, and no control characters
+        let fuzz = t.utf8(256)
+        let fuzz_sender = t.utf8(64)
+        let (rn, rp, rb) = parse_bridge_metadata(fuzz, fuzz_sender)
+        if rn.len() > 128 || rp.len() > 128 || rb.len() > 128 { return false }
+        if !has_no_control_bytes(rn) || !has_no_control_bytes(rp) || !has_no_control_bytes(rb) {
+            return false
+        }
+        true
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 4. Production Integration Proofs (Search Allowlist, Self-DM & m.direct
+//    Fail-Closed, Projector Main-Feed Unread Divider, Worker SendAttachmentPath)
+// ═════════════════════════════════════════════════════════════════════════════
+
+priv struct AuditHttpState {
+    search_requests: u64 = 0
+    m_direct_puts: u64 = 0
+    fail_m_direct_get: bool = false
+    next_body: u32 = 0
+    pending: Map<u32, (Vec<u8>, u64)> = Map.new()
+}
+
+priv fn audit_execute(
+    hs: plasma.matrix.MockHomeserver,
+    audit: std.sync.Shared<std.sync.Mutex<AuditHttpState>>,
+    req: http.ClientRequest,
+) -> http.ClientResponse fails { http.ClientError } {
+    let url = http.parse_url(req.url) catch {
+        http.BadUrl { .. } => fail http.ClientError.Request {
+            method: req.method, url: req.url.clone(), kind: .InvalidUrl { detail: "Invalid request URL" }
+        }
+    }
+    let inject_500 = false
+    audit.with_mutex { mut st =>
+        if url.target.contains("/_matrix/client/v3/search") {
+            st.search_requests += 1
+        }
+        if url.target.contains("/account_data/m.direct") {
+            if req.method == .Put {
+                st.m_direct_puts += 1
+            } else if req.method == .Get && st.fail_m_direct_get {
+                inject_500 = true
+            }
+        }
+    }
+    let (status, mime, body) = if inject_500 {
+        (500u16, "application/json", std.bytes.of_str(r#"{"errcode":"M_UNKNOWN","error":"Simulated 500"}"#))
+    } else {
+        let payload: Vec<u8> = match req.body {
+            .Empty => []
+            .Bytes { data } => data.clone()
+            .Text { data } | .Json { data } => std.bytes.of_str(data)
+        }
+        plasma.matrix.handle_request(hs, req.method, url.target,
+            req.headers.get("Authorization"), req.headers.get("Content-Type"), payload)
+    }
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", mime) catch {
+        err => fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .InvalidHeader { err } }
+    }
+    http.ClientResponse { status, headers, body, method: req.method, url: req.url.clone() }
+}
+
+priv layer AuditMatrixHttp(
+    hs: plasma.matrix.MockHomeserver,
+    audit: std.sync.Shared<std.sync.Mutex<AuditHttpState>>,
+): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let res = audit_execute(hs, audit, req)?
+        let slot = audit.with_mutex { mut st =>
+            st.next_body += 1
+            st.pending.insert(st.next_body, (res.body.clone(), 0u64))
+            st.next_body
+        }
+        let headers = res.headers
+        http.OpenedResponse.new(res.status, move headers, http.BodyHandle.mint(cap, slot, 1))
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else {
+            fail http.invalid_body_handle_error(.Get, "", "Foreign audit mock response")
+        }
+        let chunk = http.ClientBodyChunk {}
+        let found = audit.with_mutex { mut st =>
+            st.pending.modify(slot) { mut entry =>
+                let start = entry.1
+                let count = std.num.min(max_bytes, entry.0.len() - start)
+                entry.1 += count
+                chunk.data = entry.0.slice(start, entry.1)
+                chunk.done = entry.1 == entry.0.len()
+            }
+        }
+        if !found { fail http.invalid_body_handle_error(.Get, "", "Closed audit mock response") }
+        chunk
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.unpack(cap, move handle) else {
+            fail http.invalid_body_handle_error(.Get, "", "Foreign audit mock response")
+        }
+        audit.with_mutex { mut st => let _ = st.pending.remove(slot) }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs { out.push(try audit_execute(hs, audit, req)) }
+        out
+    }
+}
+
+test "production proof: search_messages positive allowlist never sends stale, unknown, space, or encrypted room IDs to homeserver" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_search_priv_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        let audit = std.sync.Shared.new_mutex(AuditHttpState {})
+        defer std.sync.Shared.release_mutex(move audit)
+
+        provide { AuditMatrixHttp(hs, audit) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let _ = alice.login_password(HOME, "alice", "pass", "Desktop")?
+            let space_id = alice.create_space("HQ", "Space")?
+            let enc_room = alice.create_room("Vault", "Secret", .Some(space_id.clone()), true, false)?
+            let pub_room = alice.create_room("Lobby", "Public", .Some(space_id.clone()), false, true)?
+            let _ = alice.send_message(enc_room, "classified launch code", .None)?
+            let _ = alice.send_message(pub_room, "public launch announcement", .None)?
+
+            // 1. Stale/unknown/left room ID MUST NEVER trigger a remote search request
+            let stale_hits = alice.search_messages("launch", .Some("!stale_left_room:matrix.test"))?
+            assert stale_hits.is_empty()
+            let cnt_after_stale = audit.with_mutex { st => st.search_requests }
+            assert cnt_after_stale == 0
+            let stale_stats = alice.snapshot()?.search_stats.get()?
+            assert stale_stats.server_rooms == 0 && stale_stats.encrypted_rooms == 0 && stale_stats.scanned_messages == 0
+
+            // 2. Encrypted room ID MUST NEVER trigger a remote search request
+            let enc_hits = alice.search_messages("launch", .Some(enc_room.clone()))?
+            assert enc_hits.len() == 1
+            let cnt_after_enc = audit.with_mutex { st => st.search_requests }
+            assert cnt_after_enc == 0
+            let enc_stats = alice.snapshot()?.search_stats.get()?
+            assert enc_stats.server_rooms == 0 && enc_stats.encrypted_rooms == 1 && enc_stats.scanned_messages == 1
+
+            // 3. Space ID MUST NEVER trigger a remote search request
+            let _ = alice.search_messages("launch", .Some(space_id.clone()))?
+            assert audit.with_mutex { st => st.search_requests } == 0
+
+            // 4. Known unencrypted non-Space room IS allowed to query remote homeserver (positive control)
+            let pub_hits = alice.search_messages("launch", .Some(pub_room.clone()))?
+            assert !pub_hits.is_empty()
+            assert audit.with_mutex { st => st.search_requests } == 1
+            let pub_stats = alice.snapshot()?.search_stats.get()?
+            assert pub_stats.server_rooms == 1 && pub_stats.encrypted_rooms == 0 && pub_stats.scanned_messages == 1
+        }
+    }
+}
+
+test "production proof: start_direct_chat isolates self-DM, preserves m.direct, and fails closed on fetch error or corrupt JSON" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_self_dm_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        let audit = std.sync.Shared.new_mutex(AuditHttpState {})
+        defer std.sync.Shared.release_mutex(move audit)
+
+        provide { AuditMatrixHttp(hs, audit) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(dir.join("bob.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let carol = PlasmaEngine.open(dir.join("carol.db")?, HOME)?
+            defer PlasmaEngine.close(move carol)
+            let a_sess = alice.login_password(HOME, "alice", "pass", "A")?
+            let b_sess = bob.login_password(HOME, "bob", "pass", "B")?
+            let c_sess = carol.login_password(HOME, "carol", "pass", "C")?
+
+            // Create 2-person DM with Bob first (Bob joins so joined_count == 2)
+            let dm_bob = alice.start_direct_chat(b_sess.user_id)?
+            assert bob.join_room(dm_bob)? == dm_bob
+            alice.sync_once(0)?
+
+            // Self-DM MUST NOT collide with Bob's 2-person DM
+            let dm_self = alice.start_direct_chat(a_sess.user_id)?
+            assert dm_self != dm_bob
+
+            // Repeating self-DM reuses the dedicated 1-member self-DM from m.direct
+            let dm_self_again = alice.start_direct_chat(a_sess.user_id)?
+            assert dm_self_again == dm_self
+
+            // Existing Bob DM is still reused and m.direct preserves BOTH entries
+            assert alice.start_direct_chat(b_sess.user_id)? == dm_bob
+            let server_direct = plasma.matrix.get_account_data(alice.mc, "m.direct")?.get()?
+            assert server_direct.contains(dm_bob)
+            assert server_direct.contains(dm_self)
+
+            // Fail-closed test: simulate HTTP 500 on GET m.direct -> MUST NOT overwrite server m.direct!
+            let puts_before_500 = audit.with_mutex { mut st =>
+                st.fail_m_direct_get = true
+                st.m_direct_puts
+            }
+            let dm_carol = alice.start_direct_chat(c_sess.user_id)?
+            assert dm_carol != dm_bob && dm_carol != dm_self
+            let puts_after_500 = audit.with_mutex { mut st =>
+                st.fail_m_direct_get = false
+                st.m_direct_puts
+            }
+            assert puts_after_500 == puts_before_500
+            let server_direct_intact = plasma.matrix.get_account_data(alice.mc, "m.direct")?.get()?
+            assert server_direct_intact.contains(dm_bob)
+            assert server_direct_intact.contains(dm_self)
+
+            // Fail-closed test: corrupt/non-object JSON must be rejected and never trigger remote overwrite
+            assert parse_m_direct_map_strict("[]").is_none()
+            assert parse_m_direct_map_strict("42").is_none()
+            assert parse_m_direct_map_strict("{broken").is_none()
+            assert parse_m_direct_map_strict("{}").is_some()
+            bob.store.set_account_data("", "m.direct", "[1,2,3]")?
+            let puts_before_corrupt = audit.with_mutex { st => st.m_direct_puts }
+            let bob_dm = bob.start_direct_chat(c_sess.user_id)?
+            assert !bob_dm.is_empty()
+            assert audit.with_mutex { st => st.m_direct_puts } == puts_before_corrupt
+        }
+    }
+}
+
+test "production proof: projector never chooses a thread reply or redacted message as main-feed unread_divider_event_id" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_proj_div_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(dir.join("bob.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let _ = alice.login_password(HOME, "alice", "a", "A")?
+            let b_sess = bob.login_password(HOME, "bob", "b", "B")?
+            let room = alice.create_room("Threads", "Test", .None, false, false)?
+            alice.invite_user(room, b_sess.user_id)?
+            bob.sync_once(0)?
+            assert bob.join_room(room)? == room
+
+            let root_id = alice.send_message(room, "Main root message", .None)?
+            bob.sync_once(0)?
+            bob.send_read_receipt(room, root_id)?
+
+            // Only a thread reply arrives after m.fully_read -> main-feed divider MUST remain .None
+            let thread_reply_id = alice.send_thread_reply(room, root_id, "Hidden thread reply")?
+            bob.sync_once(0)?
+            let snap_thread_only = bob.snapshot()?
+            let r_thread_only = find_room(snap_thread_only, room).get()?
+            assert r_thread_only.unread_divider_event_id.is_none()
+
+            // A redacted main-feed message arrives, then a real main-feed message -> divider skips thread reply & redacted item
+            let redacted_id = alice.send_message(room, "Will be redacted", .None)?
+            alice.redact_message(room, redacted_id, "oops")?
+            let main_next_id = alice.send_message(room, "Next visible main message", .None)?
+            bob.sync_once(0)?
+            let snap_main = bob.snapshot()?
+            let r_main = find_room(snap_main, room).get()?
+            assert r_main.unread_divider_event_id == .Some(main_next_id.clone())
+            assert r_main.unread_divider_event_id != .Some(thread_reply_id.clone())
+            assert r_main.unread_divider_event_id != .Some(redacted_id)
+
+            // Fallback path (no m.fully_read, unread_count > 0): still never selects a thread reply
+            let items = snap_main.messages_by_room.get_cloned(room) ?? []
+            let only_thread_items: Vec<plasma.model.TimelineItem> = []
+            for it in items {
+                if it.thread_root_id.is_some() {
+                    only_thread_items.push(it.clone())
+                }
+            }
+            assert !only_thread_items.is_empty()
+            let fallback_div = compute_unread_divider(mut bob.store, "!no_receipt_room:matrix.test", only_thread_items.view_of(), [], 1u64, b_sess.user_id)?
+            assert fallback_div.is_none()
+        }
+    }
+}
+
+test "production proof: worker SendAttachmentPath emits SendResult error on missing/invalid/oversized files and succeeds on spaced filenames" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_att_path_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let db_path = dir.join("alice.db")?
+            let room_id = ""
+            {
+                let alice = PlasmaEngine.open(db_path, HOME)?
+                defer PlasmaEngine.close(move alice)
+                let _ = alice.login_password(HOME, "alice", "a", "A")?
+                room_id = alice.create_room("Files", "Attachments", .None, false, true)?
+            }
+
+            let spaced_file = dir.join("quarterly report .txt")?
+            std.sys.Fs.write(spaced_file, str_to_vec("hello attachment bytes"))?
+
+            // Verify size limit enforcement cleanly rejects files over the cap
+            let over_cap = try load_attachment_from_path_with_limit(room_id, spaced_file, 4u64)
+            assert over_cap is .Err(Error.InvalidState { .. })
+
+            let commands = std.sync.Channel.unbounded<EngineCmd>()
+            defer std.sync.Channel.release(move commands)
+            let events = std.sync.Channel.unbounded<EngineEvent>()
+            defer std.sync.Channel.release(move events)
+            let sink = events.sink()
+            defer std.sync.Sink.release(move sink)
+
+            assert commands.send(.RestoreSession).is_ok()
+            assert commands.send(.SendAttachmentPath { local_id: 701, room_id: room_id.clone(), file_path: "/nonexistent/plasma-missing-701.png" }).is_ok()
+            assert commands.send(.SendAttachmentPath { local_id: 702, room_id: room_id.clone(), file_path: "   " }).is_ok()
+            assert commands.send(.SendAttachmentPath { local_id: 703, room_id: room_id.clone(), file_path: spaced_file.clone() }).is_ok()
+            assert commands.send(.Shutdown).is_ok()
+            run_worker(db_path, HOME, commands, sink)
+
+            let saw_missing_err = false
+            let saw_empty_err = false
+            let saw_valid_ok = false
+            while true {
+                let ev = events.recv()?
+                match ev {
+                    .SendResult { local_id, room_id: rid, event_id, error } => {
+                        if local_id == 701 && rid == room_id && event_id.is_none() && error.is_some() {
+                            saw_missing_err = true
+                        }
+                        if local_id == 702 && rid == room_id && event_id.is_none() && error.is_some() {
+                            saw_empty_err = true
+                        }
+                        if local_id == 703 && rid == room_id && event_id.is_some() && error.is_none() {
+                            saw_valid_ok = true
+                        }
+                    }
+                    .Stopped => break
+                    _ => {}
+                }
+            }
+            assert saw_missing_err
+            assert saw_empty_err
+            assert saw_valid_ok
+        }
+    }
+}

@@ -1,0 +1,462 @@
+namespace plasma.ui
+
+priv fn on_shared_composer_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .ComposerChanged(move ch)
+}
+
+priv fn on_shared_thread_composer_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .ThreadComposerChanged(move ch)
+}
+
+/// Shared multiline composer usable by both the main room timeline (`thread_root: .None`)
+/// and the Thread Side Panel (`thread_root: .Some(root_id)`).
+pub fn draw_shared_composer(
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
+    thread_root: Option<str>,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let is_thread = thread_root.is_some()
+    let vw = v.width()
+    let show_kbd_hints = !is_thread && vw >= 620.0
+    let cm = chat_metrics(s.prefs)
+    let me_id = current_user_id(s)
+    let can_post = room.power_levels.can_send_message(me_id)
+
+    let active_field = if is_thread { s.thread_composer } else { s.composer }
+    let has_draft = !active_field.value.trim().is_empty()
+    let active_staged: Option<StagedAttachment> = if is_thread { .None } else { staged_attachment_for(s, room.room_id) }
+    let has_staged = active_staged.is_some()
+    let has_context = !is_thread && (s.editing_event_id.is_some() || s.reply_to.is_some())
+    let card_active = has_draft || has_staged || has_context
+
+    let outer_st = v.style(ui.Style {
+        pad: if is_thread {
+            ui.Insets.all(10.0)
+        } else {
+            ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 12.0, specified: true }
+        },
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(if card_active { p.accent_border } else { p.border }),
+        radius: 12.0,
+        pad: ui.Insets.xy(11.0, 8.0),
+    })
+    let typing_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+    })
+    let typing_dot_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        corners: .Circle,
+        radius: 3.5,
+    })
+    let del_card_st = v.style(ui.Style {
+        bg: .Some(p.coral_tint),
+        border_w: 1.0,
+        border: .Some(p.coral),
+        radius: 10.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let del_title_st = v.style(ui.Style {
+        color: .Some(p.coral),
+        font: ui.Font.sized(12.0, ui.FACE_BOLD),
+    })
+    let del_prev_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+    })
+    let del_keep_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_primary, 7.0, 10.0, 4.0, 11.5, ui.FACE_SEMIBOLD)
+    })
+    let del_confirm_st = v.style(pill_button_style(
+        p.coral, p.coral, contrast_ink_for(p.coral), 7.0, 11.0, 4.0, 11.5, ui.FACE_BOLD
+    ))
+    let staged_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let staged_name_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+    })
+    let staged_meta_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_MONO),
+    })
+    let staged_rm_st = v.style(pill_button_style(
+        p.coral_tint, p.hover_bg, p.coral, 6.0, 8.0, 3.0, 10.5, ui.FACE_BOLD
+    ))
+    let banner_rail_st = v.style(ui.Style {
+        bg: .Some(if s.editing_event_id is .Some(_) { p.amber } else { p.accent }),
+        radius: 1.5,
+    })
+    let banner_txt_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+    })
+    let cancel_btn_st = v.style(pill_button_style(
+        p.sidebar_bg, p.hover_bg, p.text_muted, 6.0, 8.0, 3.0, 10.5, ui.FACE_BOLD
+    ))
+    let attach_btn_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 8.0,
+    })
+    let field_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 7.0),
+        radius: 8.0,
+        bg: .Some(p.input_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        hover_border: .Some(p.accent_border),
+        pressed_border: .Some(p.accent),
+        color: .Some(p.text_primary),
+        caret_ink: .Some(p.accent),
+        font: ui.Font.sized(cm.body_pt, ui.FACE_REGULAR),
+    })
+    let send_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, 9.0, 13.0, 7.0, 12.5, ui.FACE_BOLD
+    ))
+    let ac_card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: 10.0,
+        pad: ui.Insets.xy(8.0, 6.0),
+    })
+    let ac_item_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        hover_bg: .Some(p.accent_tint),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+    let ac_item_sel_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+    let ac_txt_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(12.0, ui.FACE_MONO),
+    })
+    let hint_txt_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(10.5, ui.FACE_REGULAR),
+    })
+    let enc_ok_st = v.style(ui.Style {
+        color: .Some(p.emerald),
+        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
+    })
+    let enc_warn_st = v.style(ui.Style {
+        color: .Some(p.amber),
+        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD),
+    })
+
+    let outer_key = if is_thread { "thread_composer_outer" } else { "composer_outer" }
+    let card_key = if is_thread { "thread_composer_card" } else { "composer_card" }
+    let row_key = if is_thread { "thread_composer_row" } else { "composer_row" }
+    let input_key = if is_thread { "thread_input" } else { "composer_input" }
+    let send_key = if is_thread { "thread_send_btn" } else { "send_btn" }
+
+    v.col(outer_key, ui.Box { w: .Fill, gap: 6.0, style: outer_st }) { mut v =>
+        if !is_thread && s.show_autocomplete && !s.autocomplete_items.is_empty() {
+            v.row("autocomplete_popup", ui.Box { w: .Fill, align: .Center, gap: 6.0, style: ac_card_st }) { mut v =>
+                let cap = if s.autocomplete_items.len() > 5 { 5 } else { s.autocomplete_items.len() }
+                let sel_ix = if s.autocomplete_selected_ix < cap { s.autocomplete_selected_ix } else { 0u64 }
+                for ac_i in 0..cap {
+                    let item_str = s.autocomplete_items[ac_i]
+                    v.row_at("ac_item", ac_i, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: if ac_i == sel_ix { ac_item_sel_st } else { ac_item_st } }) { mut v =>
+                        v.on_click(.PickAutocomplete { item: item_str.clone() })
+                        v.text("t", ellipsize(item_str, 18), ac_txt_st)
+                    }
+                }
+            }
+        }
+
+        if !is_thread && !room.typing_users.is_empty() {
+            let t_line = std.text.join(room.typing_users.clone(), ", ")
+            if room.typing_users.len() == 1 {
+                t_line.push(" is typing...")
+            } else {
+                t_line.push(" are typing...")
+            }
+            v.row("typing_bar", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.rect("tdot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: typing_dot_st })
+                v.text("tline", ellipsize(t_line, 56), typing_st)
+            }
+        }
+
+        if s.confirm_delete is .Some(del) && del.room_id == room.room_id && del.thread_root_id == thread_root {
+            v.row("confirm_delete_card", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: del_card_st }) { mut v =>
+                v.canvas_static("del_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                    paint_trash_icon(p.coral, 14.0, mut c)
+                }
+                v.col("del_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                    v.text("hdr", if is_thread { "Delete reply?" } else { "Delete this message?" }, del_title_st)
+                    v.text("prev", ellipsize(del.preview, if is_thread { 22 } else { 72 }), del_prev_st)
+                }
+                v.button_box("del_keep_btn", "Keep", .Hug, .Fixed { pt: 26.0 }, del_keep_st, .CancelDeleteMessage)
+                v.button_box("del_confirm_btn", "Delete", .Hug, .Fixed { pt: 26.0 }, del_confirm_st, .ConfirmDeleteMessage)
+            }
+        }
+
+        if !is_thread && s.mode is .Slop {
+            let chip_st = v.style(ui.Style {
+                border_w: 1.0,
+                border: .Some(p.accent_border),
+                ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, 999.0, 7.0, 3.0, 10.0, ui.FACE_SEMIBOLD)
+            })
+            v.row("slop_chips_row", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                v.button_box("slop_chip_linkedin", "Make it more LinkedIn", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .LinkedIn })
+                v.button_box("slop_chip_longer", "Make it longer", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .Longer })
+                v.button_box("slop_chip_empathy", "Add empathy", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .Empathy })
+                v.button_box("slop_chip_emdashes", "More em dashes --", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .EmDashes })
+                v.button_box("slop_chip_hype", "Add hype", .Hug, .Fixed { pt: 24.0 }, chip_st, .ApplySlopTransform { kind: .Hype })
+            }
+        }
+
+        v.col(card_key, ui.Box { w: .Fill, gap: 7.0, style: card_st }) { mut v =>
+            if !is_thread && s.editing_event_id is .Some(_) {
+                v.row("compose_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.stack("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: banner_rail_st }) { _ => {} }
+                    v.text("lbl", "Editing message", banner_txt_st)
+                    v.space()
+                    v.button_box("cancel_ctx", "Cancel", .Hug, .Fixed { pt: 24.0 }, cancel_btn_st, .CancelComposeContext)
+                }
+            } else if !is_thread && s.reply_to is .Some(rep) {
+                v.row("compose_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.stack("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: banner_rail_st }) { _ => {} }
+                    let r_lbl = "Replying to "
+                    r_lbl.push(ellipsize(rep.sender_name, 16))
+                    r_lbl.push(": ")
+                    r_lbl.push(ellipsize(rep.preview, 32))
+                    v.text("lbl", r_lbl, banner_txt_st)
+                    v.space()
+                    v.button_box("cancel_ctx", "Cancel", .Hug, .Fixed { pt: 24.0 }, cancel_btn_st, .CancelComposeContext)
+                }
+            }
+
+            if active_staged is .Some(att) {
+                v.row("staged_attach_strip", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: staged_st }) { mut v =>
+                    v.canvas_static("st_ico", ui.Size { w: 15.0, h: 15.0 }) { mut c =>
+                        paint_file_icon(p.accent, 15.0, mut c)
+                    }
+                    v.col("st_info", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                        v.text("st_name", ellipsize(att.filename, 36), staged_name_st)
+                        let meta_s = att.mime.clone()
+                        if att.is_image { meta_s.push(" · Image") }
+                        if room.is_encrypted { meta_s.push(" · AES-256-CTR encrypted") }
+                        v.text("st_meta", meta_s, staged_meta_st)
+                    }
+                    v.button_box("staged_rm_btn", "Remove", .Hug, .Fixed { pt: 24.0 }, staged_rm_st, .ClearStagedAttachment)
+                }
+            }
+
+            let placeholder = if !can_post {
+                "You do not have permission to post in this room"
+            } else if is_thread {
+                "Reply in thread..."
+            } else if s.mode is .Slop {
+                "What would you like to manifest today?"
+            } else if room.kind is .DirectMessage {
+                let ph = "Message @"
+                ph.push(ellipsize(room.name, 20))
+                ph
+            } else {
+                let ph = "Message #"
+                ph.push(ellipsize(room.name, 20))
+                ph
+            }
+
+            let spec = ui.FieldSpec {
+                w: .Fill,
+                h: .Hug,
+                font: .Some(ui.Font.sized(cm.body_pt, ui.FACE_REGULAR)),
+                style: field_st,
+                min_h: 36.0,
+                max_h: 124.0,
+            }
+
+            let submit_msg: PlasmaMsg = if is_thread {
+                .SendThreadReply
+            } else if has_staged && !has_draft {
+                .SendStagedAttachment
+            } else {
+                .SendComposer
+            }
+
+            v.row(row_key, ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                if !is_thread {
+                    v.col("attach_btn", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: attach_btn_st }) { mut v =>
+                        v.on_click(.PickAttachmentFile)
+                        v.canvas_static("clip_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                            paint_clip_icon(p.text_secondary, 14.0, mut c)
+                        }
+                    }
+                }
+
+                if is_thread {
+                    v.multiline_field(input_key, placeholder, s.thread_composer, spec, on_shared_thread_composer_change)
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendThreadReply)
+                    v.on_key(ui.KeyIn.Enter, ui.Mods { shift: true }, .ThreadComposerNewline)
+                    v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .ThreadComposerNewline)
+                } else {
+                    v.multiline_field(input_key, placeholder, s.composer, spec, on_shared_composer_change)
+                    if s.show_autocomplete && !s.autocomplete_items.is_empty() {
+                        v.on_key(ui.KeyIn.Tab, ui.Mods {}, .AutocompleteConfirm)
+                        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .AutocompleteConfirm)
+                        v.on_key(ui.KeyIn.Up, ui.Mods {}, .AutocompleteMoveSelection { delta: -1 })
+                        v.on_key(ui.KeyIn.Down, ui.Mods {}, .AutocompleteMoveSelection { delta: 1 })
+                    } else {
+                        v.on_key(ui.KeyIn.Enter, ui.Mods {}, submit_msg.clone())
+                        v.on_key(ui.KeyIn.Enter, ui.Mods { shift: true }, .ComposerNewline)
+                        v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .ComposerNewline)
+                        if s.composer.value.is_empty() && s.editing_event_id.is_none() {
+                            v.on_key(ui.KeyIn.Up, ui.Mods {}, .EditLastOwnMessage)
+                        }
+                    }
+                }
+
+                if !is_thread && s.mode is .Slop {
+                    let model_btn_st = v.style(ui.Style {
+                        border_w: 1.0,
+                        border: .Some(p.emerald.with_alpha(0.50)),
+                        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.emerald, 999.0, 9.0, 5.0, 10.0, ui.FACE_BOLD)
+                    })
+                    v.button_box("slop_model_btn", slop_model_label(s.slop_model_idx), .Hug, .Fixed { pt: 34.0 }, model_btn_st, .CycleSlopModel)
+                }
+
+                let submit_lbl = if !is_thread && s.editing_event_id is .Some(_) {
+                    "Save"
+                } else if !is_thread && has_staged && !has_draft {
+                    "Send File"
+                } else if !is_thread && s.mode is .Slop {
+                    "Send with AI"
+                } else {
+                    "Send"
+                }
+                v.button_box(send_key, submit_lbl, .Hug, .Fixed { pt: 36.0 }, send_btn_st, submit_msg)
+            }
+        }
+
+        // Compact keyboard hints + encryption status strip
+        v.row("composer_foot", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            if show_kbd_hints {
+                v.text("kbd_hint", "Enter send · Shift+Enter newline · Up edit last", hint_txt_st)
+            }
+            v.space()
+            if !room.bridge_name.is_empty() && room.is_encrypted {
+                v.row("enc_note", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    v.canvas_static("br_ico", ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+                        paint_bridge_icon(p.amber, 11.0, mut c)
+                    }
+                    let bn = "Encrypted to "
+                    bn.push(ellipsize(room.bridge_name, 16))
+                    bn.push(" bridge")
+                    v.text("enc_txt", bn, enc_warn_st)
+                }
+            } else if room.is_encrypted {
+                v.row("enc_note", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    v.canvas_static("lk_ico", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+                        paint_lock_icon(p.emerald, 10.0, mut c)
+                    }
+                    v.text("enc_txt", "End-to-end encrypted", enc_ok_st)
+                }
+            } else {
+                v.text("enc_txt", "Not encrypted", enc_warn_st)
+            }
+        }
+
+        if !is_thread && s.mode is .Slop {
+            let slop_foot_st = v.style(ui.Style {
+                color: .Some(p.text_muted),
+                font: ui.Font.aligned(10.0, ui.FACE_REGULAR, .Center),
+                text_align: .Some(.Center),
+            })
+            v.text_box(
+                "slop_composer_footer",
+                "PlasmaAI can make mistakes, including friends.  Trusted by 10,000+ rooms worldwide",
+                .Fill,
+                .Hug,
+                slop_foot_st,
+            )
+        }
+    }
+}
+
+priv fn draw_composer_harness(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
+    let p = palette_for(s)
+    let bg_st = v.style(ui.Style { bg: .Some(p.canvas_bg) })
+    let .Some(rix) = active_room_index(s) else { return }
+    let room = s.snapshot.rooms[rix]
+    v.col("comp_root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        v.spacer("top_sp", .Fixed { pt: 1.0 }, .Fill)
+        draw_shared_composer(s, room, s.active_thread_root_id.clone(), p, mut v)
+    }
+}
+
+test "shared multiline composer renders cleanly across multiline, staged attachment, delete confirm, and thread modes" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.composer.set_multiline("Line one\nLine two\nLine three")
+    s.set_staged_attachment_path("/tmp/release-notes.png")
+    s.confirm_delete = .Some(ConfirmDeleteTarget {
+        room_id: "!hq_general:plasma.chat",
+        event_id: r"$ev_hq_1",
+        preview: "Sample message preview to confirm delete",
+    })
+    for r in mut s.snapshot.rooms {
+        if r.room_id == "!hq_general:plasma.chat" {
+            r.bridge_name = "Signal"
+            break
+        }
+    }
+
+    let w = ui.Scene.open<PlasmaMsg>(256, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_composer_harness)
+    let cfg = ui.LayoutLintConfig {
+        theme: active_kit_theme(s),
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW,
+    }
+    let findings = ui.lint_layout(w, cfg)
+    if !findings.is_empty() {
+        for fi in 0..findings.len() {
+            let f0 = findings[fi]
+            let _ = dbg("composer finding [${f0.rule.slug()}] node=${f0.node}: ${f0.detail} measured=${f0.measured} limit=${f0.limit}")
+        }
+        assert false
+    }
+
+    // Thread mode audit
+    s.active_thread_root_id = .Some(r"$ev_hq_4")
+    s.thread_composer.set_multiline("Thread line 1\nThread line 2")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_composer_harness)
+    let findings_th = ui.lint_layout(w, cfg)
+    if !findings_th.is_empty() {
+        for fi in 0..findings_th.len() {
+            let f0 = findings_th[fi]
+            let _ = dbg("thread composer finding [${f0.rule.slug()}] node=${f0.node}: ${f0.detail}")
+        }
+        assert false
+    }
+}

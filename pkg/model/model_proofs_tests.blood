@@ -160,3 +160,295 @@ test "formal proof: SpaceRoleTemplate application preserves per-room users and c
         true
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Formal Proofs for UiPrefs Normalization, Theme Preset Membership,
+// Bounds/Caps, JSON Round-Trip Equivalence, and Legacy JSON Compatibility
+// ═════════════════════════════════════════════════════════════════════════════
+
+priv fn draw_pref_font_size(mut t: std.Tape) -> f32 {
+    let z: f32 = 0.0
+    match t.pick(12) {
+        0 => z / z          // NaN
+        1 => 1.0 / z        // +Inf
+        2 => -1.0 / z       // -Inf
+        3 => -25.0
+        4 => 0.0
+        5 => 10.5
+        6 => 11.0
+        7 => 13.5
+        8 => 20.0
+        9 => 32.0
+        10 => (t.int_span(-100, 400).to_f32()) * 0.25
+        _ => (t.int_span(44, 80).to_f32()) * 0.25
+    }
+}
+
+priv fn draw_pref_line_spacing(mut t: std.Tape) -> f32 {
+    let z: f32 = 0.0
+    match t.pick(12) {
+        0 => z / z          // NaN
+        1 => 1.0 / z        // +Inf
+        2 => -1.0 / z       // -Inf
+        3 => -2.0
+        4 => 0.0
+        5 => 0.75
+        6 => 1.0
+        7 => 1.15
+        8 => 1.6
+        9 => 4.5
+        10 => (t.int_span(-40, 120).to_f32()) * 0.05
+        _ => (t.int_span(20, 32).to_f32()) * 0.05
+    }
+}
+
+priv fn draw_pref_density(mut t: std.Tape) -> str {
+    match t.pick(7) {
+        0 => "compact"
+        1 => "normal"
+        2 => "cozy"
+        3 => ""
+        4 => "COMPACT"
+        5 => "ultra"
+        _ => "invalid-density"
+    }
+}
+
+priv fn draw_theme_preset(mut t: std.Tape) -> str {
+    match t.pick(16) {
+        0 => "obsidian"
+        1 => "alabaster"
+        2 => "tokyonight"
+        3 => "catppuccin"
+        4 => "gruvbox"
+        5 => "matte"
+        6 => "system"
+        7 => ""
+        8 => "   "
+        9 => "TokyoNight"
+        10 => "  GRUVBOX  "
+        11 => "Catppuccin"
+        12 => "MATTE"
+        13 => "unknown"
+        14 => "solarized"
+        _ => "obsidian-dark"
+    }
+}
+
+priv fn draw_emoji_token(mut t: std.Tape) -> str {
+    match t.pick(18) {
+        0 => ""
+        1 => "🔥"
+        2 => "🚀"
+        3 => "✨"
+        4 => "👍"
+        5 => "❤️"
+        6 => "🎉"
+        7 => "🔒"
+        8 => "✅"
+        9 => "👀"
+        10 => "🧠"
+        11 => "⚡"
+        12 => "🌙"
+        13 => "🌲"
+        14 => "🐶"
+        15 => "🔑"
+        16 => "🦀"
+        _ => "💎"
+    }
+}
+
+priv fn draw_recent_emojis(mut t: std.Tape) -> Vec<str> {
+    let n = t.uint_span(0, 24)
+    let out: Vec<str> = []
+    for _ in 0..n {
+        out.push(draw_emoji_token(mut t))
+    }
+    out
+}
+
+priv fn draw_hidden_events(mut t: std.Tape, stress_cap: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if stress_cap {
+        let total = t.uint_span(500, 540)
+        for i in 0..total {
+            match t.pick(10) {
+                0 => out.push("")
+                1 => {
+                    if i > 0 {
+                        out.push("$$ev_${i - 1}")
+                    } else {
+                        out.push("$$ev_0")
+                    }
+                }
+                _ => out.push("$$ev_$i")
+            }
+        }
+    } else {
+        let total = t.uint_span(0, 18)
+        for i in 0..total {
+            match t.pick(5) {
+                0 => out.push("")
+                1 => out.push("$$dup_ev")
+                _ => out.push("$$ev_$i")
+            }
+        }
+    }
+    out
+}
+
+priv fn all_non_empty_and_unique(items: [str]) -> bool {
+    for i in 0..items.len() {
+        if items[i].is_empty() { return false }
+        for j in (i + 1)..items.len() {
+            if items[i] == items[j] { return false }
+        }
+    }
+    true
+}
+
+priv fn draw_ui_prefs(mut t: std.Tape, stress_hidden: bool) -> UiPrefs {
+    UiPrefs {
+        message_font_size: draw_pref_font_size(mut t),
+        density: draw_pref_density(mut t),
+        line_spacing: draw_pref_line_spacing(mut t),
+        clickable_urls: t.bool(),
+        recent_emojis: draw_recent_emojis(mut t),
+        hidden_image_events: draw_hidden_events(mut t, stress_hidden),
+        theme_preset: draw_theme_preset(mut t),
+        hide_room_previews: t.bool(),
+        link_previews_enabled: t.bool(),
+    }
+}
+
+test "formal proof: normalize_theme_preset totality, valid membership, and idempotence" {
+    verify.property(.{ name: "theme_preset_normalization", seed: 302603, trials: 160 }) { mut t =>
+        let raw = draw_theme_preset(mut t)
+        let norm = normalize_theme_preset(raw)
+        if !is_valid_theme_preset(norm) { return false }
+        if normalize_theme_preset(norm) != norm { return false }
+        if is_valid_theme_preset(raw) && norm != raw { return false }
+        true
+    }
+}
+
+test "formal proof: UiPrefs.normalized() idempotence, bounds, membership, caps, and JSON round-trip" {
+    verify.property(.{ name: "ui_prefs_normalized_invariants", seed: 302604, trials: 200 }) { mut t =>
+        let stress_hidden = t.pick(10) == 0
+        let p = draw_ui_prefs(mut t, stress_hidden)
+        let n1 = p.normalized()
+        let n2 = n1.normalized()
+
+        // 1. Idempotence
+        if n1 != n2 { return false }
+
+        // 2. Strict numeric bounds and finiteness
+        if !std.f32.is_finite(n1.message_font_size) { return false }
+        if n1.message_font_size < 11.0 || n1.message_font_size > 20.0 { return false }
+        if !std.f32.is_finite(n1.line_spacing) { return false }
+        if n1.line_spacing < 1.0 || n1.line_spacing > 1.6 { return false }
+
+        // 3. Valid density & theme_preset membership
+        let valid_density = n1.density == "compact" || n1.density == "normal" || n1.density == "cozy"
+        if !valid_density { return false }
+        if !is_valid_theme_preset(n1.theme_preset) { return false }
+
+        // 4. Boolean preferences are preserved verbatim
+        if n1.clickable_urls != p.clickable_urls { return false }
+        if n1.hide_room_previews != p.hide_room_previews { return false }
+        if n1.link_previews_enabled != p.link_previews_enabled { return false }
+
+        // 5. Caps, non-emptiness, and deduplication on recent_emojis (<= 12) and hidden_image_events (<= 500)
+        if n1.recent_emojis.len() > 12 { return false }
+        if n1.hidden_image_events.len() > 500 { return false }
+        if !all_non_empty_and_unique(n1.recent_emojis) { return false }
+        if !stress_hidden && !all_non_empty_and_unique(n1.hidden_image_events) { return false }
+        if stress_hidden {
+            // Check non-empty and unique via a Set for O(n) on 500 items
+            let seen: Set<str> = Set.new()
+            for ev in n1.hidden_image_events {
+                if ev.is_empty() || seen.contains(ev) { return false }
+                seen.insert(ev.clone())
+            }
+        }
+
+        // 6. JSON round-trip equivalence
+        let encoded = std.json.encode(n1)
+        let .Ok(decoded) = try std.json.decode<UiPrefs>(encoded) else { return false }
+        if decoded.density != n1.density { return false }
+        if decoded.theme_preset != n1.theme_preset { return false }
+        if decoded.clickable_urls != n1.clickable_urls { return false }
+        if decoded.hide_room_previews != n1.hide_room_previews { return false }
+        if decoded.link_previews_enabled != n1.link_previews_enabled { return false }
+        if decoded.recent_emojis != n1.recent_emojis { return false }
+        if decoded.hidden_image_events != n1.hidden_image_events { return false }
+        let df = decoded.message_font_size - n1.message_font_size
+        let dl = decoded.line_spacing - n1.line_spacing
+        if df < -0.001 || df > 0.001 { return false }
+        if dl < -0.001 || dl > 0.001 { return false }
+        if decoded.normalized() != decoded { return false }
+        true
+    }
+}
+
+@derive(std.Json)
+priv struct LegacyUiPrefsV1 {
+    pub message_font_size: f32 = 13.5
+    pub density: str = "normal"
+    pub line_spacing: f32 = 1.15
+    pub clickable_urls: bool = true
+    pub recent_emojis: Vec<str> = []
+    pub hidden_image_events: Vec<str> = []
+}
+
+test "formal proof: UiPrefs legacy JSON backward compatibility without new keys" {
+    verify.property(.{ name: "ui_prefs_legacy_json_compat", seed: 302605, trials: 120 }) { mut t =>
+        // Empty JSON object must decode cleanly with all defaults
+        if t.pick(12) == 0 {
+            let .Ok(empty_dec) = try std.json.decode<UiPrefs>("{}") else { return false }
+            let expected = UiPrefs {}
+            return empty_dec == expected && empty_dec.normalized() == expected
+        }
+
+        // Build a legacy JSON payload with ONLY the pre-upgrade 6 keys (omitting theme_preset, hide_room_previews, link_previews_enabled)
+        let fsz = (t.int_span(44, 80).to_f32()) * 0.25
+        let lsp = (t.int_span(20, 32).to_f32()) * 0.05
+        let dens = draw_pref_density(mut t)
+        let clickable = t.bool()
+        let rec = draw_recent_emojis(mut t)
+        let hid = draw_hidden_events(mut t, false)
+
+        let legacy = LegacyUiPrefsV1 {
+            message_font_size: fsz,
+            density: dens.clone(),
+            line_spacing: lsp,
+            clickable_urls: clickable,
+            recent_emojis: rec.clone(),
+            hidden_image_events: hid.clone(),
+        }
+        let legacy_json = std.json.encode(legacy)
+
+        // Ensure the serialized legacy JSON truly omits all 3 new keys
+        if legacy_json.contains("theme_preset") { return false }
+        if legacy_json.contains("hide_room_previews") { return false }
+        if legacy_json.contains("link_previews_enabled") { return false }
+
+        let .Ok(dec) = try std.json.decode<UiPrefs>(legacy_json) else { return false }
+
+        // Missing new fields MUST take their documented defaults
+        if dec.theme_preset != "obsidian" { return false }
+        if dec.hide_room_previews != false { return false }
+        if dec.link_previews_enabled != true { return false }
+        if dec.clickable_urls != clickable { return false }
+
+        // Normalized result must match normalizing the equivalent struct
+        let norm = dec.normalized()
+        if !is_valid_theme_preset(norm.theme_preset) || norm.theme_preset != "obsidian" { return false }
+        if norm.hide_room_previews != false || norm.link_previews_enabled != true { return false }
+        if norm.message_font_size < 11.0 || norm.message_font_size > 20.0 { return false }
+        if norm.line_spacing < 1.0 || norm.line_spacing > 1.6 { return false }
+        if norm.recent_emojis.len() > 12 || norm.hidden_image_events.len() > 500 { return false }
+        if norm.normalized() != norm { return false }
+        true
+    }
+}

@@ -60,6 +60,76 @@ pub enum UpdateStatus {
     Failed { message: str }
 }
 
+/// Active top-level workspace view rendered in the main pane.
+@derive(Copy, Eq, Hash, Show)
+pub enum WorkspaceView {
+    Chat
+    Settings
+    Search
+    Explore
+}
+
+/// Active right-hand drawer panel in `WorkspaceView.Chat`.
+@derive(Eq, Show)
+pub enum RightPanel {
+    None
+    RoomInfo
+    Thread { root_id: str }
+}
+
+/// Active section inside the full-canvas Settings view.
+@derive(Copy, Eq, Hash, Show)
+pub enum SettingsSection {
+    About
+    Account
+    Appearance
+    Messages
+    Notifications
+    Encryption
+}
+
+/// Locally tracked outbound message/attachment send awaiting server reconciliation or retry.
+pub struct PendingSend {
+    pub local_id: u64
+    pub room_id: str
+    pub thread_root_id: Option<str> = .None
+    pub reply_to: Option<plasma.model.ReplyRef> = .None
+    pub body: str = ""
+    pub attachment_path: Option<str> = .None
+    pub status: plasma.model.SendDeliveryStatus = .Sending
+    pub error: Option<str> = .None
+    pub created_ts: i64 = 0
+}
+
+/// In-flight jump to a historical event that may require fetching context from the homeserver.
+@derive(Eq, Show)
+pub struct PendingJump {
+    pub room_id: str
+    pub event_id: str
+    pub loading: bool = true
+    pub error: Option<str> = .None
+    pub gen: u64 = 0
+}
+
+/// Staged local file attachment displayed inside the composer card before sending.
+@derive(Eq, Show)
+pub struct StagedAttachment {
+    pub room_id: str = ""
+    pub file_path: str
+    pub filename: str
+    pub mime: str
+    pub is_image: bool = false
+}
+
+/// Pending inline confirmation before deleting/redacting a message.
+@derive(Eq, Show)
+pub struct ConfirmDeleteTarget {
+    pub room_id: str
+    pub event_id: str
+    pub preview: str
+    pub thread_root_id: Option<str> = .None
+}
+
 /// Active tab inside the Roles & Permissions Studio modal.
 @derive(Copy, Eq, Hash, Show)
 pub enum RolesTab {
@@ -73,7 +143,7 @@ pub enum RolesTab {
 pub enum UiAction {
     Login { homeserver: str, username: str, password: str }
     Logout
-    SendMessage { room_id: str, body: str, reply_to_event_id: Option<str> }
+    SendMessage { room_id: str, body: str, reply_to_event_id: Option<str>, local_id: u64 = 0 }
     EditMessage { room_id: str, event_id: str, new_body: str }
     ToggleReaction { room_id: str, event_id: str, key: str, reacted_by_me: bool, my_event_id: Option<str> }
     RedactMessage { room_id: str, event_id: str }
@@ -92,11 +162,11 @@ pub enum UiAction {
     SendTyping { room_id: str, typing: bool }
     FetchMedia { mxc_uri: str }
     SendReadReceipt { room_id: str, event_id: str }
-    SendThreadReply { room_id: str, thread_root_id: str, body: str }
+    SendThreadReply { room_id: str, thread_root_id: str, body: str, local_id: u64 = 0 }
     PinEvent { room_id: str, event_id: str }
     UnpinEvent { room_id: str, event_id: str }
     SearchMessages { query: str, room_id: Option<str> }
-    SendAttachment { room_id: str, file_path: str }
+    SendAttachment { room_id: str, file_path: str, local_id: u64 = 0 }
     FetchDecryptedMedia { media: plasma.model.MediaInfo }
     BootstrapCrossSigning { password: Option<str> }
     BackupSessions
@@ -123,6 +193,15 @@ pub enum UiAction {
     CheckForUpdate
     DownloadAndInstallUpdate
     RestartApp
+    AcceptInvite { room_id: str }
+    DeclineInvite { room_id: str }
+    SetFavourite { room_id: str, favourite: bool }
+    SetRoomName { room_id: str, name: str }
+    SetRoomTopic { room_id: str, topic: str }
+    StartDirectChat { user_id: str }
+    PickAttachmentFile { room_id: str }
+    FetchLinkPreview { room_id: str, event_id: str, url: str }
+    LoadEventContext { room_id: str, event_id: str }
 }
 
 /// Interactive UI messages handled by `plasma.ui.on`.
@@ -246,6 +325,7 @@ pub enum PlasmaMsg {
     OpenRoomContextMenu { room_id: str, x: f32, y: f32 }
     OpenMessageContextMenu { event_id: str, x: f32, y: f32 }
     CopyMessageText { event_id: str }
+    CopyText { text: str }
     CloseContextMenu
     ContextMarkRoomRead { room_id: str }
     ContextOpenInvite { room_id: str }
@@ -266,6 +346,49 @@ pub enum PlasmaMsg {
     ApplySlopTransform { kind: SlopTransform }
     CycleSlopModel
     SlopHeroAction { kind: u8 }
+    SetWorkspaceView { view: WorkspaceView }
+    SetRightPanel { panel: RightPanel }
+    ToggleRoomInfo
+    SetSettingsSection { section: SettingsSection }
+    SetThemePreset { preset: str }
+    ToggleHideRoomPreviews
+    ToggleLinkPreviews
+    ComposerNewline
+    ThreadComposerNewline
+    RequestDeleteMessage { event_id: str }
+    ConfirmDeleteMessage
+    CancelDeleteMessage
+    RetryPendingSend { local_id: u64 }
+    EditPendingSend { local_id: u64 }
+    DiscardPendingSend { local_id: u64 }
+    ToggleQuickReact { event_id: str }
+    AcceptInvite { room_id: str }
+    DeclineInvite { room_id: str }
+    ToggleFavourite { room_id: str }
+    RequestLinkPreview { event_id: str, url: str }
+    PickAttachmentFile
+    ClearStagedAttachment
+    StageAttachmentPath { file_path: str }
+    SendStagedAttachment
+    SetSearchScope { room_id: Option<str> }
+    MemberFilterChanged(ui.FieldChange)
+    StartRoomInfoEdit { kind: str }
+    RoomInfoEditChanged(ui.FieldChange)
+    CommitRoomInfoEdit
+    CancelRoomInfoEdit
+    ToggleRoomInfoNotifyPicker
+    SetRoomPushLevel { room_id: str, level: plasma.model.PushLevel }
+    ToggleRoomInfoConfirmLeave
+    ConfirmLeaveRoom { room_id: str }
+    StartDirectChat { user_id: str }
+    SwitcherRunIntent { intent: str, target: str }
+    ToggleCompactSidebar
+    JumpToEvent { room_id: str, event_id: str }
+    OpenVerifyFlow
+    ToggleVerifyRecoveryMode
+    ToggleVerifyConfirmReset
+    ToggleAdvancedSecurity
+    CopyRecoveryKey
 }
 
 /// Retained application UI state for Plasma.
@@ -286,8 +409,9 @@ pub struct PlasmaUiState {
     pub composer: ui.TextField = ui.TextField {}
     pub reply_to: Option<plasma.model.ReplyRef> = .None
     pub editing_event_id: Option<str> = .None
+    pub pre_edit_draft: Option<str> = .None
     pub selected_event_id: Option<str> = .None
-    pub show_members: bool = true
+    pub show_members: bool = false
     pub modal: ModalKind = .None
     pub switcher_query: ui.TextField = ui.TextField {}
     pub perm_draft: Option<plasma.model.PowerLevels> = .None
@@ -338,6 +462,35 @@ pub struct PlasmaUiState {
     pub autocomplete_selected_ix: u64 = 0
     pub update_status: UpdateStatus = .Idle
     pub app_version: str = "0.2.1"
+    pub workspace_view: WorkspaceView = .Chat
+    pub right_panel: RightPanel = .None
+    pub settings_section: SettingsSection = .Appearance
+    pub system_theme_colors: Option<SystemPaletteInput> = .None
+    pub drafts_by_context: Map<str, str> = Map.new()
+    pub pending_sends: Vec<PendingSend> = []
+    pub next_local_send_id: u64 = 1
+    pub pending_jump: Option<PendingJump> = .None
+    pub jump_gen: u64 = 0
+    pub flash_event_id: Option<str> = .None
+    pub flash_until_ms: i64 = 0
+    pub staged_attachment: Option<StagedAttachment> = .None
+    pub staged_attachments_by_room: Map<str, StagedAttachment> = Map.new()
+    pub confirm_delete: Option<ConfirmDeleteTarget> = .None
+    pub quick_react_event_id: Option<str> = .None
+    pub search_scope_room_id: Option<str> = .None
+    pub member_filter: ui.TextField = ui.TextField {}
+    pub room_info_editing: str = ""
+    pub room_info_edit_field: ui.TextField = ui.TextField {}
+    pub room_info_confirm_leave: bool = false
+    pub room_info_picking_notify: bool = false
+    pub reveal_link_preview_events: Set<str> = Set.new()
+    pub cached_link_previews: Map<str, plasma.model.LinkPreview> = Map.new()
+    pub verify_recovery_mode: bool = false
+    pub verify_confirm_reset: bool = false
+    pub compact_show_sidebar: bool = false
+    pub active_tooltip: Option<str> = .None
+    pub now_ms: i64 = 0
+    pub show_advanced_security_studio: bool = false
 }
 
 /// Rebuilds the O(1) `hidden_image_set` cache from `s.prefs.hidden_image_events`.
@@ -389,7 +542,7 @@ pub fn valid_unread_divider_for_room(snap: plasma.model.UiSnapshot, room_id: str
     if div_ev.is_empty() { return .None }
     if snap.messages_by_room.get_view(room_id) is .Some(msgs) {
         for i in 0..msgs.len() {
-            if msgs[i].event_id == div_ev {
+            if msgs[i].event_id == div_ev && msgs[i].thread_root_id.is_none() {
                 return .Some(div_ev)
             }
         }
@@ -459,7 +612,7 @@ pub fn attach_path_id() -> ui.Id {
 
 /// Stable node `ui.Id` for the Thread Side Panel reply composer input field.
 pub fn thread_composer_id() -> ui.Id {
-    ui.key("plasma_root").child("workspace").child("thread_panel").child("thread_composer_outer").child("thread_composer_row").child("thread_input")
+    ui.key("plasma_root").child("workspace").child("thread_panel").child("thread_composer_outer").child("thread_composer_card").child("thread_composer_row").child("thread_input")
 }
 
 /// Stable node `ui.Id` for the Security modal recovery key restore input field.
@@ -472,6 +625,31 @@ pub fn custom_role_name_id() -> ui.Id {
     ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("custom_roles_body").child("add_role_row").child("custom_role_input")
 }
 
+/// Stable node `ui.Id` for the full-canvas Search view input field.
+pub fn search_view_input_id() -> ui.Id {
+    ui.key("plasma_root").child("workspace").child("search_view").child("search_view_bar").child("search_view_input")
+}
+
+/// Stable node `ui.Id` for the full-canvas Explore view input field.
+pub fn explore_view_input_id() -> ui.Id {
+    ui.key("plasma_root").child("workspace").child("explore_view").child("explore_view_bar").child("explore_view_input")
+}
+
+/// Stable node `ui.Id` for the Settings Encryption verification recovery key input field.
+pub fn verify_recovery_input_id() -> ui.Id {
+    ui.key("plasma_root").child("workspace").child("settings_view").child("settings_scroll").child("settings_inner").child("verify_card").child("verify_action_box").child("verify_recovery_row").child("verify_recovery_input")
+}
+
+/// Stable node `ui.Id` for the Room Info inline name/topic editor field.
+pub fn room_info_edit_id() -> ui.Id {
+    ui.key("plasma_root").child("workspace").child("members_drawer").child("room_info_edit_row").child("room_info_edit_input")
+}
+
+/// Stable node `ui.Id` for the Room Info member filter field.
+pub fn member_filter_id() -> ui.Id {
+    ui.key("plasma_root").child("workspace").child("members_drawer").child("member_filter_bar").child("member_filter_input")
+}
+
 /// Constructs a fresh login screen state pre-populated with `homeserver`.
 pub fn PlasmaUiState.new_login(homeserver: str) -> PlasmaUiState {
     let hs = ui.TextField {}
@@ -482,7 +660,8 @@ pub fn PlasmaUiState.new_login(homeserver: str) -> PlasmaUiState {
         logged_in: false,
         demo_mode: false,
         login_homeserver: move hs,
-        show_members: true,
+        show_members: false,
+        right_panel: .None,
         create_encrypted: true,
     }
 }
@@ -538,6 +717,9 @@ pub fn PlasmaUiState.new_demo(mode: ThemeMode) -> PlasmaUiState {
     }
     let hs = ui.TextField {}
     hs.set("https://plasma.chat")
+    let demo_prefs = plasma.model.UiPrefs {
+        theme_preset: if mode is .Light { "alabaster" } else { "obsidian" },
+    }
     PlasmaUiState {
         mode,
         logged_in: true,
@@ -547,11 +729,13 @@ pub fn PlasmaUiState.new_demo(mode: ThemeMode) -> PlasmaUiState {
         selected_space_id: move space_id,
         selected_room_id: move room_id,
         show_members: true,
+        right_panel: .RoomInfo,
         create_encrypted: true,
         sliding_sync_active: sliding,
         scroll_req_gen: 1u64,
         scroll_req_mode: if active_div.is_some() { .UnreadOrBottom } else { .Bottom },
         active_unread_divider_id: move active_div,
+        prefs: move demo_prefs,
     }
 }
 
@@ -612,6 +796,17 @@ pub fn PlasmaUiState.apply_snapshot(mut s: PlasmaUiState, move snap: plasma.mode
             .None
         }
     }
+    if s.search_scope_room_id is .Some(scope_rid) {
+        let scope_valid = for r in s.snapshot.rooms {
+            if r.room_id == scope_rid { break true }
+        } else {
+            false
+        }
+        if !scope_valid {
+            s.search_scope_room_id = .None
+        }
+    }
+    let did_fallback_switch = false
     let room_valid = match s.selected_room_id {
         .Some(rid) => for r in s.snapshot.rooms {
             if r.room_id == rid { break true }
@@ -631,7 +826,9 @@ pub fn PlasmaUiState.apply_snapshot(mut s: PlasmaUiState, move snap: plasma.mode
                 s.selected_space_id = .Some(sp.space_id.clone())
             }
         }
-        s.selected_room_id = pick_default_room_for_space(s.snapshot, s.selected_space_id)
+        let fallback_rid = pick_default_room_for_space(s.snapshot, s.selected_space_id) ?? ""
+        let _ = switch_active_room(mut s, fallback_rid, false)
+        did_fallback_switch = true
     }
     let next_rid = s.selected_room_id.clone()
     let new_count: u64 = 0
@@ -649,10 +846,12 @@ pub fn PlasmaUiState.apply_snapshot(mut s: PlasmaUiState, move snap: plasma.mode
         }
     }
     if prev_rid != next_rid {
-        s.active_unread_divider_id = room_divider.clone()
-        s.unread_below_count = 0
-        s.timeline_scrolled_up = false
-        request_timeline_scroll(mut s, if room_divider.is_some() { .UnreadOrBottom } else { .Bottom })
+        if !did_fallback_switch {
+            s.active_unread_divider_id = room_divider.clone()
+            s.unread_below_count = 0
+            s.timeline_scrolled_up = false
+            request_timeline_scroll(mut s, if room_divider.is_some() { .UnreadOrBottom } else { .Bottom })
+        }
     } else if prev_count == 0 && new_count > 0 {
         if s.active_unread_divider_id.is_none() {
             s.active_unread_divider_id = room_divider.clone()
@@ -688,11 +887,588 @@ pub fn PlasmaUiState.apply_snapshot(mut s: PlasmaUiState, move snap: plasma.mode
             }
         }
     }
+    // Reconcile PendingSend entries ONLY by explicit local_send_id (never by body/sender matching).
+    if !s.pending_sends.is_empty() {
+        let kept_pending: Vec<PendingSend> = []
+        for ps in s.pending_sends {
+            let reconciled = if ps.status is .Failed || ps.local_id == 0 {
+                false
+            } else if s.snapshot.messages_by_room.get_view(ps.room_id) is .Some(rmsgs) {
+                for i in 0..rmsgs.len() {
+                    let m = rmsgs[i]
+                    if m.pending_local_echo || m.send_failed || m.delivery_status is .Failed { continue }
+                    if m.local_send_id == ps.local_id {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if !reconciled {
+                kept_pending.push(ps.clone())
+            }
+        }
+        s.pending_sends = move kept_pending
+    }
+    // Complete any pending event jump once the target event is present in the room timeline.
+    if s.pending_jump is .Some(pj) && pj.loading {
+        let target_found = false
+        let target_tr: Option<str> = .None
+        if s.snapshot.messages_by_room.get_view(pj.room_id) is .Some(tmsgs) {
+            for i in 0..tmsgs.len() {
+                if tmsgs[i].event_id == pj.event_id {
+                    target_found = true
+                    target_tr = tmsgs[i].thread_root_id.clone()
+                    break
+                }
+            }
+        }
+        if target_found {
+            let rid = pj.room_id.clone()
+            let ev_id = pj.event_id.clone()
+            complete_event_jump(mut s, rid, ev_id, target_tr)
+        }
+    }
 }
 
 /// Free-function alias for `PlasmaUiState.apply_snapshot`.
 pub fn apply_snapshot(mut s: PlasmaUiState, move snap: plasma.model.UiSnapshot) {
     s.apply_snapshot(move snap)
+}
+
+/// Returns the latest server-confirmed main-timeline event ID in `room_id`, skipping thread replies
+/// and local/pending/failed echoes so read receipts never target non-main-feed or unsent events.
+pub fn latest_main_event_id_in_room(snap: plasma.model.UiSnapshot, room_id: str) -> Option<str> {
+    if snap.messages_by_room.get_view(room_id) is .Some(msgs) {
+        let idx = msgs.len()
+        while idx > 0 {
+            idx -= 1
+            let m = msgs[idx]
+            if m.thread_root_id.is_none()
+                && !m.pending_local_echo
+                && !m.send_failed
+                && !m.event_id.is_empty()
+                && !m.event_id.starts_with(r"$local_")
+                && !m.event_id.starts_with(r"$pending_") {
+                return .Some(m.event_id.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Builds a canonical draft storage key for a room or `(room, thread_root)` pair.
+pub fn draft_key(room_id: str, thread_root: Option<str>) -> str {
+    match thread_root {
+        .Some(tr) if !tr.is_empty() => {
+            let out = room_id.clone()
+            out.push("\x00")
+            out.push(tr)
+            out
+        }
+        _ => room_id.clone()
+    }
+}
+
+/// Builds the canonical cache key for a fetched link preview: `"${room_id}\x00${event_id}"`.
+pub fn link_preview_cache_key(room_id: str, event_id: str) -> str {
+    let out = room_id.clone()
+    out.push("\x00")
+    out.push(event_id)
+    out
+}
+
+/// Centralizes all room transitions: saves outgoing room & thread drafts, restores destination draft,
+/// clears transient per-room overlays/edit/reply/jump state, syncs space if requested, updates
+/// active unread divider & scroll intent, and returns `true` if the selected room changed.
+pub fn switch_active_room(mut s: PlasmaUiState, room_id: str, sync_space: bool) -> bool {
+    let prev_rid = s.selected_room_id.clone()
+    let next_opt: Option<str> = if room_id.is_empty() { .None } else { .Some(room_id.clone()) }
+    let switched = prev_rid != next_opt
+
+    if prev_rid is .Some(prid) && s.active_thread_root_id is .Some(root_id) {
+        let tdk = draft_key(prid, .Some(root_id.clone()))
+        if !s.thread_composer.value.trim().is_empty() {
+            s.drafts_by_context.insert(tdk, s.thread_composer.value.clone())
+        } else {
+            let _ = s.drafts_by_context.remove(tdk)
+        }
+        s.thread_composer.set_multiline("")
+    }
+
+    if switched {
+        if prev_rid is .Some(prid) {
+            if s.typing_active {
+                s.actions.push(.SendTyping { room_id: prid.clone(), typing: false })
+                s.typing_active = false
+            }
+            let dk = draft_key(prid, .None)
+            if s.editing_event_id.is_none() {
+                if !s.composer.value.trim().is_empty() {
+                    s.drafts_by_room.insert(prid.clone(), s.composer.value.clone())
+                    s.drafts_by_context.insert(dk, s.composer.value.clone())
+                } else {
+                    let _ = s.drafts_by_room.remove(prid)
+                    let _ = s.drafts_by_context.remove(dk)
+                }
+            } else if s.pre_edit_draft is .Some(ped) {
+                if !ped.trim().is_empty() {
+                    s.drafts_by_room.insert(prid.clone(), ped.clone())
+                    s.drafts_by_context.insert(dk, ped.clone())
+                } else {
+                    let _ = s.drafts_by_room.remove(prid)
+                    let _ = s.drafts_by_context.remove(dk)
+                }
+            }
+        }
+        if next_opt is .Some(nrid) {
+            let dk_new = draft_key(nrid, .None)
+            let restored = match s.drafts_by_context.get_cloned(dk_new) {
+                .Some(v) => v
+                .None => s.drafts_by_room.get_cloned(nrid) ?? ""
+            }
+            s.composer.set_multiline(restored)
+        } else {
+            s.composer.set_multiline("")
+        }
+    } else if s.editing_event_id.is_some() {
+        let restored = s.pre_edit_draft.clone() ?? ""
+        s.composer.set_multiline(restored)
+    }
+
+    if sync_space {
+        if next_opt is .Some(nrid) {
+            for r in s.snapshot.rooms {
+                if r.room_id == nrid {
+                    if r.kind is .DirectMessage {
+                        s.selected_space_id = .None
+                    } else if r.parent_space_id is .Some(ps) {
+                        s.selected_space_id = .Some(ps.clone())
+                    } else {
+                        s.selected_space_id = .None
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    s.selected_room_id = next_opt.clone()
+    s.staged_attachment = match next_opt {
+        .Some(nrid) => staged_attachment_for(s, nrid)
+        .None => .None
+    }
+
+    s.reply_to = .None
+    s.editing_event_id = .None
+    s.pre_edit_draft = .None
+    s.selected_event_id = .None
+    s.confirm_delete = .None
+    s.quick_react_event_id = .None
+    s.show_autocomplete = false
+    s.autocomplete_items = []
+    s.autocomplete_selected_ix = 0
+    s.room_context_menu = .None
+    s.message_context_menu = .None
+    s.room_info_editing = ""
+    s.room_info_confirm_leave = false
+    s.room_info_picking_notify = false
+    s.pending_jump = .None
+    s.jump_gen = s.jump_gen.wrapping_add(1u64)
+    s.active_thread_root_id = .None
+    if s.right_panel is .Thread { .. } {
+        s.right_panel = if s.show_members { .RoomInfo } else { .None }
+    }
+
+    s.active_unread_divider_id = match next_opt {
+        .Some(nrid) => valid_unread_divider_for_room(s.snapshot, nrid)
+        .None => .None
+    }
+    s.unread_below_count = 0
+    s.timeline_scrolled_up = false
+    request_timeline_scroll(mut s, if s.active_unread_divider_id.is_some() { .UnreadOrBottom } else { .Bottom })
+    switched
+}
+
+/// Completes a jump to `event_id` in `room_id`: opens the thread panel if the event is a thread
+/// reply, or scrolls the main timeline to the event if it is a main-feed message.
+pub fn complete_event_jump(mut s: PlasmaUiState, room_id: str, event_id: str, thread_root: Option<str>) {
+    s.pending_jump = .None
+    s.selected_event_id = .Some(event_id.clone())
+    s.flash_event_id = .Some(event_id.clone())
+    s.flash_until_ms = s.now_ms + 2500
+    match thread_root {
+        .Some(root_id) if !root_id.is_empty() => {
+            s.active_thread_root_id = .Some(root_id.clone())
+            s.right_panel = .Thread { root_id: root_id.clone() }
+            s.show_members = false
+            let dk = draft_key(room_id, .Some(root_id.clone()))
+            let restored = s.drafts_by_context.get_cloned(dk) ?? ""
+            s.thread_composer.set_multiline(restored)
+        }
+        _ => {
+            request_timeline_scroll(mut s, .ToEvent { event_id: event_id.clone() })
+        }
+    }
+}
+
+/// Reconciles an outbound send result (`local_id`) from the Matrix engine.
+pub fn PlasmaUiState.apply_send_result(
+    mut s: PlasmaUiState,
+    local_id: u64,
+    room_id: str,
+    event_id: Option<str>,
+    error: Option<str>,
+) {
+    let next_pending: Vec<PendingSend> = []
+    for ps in s.pending_sends {
+        if ps.local_id == local_id {
+            if error is .Some(err) {
+                let failed = ps.clone()
+                failed.status = .Failed
+                failed.error = .Some(err.clone())
+                next_pending.push(move failed)
+            }
+            // When error is .None, drop from pending_sends (send succeeded).
+        } else {
+            next_pending.push(ps.clone())
+        }
+    }
+    s.pending_sends = move next_pending
+
+    if s.snapshot.messages_by_room.get_cloned(room_id) is .Some(msgs) {
+        let updated = false
+        for i in 0..msgs.len() {
+            if msgs[i].local_send_id == local_id && local_id != 0 {
+                updated = true
+                if error is .Some(err) {
+                    msgs[i].delivery_status = .Failed
+                    msgs[i].send_failed = true
+                    msgs[i].send_error = .Some(err.clone())
+                    msgs[i].pending_local_echo = false
+                } else {
+                    msgs[i].delivery_status = .Sent
+                    msgs[i].send_failed = false
+                    msgs[i].send_error = .None
+                    msgs[i].pending_local_echo = false
+                    if event_id is .Some(ev) && !ev.is_empty() {
+                        msgs[i].event_id = ev.clone()
+                    }
+                }
+                break
+            }
+        }
+        if updated {
+            s.snapshot.messages_by_room.insert(room_id.clone(), move msgs)
+        }
+    }
+}
+
+/// Free-function alias for `PlasmaUiState.apply_send_result`.
+pub fn apply_send_result(
+    mut s: PlasmaUiState,
+    local_id: u64,
+    room_id: str,
+    event_id: Option<str>,
+    error: Option<str>,
+) {
+    s.apply_send_result(local_id, room_id, event_id, error)
+}
+
+/// Attaches a fetched `LinkPreview` to the matching event in `room_id` and caches it across snapshots.
+pub fn PlasmaUiState.apply_link_preview(
+    mut s: PlasmaUiState,
+    room_id: str,
+    event_id: str,
+    preview: Option<plasma.model.LinkPreview>,
+) {
+    let ck = link_preview_cache_key(room_id, event_id)
+    match preview {
+        .Some(lp) => {
+            s.cached_link_previews.insert(ck, lp.clone())
+            if s.snapshot.messages_by_room.get_cloned(room_id) is .Some(msgs) {
+                for i in 0..msgs.len() {
+                    if msgs[i].event_id == event_id {
+                        msgs[i].link_preview = .Some(lp.clone())
+                        s.snapshot.messages_by_room.insert(room_id.clone(), move msgs)
+                        return
+                    }
+                }
+            }
+        }
+        .None => {
+            let _ = s.cached_link_previews.remove(ck)
+            let _ = s.reveal_link_preview_events.remove(event_id)
+            s.toast_text = .Some("No link preview available")
+        }
+    }
+}
+
+/// Free-function alias for `PlasmaUiState.apply_link_preview`.
+pub fn apply_link_preview(
+    mut s: PlasmaUiState,
+    room_id: str,
+    event_id: str,
+    preview: Option<plasma.model.LinkPreview>,
+) {
+    s.apply_link_preview(room_id, event_id, preview)
+}
+
+/// Completes or records an error for an in-flight `PendingJump` event-context fetch.
+pub fn PlasmaUiState.apply_event_context_result(
+    mut s: PlasmaUiState,
+    room_id: str,
+    event_id: str,
+    found: bool,
+    message: str,
+) {
+    let .Some(pj) = s.pending_jump.clone() else { return }
+    if pj.room_id != room_id || pj.event_id != event_id || pj.gen != s.jump_gen {
+        return
+    }
+    if found {
+        let found_tr: Option<str> = .None
+        if s.snapshot.messages_by_room.get_view(room_id) is .Some(msgs) {
+            for i in 0..msgs.len() {
+                if msgs[i].event_id == event_id {
+                    found_tr = msgs[i].thread_root_id.clone()
+                    break
+                }
+            }
+        }
+        complete_event_jump(mut s, room_id, event_id, found_tr)
+    } else {
+        let err_msg = if message.is_empty() { "Message could not be loaded." } else { message.clone() }
+        s.pending_jump = .Some(PendingJump {
+            room_id: room_id.clone(),
+            event_id: event_id.clone(),
+            loading: false,
+            error: .Some(err_msg.clone()),
+            gen: pj.gen,
+        })
+        s.toast_text = .Some(err_msg)
+    }
+}
+
+/// Free-function alias for `PlasmaUiState.apply_event_context_result`.
+pub fn apply_event_context_result(
+    mut s: PlasmaUiState,
+    room_id: str,
+    event_id: str,
+    found: bool,
+    message: str,
+) {
+    s.apply_event_context_result(room_id, event_id, found, message)
+}
+
+priv fn staged_mime_and_is_image(file_path: str) -> (str, bool) {
+    let lo = ascii_lower(file_path)
+    if lo.ends_with(".png") { ("image/png", true) }
+    else if lo.ends_with(".jpg") || lo.ends_with(".jpeg") { ("image/jpeg", true) }
+    else if lo.ends_with(".webp") { ("image/webp", true) }
+    else if lo.ends_with(".gif") { ("image/gif", true) }
+    else if lo.ends_with(".mp3") { ("audio/mpeg", false) }
+    else if lo.ends_with(".ogg") || lo.ends_with(".opus") { ("audio/ogg", false) }
+    else if lo.ends_with(".wav") { ("audio/wav", false) }
+    else if lo.ends_with(".mp4") { ("video/mp4", false) }
+    else if lo.ends_with(".webm") { ("video/webm", false) }
+    else if lo.ends_with(".pdf") { ("application/pdf", false) }
+    else if lo.ends_with(".txt") || lo.ends_with(".md") { ("text/plain", false) }
+    else { ("application/octet-stream", false) }
+}
+
+priv fn staged_basename(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0 {
+        let b = path.byte(i - 1)
+        if b == '/' || b == '\\' {
+            break
+        }
+        i -= 1
+    }
+    if i >= n { return "attachment" }
+    let v: view str = path[i..n]
+    v.to_owned()
+}
+
+/// Returns the staged attachment scoped to `room_id`, if any.
+pub fn staged_attachment_for(s: PlasmaUiState, room_id: str) -> Option<StagedAttachment> {
+    if room_id.is_empty() { return .None }
+    if s.staged_attachments_by_room.get_cloned(room_id) is .Some(att) {
+        return .Some(move att)
+    }
+    if s.staged_attachment is .Some(att) && att.room_id == room_id {
+        return .Some(att.clone())
+    }
+    .None
+}
+
+/// Removes and returns the staged attachment scoped to `room_id`, if any.
+pub fn take_staged_attachment_for(mut s: PlasmaUiState, room_id: str) -> Option<StagedAttachment> {
+    let taken: Option<StagedAttachment> = s.staged_attachments_by_room.remove(room_id)
+    if s.selected_room_id is .Some(cur) && cur == room_id {
+        let cur_att = std.mem.replace(mut s.staged_attachment, .None)
+        if taken.is_none() {
+            if cur_att is .Some(a) && a.room_id == room_id {
+                taken = .Some(move a)
+            }
+        }
+    }
+    taken
+}
+
+/// Stages (or clears, if `file_path` is empty) a local file path scoped to `room_id`.
+pub fn PlasmaUiState.set_staged_attachment_path_for(mut s: PlasmaUiState, room_id: str, file_path: str) {
+    if room_id.is_empty() { return }
+    let trimmed = file_path.trim()
+    if trimmed.is_empty() {
+        let _ = s.staged_attachments_by_room.remove(room_id)
+        if s.selected_room_id is .Some(cur) && cur == room_id {
+            s.staged_attachment = .None
+        }
+        return
+    }
+    let (mime, is_image) = staged_mime_and_is_image(trimmed)
+    let filename = staged_basename(trimmed)
+    let att = StagedAttachment {
+        room_id: room_id.clone(),
+        file_path: trimmed,
+        filename,
+        mime,
+        is_image,
+    }
+    s.staged_attachments_by_room.insert(room_id.clone(), att.clone())
+    if s.selected_room_id is .Some(cur) && cur == room_id {
+        s.staged_attachment = .Some(move att)
+    }
+}
+
+/// Free-function alias for `PlasmaUiState.set_staged_attachment_path_for`.
+pub fn set_staged_attachment_path_for(mut s: PlasmaUiState, room_id: str, file_path: str) {
+    s.set_staged_attachment_path_for(room_id, file_path)
+}
+
+/// Stages a local file path inside the composer strip for the active room.
+pub fn PlasmaUiState.set_staged_attachment_path(mut s: PlasmaUiState, file_path: str) {
+    if s.selected_room_id is .Some(rid) {
+        s.set_staged_attachment_path_for(rid, file_path)
+    } else if file_path.trim().is_empty() {
+        s.staged_attachment = .None
+    }
+}
+
+/// Free-function alias for `PlasmaUiState.set_staged_attachment_path`.
+pub fn set_staged_attachment_path(mut s: PlasmaUiState, file_path: str) {
+    s.set_staged_attachment_path(file_path)
+}
+
+/// Returns unreconciled `PendingSend` items for `(room_id, thread_root)` converted into `TimelineItem`s.
+pub fn merge_pending_sends_into_room(
+    s: PlasmaUiState,
+    room_id: str,
+    thread_root: Option<str>,
+) -> Vec<plasma.model.TimelineItem> {
+    let out: Vec<plasma.model.TimelineItem> = []
+    if s.pending_sends.is_empty() { return out }
+    let me_id = current_user_id(s)
+    let me_name = current_display_name(s)
+    let my_avatar: Option<str> = if s.snapshot.session is .Some(sess) {
+        sess.avatar_mxc.clone()
+    } else {
+        .None
+    }
+    let is_enc = for r in s.snapshot.rooms {
+        if r.room_id == room_id { break r.is_encrypted }
+    } else {
+        false
+    }
+
+    for ps in s.pending_sends {
+        if ps.room_id != room_id { continue }
+        if ps.thread_root_id != thread_root { continue }
+        // Skip if an item with this local_send_id is already present in snapshot.messages_by_room.
+        let already_in_snap = if s.snapshot.messages_by_room.get_view(room_id) is .Some(msgs) {
+            for i in 0..msgs.len() {
+                if msgs[i].local_send_id == ps.local_id && ps.local_id != 0 {
+                    break true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if already_in_snap { continue }
+
+        let ev_id = r"$pending_"
+        std.text.push_u64(mut ev_id, ps.local_id)
+        let body_txt = if !ps.body.is_empty() {
+            ps.body.clone()
+        } else if ps.attachment_path is .Some(ap) {
+            staged_basename(ap)
+        } else {
+            ""
+        }
+        out.push(plasma.model.TimelineItem {
+            event_id: move ev_id,
+            room_id: room_id.clone(),
+            sender: me_id.clone(),
+            sender_name: me_name.clone(),
+            sender_avatar: my_avatar.clone(),
+            origin_server_ts: ps.created_ts,
+            kind: if ps.attachment_path.is_some() { .File } else { .Text },
+            body: move body_txt,
+            reply_to: ps.reply_to.clone(),
+            thread_root_id: ps.thread_root_id.clone(),
+            encrypted: is_enc,
+            verified_sender: true,
+            sender_trust: .VerifiedCrossSigned,
+            pending_local_echo: ps.status is .Sending,
+            send_failed: ps.status is .Failed,
+            local_send_id: ps.local_id,
+            delivery_status: ps.status,
+            send_error: ps.error.clone(),
+        })
+    }
+    out
+}
+
+/// Returns main-timeline messages for `room_id`, excluding thread replies (`thread_root_id.is_some()`)
+/// and appending any unreconciled main-feed `pending_sends`.
+pub fn main_timeline_items(s: PlasmaUiState, room_id: str) -> Vec<plasma.model.TimelineItem> {
+    let out: Vec<plasma.model.TimelineItem> = []
+    if s.snapshot.messages_by_room.get_view(room_id) is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if msgs[i].thread_root_id.is_none() {
+                out.push(msgs[i].clone())
+            }
+        }
+    }
+    let extra = merge_pending_sends_into_room(s, room_id, .None)
+    for item in extra {
+        out.push(item.clone())
+    }
+    out
+}
+
+/// Returns thread reply items for `(room_id, root_id)` plus any unreconciled thread `pending_sends`.
+pub fn thread_reply_items(s: PlasmaUiState, room_id: str, root_id: str) -> Vec<plasma.model.TimelineItem> {
+    let out: Vec<plasma.model.TimelineItem> = []
+    if s.snapshot.messages_by_room.get_view(room_id) is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if msgs[i].thread_root_id is .Some(tr) && tr == root_id {
+                out.push(msgs[i].clone())
+            }
+        }
+    }
+    let extra = merge_pending_sends_into_room(s, room_id, .Some(root_id.clone()))
+    for item in extra {
+        out.push(item.clone())
+    }
+    out
 }
 
 /// Registers an uploaded GPU texture `ui.ImageId` for a Matrix `mxc://` media URI.

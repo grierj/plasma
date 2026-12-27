@@ -196,38 +196,444 @@ priv fn field_caret_color(decl: ui.engine.Decl, styles: [ui.Style], node: u64) -
 }
 
 /// Layers field chrome onto a committed frame in `shown`: widens and slides each field's shaped
-/// run by the horizontal caret scroll so Metal never pre-truncates before shifting, and emits
-/// selection/caret marks in node order without mutating `decl`. Leaves `shown.clip[i]` at its
-/// ancestor clip so outset focus rings remain visible; `encode_gpu` self-clips field text and marks.
+/// run by the horizontal caret scroll so Metal never pre-truncates before shifting, shifts
+/// overflowing multiline fields vertically so the caret stays in view, and emits selection/caret
+/// marks in node order without mutating `decl`. Leaves `shown.clip[i]` at its ancestor clip so
+/// outset focus rings remain visible; `encode_gpu` self-clips field text and marks.
 @budget(max_heap_allocs: 0)
 pub fn refresh_field_chrome<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fields: [ui.engine.FieldBinding], stops: [ui.authority.GlyphStop], laid: Laid, text: T, mut shown: ui.engine.Shown, eph: ui.engine.Ephemera) {
-    provide { NoHostText } { refresh_field_chrome_with(decl, fields, stops, laid, text, mut shown, eph) }
+    let e = eph
+    provide { NoHostText } { refresh_field_chrome_with(decl, fields, stops, laid, text, mut shown, mut e) }
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
 @budget(max_heap_allocs: 0)
-fn refresh_field_chrome_host_text(decl: ui.engine.Decl, fields: [ui.engine.FieldBinding], stops: [ui.authority.GlyphStop], laid: Laid, text: HostText, mut shown: ui.engine.Shown, eph: ui.engine.Ephemera) needs { ui.WindowHost } {
-    provide { LiveHostText(text) } { refresh_field_chrome_with(decl, fields, stops, laid, NoText {}, mut shown, eph) }
+fn refresh_field_chrome_host_text(decl: ui.engine.Decl, fields: [ui.engine.FieldBinding], stops: [ui.authority.GlyphStop], laid: Laid, text: HostText, mut shown: ui.engine.Shown, mut eph: ui.engine.Ephemera) needs { ui.WindowHost } {
+    provide { LiveHostText(text) } { refresh_field_chrome_with(decl, fields, stops, laid, NoText {}, mut shown, mut eph) }
+}
+
+/// Caps per-frame selection highlight rects for a multiline field so `shown.field_paints`
+/// never grows past its pre-reserved `sub_cap(cap, 16, cap * 2)` floor.
+priv const MAX_ML_SEL_RECTS: u64 = 12u64
+
+@budget(max_heap_allocs: 0)
+priv fn ml_step_cluster(bytes: [u8], base: u64, pos: u64, para_end: u64) -> u64 {
+    if pos >= para_end { return para_end }
+    let n = ui.next_utf8_cluster(bytes, base + pos, base + para_end) - base
+    if n > pos { n } else { pos + 1u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ml_span_w<T: ui.engine.TextSystem>(text: T, font: ui.Font, buf: Vec<u8>, at: u32, len: u32) -> f32 needs { HostTextOps } {
+    if len == 0u32 || !(font.effective_pt() > 0.0) { return 0.0 }
+    let w = ui.nonneg_f32(text_line(text, font, buf, at, len).w)
+    if w > 0.0 { return w }
+    let clusters = field_cluster_pos(buf.view_of(), at, len, len).1
+    clusters.to_f32() * font.effective_pt() * 0.6
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ml_line_h_of<T: ui.engine.TextSystem>(text: T, font: ui.Font) -> f32 needs { HostTextOps } {
+    let empty_ink = text_empty(text, font)
+    if std.f32.is_finite(empty_ink.h) && empty_ink.h > 1.0 {
+        empty_ink.h
+    } else if font.effective_pt() > 0.0 {
+        font.effective_pt() * 1.23
+    } else {
+        16.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ml_measure_adv<T: ui.engine.TextSystem>(text: T, font: ui.Font, buf: Vec<u8>, text_at: u32, avail: u32) -> f32 needs { HostTextOps } {
+    let bytes: [u8] = buf.view_of()
+    let base = text_at.to_u64()
+    let len = field_span_avail(bytes, text_at, avail).to_u64()
+    let p: u64 = 0u64
+    while p < len && bytes[base + p] == '\n' { p += 1u64 }
+    if p < len {
+        let q = p
+        let lim = if len - p > 64u64 { p + 64u64 } else { len }
+        while q < lim && bytes[base + q] != '\n' { q += 1u64 }
+        let end = ui.snap_utf8_cluster(bytes, base + p, base + len, base + q) - base
+        let slen = if end > p { end - p } else { ml_step_cluster(bytes, base, p, len) - p }
+        if slen > 0u64 {
+            let scalars: u64 = 0u64
+            for k in p..(p + slen) {
+                if ui.utf8_is_lead(bytes[base + k]) { scalars += 1u64 }
+            }
+            if scalars > 0u64 {
+                let w = ml_span_w(text, font, buf, (base + p).to_u32(), slen.to_u32())
+                if std.f32.is_finite(w) && w > 0.0 {
+                    return w / scalars.to_f32()
+                }
+            }
+        }
+    }
+    let pt = font.effective_pt()
+    if std.f32.is_finite(pt) && pt > 0.0 { pt * 0.55 } else { 7.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ml_line_h_fallback(font: ui.Font) -> f32 {
+    let lh_raw = ui.FontMetrics.fallback(font.effective_scale()).line_h() * font.effective_line_height()
+    if std.f32.is_finite(lh_raw) && lh_raw > 1.0 { lh_raw } else { 16.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ml_metric_text(font: ui.Font, line_h: f32, char_adv: f32) -> (ui.OutlineText, f32) {
+    let sc = font.effective_scale()
+    let lm = font.effective_line_height()
+    let lh = if std.f32.is_finite(line_h) && line_h > 1.0 { line_h } else { ml_line_h_fallback(font) }
+    let adv = if std.f32.is_finite(char_adv) && char_adv > 0.5 {
+        char_adv
+    } else {
+        let pt = font.effective_pt()
+        if std.f32.is_finite(pt) && pt > 0.0 { pt * 0.55 } else { 7.0 }
+    }
+    let base_adv = if sc > 0.0 { adv / sc } else { adv }
+    let base_lh = if sc > 0.0 && lm > 0.0 { lh / (sc * lm) } else { lh }
+    (ui.OutlineText { advance: base_adv, line: base_lh, ascent: base_lh * 0.75, cap: base_lh * 0.5625 }, lh)
+}
+
+/// Advances one greedy word-wrapped visual line inside paragraph `[cur..para_end]` of `buf`
+/// (starting at byte `base`), returning `(line_end, next_cur)` with `next_cur > cur` whenever
+/// `cur < para_end`. Uses bounded exponential galloping + cluster binary search so each visual
+/// line takes O(log L) width probes (O(N log L) across an entire paragraph, 0 heap allocs)
+/// instead of re-measuring the remaining paragraph or scanning oversized words byte-by-byte.
+@budget(max_heap_allocs: 0)
+priv fn ml_next_visual_line<T: ui.engine.TextSystem>(text: T, font: ui.Font, buf: Vec<u8>,
+    base: u64, cur: u64, para_end: u64, box_w: f32) -> (u64, u64) needs { HostTextOps } {
+    if cur >= para_end || !(box_w > 0.0) { return (para_end, para_end) }
+    let bytes: [u8] = buf.view_of()
+    let limit = base + para_end
+    let first = ml_step_cluster(bytes, base, cur, para_end)
+    if first >= para_end { return (para_end, para_end) }
+    if ml_span_w(text, font, buf, (base + cur).to_u32(), (first - cur).to_u32()) > box_w {
+        return (first, first)
+    }
+    // 1. Exponential gallop from an estimated line byte length to bracket the wrap point.
+    let pt = font.effective_pt()
+    let est: u64 = if std.f32.is_finite(pt) && pt > 0.0 {
+        let r = box_w / (pt * 0.55)
+        if !std.f32.is_finite(r) || r < 8.0 { 8u64 } else if r > 512.0 { 512u64 } else { r.to_u64() }
+    } else {
+        32u64
+    }
+    let lo = first
+    let hi = para_end
+    let step = est
+    loop {
+        let rem = para_end - lo
+        let raw_target = if step >= rem { para_end } else { lo + step }
+        let snapped = ui.snap_utf8_cluster(bytes, base + cur, limit, base + raw_target) - base
+        let probe = if snapped > lo { snapped } else { ml_step_cluster(bytes, base, lo, para_end) }
+        let pw = ml_span_w(text, font, buf, (base + cur).to_u32(), (probe - cur).to_u32())
+        if pw <= box_w {
+            lo = probe
+            if lo >= para_end { return (para_end, para_end) }
+            let next_rem = para_end - lo
+            step = if step <= next_rem / 2u64 { step * 2u64 } else { next_rem }
+        } else {
+            hi = probe
+            break
+        }
+    }
+    // 2. Binary search on grapheme cluster boundaries in [lo, hi) for the exact widest fit.
+    loop {
+        let next_lo = ml_step_cluster(bytes, base, lo, hi)
+        if next_lo >= hi { break }
+        let raw_mid = lo + (hi - lo) / 2u64
+        let s_mid = ui.snap_utf8_cluster(bytes, base + cur, limit, base + raw_mid) - base
+        let mid = if s_mid > lo && s_mid < hi { s_mid } else { next_lo }
+        let mw = ml_span_w(text, font, buf, (base + cur).to_u32(), (mid - cur).to_u32())
+        if mw <= box_w { lo = mid } else { hi = mid }
+    }
+    let fit = lo
+    // 3. Break at the last fitting word boundary inside [cur..fit], or hard-break an unbroken word.
+    if bytes[base + fit] == ' ' {
+        if fit > cur && bytes[base + fit - 1u64] == ' ' {
+            return (fit - 1u64, fit)
+        }
+        return (fit, fit + 1u64)
+    }
+    let k = fit
+    while k > cur && bytes[base + k - 1u64] != ' ' { k -= 1u64 }
+    if k > cur { return (k - 1u64, k) }
+    (fit, fit)
+}
+
+/// Binary-searches grapheme cluster boundaries in `[line_start..line_end]` to find the boundary
+/// closest to `local_x`, using O(log L) probes and 0 heap allocations.
+@budget(max_heap_allocs: 0)
+priv fn ml_hit_x_in_line<T: ui.engine.TextSystem>(
+    text: T, font: ui.Font, buf: Vec<u8>, base: u64,
+    line_start: u64, line_end: u64, local_x: f32
+) -> u64 needs { HostTextOps } {
+    if line_end <= line_start || local_x <= 0.0 { return line_start }
+    let full_w = ml_span_w(text, font, buf, (base + line_start).to_u32(), (line_end - line_start).to_u32())
+    if local_x >= full_w { return line_end }
+    let bytes: [u8] = buf.view_of()
+    let limit = base + line_end
+    let lo = line_start
+    let lo_w: f32 = 0.0
+    let hi = line_end
+    let hi_w = full_w
+    loop {
+        let next_lo = ml_step_cluster(bytes, base, lo, hi)
+        if next_lo >= hi {
+            return if (local_x - lo_w) <= (hi_w - local_x) { lo } else { hi }
+        }
+        let raw_mid = lo + (hi - lo) / 2u64
+        let s_mid = ui.snap_utf8_cluster(bytes, base + line_start, limit, base + raw_mid) - base
+        let mid = if s_mid > lo && s_mid < hi { s_mid } else { next_lo }
+        let mw = ml_span_w(text, font, buf, (base + line_start).to_u32(), (mid - line_start).to_u32())
+        if mw <= local_x {
+            lo = mid
+            lo_w = mw
+        } else {
+            hi = mid
+            hi_w = mw
+        }
+    }
+}
+
+/// Hit-tests `(local_x, local_y)` against visual lines broken by the shared `ml_next_visual_line`
+/// helper (handling both explicit `'\n'` and soft-wrapped rows), returning a grapheme byte offset.
+@budget(max_heap_allocs: 0)
+priv fn ml_visual_hit<T: ui.engine.TextSystem>(
+    text: T, font: ui.Font, buf: Vec<u8>, base: u64, avail: u64,
+    tr: ui.Rect, lh: f32, local_x: f32, local_y: f32
+) -> u32 needs { HostTextOps } {
+    if avail == 0u64 { return 0u32 }
+    let wrapped = tr.h > font.effective_pt() * ui.engine.RUN_WRAP_HEIGHT_RATIO
+    let target_row: u64 = if !wrapped || local_y <= 0.0 || !(lh > 0.0) { 0u64 } else { (local_y / lh).to_u64() }
+    let bytes: [u8] = buf.view_of()
+    let row: u64 = 0u64
+    let pick_lo: u64 = 0u64
+    let pick_hi: u64 = avail
+    let found = false
+    let p0: u64 = 0u64
+    loop {
+        let p1 = p0
+        while p1 < avail && bytes[base + p1] != '\n' { p1 += 1u64 }
+        let cur = p0
+        loop {
+            let (l1, next_cur) = if wrapped {
+                ml_next_visual_line(text, font, buf, base, cur, p1, tr.w)
+            } else {
+                (p1, p1)
+            }
+            pick_lo = cur
+            pick_hi = l1
+            if row == target_row {
+                found = true
+                break
+            }
+            row += 1u64
+            if next_cur <= cur || next_cur >= p1 { break }
+            cur = next_cur
+        }
+        if found || p1 >= avail { break }
+        p0 = p1 + 1u64
+    }
+    ml_hit_x_in_line(text, font, buf, base, pick_lo, pick_hi, local_x).to_u32()
+}
+
+/// Emits caret, multi-line selection highlight, vertical viewport scroll slide, and IME cursor
+/// geometry for a focused standalone `.MultiLine` `TextField` without widening its wrapped `TextRun`.
+@budget(max_heap_allocs: 0)
+priv fn paint_multiline_field_chrome<T: ui.engine.TextSystem>(
+    text: T, font: ui.Font, lh: f32, buf: Vec<u8>, base: u64, avail: u64,
+    node: ui.Id, node_ix: u32, at: ui.Rect, tr: ui.Rect,
+    sel_lo: u64, sel_hi: u64, caret_pos: u64,
+    underline_lo: u64, underline_hi: u64, draw_caret: bool,
+    caret_color: ui.Color, selection_color: ui.Color,
+    u16_lo: u32, u16_hi: u32, mut shown: ui.engine.Shown, mut eph: ui.engine.Ephemera
+) needs { HostTextOps } {
+    if tr.w <= 0.0 {
+        eph.field_scroll_id = node
+        eph.field_scroll_y = 0.0
+        return
+    }
+    let wrapped = tr.h > font.effective_pt() * ui.engine.RUN_WRAP_HEIGHT_RATIO
+    let ox = tr.x - at.x
+    let oy = tr.y - at.y
+    let caret_h = if wrapped { lh } else if tr.h > 0.0 { tr.h } else { lh }
+    let bytes: [u8] = buf.view_of()
+    // Pass 1: locate the caret's visual line and measure total visual lines so we can keep
+    // the caret line inside `[scroll_y, scroll_y + tr.h]` before emitting chrome rects.
+    let caret_found = false
+    let caret_x_off: f32 = 0.0
+    let caret_line_idx: u64 = 0u64
+    let total_lines: u64 = 0u64
+    let p0: u64 = 0u64
+    loop {
+        let p1 = p0
+        while p1 < avail && bytes[base + p1] != '\n' { p1 += 1u64 }
+        let cur = p0
+        loop {
+            let (l1, next_cur) = if wrapped {
+                ml_next_visual_line(text, font, buf, base, cur, p1, tr.w)
+            } else {
+                (p1, p1)
+            }
+            if !caret_found && caret_pos >= cur && (caret_pos <= l1 || (caret_pos < next_cur && next_cur > l1)) {
+                caret_x_off = if caret_pos <= cur { 0.0 } else { ml_span_w(text, font, buf, (base + cur).to_u32(), (caret_pos - cur).to_u32()) }
+                caret_line_idx = total_lines
+                caret_found = true
+            }
+            total_lines += 1u64
+            if next_cur <= cur || next_cur >= p1 { break }
+            cur = next_cur
+        }
+        if p1 >= avail { break }
+        p0 = p1 + 1u64
+    }
+    let content_h = if wrapped { total_lines.to_f32() * lh } else { caret_h }
+    let max_scroll = if wrapped && content_h > tr.h { content_h - tr.h } else { 0.0 }
+    let prev_scroll = if eph.field_scroll_id == node && std.f32.is_finite(eph.field_scroll_y) && eph.field_scroll_y > 0.0 {
+        eph.field_scroll_y
+    } else {
+        0.0
+    }
+    let caret_top = if wrapped { caret_line_idx.to_f32() * lh } else { 0.0 }
+    let caret_bot = caret_top + caret_h
+    let scroll_y: f32 = if wrapped && max_scroll > 0.0 {
+        let s = field_clamp_f32(prev_scroll, 0.0, max_scroll)
+        let s2 = if caret_top < s {
+            caret_top
+        } else if caret_bot > s + tr.h {
+            caret_bot - tr.h
+        } else {
+            s
+        }
+        field_clamp_f32(s2, 0.0, max_scroll)
+    } else {
+        0.0
+    }
+    eph.field_scroll_id = node
+    eph.field_scroll_y = scroll_y
+    if scroll_y > 0.0 {
+        let min_h = std.num.max<f32>(content_h + 4.0, tr.h + scroll_y + 4.0)
+        shown.field_slides.push(ui.engine.TextSlide {
+            node: node_ix
+            dx: 0.0
+            dy: 0.0 - scroll_y
+            fade_y: 0.0
+            min_w: 0.0
+            min_h
+        })
+    }
+    // Pass 2 (only when a selection or IME underline exists): emit rects shifted by `-scroll_y`
+    // and vertically clipped to `[oy, oy + tr.h]`.
+    if sel_lo < sel_hi || underline_lo < underline_hi {
+        let sel_rects: u64 = 0u64
+        let line_idx: u64 = 0u64
+        let sp0: u64 = 0u64
+        loop {
+            let sp1 = sp0
+            while sp1 < avail && bytes[base + sp1] != '\n' { sp1 += 1u64 }
+            let cur = sp0
+            loop {
+                let (l1, next_cur) = if wrapped {
+                    ml_next_visual_line(text, font, buf, base, cur, sp1, tr.w)
+                } else {
+                    (sp1, sp1)
+                }
+                let ly = if wrapped { oy + line_idx.to_f32() * lh - scroll_y } else { oy }
+                let ry0 = std.num.max<f32>(ly, oy)
+                let ry1 = std.num.min<f32>(ly + caret_h, oy + tr.h)
+                let vis_line = ry1 > ry0
+                if sel_lo < sel_hi && vis_line && sel_rects < MAX_ML_SEL_RECTS {
+                    let ov_lo = if sel_lo > cur { sel_lo } else { cur }
+                    let ov_hi = if sel_hi < l1 { sel_hi } else { l1 }
+                    let crosses_nl = l1 == sp1 && sp1 < avail && sel_lo <= sp1 && sel_hi > sp1
+                    if ov_hi > ov_lo || crosses_nl {
+                        let sx0 = if ov_lo <= cur { 0.0 } else { ml_span_w(text, font, buf, (base + cur).to_u32(), (ov_lo - cur).to_u32()) }
+                        let sx1_base = if ov_hi <= cur { 0.0 } else { ml_span_w(text, font, buf, (base + cur).to_u32(), (ov_hi - cur).to_u32()) }
+                        let sx1 = if crosses_nl { sx1_base + 4.0 } else { sx1_base }
+                        let sw = ui.nonneg_f32(std.num.min<f32>(sx1, tr.w) - sx0)
+                        if sw > 0.0 {
+                            shown.field_paints.push(ui.engine.PaintAt {
+                                node: node_ix
+                                mark: ui.PaintRect { at: ui.Rect.new(ox + sx0, ry0, sw, ry1 - ry0), fill: selection_color }
+                            })
+                            sel_rects += 1u64
+                        }
+                    }
+                }
+                if underline_lo < underline_hi && vis_line && sel_rects < MAX_ML_SEL_RECTS {
+                    let uo_lo = if underline_lo > cur { underline_lo } else { cur }
+                    let uo_hi = if underline_hi < l1 { underline_hi } else { l1 }
+                    if uo_hi > uo_lo {
+                        let ux0 = if uo_lo <= cur { 0.0 } else { ml_span_w(text, font, buf, (base + cur).to_u32(), (uo_lo - cur).to_u32()) }
+                        let ux1 = ml_span_w(text, font, buf, (base + cur).to_u32(), (uo_hi - cur).to_u32())
+                        let uw = ui.nonneg_f32(std.num.min<f32>(ux1, tr.w) - ux0)
+                        let uh = if caret_h < 1.5 { caret_h } else { 1.5 }
+                        let uy = ly + (if caret_h > uh { caret_h - uh } else { 0.0 })
+                        if uw > 0.0 && uh > 0.0 && uy >= oy && uy + uh <= oy + tr.h {
+                            shown.field_paints.push(ui.engine.PaintAt {
+                                node: node_ix
+                                mark: ui.PaintRect { at: ui.Rect.new(ox + ux0, uy, uw, uh), fill: caret_color }
+                                caret_ink: true
+                            })
+                            sel_rects += 1u64
+                        }
+                    }
+                }
+                line_idx += 1u64
+                if next_cur <= cur || next_cur >= sp1 { break }
+                cur = next_cur
+            }
+            if sp1 >= avail { break }
+            sp0 = sp1 + 1u64
+        }
+    }
+    let caret_x_local = ox + caret_x_off
+    let caret_y_local = oy + caret_top - scroll_y
+    let cx = if at.w >= 1.5 && caret_x_local > at.w - 1.5 { at.w - 1.5 } else if caret_x_local < 0.0 { 0.0 } else { caret_x_local }
+    let cy_max = if tr.h >= caret_h { oy + tr.h - caret_h } else { oy }
+    let cy = field_clamp_f32(caret_y_local, oy, cy_max)
+    if draw_caret {
+        shown.field_paints.push(ui.engine.PaintAt {
+            node: node_ix
+            mark: ui.PaintRect { at: ui.Rect.new(cx, cy, 1.5, caret_h), fill: caret_color }
+            caret_ink: true
+        })
+    }
+    shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + cy, 1.5, caret_h), u16_lo, u16_hi)
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
 @budget(max_heap_allocs: 0)
-fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fields: [ui.engine.FieldBinding], stops: [ui.authority.GlyphStop], laid: Laid, text: T, mut shown: ui.engine.Shown, eph: ui.engine.Ephemera) needs { HostTextOps } {
+fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fields: [ui.engine.FieldBinding], stops: [ui.authority.GlyphStop], laid: Laid, text: T, mut shown: ui.engine.Shown, mut eph: ui.engine.Ephemera) needs { HostTextOps } {
     shown.field_slides.clear()
+    shown.field_metrics.clear()
     shown.field_paints.clear()
     shown.field_text.clear()
     shown.field_preedit_node = ui.NO_NODE
     shown.ime_cursor = ui.ImeCursor.inactive()
-    if fields.len == 0 { return }
+    if fields.len == 0 {
+        eph.field_scroll_id = ui.Id.none()
+        eph.field_scroll_y = 0.0
+        return
+    }
+    let seen_ml_scroll = false
     let selection_color = ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
     for f in fields {
         let i = f.node.to_u64()
         if i >= shown.presented.len() || i >= decl.len() || i >= shown.style.len() { continue }
         let at = shown.presented[i]
-        if !(f.kind is .SingleLine) { continue }
+        if f.editor is .Some(_) { continue }
         let st = shown.style[i]
         let caret_color = field_caret_color(decl, shown.style.view_of(), i)
-        let tr = button_text_rect_in(at, st.pad, laid.is_cell_medium())
+        let is_ml = f.kind is .MultiLine
+        let tr = if is_ml {
+            editor_text_rect_in(at, st.pad, laid.is_cell_medium())
+        } else {
+            button_text_rect_in(at, st.pad, laid.is_cell_medium())
+        }
         let value_len = f.value_len
         let text_at = decl.text_at[i]
         let bytes: [u8] = decl.bytes.view_of()
@@ -259,6 +665,45 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
                 if plen > 0u32 { .Some((plen, p.cursor_start, p.cursor_end)) } else { .None }
             }
             .None => .None
+        }
+        if is_ml {
+            let run_face = ui.engine.effective_face(decl.font[i], st)
+            let run_font = if run_face == decl.font[i].face { decl.font[i] } else { ui.Font { face: run_face, ..decl.font[i] } }
+            let avail = field_span_avail(bytes, text_at, value_len)
+            let lh = ml_line_h_of(text, run_font)
+            let adv = ml_measure_adv(text, run_font, decl.bytes, text_at, avail)
+            shown.field_metrics.push(ui.engine.FieldMetrics { node: f.node, line_h: lh, char_adv: adv })
+            if !focused { continue }
+            seen_ml_scroll = true
+            if pre_info is .Some((plen, p_cs, p_ce)) {
+                let base = text_at.to_u64()
+                let lo = if sel_lo <= avail { sel_lo } else { avail }
+                let hi = if sel_hi <= avail { if sel_hi >= lo { sel_hi } else { lo } } else { avail }
+                shown.field_text.push_bytes(bytes[base..base + lo.to_u64()])
+                shown.field_text.push_bytes(pre_bytes[0u64..plen.to_u64()])
+                shown.field_text.push_bytes(bytes[base + hi.to_u64()..base + avail.to_u64()])
+                shown.field_preedit_node = f.node
+                let comp_len = field_u64_to_u32(shown.field_text.len())
+                let cs = clamp_field_offset(pre_bytes, 0u32, plen, p_cs.to_u64())
+                let ce = clamp_field_offset(pre_bytes, 0u32, plen, p_ce.to_u64())
+                let mark_hi = field_clamp_u32(lo + plen, comp_len)
+                let clause_lo = field_clamp_u32(lo + (if cs <= ce { cs } else { ce }), mark_hi)
+                let clause_hi = field_clamp_u32(lo + (if cs <= ce { ce } else { cs }), mark_hi)
+                let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), lo.to_u64(), lo.to_u64())
+                let u16_hi = if lo == hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), hi.to_u64(), hi.to_u64()) }
+                paint_multiline_field_chrome(text, run_font, lh, shown.field_text, 0u64, comp_len.to_u64(),
+                    f.id, f.node, at, tr, clause_lo.to_u64(), clause_hi.to_u64(), clause_hi.to_u64(),
+                    lo.to_u64(), mark_hi.to_u64(), clause_lo == clause_hi,
+                    caret_color, selection_color, u16_lo, u16_hi, mut shown, mut eph)
+                continue
+            }
+            let caret_clamped = clamp_field_offset(bytes, text_at, value_len, head.to_u64())
+            let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), sel_lo.to_u64(), sel_lo.to_u64())
+            let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
+            paint_multiline_field_chrome(text, run_font, lh, decl.bytes, text_at.to_u64(), avail.to_u64(),
+                f.id, f.node, at, tr, sel_lo.to_u64(), sel_hi.to_u64(), caret_clamped.to_u64(),
+                0u64, 0u64, true, caret_color, selection_color, u16_lo, u16_hi, mut shown, mut eph)
+            continue
         }
         let room = if tr.w > 1.5 { tr.w - 1.5 } else { 0.0 }
         let margin = if room * 0.2 > 14.0 { 14.0 } else if room * 0.2 > 0.0 { room * 0.2 } else { 0.0 }
@@ -374,6 +819,10 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
         shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
     }
+    if !seen_ml_scroll {
+        eph.field_scroll_id = ui.Id.none()
+        eph.field_scroll_y = 0.0
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -415,7 +864,7 @@ fn current_span<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<(u32, u32)> {
 fn focused_single_field<Msg>(w: ui.Scene<Msg>) -> Option<FieldBinding> {
     let .Some(caret) = w.eph.caret else { return .None }
     let .Some(f) = current_field(w, caret.field) else { return .None }
-    if f.kind is .SingleLine && !f.read_only { .Some(f) } else { .None }
+    if f.editor is .None && !f.read_only { .Some(f) } else { .None }
 }
 
 @budget(max_heap_allocs: 0)
@@ -431,6 +880,7 @@ fn input_selection<Msg>(w: ui.Scene<Msg>, field: ui.Id, f: FieldBinding) -> ui.F
 
 @budget(max_heap_allocs: 0)
 fn sync_field_eph<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, sel: ui.FieldSelection) -> bool {
+    w.eph.caret_goal_x = -1.0
     if sel.anchor == sel.caret { w.eph.caret_to(field, field_u64_to_u32(sel.caret)) }
     else { w.eph.select(field, field_u64_to_u32(sel.anchor), field_u64_to_u32(sel.caret)) }
 }
@@ -477,7 +927,7 @@ fn flush_deferred_selection<Msg>(mut w: ui.Scene<Msg>) -> bool {
     if field_busy_local(w, id) { return false }
     w.eph.deferred_selection = .None
     let .Some(f) = current_field(w, id) else { return false }
-    if !(f.kind is .SingleLine) || f.read_only { return false }
+    if f.editor is .Some(_) || f.read_only { return false }
     if field_owner(w, id) != def.owner || f.text_rev != def.text_rev { return false }
     let clamped = clamp_field_selection(w, id, ui.FieldSelection { anchor: def.anchor, caret: def.caret })
     sync_field_eph(mut w, id, clamped)
@@ -493,7 +943,7 @@ fn reconcile_field_selection<Msg>(mut w: ui.Scene<Msg>) -> bool {
     let id = w.eph.focus
     if id.is_none() { return false }
     let .Some(f) = current_field(w, id) else { return false }
-    if !(f.kind is .SingleLine) { return false }
+    if f.editor is .Some(_) { return false }
     if f.read_only {
         let changed = false
         if w.eph.caret is .Some(c) && c.field == id { w.eph.caret = .None; changed = true }
@@ -587,7 +1037,7 @@ fn field_change_at<Msg>(w: ui.Scene<Msg>,
 fn mirror_direct_field_selection<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, owner_before: ui.authority.Owner) {
     if w.eph.focus != field || field_owner(w, field) != owner_before { return }
     let .Some(fresh) = current_field(w, field) else { return }
-    if !(fresh.kind is .SingleLine) || fresh.read_only { return }
+    if fresh.editor is .Some(_) || fresh.read_only { return }
     let next = DeclaredSelection {
         owner: owner_before
         text_rev: fresh.text_rev
@@ -609,7 +1059,7 @@ fn finish_field_change<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, operation: ui.Fi
     owner_before: ui.authority.Owner, prev_decl: Option<DeclaredSelection>) {
     if w.eph.focus != field || field_owner(w, field) != owner_before { return }
     if current_field(w, field) is .Some(fresh) {
-        if !(fresh.kind is .SingleLine) || fresh.read_only { return }
+        if fresh.editor is .Some(_) || fresh.read_only { return }
         let next = DeclaredSelection {
             owner: owner_before
             text_rev: fresh.text_rev
@@ -711,7 +1161,10 @@ pub fn host_clipboard_write(host: u64, text: str) -> bool needs { ui.WindowHost 
 fn host_write_selection<Msg>(mut w: ui.Scene<Msg>, host: u64, id: ui.Id) -> ui.HostClip needs { ui.WindowHost } {
     let _ = flush_deferred_selection(mut w)
     let .Some(r) = w.field_route(id) else { return .Rejected }
-    if !(r.kind is .SingleLine) { return .Rejected }
+    if r.kind is .MultiLine {
+        let .Some(f) = current_field(w, id) else { return .Rejected }
+        if f.editor is .Some(_) || f.read_only { return .Rejected }
+    }
     let .Some(sel_text) = field_selection_text(w, id) else { return .Rejected }
     if !host_clipboard_write(host, sel_text) { return .Rejected }
     w.clipboard = move sel_text
@@ -780,14 +1233,16 @@ fn field_paste<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> 
     let gate = w.host_clip
     w.host_clip = .Local
     if gate is .Rejected || w.clipboard.len == 0 { return .None }
-    let clean = ui.field_single_line(w.clipboard)
+    let is_ml = current_field(w, field) is .Some(f) && f.kind is .MultiLine
+    let clean = if is_ml { ui.field_multiline(w.clipboard) } else { ui.field_single_line(w.clipboard) }
     if clean.len == 0u64 { return .None }
     field_change(mut w, field, ui.FieldOperation.Paste, move clean)
 }
 
-/// Normalizes `text` using `ui.field_single_line` rules while remapping UTF-8 byte offsets
-/// `cursor_start` and `cursor_end` into the cleaned text (snapping mid-scalar offsets down).
-priv fn field_single_line_with_cursors(text: str, cursor_start: u32, cursor_end: u32) -> (str, u32, u32) {
+/// Normalizes `text` using `ui.field_single_line` or `ui.field_multiline` rules while remapping
+/// UTF-8 byte offsets `cursor_start` and `cursor_end` into the cleaned text (snapping mid-scalar
+/// offsets down).
+priv fn field_normalize_with_cursors(text: str, cursor_start: u32, cursor_end: u32, multiline: bool) -> (str, u32, u32) {
     let out: str = ""
     std.text.reserve(mut out, text.len)
     let raw_s = cursor_start.to_u64()
@@ -804,8 +1259,10 @@ priv fn field_single_line_with_cursors(text: str, cursor_start: u32, cursor_end:
             continue
         }
         cr = c.c == '\r'
-        if cr || c.c == '\n' || c.c == '\t' || c.c == 0x2028 || c.c == 0x2029 || c.c == 0x85 {
-            out.push(" ")
+        if cr || c.c == '\n' || c.c == 0x2028 || c.c == 0x2029 || c.c == 0x85 {
+            out.push(if multiline { "\n" } else { " " })
+        } else if c.c == '\t' {
+            out.push(if multiline { "    " } else { " " })
         } else if c.c >= 32 && (c.c < 127 || c.c >= 160) {
             out.push_char(c.c)
         }
@@ -817,7 +1274,7 @@ priv fn field_single_line_with_cursors(text: str, cursor_start: u32, cursor_end:
 
 fn field_preedit<Msg>(mut w: ui.Scene<Msg>, text: str, cursor_start: u32, cursor_end: u32) -> bool {
     let .Some(f) = focused_single_field(w) else { return false }
-    let (clean, cs, ce) = field_single_line_with_cursors(text, cursor_start, cursor_end)
+    let (clean, cs, ce) = field_normalize_with_cursors(text, cursor_start, cursor_end, f.kind is .MultiLine)
     if clean.len == 0u64 {
         return w.eph.clear_preedit()
     }
@@ -829,7 +1286,7 @@ fn field_commit<Msg>(mut w: ui.Scene<Msg>, text: str, composed: bool) -> CommitP
     let .Some(f) = focused_single_field(w) else { return CommitPrep { pending: .None, had: false } }
     let field = f.id
     let (had, pre) = w.eph.take_commit_preedit(field)
-    let clean = ui.field_single_line(text)
+    let clean = if f.kind is .MultiLine { ui.field_multiline(text) } else { ui.field_single_line(text) }
     if clean.len == 0u64 {
         let flushed = flush_deferred_selection(mut w)
         return CommitPrep { pending: .None, had: had || flushed }
@@ -846,7 +1303,7 @@ fn field_commit<Msg>(mut w: ui.Scene<Msg>, text: str, composed: bool) -> CommitP
 @budget(max_heap_allocs: 0)
 fn place_field_focus<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) -> bool {
     let .Some(f) = current_field(w, id) else { return false }
-    if !(f.kind is .SingleLine) || f.read_only { return false }
+    if f.editor is .Some(_) || f.read_only { return false }
     let owner = field_owner(w, id)
     w.eph.focus_owner = .Some(owner)
     ack_declared_selection(mut w, owner, f)
@@ -879,10 +1336,10 @@ priv fn field_hit_clusters(bytes: [u8], span: (u32, u32), local_x: f32, width: f
 }
 
 /// Advances `cursor` through `shown.field_slides` (emitted in ascending node order by
-/// `refresh_field_chrome`) to return `(dx, min_w)` for `row`, or `(0.0, 0.0)` if absent.
+/// `refresh_field_chrome`) to return `(dx, dy, min_w)` for `row`, or `(0.0, 0.0, 0.0)` if absent.
 /// Resets only when a caller moves backwards past an already-consumed slide.
 @budget(max_heap_allocs: 0)
-fn field_slide_info(shown: ui.engine.Shown, row: u64, mut cursor: u64) -> (f32, f32) {
+fn field_slide_info(shown: ui.engine.Shown, row: u64, mut cursor: u64) -> (f32, f32, f32) {
     let n = shown.field_slides.len()
     if cursor > n { cursor = n }
     if cursor > 0u64 && shown.field_slides[cursor - 1u64].node.to_u64() >= row { cursor = 0u64 }
@@ -890,7 +1347,28 @@ fn field_slide_info(shown: ui.engine.Shown, row: u64, mut cursor: u64) -> (f32, 
     if cursor < n && shown.field_slides[cursor].node.to_u64() == row {
         let s = shown.field_slides[cursor]
         cursor += 1u64
-        return (s.dx, s.min_w)
+        return (s.dx, s.dy, s.min_w)
+    }
+    (0.0, 0.0, 0.0)
+}
+
+/// Binary-searches `shown.field_metrics` (emitted in ascending node order) to return
+/// `(line_h, char_adv)` for `row`, or `(0.0, 0.0)` if absent.
+@budget(max_heap_allocs: 0)
+fn field_metrics_for(shown: ui.engine.Shown, row: u64) -> (f32, f32) {
+    let lo: u64 = 0u64
+    let hi = shown.field_metrics.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let n = shown.field_metrics[mid].node.to_u64()
+        if n == row {
+            let m = shown.field_metrics[mid]
+            return (m.line_h, m.char_adv)
+        } else if n < row {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
     }
     (0.0, 0.0)
 }
@@ -905,7 +1383,7 @@ priv fn clamp_field_offset(bytes: [u8], at: u32, len: u32, pos: u64) -> u32 {
 fn prior_field_sel<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.FieldSelection> {
     if id.is_none() { return .None }
     let f = current_field(w, id)?
-    if !(f.kind is .SingleLine) { return .None }
+    if f.editor is .Some(_) { return .None }
     let raw = input_selection(w, id, f)
     let .Some(span) = current_span(w, id) else { return .Some(f.selection) }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
@@ -914,14 +1392,33 @@ fn prior_field_sel<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.FieldSelection
     .Some(ui.FieldSelection { anchor, caret })
 }
 
+/// Resolves the effective font for node `node` in the active declaration (`draft` or committed `slab`).
+@budget(max_heap_allocs: 0)
+priv fn field_run_font<Msg>(w: ui.Scene<Msg>, node: u64) -> ui.Font {
+    let base_font = if w.staged {
+        if node < w.draft.decl.font.len() { w.draft.decl.font[node] } else { ui.Font.body() }
+    } else {
+        if node < w.slab.v.decl.font.len() { w.slab.v.decl.font[node] } else { ui.Font.body() }
+    }
+    let st = if w.staged {
+        w.draft.decl.style_of(node)
+    } else if node < w.slab.shown.style.len() {
+        w.slab.shown.style[node]
+    } else {
+        w.slab.v.decl.style_of(node)
+    }
+    let run_face = ui.engine.effective_face(base_font, st)
+    if run_face == base_font.face { base_font } else { ui.Font { face: run_face, ..base_font } }
+}
+
 /// Hit-tests a pointer press against the confirmed `FieldRoute` and `DisplayedField`
 /// only when the displayed text revision matches the live field revision. When the
 /// displayed text revision is stale, rejects the stale coordinate hit and preserves
 /// the live selection rather than mixing confirmed geometry with unconfirmed glyphs.
 @budget(max_heap_allocs: 0)
-fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui.FieldSelection>) -> bool {
+fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, y: f32, keep: Option<ui.FieldSelection>) -> bool {
     let .Some(f) = current_field(w, id) else { return false }
-    if !(f.kind is .SingleLine) || f.read_only { return false }
+    if f.editor is .Some(_) || f.read_only { return false }
     let owner = field_owner(w, id)
     let acquiring = match w.eph.declared_selection {
         .Some(d) => d.owner != owner
@@ -930,15 +1427,34 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
     if acquiring { ack_declared_selection(mut w, owner, f) }
     w.eph.focus_owner = .Some(owner)
     w.eph.deferred_selection = .None
+    w.eph.caret_goal_x = -1.0
     let canceled = if w.eph.preedit is .Some(p) && p.field == id { w.eph.cancel_preedit() } else { false }
     let fallback = keep ?? f.selection
     let .Some(route) = w.pointer_field_route(id) else { return sync_field_eph(mut w, id, fallback) || canceled }
-    if !(route.kind is .SingleLine) { return canceled }
     let .Some(df) = w.pointer_displayed_field(route.target) else { return sync_field_eph(mut w, id, fallback) || canceled }
     if route.text_rev != f.text_rev {
         return sync_field_eph(mut w, id, fallback) || canceled
     }
     let tr = df.text_rect
+    if f.kind is .MultiLine {
+        let .Some(span) = current_span(w, id) else { return sync_field_eph(mut w, id, fallback) || canceled }
+        if span.1 != df.value_len { return sync_field_eph(mut w, id, fallback) || canceled }
+        let run_font = field_run_font(w, f.node.to_u64())
+        let scroll_y = if df.slide_dy < 0.0 { 0.0 - df.slide_dy } else { 0.0 }
+        let (metric_text, lh) = ml_metric_text(run_font, df.line_h, df.char_adv)
+        let off = if w.staged {
+            let avail = field_span_avail(w.draft.decl.bytes.view_of(), span.0, span.1).to_u64()
+            provide { NoHostText } {
+                ml_visual_hit(metric_text, run_font, w.draft.decl.bytes, span.0.to_u64(), avail, tr, lh, x - tr.x, (y - tr.y) + scroll_y)
+            }
+        } else {
+            let avail = field_span_avail(w.slab.v.decl.bytes.view_of(), span.0, span.1).to_u64()
+            provide { NoHostText } {
+                ml_visual_hit(metric_text, run_font, w.slab.v.decl.bytes, span.0.to_u64(), avail, tr, lh, x - tr.x, (y - tr.y) + scroll_y)
+            }
+        }
+        return sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
+    }
     let base_x = (x - tr.x) - df.slide_dx
     let rstops: [ui.authority.GlyphStop] = if w.routing.pointer_frozen { w.routing.pointer_routes.stops.view_of() } else { w.latch.routes().stops.view_of() }
     if field_stops_valid(rstops, route.first_stop, route.stop_count) {
@@ -979,6 +1495,7 @@ fn step_caret_key<Msg>(mut w: ui.Scene<Msg>, unit: ui.CaretUnit, go_right: bool,
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
     let avail = field_span_avail(bytes, span.0, span.1)
     let caret = field_clamp_u32(value.at, avail)
+    w.eph.caret_goal_x = -1.0
     let next = ui.edit_step(bytes, span.0.to_u64(), avail.to_u64(), caret.to_u64(), go_right, unit).to_u32()
     if shift {
         let anchor: u32 = match w.eph.selection {
@@ -996,11 +1513,154 @@ fn step_caret_key<Msg>(mut w: ui.Scene<Msg>, unit: ui.CaretUnit, go_right: bool,
     }
 }
 
+/// Computes the vertical caret target `(target_byte, next_goal_x)` in `buf[base..base+avail]`
+/// without cloning `buf`.
+@budget(max_heap_allocs: 0)
+priv fn ml_vertical_target(
+    metric_text: ui.OutlineText, run_font: ui.Font, buf: Vec<u8>,
+    base: u64, avail: u32, tr: ui.Rect, wrapped: bool,
+    start_pos: u64, down: bool, has_goal: bool, prev_goal_x: f32
+) -> (u32, f32) {
+    let bytes: [u8] = buf.view_of()
+    let avail_u = avail.to_u64()
+    let has_prev = false
+    let prev_l0: u64 = 0u64
+    let prev_l1: u64 = 0u64
+    let found_cur = false
+    let cur_x: f32 = 0.0
+    let has_next = false
+    let next_l0: u64 = 0u64
+    let next_l1: u64 = 0u64
+    provide { NoHostText } {
+        let p0: u64 = 0u64
+        loop {
+            let p1 = p0
+            while p1 < avail_u && bytes[base + p1] != '\n' { p1 += 1u64 }
+            let cur = p0
+            let stop_all = false
+            loop {
+                let (l1, next_cur) = if wrapped {
+                    ml_next_visual_line(metric_text, run_font, buf, base, cur, p1, tr.w)
+                } else {
+                    (p1, p1)
+                }
+                if found_cur {
+                    next_l0 = cur
+                    next_l1 = l1
+                    has_next = true
+                    stop_all = true
+                    break
+                } else if start_pos >= cur && (start_pos <= l1 || (start_pos < next_cur && next_cur > l1)) {
+                    found_cur = true
+                    cur_x = if start_pos <= cur {
+                        0.0
+                    } else {
+                        ml_span_w(metric_text, run_font, buf, (base + cur).to_u32(), (start_pos - cur).to_u32())
+                    }
+                    if !down {
+                        stop_all = true
+                        break
+                    }
+                } else {
+                    has_prev = true
+                    prev_l0 = cur
+                    prev_l1 = l1
+                }
+                if next_cur <= cur || next_cur >= p1 { break }
+                cur = next_cur
+            }
+            if stop_all || p1 >= avail_u { break }
+            p0 = p1 + 1u64
+        }
+    }
+    let goal_x = if has_goal { prev_goal_x } else { cur_x }
+    if down {
+        if has_next {
+            let t = provide { NoHostText } { ml_hit_x_in_line(metric_text, run_font, buf, base, next_l0, next_l1, goal_x).to_u32() }
+            (t, goal_x)
+        } else {
+            (avail, -1.0)
+        }
+    } else {
+        if has_prev {
+            let t = provide { NoHostText } { ml_hit_x_in_line(metric_text, run_font, buf, base, prev_l0, prev_l1, goal_x).to_u32() }
+            (t, goal_x)
+        } else {
+            (0u32, -1.0)
+        }
+    }
+}
+
+/// Moves the focused `.MultiLine` field's caret one visual line up or down using the shared
+/// `ml_next_visual_line` helper, preserving horizontal `caret_goal_x` across consecutive
+/// vertical steps; `shift` extends the selection from its anchor.
+@budget(max_heap_allocs: 0)
+fn step_multiline_vertical_caret<Msg>(mut w: ui.Scene<Msg>, down: bool, shift: bool) -> ui.engine.FrameKind {
+    let .Some(value) = w.eph.caret else { return ui.engine.FrameKind.Idle }
+    let stale = w.pending is .Rebuild { cause } && !(cause is .Motion)
+    if (w.latch.routes().stamp.rev != w.routing.revision || stale) && !w.staged { return .Idle }
+    if w.authority.right(value.field.bits) is .Some(_) && w.field_route(value.field) is .None { return .Idle }
+    let .Some(f) = current_field(w, value.field) else { return .Idle }
+    if !(f.kind is .MultiLine) { return .Idle }
+    let .Some(span) = current_span(w, value.field) else { return .Idle }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let avail = field_span_avail(bytes, span.0, span.1)
+    let caret = field_clamp_u32(value.at, avail)
+    let start_pos: u64 = if shift {
+        caret.to_u64()
+    } else {
+        match active_sel_bounds(w.eph, value.field, avail) {
+            .Some(bounds) => if down { bounds.1.to_u64() } else { bounds.0.to_u64() }
+            .None => caret.to_u64()
+        }
+    }
+    let node = f.node.to_u64()
+    let run_font = field_run_font(w, node)
+    let tr = ui.Rect.zero()
+    let m_lh: f32 = 0.0
+    let m_adv: f32 = 0.0
+    if w.field_route(value.field) is .Some(route) {
+        if field_in_list(w.routing.displayed.fields, route.target) is .Some(df) {
+            tr = df.text_rect
+            m_lh = df.line_h
+            m_adv = df.char_adv
+        }
+    }
+    if !(tr.w > 0.0) && node < w.slab.shown.presented.len() {
+        let st = if node < w.slab.shown.style.len() { w.slab.shown.style[node] } else { w.slab.v.decl.style_of(node) }
+        tr = editor_text_rect_in(w.slab.shown.presented[node], st.pad, w.slab.laid.is_cell_medium())
+        let (slh, sadv) = field_metrics_for(w.slab.shown, node)
+        if !(m_lh > 0.0) { m_lh = slh }
+        if !(m_adv > 0.0) { m_adv = sadv }
+    }
+    let (metric_text, _) = ml_metric_text(run_font, m_lh, m_adv)
+    let wrapped = tr.w > 0.0 && tr.h > run_font.effective_pt() * ui.engine.RUN_WRAP_HEIGHT_RATIO
+    let has_goal = w.eph.caret_goal_field == value.field && w.eph.caret_goal_x >= 0.0
+    let (target, next_goal_x) = if w.staged {
+        ml_vertical_target(metric_text, run_font, w.draft.decl.bytes, span.0.to_u64(), avail, tr, wrapped, start_pos, down, has_goal, w.eph.caret_goal_x)
+    } else {
+        ml_vertical_target(metric_text, run_font, w.slab.v.decl.bytes, span.0.to_u64(), avail, tr, wrapped, start_pos, down, has_goal, w.eph.caret_goal_x)
+    }
+    w.eph.caret_goal_field = value.field
+    w.eph.caret_goal_x = next_goal_x
+    if shift {
+        let anchor: u32 = match w.eph.selection {
+            .Some(sel) => if sel.field == value.field { field_clamp_u32(sel.anchor, avail) } else { caret }
+            .None => caret
+        }
+        let moved = if target == anchor { w.eph.caret_to(value.field, target) } else { w.eph.select(value.field, anchor, target) }
+        if moved { .Paint } else { .Idle }
+    } else {
+        if w.eph.caret_to(value.field, target) { .Paint } else { .Idle }
+    }
+}
+
 /// Escape collapses a focused field's selection onto its caret; with none it does nothing.
 @budget(max_heap_allocs: 0)
 fn collapse_field_selection<Msg>(mut w: ui.Scene<Msg>) -> ui.engine.FrameKind {
     let .Some(value) = w.eph.caret else { return ui.engine.FrameKind.Idle }
     let .Some(sel) = w.eph.selection else { return ui.engine.FrameKind.Idle }
     if sel.field != value.field || sel.anchor == sel.head { return .Idle }
+    w.eph.caret_goal_x = -1.0
     if w.eph.caret_to(value.field, sel.head) { .Paint } else { .Idle }
 }

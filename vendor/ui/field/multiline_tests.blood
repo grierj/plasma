@@ -1,0 +1,603 @@
+/// Tests and formal proofs for opt-in multiline `TextField` and `View.multiline_field`.
+namespace ui
+
+priv fn ml_is_valid_multiline_str(s: str) -> bool {
+    let at: u64 = 0u64
+    while at < s.len {
+        let c = std.text.decode_char(s, at)
+        at += c.len
+        if c.c == '\n' { continue }
+        if c.c < 32 || c.c == 127 || (c.c > 127 && c.c < 160) { return false }
+        if c.c == 0x2028 || c.c == 0x2029 || c.c == 0x85 { return false }
+    }
+    true
+}
+
+priv fn ml_count_lf(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..s.len {
+        if s.byte(i) == '\n' { n += 1u64 }
+    }
+    n
+}
+
+priv fn ml_selection_valid(f: ui.TextField) -> bool {
+    let a = f.selection.anchor
+    let c = f.selection.caret
+    if a > f.value.len || c > f.value.len { return false }
+    ui.doc.boundary(f.value, a, .Before) == a && ui.doc.boundary(f.value, c, .Before) == c
+}
+
+test "field_multiline unit cases, set_multiline, insert_newline, and line_count" {
+    assert ui.field_multiline("") == ""
+    assert ui.field_multiline("hello\r\nworld") == "hello\nworld"
+    assert ui.field_multiline("a\rb\rc") == "a\nb\nc"
+    assert ui.field_multiline("a\r\n\r\nb") == "a\n\nb"
+    assert ui.field_multiline("a\tb") == "a    b"
+    assert ui.field_multiline("hi\x00\x01\x07\x1b\x7f!\nnext") == "hi!\nnext"
+    // Preserves ZWJ emoji and variation selectors
+    assert ui.field_multiline("👨‍👩‍👧‍👦\r\n❤️") == "👨‍👩‍👧‍👦\n❤️"
+    // Single-line field_single_line remains 100% unchanged
+    assert ui.field_single_line("hello\r\nworld") == "hello world"
+
+    let f = ui.TextField {}
+    assert f.line_count() == 1u64
+    f.set_multiline("first\r\nsecond\rthird")
+    assert f.value == "first\nsecond\nthird"
+    assert f.line_count() == 3u64
+    assert f.selection.anchor == f.value.len && f.selection.caret == f.value.len
+
+    // insert_newline replaces selection cleanly and round-trips through Undo/Redo
+    f.select(5, 12) // selects "\nsecond"
+    assert f.insert_newline(100) is .Changed
+    assert f.value == "first\n\nthird"
+    assert f.line_count() == 3u64
+    assert f.selection.anchor == 6 && f.selection.caret == 6
+
+    let undo_ch = ui.FieldChange { operation: .Undo, selection: f.selection }
+    assert f.apply_change_multiline(undo_ch) is .Changed
+    assert f.value == "first\nsecond\nthird"
+    assert f.selection.anchor == 5 && f.selection.caret == 12
+
+    let redo_ch = ui.FieldChange { operation: .Redo, selection: f.selection }
+    assert f.apply_change_multiline(redo_ch) is .Changed
+    assert f.value == "first\n\nthird"
+    assert f.selection.anchor == 6 && f.selection.caret == 6
+
+    // Single-line apply_change still strips newlines
+    let sf = ui.TextField {}
+    let paste_nl = ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "line1\r\nline2" }
+    assert sf.apply_change(paste_nl) is .Changed
+    assert sf.value == "line1 line2"
+    assert sf.line_count() == 1u64
+
+    // Home / End (CaretUnit.Line) stops at '\n' in multiline text and at 0..len in single-line text
+    let ml_bytes = std.bytes.of_str("abc\ndef\nghi")
+    assert ui.edit_step(ml_bytes.view_of(), 0, ml_bytes.len(), 5, false, .Line) == 4
+    assert ui.edit_step(ml_bytes.view_of(), 0, ml_bytes.len(), 5, true, .Line) == 7
+    assert ui.edit_step(ml_bytes.view_of(), 0, ml_bytes.len(), 2, false, .Line) == 0
+    assert ui.edit_step(ml_bytes.view_of(), 0, ml_bytes.len(), 9, true, .Line) == 11
+}
+
+test "formal proof: field_multiline normalizes CRLF/CR, strips controls, and is idempotent" {
+    verify.property(.{ name: "field_multiline_normalization_and_idempotence", seed: 702601, trials: 200 }) { mut t =>
+        let raw = t.utf8(160)
+        let mixed: str = ""
+        mixed.push(raw)
+        if t.bool() { mixed.push("\r\n") }
+        if t.bool() { mixed.push("\r") }
+        if t.bool() { mixed.push("\t") }
+        if t.bool() { mixed.push("\x00\x07\x1b\x7f") }
+        if t.bool() { mixed.push("👨‍👩‍👧‍👦❤️") }
+        mixed.push(t.ascii(40))
+
+        let clean = ui.field_multiline(mixed)
+        if !ml_is_valid_multiline_str(clean) { return false }
+        let again = ui.field_multiline(clean)
+        if again != clean { return false }
+
+        // Explicit CRLF normalization: "A\r\nB" has exactly one '\n'
+        let crlf = "A\r\nB\rC\nD"
+        let norm = ui.field_multiline(crlf)
+        if norm != "A\nB\nC\nD" { return false }
+
+        // Single-line counterpart never contains '\n' or '\r'
+        let sl = ui.field_single_line(mixed)
+        if sl.contains("\n") || sl.contains("\r") { return false }
+        true
+    }
+}
+
+test "formal proof: insert_newline, apply_change_multiline, Undo and Redo preserve grapheme & selection invariants" {
+    verify.property(.{ name: "multiline_edit_undo_redo_invariants", seed: 702602, trials: 150 }) { mut t =>
+        let f = ui.TextField {}
+        f.set_multiline(t.utf8(48))
+        if !ml_selection_valid(f) { return false }
+        if f.line_count() != 1u64 + ml_count_lf(f.value) { return false }
+
+        let steps = t.uint_span(8, 24)
+        for step in 0u64..steps {
+            let kind = t.uint_span(0, 8)
+            let ns = (step + 1u64) * 100_000_000u64
+            if kind == 0 {
+                // Arbitrary selection offset snaps cleanly to grapheme boundary
+                let a = t.uint_span(0, f.value.len + 4u64)
+                let c = t.uint_span(0, f.value.len + 4u64)
+                f.select(a, c)
+            } else if kind == 1 {
+                let prev_val = f.value.clone()
+                let prev_sel = f.selection
+                let act = f.insert_newline(ns)
+                if !ml_selection_valid(f) { return false }
+                if act is .Changed {
+                    let post_val = f.value.clone()
+                    let post_sel = f.selection
+                    // Undo must restore exact previous value & selection, Redo must restore post state
+                    let u = f.apply_change_multiline(ui.FieldChange { operation: .Undo, selection: f.selection, time_ns: ns + 1 })
+                    if !(u is .Changed) || f.value != prev_val || f.selection.anchor != prev_sel.anchor || f.selection.caret != prev_sel.caret {
+                        return false
+                    }
+                    let r = f.apply_change_multiline(ui.FieldChange { operation: .Redo, selection: f.selection, time_ns: ns + 2 })
+                    if !(r is .Changed) || f.value != post_val || f.selection.anchor != post_sel.anchor || f.selection.caret != post_sel.caret {
+                        return false
+                    }
+                }
+            } else if kind == 2 {
+                let txt = if t.bool() { t.utf8(16) } else { "👨‍👩‍👧‍👦\r\nhello" }
+                let _ = f.apply_change_multiline(ui.FieldChange { operation: .Type, selection: f.selection, text: txt, time_ns: ns })
+            } else if kind == 3 {
+                let txt = if t.bool() { "line1\r\nline2\tindented" } else { t.utf8(24) }
+                let _ = f.apply_change_multiline(ui.FieldChange { operation: .Paste, selection: f.selection, text: txt, time_ns: ns })
+            } else if kind == 4 {
+                let _ = f.apply_change_multiline(ui.FieldChange { operation: .Commit, selection: f.selection, text: t.utf8(12), time_ns: ns })
+            } else if kind == 5 {
+                let _ = f.apply_change_multiline(ui.FieldChange { operation: .Backspace, selection: f.selection, time_ns: ns })
+            } else if kind == 6 {
+                let _ = f.apply_change_multiline(ui.FieldChange { operation: .ForwardDelete, selection: f.selection, time_ns: ns })
+            } else if kind == 7 {
+                let _ = f.apply_change_multiline(ui.FieldChange { operation: .Undo, selection: f.selection, time_ns: ns })
+            } else {
+                let _ = f.apply_change_multiline(ui.FieldChange { operation: .Redo, selection: f.selection, time_ns: ns })
+            }
+            if !ml_selection_valid(f) { return false }
+            if !ml_is_valid_multiline_str(f.value) { return false }
+            if f.line_count() != 1u64 + ml_count_lf(f.value) { return false }
+        }
+        true
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Headless Scene + Layout Lint integration test for View.multiline_field
+// ═════════════════════════════════════════════════════════════════════════════
+
+priv enum MlTestMsg {
+    Changed(ui.FieldChange)
+    InsertNewline
+    Send
+}
+
+priv struct MlTestApp {
+    composer: ui.TextField = ui.TextField {}
+    use_hug: bool = false
+    sent_count: u64 = 0u64
+}
+
+priv fn ml_composer_height(lines: u64) -> f32 {
+    let clamped = if lines < 1u64 { 1u64 } else if lines > 6u64 { 6u64 } else { lines }
+    // FIELD_PAD_Y = 9.0 top + 9.0 bottom = 18.0; 16.0 pt default line height -> 34.0 for 1 line, 66.0 for 3 lines, 114.0 for 6 lines
+    18.0 + clamped.to_f32() * 16.0
+}
+
+priv fn ml_draw(app: MlTestApp, mut v: ui.View<MlTestMsg>) {
+    let bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(18u8, 20u8, 26u8, 1.0)) })
+    let bar = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(28u8, 31u8, 40u8, 1.0)),
+        radius: 12.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(36u8, 40u8, 52u8, 1.0)),
+        color: .Some(ui.Color.srgb(240u8, 242u8, 248u8, 1.0)),
+        radius: 8.0,
+    })
+    let send_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(88u8, 101u8, 242u8, 1.0)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 8.0,
+        pad: ui.Insets.xy(14.0, 6.0),
+    })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Start, style: bg }) { mut v =>
+        v.spacer("fill_top", .Fixed(1.0), .Fill)
+        v.row("composer_bar", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: bar }) { mut v =>
+            let h_sizing: ui.Sizing = if app.use_hug {
+                .Hug
+            } else {
+                .Fixed { pt: ml_composer_height(app.composer.line_count()) }
+            }
+            v.multiline_field("composer", "Write a message...", app.composer, ui.FieldSpec {
+                w: .Fill,
+                h: h_sizing,
+                style: field_st,
+                min_h: 34.0,
+                max_h: 114.0,
+            }, { move ch => MlTestMsg.Changed(move ch) })
+            v.key(.Enter, ui.Mods {}, .Send)
+            v.key(.Enter, ui.Mods { shift: true }, .InsertNewline)
+            v.button_box("send_btn", "Send", .Hug, .Fixed(34.0), send_st, .Send)
+        }
+    }
+}
+
+priv fn ml_on(mut app: MlTestApp, move msg: MlTestMsg, move cmds: ui.Cmds<MlTestMsg>) -> ui.Cmds<MlTestMsg> {
+    match move msg {
+        .Changed(ch) => { let _ = app.composer.apply_change_multiline(ch) }
+        .InsertNewline => { let _ = app.composer.insert_newline(0) }
+        .Send => { app.sent_count += 1u64 }
+    }
+    move cmds
+}
+
+priv fn assert_ml_lint_clean(w: ui.Scene<MlTestMsg>) {
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig.strict())
+    if !findings.is_empty() {
+        for i in 0u64..findings.len() {
+            let f0 = findings[i]
+            let _ = dbg("ml finding [${f0.rule.slug()}] node=${f0.node}: ${f0.detail} measured=${f0.measured} limit=${f0.limit}")
+        }
+        assert false
+    }
+}
+
+test "headless Scene: View.multiline_field typing, insert_newline, paste, undo/redo, click, and 0 lint findings" {
+    let app = MlTestApp { use_hug: false }
+    let w = ui.Scene.open<MlTestMsg>(128, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+
+    let field_id = ui.key("root").child("composer_bar").child("composer")
+
+    // 1. Focus and type text via Input.Key
+    w.input_with(mut app, .Focus { id: field_id }, ml_draw, ml_on)
+    w.input_with(mut app, .Key { key: .Char { ch: 'H' }, mods: ui.Mods {} }, ml_draw, ml_on)
+    w.input_with(mut app, .Key { key: .Char { ch: 'i' }, mods: ui.Mods {} }, ml_draw, ml_on)
+    assert app.composer.value == "Hi"
+    assert app.composer.line_count() == 1u64
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+    // Multiline field must NOT emit a widening single-line field_slide
+    assert w.slab.shown.field_slides.len() == 0u64
+    // Caret and IME cursor must be active on line 1
+    assert w.slab.shown.ime_cursor.active == 1u32
+    let line1_y = w.slab.shown.ime_cursor.y
+
+    // 2. Shift+Enter inserts '\n' via bound key -> insert_newline, Enter sends
+    w.input_with(mut app, .Key { key: .Enter, mods: ui.Mods { shift: true } }, ml_draw, ml_on)
+    assert app.composer.value == "Hi\n"
+    assert app.composer.line_count() == 2u64
+    w.input_with(mut app, .Key { key: .Char { ch: '2' }, mods: ui.Mods {} }, ml_draw, ml_on)
+    w.input_with(mut app, .Key { key: .Enter, mods: ui.Mods { shift: true } }, ml_draw, ml_on)
+    w.input_with(mut app, .Key { key: .Char { ch: '3' }, mods: ui.Mods {} }, ml_draw, ml_on)
+    assert app.composer.value == "Hi\n2\n3"
+    assert app.composer.line_count() == 3u64
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+    // Caret Y moved down to line 3 (even as composer grew upward at bottom of viewport)
+    let .Some(r3) = w.rect_of(field_id) else { assert false; return }
+    assert r3.h == 66.0
+    assert w.slab.shown.ime_cursor.active == 1u32
+    assert w.slab.shown.ime_cursor.y > r3.y + 30.0
+
+    // 3. Paste multiline text from clipboard via Cmd/Ctrl+V preserves '\n'
+    w.clipboard = "alpha\r\nbeta\ngamma\ndelta"
+    w.input_with(mut app, .Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true } }, ml_draw, ml_on)
+    assert app.composer.value == "Hi\n2\n3alpha\nbeta\ngamma\ndelta"
+    assert app.composer.line_count() == 6u64
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+    let rect6 = w.rect_of(field_id)
+    assert rect6 is .Some(r6) && r6.h == 114.0
+
+    // 4. Undo removes the pasted block cleanly, Redo restores it
+    w.input_with(mut app, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, ml_draw, ml_on)
+    assert app.composer.value == "Hi\n2\n3"
+    assert app.composer.line_count() == 3u64
+    w.input_with(mut app, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true, shift: true } }, ml_draw, ml_on)
+    assert app.composer.value == "Hi\n2\n3alpha\nbeta\ngamma\ndelta"
+
+    // 5. SelectAll + Copy copies full multiline value to clipboard
+    w.clipboard = ""
+    w.input_with(mut app, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, ml_draw, ml_on)
+    w.input_with(mut app, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, ml_draw, ml_on)
+    assert w.clipboard == "Hi\n2\n3alpha\nbeta\ngamma\ndelta"
+
+    // 6. Click on line 1 vs line 2 moves caret to that line
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    let .Some(fr) = w.rect_of(field_id) else { assert false; return }
+    w.input_with(mut app, .Down { x: fr.x + 12.0, y: fr.y + 12.0 }, ml_draw, ml_on)
+    assert w.eph.caret is .Some(c1) && c1.at <= 2u32
+    w.input_with(mut app, .Down { x: fr.x + 12.0, y: fr.y + 9.0 + 20.0 }, ml_draw, ml_on)
+    assert w.eph.caret is .Some(c2) && c2.at >= 3u32 && c2.at <= 4u32
+
+    // 7. Enter triggers Send without mutating composer
+    w.input_with(mut app, .Key { key: .Enter, mods: ui.Mods {} }, ml_draw, ml_on)
+    assert app.sent_count == 1u64
+
+    // 8. Hug height mode also passes ui.lint_layout with 0 findings at 1, 3, and 6 lines
+    app.use_hug = true
+    app.composer.set_multiline("Single line")
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+    assert w.rect_of(field_id) is .Some(rh1) && rh1.h == 34.0
+
+    app.composer.set_multiline("Line 1\nLine 2\nLine 3")
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+    assert w.rect_of(field_id) is .Some(rh3) && rh3.h == 66.0
+
+    app.composer.set_multiline("1\n2\n3\n4\n5\n6")
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+    assert w.rect_of(field_id) is .Some(rh6) && rh6.h == 114.0
+
+    // Even 9 lines clamps cleanly at max_h = 114.0 with 0 lint findings!
+    app.composer.set_multiline("1\n2\n3\n4\n5\n6\n7\n8\n9")
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+    assert w.rect_of(field_id) is .Some(rh9) && rh9.h == 114.0
+
+    // Long single paragraph without '\n' soft-wraps and auto-grows cleanly in Hug mode with 0 lint findings!
+    app.composer.set_multiline("This is a long chat message without any manual newline characters that should automatically soft wrap onto multiple visual lines inside the composer box so the user can read every word comfortably while typing.")
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+    assert w.rect_of(field_id) is .Some(rwrap) && rwrap.h >= 50.0 && rwrap.h <= 114.0
+    let _ = line1_y
+}
+
+priv struct DocIsoApp {
+    doc: ui.SharedDocument
+    pane: ui.authority.Owner
+}
+
+priv fn doc_iso_draw(app: DocIsoApp, mut v: ui.View<u32>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Start }) { mut v =>
+        v.editor("shared_ed", "Doc", app.doc, app.pane)
+    }
+}
+
+priv fn doc_iso_on(mut _app: DocIsoApp, move _msg: u32, move cmds: ui.Cmds<u32>) -> ui.Cmds<u32> {
+    move cmds
+}
+
+test "SharedDocument editor remains isolated from TextField FieldChange routing" {
+    let .Some(doc) = ui.SharedDocument.new(ui.key("doc_root"), "hello\nworld", ui.doc.HistoryLimit {}, 4) else {
+        assert false
+        return
+    }
+    let w = ui.Scene.open<u32>(64, 640.0, 480.0)
+    let .Some(pane) = doc.mount(ui.key("pane_1"), w.routing.window) else {
+        assert false
+        return
+    }
+    let app = DocIsoApp { doc: move doc, pane }
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, doc_iso_draw)
+    let ed_id = ui.key("root").child("shared_ed")
+
+    // FieldChange edit_field_with MUST reject a SharedDocument editor (returns false)
+    let ch = ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "X" }
+    assert !w.edit_field_with(mut app, ed_id, ch, doc_iso_draw, doc_iso_on)
+
+    // Scene.edit_document continues to work cleanly on the SharedDocument editor
+    let delta = w.edit_document(mut app.doc, ed_id, 0u64, ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: 5u64, caret: 5u64 }, text: "!" })
+    assert delta is .Some(_)
+}
+
+test "counterexample: 9-line overflow scrolls scroll_y > 0 so caret, ime_cursor, render slide, and clicks align" {
+    let app = MlTestApp { use_hug: true }
+    app.composer.set_multiline("1\n2\n3\n4\n5\n6\n7\n8\n9")
+    let w = ui.Scene.open<MlTestMsg>(128, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+
+    let field_id = ui.key("root").child("composer_bar").child("composer")
+    w.input_with(mut app, .Focus { id: field_id }, ml_draw, ml_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+
+    let .Some(fr) = w.rect_of(field_id) else { assert false; return }
+    assert fr.h == 114.0
+    // Text rect inside default editor padding (pad_x=8, pad_y=9 -> tr.h = 96.0 = 6 visible lines)
+    let tr_y = fr.y + 9.0
+    let tr_h = fr.h - 18.0
+    assert tr_h == 96.0
+
+    // 9 lines * 16 pt = 144 pt > 96 pt -> scroll_y must be 48.0 pt (3 lines scrolled off top)
+    assert w.eph.field_scroll_id == field_id
+    assert w.eph.field_scroll_y > 0.0
+    assert (w.eph.field_scroll_y - 48.0).abs() < 0.5
+
+    // TextSlide must shift text vertically by -scroll_y with min_h covering content and NO horizontal widening
+    assert w.slab.shown.field_slides.len() == 1u64
+    let slide = w.slab.shown.field_slides[0u64]
+    assert slide.dx == 0.0
+    assert (slide.dy + w.eph.field_scroll_y).abs() < 0.5
+    assert slide.min_w == 0.0
+    assert slide.min_h >= 144.0
+
+    // Caret PaintRect and ime_cursor must match and stay strictly inside [tr_y, tr_y + tr_h]
+    assert w.slab.shown.field_paints.len() >= 1u64
+    let caret_mark = w.slab.shown.field_paints[w.slab.shown.field_paints.len() - 1u64].mark
+    let caret_y = fr.y + caret_mark.at.y
+    let caret_bot = caret_y + caret_mark.at.h
+    assert caret_y >= tr_y && caret_bot <= tr_y + tr_h + 0.01
+    assert w.slab.shown.ime_cursor.active == 1u32
+    assert (w.slab.shown.ime_cursor.y - caret_y).abs() < 0.01
+    assert (w.slab.shown.ime_cursor.x - (fr.x + caret_mark.at.x)).abs() < 0.01
+    assert w.slab.shown.ime_cursor.y >= tr_y && w.slab.shown.ime_cursor.y + w.slab.shown.ime_cursor.h <= tr_y + tr_h + 0.01
+
+    // encode_gpu shifts the multiline text run by -scroll_y while clipping to tr
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let found_shifted_run = false
+    for r in fb.runs {
+        let sh2 = std.simd.f32x2.to_array(r.shift)
+        if sh2[1u64] < -40.0 {
+            found_shifted_run = true
+            let rc = std.simd.f32x4.to_array(r.rect)
+            assert rc[3u64] >= 144.0
+        }
+    }
+    assert found_shifted_run
+
+    // Clicking the top visible row (y = tr_y + 4) while scrolled hits line 4 ("4", byte 6..7), NOT line 1!
+    w.input_with(mut app, .Down { x: fr.x + 12.0, y: tr_y + 4.0 }, ml_draw, ml_on)
+    assert w.eph.caret is .Some(c_top) && c_top.at >= 6u32 && c_top.at <= 7u32
+
+    // Clicking the bottom visible row (y = tr_y + 88) hits line 9 ("9", byte 16..17)
+    w.input_with(mut app, .Down { x: fr.x + 12.0, y: tr_y + 88.0 }, ml_draw, ml_on)
+    assert w.eph.caret is .Some(c_bot) && c_bot.at >= 16u32 && c_bot.at <= 17u32
+
+    // Moving caret back up to line 1 resets scroll_y to 0 and drops the vertical slide
+    for _ in 0u64..8u64 {
+        w.input_with(mut app, .Key { key: .Up, mods: ui.Mods {} }, ml_draw, ml_on)
+    }
+    assert w.eph.caret is .Some(c_line1) && c_line1.at <= 1u32
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+    assert w.eph.field_scroll_y == 0.0
+    assert w.slab.shown.field_slides.len() == 0u64
+}
+
+test "counterexample: clicking row 2 of a soft-wrapped single paragraph lands on visual row 2" {
+    let app = MlTestApp { use_hug: true }
+    let para = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu"
+    app.composer.set_multiline(para)
+    // Narrow 360px viewport so the single paragraph (no '\n') soft-wraps onto 4+ visual rows
+    let w = ui.Scene.open<MlTestMsg>(128, 360.0, 480.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+
+    let field_id = ui.key("root").child("composer_bar").child("composer")
+    let .Some(fr) = w.rect_of(field_id) else { assert false; return }
+    assert fr.h >= 66.0
+    let tr_x = fr.x + 8.0
+    let tr_y = fr.y + 9.0
+
+    // Click on visual row 0 near x + 14pt (~2 chars in)
+    w.input_with(mut app, .Down { x: tr_x + 14.0, y: tr_y + 4.0 }, ml_draw, ml_on)
+    let .Some(c_row0) = w.eph.caret else { assert false; return }
+    assert c_row0.at <= 4u32
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    let row0_ime_y = w.slab.shown.ime_cursor.y
+
+    // Click on visual row 1 (second visual line, y = tr_y + 20pt) — MUST land on row 1's byte range, NOT row 0!
+    w.input_with(mut app, .Down { x: tr_x + 14.0, y: tr_y + 20.0 }, ml_draw, ml_on)
+    let .Some(c_row1) = w.eph.caret else { assert false; return }
+    assert c_row1.at >= 20u32 && c_row1.at < para.len.to_u32()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+    // Confirm the painted caret / IME cursor is literally on visual row 1 (+16 pt below row 0)!
+    assert (w.slab.shown.ime_cursor.y - (row0_ime_y + 16.0)).abs() < 0.5
+
+    // Click on visual row 2 (third visual line, y = tr_y + 36pt) — MUST advance strictly past row 1!
+    w.input_with(mut app, .Down { x: tr_x + 14.0, y: tr_y + 36.0 }, ml_draw, ml_on)
+    let .Some(c_row2) = w.eph.caret else { assert false; return }
+    assert c_row2.at > c_row1.at + 15u32
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert (w.slab.shown.ime_cursor.y - (row0_ime_y + 32.0)).abs() < 0.5
+}
+
+test "counterexample: Up and Down arrows move caret across 3 lines (3 -> 2 -> 1 -> 2), preserve column, and extend with Shift" {
+    let app = MlTestApp { use_hug: true }
+    // Line 1: 0..10 ("first line"), '\n' at 10
+    // Line 2: 11..22 ("second line"), '\n' at 22
+    // Line 3: 23..33 ("third line")
+    app.composer.set_multiline("first line\nsecond line\nthird line")
+    let w = ui.Scene.open<MlTestMsg>(128, 640.0, 480.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+
+    let field_id = ui.key("root").child("composer_bar").child("composer")
+    w.input_with(mut app, .Focus { id: field_id }, ml_draw, ml_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert w.eph.caret is .Some(c0) && c0.at == 33u32
+
+    // 3 -> 2 (col 10 on "second line" -> byte 11 + 10 = 21)
+    w.input_with(mut app, .Key { key: .Up, mods: ui.Mods {} }, ml_draw, ml_on)
+    assert w.key_handled
+    assert w.eph.caret is .Some(c_up1) && c_up1.at == 21u32
+
+    // 2 -> 1 (col 10 on "first line" -> byte 0 + 10 = 10)
+    w.input_with(mut app, .Key { key: .Up, mods: ui.Mods {} }, ml_draw, ml_on)
+    assert w.key_handled
+    assert w.eph.caret is .Some(c_up2) && c_up2.at == 10u32
+
+    // 1 -> 2 (col 10 on "second line" -> byte 11 + 10 = 21)
+    w.input_with(mut app, .Key { key: .Down, mods: ui.Mods {} }, ml_draw, ml_on)
+    assert w.key_handled
+    assert w.eph.caret is .Some(c_dn1) && c_dn1.at == 21u32
+
+    // Shift+Up extends selection from 21 up to 10
+    w.input_with(mut app, .Key { key: .Up, mods: ui.Mods { shift: true } }, ml_draw, ml_on)
+    assert w.eph.selection is .Some(sel) && sel.anchor == 21u32 && sel.head == 10u32
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+
+    // Column preservation across an empty middle line: "hello world\n\nhello world"
+    app.composer.set_multiline("hello world\n\nhello world")
+    app.composer.select(21, 21) // col 8 on line 3 ("hello wo|rld")
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    w.input_with(mut app, .Key { key: .Up, mods: ui.Mods {} }, ml_draw, ml_on)
+    assert w.eph.caret is .Some(c_mid) && c_mid.at == 12u32 // empty line 2
+    w.input_with(mut app, .Key { key: .Up, mods: ui.Mods {} }, ml_draw, ml_on)
+    assert w.eph.caret is .Some(c_top) && c_top.at == 8u32 // col 8 preserved on line 1!
+}
+
+test "counterexample: 1500-char unbroken word wraps cleanly and fast with 0 heap allocs on warm step" {
+    let long_word: str = ""
+    std.text.reserve(mut long_word, 1500u64)
+    for _ in 0u64..1500u64 { long_word.push("x") }
+    assert long_word.len == 1500u64
+
+    let app = MlTestApp { use_hug: true }
+    app.composer.set_multiline(long_word)
+    let w = ui.Scene.open<MlTestMsg>(128, 480.0, 480.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+
+    let field_id = ui.key("root").child("composer_bar").child("composer")
+    w.input_with(mut app, .Focus { id: field_id }, ml_draw, ml_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    assert_ml_lint_clean(w)
+
+    // Overflowing unbroken word scrolled to keep caret at end (byte 1500) strictly in viewport
+    let .Some(fr) = w.rect_of(field_id) else { assert false; return }
+    assert fr.h == 114.0
+    assert w.eph.field_scroll_y > 0.0
+    let tr_y = fr.y + 9.0
+    let tr_h = fr.h - 18.0
+    assert w.slab.shown.ime_cursor.active == 1u32
+    assert w.slab.shown.ime_cursor.y >= tr_y && w.slab.shown.ime_cursor.y + w.slab.shown.ime_cursor.h <= tr_y + tr_h + 0.01
+
+    // Warm Up arrow + step must move one visual line up and run with 0 heap allocations in refresh/layout
+    w.input_with(mut app, .Key { key: .Up, mods: ui.Mods {} }, ml_draw, ml_on)
+    assert w.eph.caret is .Some(c_up) && c_up.at < 1500u32 && c_up.at > 1400u32
+    let before_allocs = std.perf.heap_allocs()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_draw)
+    let warm_allocs = std.perf.heap_allocs() - before_allocs
+    assert warm_allocs == 0u64
+    assert_ml_lint_clean(w)
+}

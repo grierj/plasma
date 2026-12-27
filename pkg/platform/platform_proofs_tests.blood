@@ -166,3 +166,271 @@ test "formal proof: format_notification enforces single-line UTF-8 bounds and is
         true
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3. Property Proofs for Hex RGB Parsing, Omarchy Theme TOML, and File Picker
+// ═════════════════════════════════════════════════════════════════════════════
+
+priv fn hex_digit_byte(nibble: u8, uppercase: bool) -> u8 {
+    if nibble < 10u8 {
+        '0' + nibble
+    } else if uppercase {
+        'A' + (nibble - 10u8)
+    } else {
+        'a' + (nibble - 10u8)
+    }
+}
+
+priv fn format_rgb_hex(rgb: u32, uppercase: bool, with_hash: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if with_hash {
+        out.push_byte('#')
+    }
+    for shift in 0u64..6u64 {
+        let bit_shift = (5u64 - shift) * 4u64
+        let nib = ((rgb >> bit_shift.to_u32()) & 0xFu32).to_u8()
+        out.push_byte(hex_digit_byte(nib, uppercase))
+    }
+    out.into_str_lossy()
+}
+
+priv fn wrap_toml_value(raw: str, style: u64, comment: str) -> str {
+    let body = if style == 0u64 {
+        "\"$raw\""
+    } else if style == 1u64 {
+        "'$raw'"
+    } else {
+        raw.clone()
+    }
+    if comment.is_empty() {
+        body
+    } else {
+        "$body # $comment"
+    }
+}
+
+priv fn sanitize_comment_token(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b >= 32u8 && b < 127u8 && b != '\n' && b != '\r' {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn encode_uri_segment(raw: str) -> (str, str) {
+    let plain = std.bytes.Bytes.new()
+    let encoded = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' {
+            plain.push_byte(b)
+            encoded.push_byte(b)
+        } else if b == ' ' {
+            plain.push_byte(' ')
+            encoded.push_str("%20")
+        } else if b == '#' {
+            plain.push_byte('#')
+            encoded.push_str("%23")
+        } else if b == '%' {
+            plain.push_byte('%')
+            encoded.push_str("%25")
+        }
+    }
+    (plain.into_str_lossy(), encoded.into_str_lossy())
+}
+
+test "formal proof: parse_hex_rgb exact 24-bit round-trip and malformed input rejection" {
+    // Boundary checks on extrema of the 24-bit RGB domain
+    assert parse_hex_rgb("000000") == .Some(0x000000u32)
+    assert parse_hex_rgb("#000000") == .Some(0x000000u32)
+    assert parse_hex_rgb("ffffff") == .Some(0xFFFFFFu32)
+    assert parse_hex_rgb("#FFFFFF") == .Some(0xFFFFFFu32)
+    assert parse_hex_rgb("").is_none()
+    assert parse_hex_rgb("#").is_none()
+    assert parse_hex_rgb("##112233").is_none()
+    assert parse_hex_rgb("0x112233").is_none()
+
+    verify.property(.{ name: "hex_rgb_roundtrip_and_rejection", seed: 402602, trials: 400 }) { mut t =>
+        let rgb = t.uint_span(0u64, 0xFFFFFFu64).to_u32()
+        let bare_lo = format_rgb_hex(rgb, false, false)
+        let bare_hi = format_rgb_hex(rgb, true, false)
+        let hash_lo = format_rgb_hex(rgb, false, true)
+        let hash_hi = format_rgb_hex(rgb, true, true)
+
+        if parse_hex_rgb(bare_lo) != .Some(rgb) { return false }
+        if parse_hex_rgb(bare_hi) != .Some(rgb) { return false }
+        if parse_hex_rgb(hash_lo) != .Some(rgb) { return false }
+        if parse_hex_rgb(hash_hi) != .Some(rgb) { return false }
+        if parse_hex_rgb("  $hash_lo\t\n") != .Some(rgb) { return false }
+
+        // Malformed lengths (too short and too long) must always be rejected
+        let short_len = t.uint_span(0u64, 5u64)
+        let short_view: view str = bare_lo[0u64..short_len]
+        let short_s = short_view.to_owned()
+        if parse_hex_rgb(short_s).is_some() { return false }
+        if parse_hex_rgb("#$short_s").is_some() { return false }
+        if parse_hex_rgb("${bare_lo}0").is_some() { return false }
+        if parse_hex_rgb("${hash_hi}FF").is_some() { return false }
+        if parse_hex_rgb("##$bare_lo").is_some() { return false }
+
+        // Corrupting any single hex digit with a non-hex byte must be rejected
+        let bad_pos = t.uint_span(0u64, 5u64)
+        let bad_chars: [u8; 6] = ['g', 'G', 'z', '!', '-', ' ']
+        let bad_ch = bad_chars[t.uint_span(0u64, 5u64)]
+        let mutated = std.bytes.Bytes.new()
+        for i in 0u64..6u64 {
+            if i == bad_pos {
+                mutated.push_byte(bad_ch)
+            } else {
+                mutated.push_byte(bare_lo.byte(i))
+            }
+        }
+        let mutated_str = mutated.into_str_lossy()
+        if parse_hex_rgb(mutated_str).is_some() { return false }
+        if parse_hex_rgb("#$mutated_str").is_some() { return false }
+
+        // Arbitrary UTF-8 fuzz never panics and always stays in 24-bit bounds
+        let fuzz = t.utf8(32)
+        if parse_hex_rgb(fuzz) is .Some(v) {
+            if v > 0xFFFFFFu32 { return false }
+        }
+        true
+    }
+}
+
+test "formal proof: parse_omarchy_colors_toml round-trip equivalence and UTF-8 panic-freedom" {
+    verify.property(.{ name: "omarchy_colors_toml_roundtrip_and_fuzz", seed: 402603, trials: 250 }) { mut t =>
+        let bg = t.uint_span(0u64, 0xFFFFFFu64).to_u32()
+        let fg = t.uint_span(0u64, 0xFFFFFFu64).to_u32()
+        let acc = t.uint_span(0u64, 0xFFFFFFu64).to_u32()
+        let urg = t.uint_span(0u64, 0xFFFFFFu64).to_u32()
+        let c4 = t.uint_span(0u64, 0xFFFFFFu64).to_u32()
+        let cur = t.uint_span(0u64, 0xFFFFFFu64).to_u32()
+
+        let bg_hex = format_rgb_hex(bg, t.uint_span(0u64, 1u64) == 1u64, t.uint_span(0u64, 1u64) == 1u64)
+        let fg_hex = format_rgb_hex(fg, t.uint_span(0u64, 1u64) == 1u64, t.uint_span(0u64, 1u64) == 1u64)
+        let acc_hex = format_rgb_hex(acc, t.uint_span(0u64, 1u64) == 1u64, t.uint_span(0u64, 1u64) == 1u64)
+        let urg_hex = format_rgb_hex(urg, t.uint_span(0u64, 1u64) == 1u64, t.uint_span(0u64, 1u64) == 1u64)
+        let c4_hex = format_rgb_hex(c4, t.uint_span(0u64, 1u64) == 1u64, true)
+        let cur_hex = format_rgb_hex(cur, t.uint_span(0u64, 1u64) == 1u64, true)
+
+        let c1 = sanitize_comment_token(t.ascii(20))
+        let c2 = sanitize_comment_token(t.ascii(20))
+        let bg_val = wrap_toml_value(bg_hex, t.uint_span(0u64, 2u64), c1)
+        let fg_val = wrap_toml_value(fg_hex, t.uint_span(0u64, 2u64), "")
+        let acc_val = wrap_toml_value(acc_hex, t.uint_span(0u64, 2u64), c2)
+        let urg_val = wrap_toml_value(urg_hex, t.uint_span(0u64, 2u64), c1)
+        let urg_key = if t.uint_span(0u64, 1u64) == 1u64 { "color1" } else { "urgent" }
+
+        let full_doc = "# Omarchy theme header $c1\n\n  background = $bg_val\n\tforeground\t=\t$fg_val\n  accent = $acc_val\n$urg_key = $urg_val\ncolor4 = \"$c4_hex\"\ncursor = \"$cur_hex\"\n"
+        let want_full = SystemThemeColors {
+            background: bg
+            foreground: fg
+            accent: acc
+            urgent: urg
+            source: ""
+        }
+        if parse_omarchy_colors_toml(full_doc) != .Some(want_full) {
+            return false
+        }
+
+        // Accent fallback to color4 when accent is absent, and urgent fallback to 0xf2555a
+        let fallback_c4_doc = "background = \"$bg_hex\"\nforeground = \"$fg_hex\"\ncolor4 = \"$c4_hex\"\ncursor = \"$cur_hex\"\n"
+        let want_c4 = SystemThemeColors {
+            background: bg
+            foreground: fg
+            accent: c4
+            urgent: 0xf2555au32
+            source: ""
+        }
+        if parse_omarchy_colors_toml(fallback_c4_doc) != .Some(want_c4) {
+            return false
+        }
+
+        // Accent fallback to cursor when accent and color4 are absent
+        let fallback_cur_doc = "background = \"$bg_hex\"\nforeground = \"$fg_hex\"\ncursor = \"$cur_hex\"\n"
+        let want_cur = SystemThemeColors {
+            background: bg
+            foreground: fg
+            accent: cur
+            urgent: 0xf2555au32
+            source: ""
+        }
+        if parse_omarchy_colors_toml(fallback_cur_doc) != .Some(want_cur) {
+            return false
+        }
+
+        // Missing required keys or malformed required values must return .None
+        if parse_omarchy_colors_toml("background = \"$bg_hex\"\naccent = \"$acc_hex\"\n").is_some() {
+            return false
+        }
+        if parse_omarchy_colors_toml("background = \"not-hex\"\nforeground = \"$fg_hex\"\naccent = \"$acc_hex\"\n").is_some() {
+            return false
+        }
+        if parse_omarchy_colors_toml("background = \"$bg_hex\"\nforeground = \"$fg_hex\"\naccent = \"#123\"\ncolor4 = \"$c4_hex\"\n").is_some() {
+            return false
+        }
+
+        // Total panic-freedom on arbitrary UTF-8 fuzz inputs
+        let fuzz = t.utf8(320)
+        if parse_omarchy_colors_toml(fuzz) is .Some(parsed) {
+            if parsed.background > 0xFFFFFFu32 || parsed.foreground > 0xFFFFFFu32 || parsed.accent > 0xFFFFFFu32 || parsed.urgent > 0xFFFFFFu32 {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "formal proof: parse_file_picker_output preserves spaces, rejects ambiguous multiline output, and decodes file URIs" {
+    verify.property(.{ name: "file_picker_output_safety_and_uri_decoding", seed: 402604, trials: 300 }) { mut t =>
+        // Arbitrary UTF-8 fuzz: never panics, and every .Some(path) is control-char-free, single-line, and safe
+        let fuzz = t.utf8(240)
+        if parse_file_picker_output(fuzz) is .Some(p) {
+            if !is_safe_picked_path(p) { return false }
+            if p.is_empty() || p.starts_with("-") { return false }
+            if p.contains("\n") || p.contains("\r") { return false }
+            for i in 0u64..p.len() {
+                let b = p.byte(i)
+                if b < 32u8 || b == 127u8 { return false }
+            }
+        }
+
+        // Single-line plain paths with internal AND trailing spaces survive untouched across \n and \r\n terminators
+        let (plain_seg, enc_seg) = encode_uri_segment(t.ascii(36))
+        let plain_spaced = "/home/user/my docs/$plain_seg/photo 1.png "
+        if !is_safe_picked_path(plain_spaced) { return false }
+        if parse_file_picker_output(plain_spaced) != .Some(plain_spaced.clone()) { return false }
+        if parse_file_picker_output("$plain_spaced\n") != .Some(plain_spaced.clone()) { return false }
+        if parse_file_picker_output("$plain_spaced\r\n") != .Some(plain_spaced.clone()) { return false }
+
+        // Single-line file:/// URI decoding including %20, %23, %25, and trailing space (%20)
+        let uri_input = "file:///home/user/my%20docs/$enc_seg/photo%201.png%20\n"
+        let expected_path = "/home/user/my docs/$plain_seg/photo 1.png "
+        if parse_file_picker_output(uri_input) != .Some(expected_path.clone()) { return false }
+        if parse_file_picker_output("file:///home/user/my%20docs/$enc_seg/photo%201.png%20\r\n") != .Some(expected_path) {
+            return false
+        }
+
+        // Ambiguous multiline output must ALWAYS be rejected (.None)
+        if parse_file_picker_output("/home/user/$plain_seg.png\n/home/user/second.png\n").is_some() { return false }
+        if parse_file_picker_output("\n/home/user/$plain_seg.png\n").is_some() { return false }
+        if parse_file_picker_output("/home/user/$plain_seg.png\n\n").is_some() { return false }
+        if parse_file_picker_output("/home/user/$plain_seg.png\r/home/user/second.png").is_some() { return false }
+        if parse_file_picker_output("file:///home/user/$enc_seg/a.png\nfile:///home/user/b.png\n").is_some() { return false }
+
+        // Percent-encoded control bytes in file:// URIs must ALWAYS be rejected
+        if parse_file_picker_output("file:///tmp/$enc_seg%00evil").is_some() { return false }
+        if parse_file_picker_output("file:///tmp/$enc_seg%0Aevil").is_some() { return false }
+        if parse_file_picker_output("file:///tmp/$enc_seg%0Devil").is_some() { return false }
+        if parse_file_picker_output("file:///tmp/$enc_seg%7Fevil").is_some() { return false }
+
+        // CLI flag injection paths must ALWAYS be rejected
+        if parse_file_picker_output("-$plain_seg").is_some() { return false }
+        if parse_file_picker_output("--$plain_seg").is_some() { return false }
+        true
+    }
+}

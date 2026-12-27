@@ -87,12 +87,14 @@ pub fn PlasmaEngine.search_messages(mut e: PlasmaEngine, query: str, room_id: Op
     let rooms = e.store.load_rooms() catch { err => fail Error.Store { err } }
     let room_names: Map<str, str> = Map.new()
     let encrypted_rooms: Set<str> = Set.new()
+    let unencrypted_set: Set<str> = Set.new()
     let public_room_ids: Vec<str> = []
     for r in rooms {
         room_names.insert(r.room_id.clone(), r.name.clone())
         if r.is_encrypted {
             let _ = encrypted_rooms.insert(r.room_id.clone())
         } else if r.kind != .Space {
+            let _ = unencrypted_set.insert(r.room_id.clone())
             public_room_ids.push(r.room_id.clone())
         }
     }
@@ -119,9 +121,9 @@ pub fn PlasmaEngine.search_messages(mut e: PlasmaEngine, query: str, room_id: Op
         })
     }
 
-    // 2. Server-side search strictly scoped to unencrypted rooms (never leak encrypted-room queries to homeserver).
+    // 2. Server-side search strictly scoped to known unencrypted non-Space rooms (positive allowlist).
     let remote_room_ids: Vec<str> = match room_id {
-        .Some(rid) => if encrypted_rooms.contains(rid) { [] } else { [rid.clone()] }
+        .Some(rid) => if unencrypted_set.contains(rid) { [rid.clone()] } else { [] }
         .None => public_room_ids
     }
     if !remote_room_ids.is_empty() {
@@ -152,8 +154,116 @@ pub fn PlasmaEngine.search_messages(mut e: PlasmaEngine, query: str, room_id: Op
         }
     }
 
+    let enc_rooms_count: u64 = match room_id {
+        .Some(rid) => if encrypted_rooms.contains(rid) { 1u64 } else { 0u64 }
+        .None => encrypted_rooms.len()
+    }
+    let scanned_messages = local_rows.len()
+    e.last_search_stats = .Some(plasma.model.SearchStats {
+        query: query.clone(),
+        server_rooms: remote_room_ids.len(),
+        encrypted_rooms: enc_rooms_count,
+        scanned_messages,
+    })
     e.last_search_results = hits.clone()
     hits
+}
+
+pub fn PlasmaEngine.set_favourite(mut e: PlasmaEngine, room_id: str, favourite: bool)
+    needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let entries: Vec<str> = []
+    let existing_opt = e.store.get_account_data(room_id, "m.tag") catch { err => fail Error.Store { err } }
+    if existing_opt is .Some(raw) {
+        if (try document(raw)) is .Ok(doc) {
+            if doc.root().get("tags") is .Some(tags) && tags.is_object() {
+                let it = tags.fields()
+                while it.next(tags) is .Some(f) {
+                    let k = f.key_str()
+                    if k != "m.favourite" {
+                        entries.push("${q(k)}:${f.value.encode()}")
+                    }
+                }
+            }
+        }
+    }
+    if favourite {
+        entries.push("\"m.favourite\":{\"order\":0.5}")
+    }
+    let tag_json = "{\"tags\":{${std.text.join(entries, ",")}}}"
+    plasma.matrix.set_room_account_data(mut e.mc, room_id, "m.tag", tag_json) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.set_account_data(room_id, "m.tag", tag_json) catch { err => fail Error.Store { err } }
+    let meta = load_room_meta(mut e.store, room_id)?
+    meta.favourite = favourite
+    save_room_meta(mut e.store, room_id, meta)?
+}
+
+priv fn find_event_distance_from_end(
+    mut store: plasma.store.PlasmaStore,
+    room_id: str,
+    event_id: str,
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let events = store.load_recent_events(room_id, 1000) catch { err => fail Error.Store { err } }
+    let n = events.len()
+    for i in 0..n {
+        if events[i].event_id == event_id {
+            return .Some(n - i)
+        }
+    }
+    .None
+}
+
+priv fn ensure_room_window_covers(
+    mut store: plasma.store.PlasmaStore,
+    room_id: str,
+    needed: u64,
+) needs { std.sys.Fs } fails { Error } {
+    let window = store.get_meta("window:$room_id") catch { err => fail Error.Store { err } }
+    let cur = std.num.parse_u64(window ?? "200") ?? 200
+    if needed > cur {
+        let bumped = std.num.min(needed + 20, 1000u64)
+        store.set_meta("window:$room_id", "$bumped") catch { err => fail Error.Store { err } }
+    }
+}
+
+pub fn PlasmaEngine.load_event_context(
+    mut e: PlasmaEngine,
+    room_id: str,
+    event_id: str,
+    max_pages: u64,
+) -> (bool, str) needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    if event_id.trim().is_empty() {
+        return (false, "Missing event ID")
+    }
+    if find_event_distance_from_end(mut e.store, room_id, event_id)? is .Some(dist) {
+        ensure_room_window_covers(mut e.store, room_id, dist)?
+        return (true, "")
+    }
+    for _ in 0..max_pages {
+        if (e.store.get_meta("history_start:$room_id") catch { err => fail Error.Store { err } }) == .Some("1") {
+            break
+        }
+        let added = e.load_older_messages_counted(room_id, 50)?
+        if find_event_distance_from_end(mut e.store, room_id, event_id)? is .Some(dist) {
+            ensure_room_window_covers(mut e.store, room_id, dist)?
+            return (true, "Loaded message context")
+        }
+        if added == 0 {
+            if (e.store.get_meta("history_start:$room_id") catch { err => fail Error.Store { err } }) == .Some("1") {
+                break
+            }
+            let room = summary(mut e.store, room_id)?
+            if room.prev_batch_token.is_none() { break }
+        }
+    }
+    if (e.store.get_meta("history_start:$room_id") catch { err => fail Error.Store { err } }) == .Some("1") {
+        (false, "Message not found in room history")
+    } else {
+        (false, "Message not found within $max_pages history pages")
+    }
 }
 
 pub fn PlasmaEngine.fetch_link_preview(mut e: PlasmaEngine, url: str) -> Option<plasma.model.LinkPreview>

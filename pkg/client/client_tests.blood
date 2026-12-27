@@ -1017,3 +1017,188 @@ test "projector hydrates DeviceInfo.last_seen_ts from kv_meta activity timestamp
         }
     }
 }
+
+test "invites, favourites, bridge metadata, room name/topic, start_direct_chat, search stats, and thread sender info" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_stage2_ux_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(dir.join("bob.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let a_sess = alice.login_password(HOME, "alice", "a", "A")?
+            let b_sess = bob.login_password(HOME, "bob", "b", "B")?
+
+            // 1. Invite accept & decline lifecycle
+            let r_accept = alice.create_room("Design Room", "UI craft", .None, true, false)?
+            let r_decline = alice.create_room("Spam Room", "Noise", .None, false, false)?
+            alice.invite_user(r_accept, b_sess.user_id)?
+            alice.invite_user(r_decline, b_sess.user_id)?
+            bob.sync_once(0)?
+            let b_snap_inv = bob.snapshot()?
+            assert b_snap_inv.invites.len() == 2
+            let saw_design = false
+            for inv in b_snap_inv.invites {
+                if inv.room_id == r_accept {
+                    assert inv.name == "Design Room"
+                    assert inv.topic == "UI craft"
+                    assert inv.inviter == a_sess.user_id
+                    assert inv.is_encrypted
+                    saw_design = true
+                }
+            }
+            assert saw_design
+
+            // Accept one invite, decline the other
+            assert bob.accept_invite(r_accept)? == r_accept
+            bob.decline_invite(r_decline)?
+            let b_snap_after = bob.snapshot()?
+            assert b_snap_after.invites.is_empty()
+            assert find_room(b_snap_after, r_accept).is_some()
+            assert find_room(b_snap_after, r_decline).is_none()
+
+            // 2. Favourites + m.tag account data
+            bob.set_favourite(r_accept, true)?
+            assert find_room(bob.snapshot()?, r_accept).get()?.favourite
+            assert bob.store.get_account_data(r_accept, "m.tag")?.get()?.contains("m.favourite")
+            bob.set_favourite(r_accept, false)?
+            assert !find_room(bob.snapshot()?, r_accept).get()?.favourite
+
+            // 3. Room name & topic updates
+            alice.set_room_name(r_accept, "Design Studio")?
+            alice.set_room_topic(r_accept, "Polished Matrix UX")?
+            let a_renamed = find_room(alice.snapshot()?, r_accept).get()?
+            assert a_renamed.name == "Design Studio"
+            assert a_renamed.topic == "Polished Matrix UX"
+
+            // 4. Bridge metadata via m.bridge & uk.half-shot.bridge state events
+            let _ = plasma.matrix.send_state_event(
+                mut alice.mc,
+                r_accept,
+                "uk.half-shot.bridge",
+                "telegram",
+                r#"{"bridgebot":"@telegrambot:matrix.test","protocol":{"id":"telegram","displayname":"Telegram"}}"#,
+            )?
+            bob.sync_once(0)?
+            let b_bridged = find_room(bob.snapshot()?, r_accept).get()?
+            assert b_bridged.bridge_name == "Telegram"
+            assert b_bridged.bridge_protocol == "telegram"
+            assert b_bridged.bridge_bot == "@telegrambot:matrix.test"
+
+            // 5. ThreadSummary latest_sender_name & latest_sender_avatar
+            bob.store.upsert_member(r_accept, plasma.model.RoomMember {
+                user_id: a_sess.user_id.clone(),
+                display_name: "Alice Cooper",
+                avatar_mxc: .Some("mxc://matrix.test/alice_av"),
+                membership: .Join,
+            })?
+            let root_id = alice.send_message(r_accept, "Thread root", .None)?
+            let _ = alice.send_thread_reply(r_accept, root_id, "Latest reply in thread")?
+            bob.sync_once(0)?
+            let b_threads = bob.snapshot()?.threads_by_room.get_cloned(r_accept) ?? []
+            assert b_threads.len() == 1
+            assert b_threads[0].latest_sender_name == "Alice Cooper"
+            assert b_threads[0].latest_sender_avatar == .Some("mxc://matrix.test/alice_av")
+
+            // 6. SearchStats recorded in snapshot
+            let hits = bob.search_messages("thread", .Some(r_accept.clone()))?
+            assert !hits.is_empty()
+            let stats = bob.snapshot()?.search_stats.get()?
+            assert stats.query == "thread"
+            assert stats.encrypted_rooms == 1
+            assert stats.server_rooms == 0
+            assert stats.scanned_messages >= 2
+
+            // 7. start_direct_chat creates encrypted DM + m.direct and reuses existing DM
+            let dm1 = alice.start_direct_chat(b_sess.user_id)?
+            let dm2 = alice.start_direct_chat(b_sess.user_id)?
+            assert dm1 == dm2
+            let dm_room = find_room(alice.snapshot()?, dm1).get()?
+            assert dm_room.kind == .DirectMessage && dm_room.is_encrypted
+            assert alice.store.get_account_data("", "m.direct")?.get()?.contains(dm1)
+        }
+    }
+}
+
+test "load_event_context paginates older history and worker emits SendResult, RoomOpened, LinkPreviewReady, EventContextResult" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_stage2_worker_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let db_path = dir.join("alice.db")?
+            let room_id = ""
+            let target_ev = ""
+            {
+                let alice = PlasmaEngine.open(db_path, HOME)?
+                defer PlasmaEngine.close(move alice)
+                let _ = alice.login_password(HOME, "alice", "a", "A")?
+                let bob = PlasmaEngine.open(dir.join("bob.db")?, HOME)?
+                defer PlasmaEngine.close(move bob)
+                let _ = bob.login_password(HOME, "bob", "b", "B")?
+                room_id = alice.create_room("Context Room", "History", .None, false, true)?
+                target_ev = alice.send_message(room_id, "ancient event target", .None)?
+                let _ = alice.send_message(room_id, "newer event", .None)?
+                // Already in local store -> immediate hit
+                let (found_now, msg_now) = alice.load_event_context(room_id, target_ev, 5)?
+                assert found_now && msg_now.is_empty()
+                // Missing event exhausts history cleanly
+                let (found_missing, msg_missing) = alice.load_event_context(room_id, "$$does_not_exist", 3)?
+                assert !found_missing && !msg_missing.is_empty()
+            }
+
+            // Exercise recoverable sends and new EngineCmd/EngineEvent variants through worker
+            let commands = std.sync.Channel.unbounded<EngineCmd>()
+            defer std.sync.Channel.release(move commands)
+            let events = std.sync.Channel.unbounded<EngineEvent>()
+            defer std.sync.Channel.release(move events)
+            let sink = events.sink()
+            defer std.sync.Sink.release(move sink)
+
+            assert commands.send(.RestoreSession).is_ok()
+            assert commands.send(.SendMessage { local_id: 42, room_id: room_id.clone(), body: "worker hello", reply_to: .None }).is_ok()
+            // Send to unknown room triggers recoverable SendResult failure with local_id: 99
+            assert commands.send(.SendMessage { local_id: 99, room_id: "!missing:matrix.test", body: "will fail", reply_to: .None }).is_ok()
+            assert commands.send(.StartDirectChat { user_id: "@bob:matrix.test" }).is_ok()
+            assert commands.send(.FetchLinkPreview { room_id: room_id.clone(), event_id: target_ev.clone(), url: "https://plasma.chat" }).is_ok()
+            assert commands.send(.LoadEventContext { room_id: room_id.clone(), event_id: target_ev.clone() }).is_ok()
+            assert commands.send(.Shutdown).is_ok()
+            run_worker(db_path, HOME, commands, sink)
+
+            let saw_ok_send = false
+            let saw_err_send = false
+            let saw_room_opened = false
+            let saw_preview = false
+            let saw_ctx = false
+            while true {
+                let ev = events.recv()?
+                match ev {
+                    .SendResult { local_id, event_id, error, .. } => {
+                        if local_id == 42 && event_id.is_some() && error.is_none() { saw_ok_send = true }
+                        if local_id == 99 && event_id.is_none() && error.is_some() { saw_err_send = true }
+                    }
+                    .RoomOpened { room_id: rid } => {
+                        if !rid.is_empty() { saw_room_opened = true }
+                    }
+                    .LinkPreviewReady { event_id, preview, .. } => {
+                        if event_id == target_ev && preview.is_some() { saw_preview = true }
+                    }
+                    .EventContextResult { event_id, found, .. } => {
+                        if event_id == target_ev && found { saw_ctx = true }
+                    }
+                    .Stopped => break
+                    _ => {}
+                }
+            }
+            assert saw_ok_send
+            assert saw_err_send
+            assert saw_room_opened
+            assert saw_preview
+            assert saw_ctx
+        }
+    }
+}

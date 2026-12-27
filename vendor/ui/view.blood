@@ -2423,7 +2423,8 @@ priv fn declare_field_styled<Msg>(mut v: View<Msg>, key: str, label: str, w: Siz
     v.fields.push(ui.engine.FieldBinding { node, id, selection, text_rev: rev, kind, value_len, read_only, first_stop, stop_count: 0 })
 }
 
-/// Flat `Copy` layout and styling descriptor passed to [[View.field]] and [[View.text_field]].
+/// Flat `Copy` layout and styling descriptor passed to [[View.field]], [[View.text_field]],
+/// and [[View.multiline_field]].
 ///
 /// Defaults match single-line field defaults (`Fill` x `Fixed(34.0)`, `StyleId.none()`,
 /// font inherited from `style` or `Font.body()` when `style` is unset).
@@ -2434,6 +2435,19 @@ pub struct FieldSpec {
     /// Explicit font override; `.None` uses `style`'s font (or `ui.Font.body()` when unset).
     font: Option<ui.Font> = Option.None
     style: ui.StyleId = ui.StyleId.none()
+    /// Optional minimum height in points (`0.0` = unbounded); useful with `h: .Hug` on multiline fields.
+    min_h: f32 = 0.0
+    /// Optional maximum height in points (`0.0` = unbounded); clamps `h: .Hug` auto-grow on multiline fields.
+    max_h: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_field_bounds<Msg>(mut v: View<Msg>, spec: ui.FieldSpec) {
+    let n = v.decl.len()
+    if n == 0u64 { return }
+    let i = n - 1u64
+    if spec.min_h > 0.0 { v.decl.min_h[i] = ui.nonneg_f32(spec.min_h) }
+    if spec.max_h > 0.0 { v.decl.max_h[i] = ui.nonneg_f32(spec.max_h) }
 }
 
 @budget(max_heap_allocs: 0)
@@ -2453,11 +2467,13 @@ pub fn View.platform_field<Msg>(mut v: View<Msg>, key: str, label: str, value: s
     let (slot, font) = resolve_field_slot_font(v.decl, spec)
     declare_field_styled(mut v, key, label, spec.w, spec.h, font, slot, value, selection, rev,
         if multiline { .MultiLine } else { .SingleLine }, false)
+    apply_field_bounds(mut v, spec)
 }
 
 priv fn text_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.TextField, spec: ui.FieldSpec) -> Option<ui.FieldChange> {
     let (slot, font) = resolve_field_slot_font(v.decl, spec)
     declare_field_styled(mut v, key, label, spec.w, spec.h, font, slot, f.value, f.selection, f.rev, .SingleLine, f.read_only)
+    apply_field_bounds(mut v, spec)
     if v.request is .Some(_) {
         return take_field_change(mut v, f)
     }
@@ -2476,12 +2492,37 @@ pub fn View.text_field<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.TextFi
     if emitted is .Some(change) { v.reply = .Some(send(move change)) }
 }
 
+priv fn multiline_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.TextField, spec: ui.FieldSpec) -> Option<ui.FieldChange> {
+    let (slot, font) = resolve_field_slot_font(v.decl, spec)
+    declare_field_styled(mut v, key, label, spec.w, spec.h, font, slot, f.value, f.selection, f.rev, .MultiLine, f.read_only)
+    apply_field_bounds(mut v, spec)
+    if v.request is .Some(_) {
+        return take_field_change_kind(mut v, f, true)
+    }
+    .None
+}
+
+/// Declares a multi-line text field bound to caller-owned `ui.TextField` `f`.
+/// Uses `.MultiLine` layout wrapping, editor vertical padding, accessibility role, and
+/// `FieldChange` routing without interfering with `SharedDocument` editors (`View.editor*`).
+/// Accepts bare `fn` pointers as well as inline and capturing closures.
+@inline
+pub fn View.multiline_field<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.TextField, spec: ui.FieldSpec, send: |move ui.FieldChange| -> Msg) {
+    let emitted = multiline_field_declare(mut v, key, label, f, spec)
+    if emitted is .Some(change) { v.reply = .Some(send(move change)) }
+}
+
 priv fn take_field_change<Msg>(mut v: View<Msg>, f: ui.TextField) -> Option<ui.FieldChange> {
+    take_field_change_kind(mut v, f, false)
+}
+
+priv fn take_field_change_kind<Msg>(mut v: View<Msg>, f: ui.TextField, multiline: bool) -> Option<ui.FieldChange> {
     if v.request is .Some(request) {
         if request.route.target.owner.key == v.last_id().bits {
             v.probe_target_seen = true
+            let kind_ok = if multiline { request.route.kind is .MultiLine } else { request.route.kind is .SingleLine }
             if !f.read_only
-                && request.route.kind is .SingleLine && f.accepts(request.route.text_rev, request.change) {
+                && kind_ok && f.accepts(request.route.text_rev, request.change) {
                 let pending = move v.request
                 v.request = .None
                 if pending is .Some(item) { return .Some(move item.change) }
@@ -2560,7 +2601,9 @@ priv fn simple_field_declare<Msg>(
 
 priv fn simple_field_declare_spec<Msg>(mut v: View<Msg>, key: str, label: str, value: str, spec: ui.FieldSpec) -> Option<str> {
     let (slot, font) = resolve_field_slot_font(v.decl, spec)
-    simple_field_declare(mut v, key, label, spec.w, spec.h, font, slot, value)
+    let res = simple_field_declare(mut v, key, label, spec.w, spec.h, font, slot, value)
+    apply_field_bounds(mut v, spec)
+    res
 }
 
 /// Declares a single-line text field backed by a plain `str` with engine-held `TextField` state

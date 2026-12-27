@@ -5,7 +5,7 @@ pub enum EngineCmd {
     RestoreSession
     Logout
     SyncNow
-    SendMessage { room_id: str, body: str, reply_to: Option<str> }
+    SendMessage { local_id: u64 = 0, room_id: str, body: str, reply_to: Option<str> }
     EditMessage { room_id: str, event_id: str, new_body: str }
     ToggleReaction { room_id: str, event_id: str, key: str, reacted_by_me: bool, my_event_id: Option<str> }
     RedactMessage { room_id: str, event_id: str }
@@ -27,11 +27,12 @@ pub enum EngineCmd {
     SendTyping { room_id: str, typing: bool }
     SendReadReceipt { room_id: str, event_id: str }
     SetPresence { presence: plasma.model.Presence, status_msg: str }
-    SendThreadReply { room_id: str, thread_root_id: str, body: str }
+    SendThreadReply { local_id: u64 = 0, room_id: str, thread_root_id: str, body: str }
     PinEvent { room_id: str, event_id: str }
     UnpinEvent { room_id: str, event_id: str }
     SearchMessages { query: str, room_id: Option<str> }
-    SendAttachment { req: AttachmentUpload }
+    SendAttachment { local_id: u64 = 0, req: AttachmentUpload }
+    SendAttachmentPath { local_id: u64 = 0, room_id: str, file_path: str }
     FetchDecryptedMedia { media: plasma.model.MediaInfo }
     DownloadMedia { media: plasma.model.MediaInfo, dest_dir: str }
     BootstrapCrossSigning { password: Option<str> }
@@ -51,6 +52,14 @@ pub enum EngineCmd {
     ExecuteSlash { room_id: str, input: str }
     SetVibeSynergy { enabled: bool }
     SaveUiPrefs { prefs: plasma.model.UiPrefs }
+    AcceptInvite { room_id: str }
+    DeclineInvite { room_id: str }
+    SetFavourite { room_id: str, favourite: bool }
+    SetRoomName { room_id: str, name: str }
+    SetRoomTopic { room_id: str, topic: str }
+    StartDirectChat { user_id: str }
+    FetchLinkPreview { room_id: str, event_id: str, url: str }
+    LoadEventContext { room_id: str, event_id: str }
     Shutdown
 }
 
@@ -63,12 +72,107 @@ pub enum EngineEvent {
     AvatarReady { mxc_uri: str, data: Vec<u8> }
     VibeSynergy { enabled: bool }
     UiPrefsLoaded { prefs: plasma.model.UiPrefs }
+    SendResult { local_id: u64, room_id: str, event_id: Option<str>, error: Option<str> }
+    LinkPreviewReady { room_id: str, event_id: str, preview: Option<plasma.model.LinkPreview> }
+    EventContextResult { room_id: str, event_id: str, found: bool, message: str }
+    RoomOpened { room_id: str }
     LoggedOut
     Stopped
 }
 
+priv const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024
+
+priv fn ascii_lower_attachment(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn attachment_basename(file_path: str) -> str {
+    if file_path.is_empty() || file_path.trim().is_empty() { return "attachment" }
+    let name = (try std.path.file_name(file_path)).ok() ?? file_path.clone()
+    if name.is_empty() { "attachment" } else { name }
+}
+
+priv fn infer_attachment_media(file_path: str) -> (str, str) {
+    let ext_raw = (try std.path.extension(file_path)).ok() ?? ""
+    let ext = ascii_lower_attachment(ext_raw)
+    match ext {
+        "png" => ("image/png", "m.image")
+        "jpg" | "jpeg" => ("image/jpeg", "m.image")
+        "webp" => ("image/webp", "m.image")
+        "gif" => ("image/gif", "m.image")
+        "mp3" => ("audio/mpeg", "m.audio")
+        "ogg" => ("audio/ogg", "m.audio")
+        "wav" => ("audio/wav", "m.audio")
+        "mp4" => ("video/mp4", "m.video")
+        "webm" => ("video/webm", "m.video")
+        "pdf" => ("application/pdf", "m.file")
+        "txt" | "md" => ("text/plain", "m.file")
+        _ => ("application/octet-stream", "m.file")
+    }
+}
+
+priv fn load_attachment_from_path_with_limit(
+    room_id: str,
+    file_path: str,
+    max_bytes: u64,
+) -> AttachmentUpload needs { std.sys.Fs } fails { Error } {
+    if file_path.is_empty() || file_path.trim().is_empty() {
+        fail Error.InvalidState { message: "Attachment path is empty" }
+    }
+    let st = std.sys.Fs.stat(file_path) catch {
+        err => fail Error.InvalidState { message: "Failed to access attachment '$file_path': $err" }
+    }
+    if st.kind == .Dir {
+        fail Error.InvalidState { message: "Attachment path '$file_path' is a directory" }
+    }
+    if st.kind == .File && st.len > max_bytes {
+        fail Error.InvalidState { message: "Attachment exceeds 50 MiB limit" }
+    }
+    let data = std.sys.Fs.read(file_path) catch {
+        err => fail Error.InvalidState { message: "Failed to read attachment '$file_path': $err" }
+    }
+    if data.len() > max_bytes {
+        fail Error.InvalidState { message: "Attachment exceeds 50 MiB limit" }
+    }
+    let filename = attachment_basename(file_path)
+    let (mime, msgtype) = infer_attachment_media(file_path)
+    let width: u32 = 0
+    let height: u32 = 0
+    if msgtype == "m.image" {
+        let decoded = try image.decode(data.view_of(), image.Caps.default())
+        if move decoded is .Ok(img) {
+            width = img.w
+            height = img.h
+        }
+    }
+    AttachmentUpload {
+        room_id: room_id.clone(),
+        data,
+        filename,
+        mime,
+        msgtype,
+        width,
+        height,
+    }
+}
+
+priv fn load_attachment_from_path(room_id: str, file_path: str) -> AttachmentUpload needs { std.sys.Fs } fails { Error } {
+    load_attachment_from_path_with_limit(room_id, file_path, MAX_ATTACHMENT_BYTES)?
+}
+
 priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<EngineEvent> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
     let notice: Option<str> = .None
+    let extra_events: Vec<EngineEvent> = []
+    let sent_ok: Option<(u64, str, str)> = .None
     match cmd {
         .Login { homeserver, username, password } => { let _ = e.login_password(homeserver, username, password, "Plasma")? }
         .RestoreSession => { if !e.restore_session()? { return [.LoggedOut] } }
@@ -81,7 +185,11 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
                 return []
             }
         }
-        .SendMessage { room_id, body, reply_to } => { let _ = e.send_message(room_id, body, reply_to)? }
+        .SendMessage { local_id, room_id, body, reply_to } => {
+            let ev_id = e.send_message(room_id, body, reply_to)?
+            sent_ok = .Some((local_id, room_id.clone(), ev_id.clone()))
+            extra_events.push(.SendResult { local_id, room_id: room_id.clone(), event_id: .Some(ev_id), error: .None })
+        }
         .EditMessage { room_id, event_id, new_body } => { let _ = e.edit_message(room_id, event_id, new_body)? }
         .ToggleReaction { room_id, event_id, key, reacted_by_me, my_event_id } => {
             e.toggle_reaction(room_id, event_id, key, reacted_by_me, my_event_id)?
@@ -91,7 +199,10 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
             let _ = e.create_room(name, topic, parent_space_id, is_encrypted, is_public)?
         }
         .CreateSpace { name, topic } => { let _ = e.create_space(name, topic)? }
-        .JoinRoom { room_id_or_alias } => { let _ = e.join_room(room_id_or_alias)? }
+        .JoinRoom { room_id_or_alias } => {
+            let joined_id = e.join_room(room_id_or_alias)?
+            extra_events.push(.RoomOpened { room_id: joined_id })
+        }
         .LeaveRoom { room_id } => e.leave_room(room_id)?
         .InviteMember { room_id, user_id } => e.invite_user(room_id, user_id)?
         .KickMember { room_id, user_id } => e.kick_user(room_id, user_id, "")?
@@ -121,11 +232,26 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
         }
         .SendReadReceipt { room_id, event_id } => e.send_read_receipt(room_id, event_id)?
         .SetPresence { presence, status_msg } => e.set_presence(presence, status_msg)?
-        .SendThreadReply { room_id, thread_root_id, body } => { let _ = e.send_thread_reply(room_id, thread_root_id, body)? }
+        .SendThreadReply { local_id, room_id, thread_root_id, body } => {
+            let ev_id = e.send_thread_reply(room_id, thread_root_id, body)?
+            sent_ok = .Some((local_id, room_id.clone(), ev_id.clone()))
+            extra_events.push(.SendResult { local_id, room_id: room_id.clone(), event_id: .Some(ev_id), error: .None })
+        }
         .PinEvent { room_id, event_id } => e.pin_event(room_id, event_id)?
         .UnpinEvent { room_id, event_id } => e.unpin_event(room_id, event_id)?
         .SearchMessages { query, room_id } => { let _ = e.search_messages(query, room_id)? }
-        .SendAttachment { req } => { let _ = e.send_attachment(req)? }
+        .SendAttachment { local_id, req } => {
+            let rid = req.room_id.clone()
+            let ev_id = e.send_attachment(req)?
+            sent_ok = .Some((local_id, rid.clone(), ev_id.clone()))
+            extra_events.push(.SendResult { local_id, room_id: rid, event_id: .Some(ev_id), error: .None })
+        }
+        .SendAttachmentPath { local_id, room_id, file_path } => {
+            let req = load_attachment_from_path(room_id, file_path)?
+            let ev_id = e.send_attachment(req)?
+            sent_ok = .Some((local_id, room_id.clone(), ev_id.clone()))
+            extra_events.push(.SendResult { local_id, room_id: room_id.clone(), event_id: .Some(ev_id), error: .None })
+        }
         .FetchDecryptedMedia { media } => return [.MediaReady { mxc_uri: media.url.clone(), data: e.fetch_decrypted_media(media)? }]
         .DownloadMedia { media, dest_dir } => {
             let saved = e.download_media_to_dir(media, dest_dir)?
@@ -163,9 +289,57 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
             e.save_ui_prefs(prefs)?
             return [.UiPrefsLoaded { prefs: prefs.normalized() }]
         }
+        .AcceptInvite { room_id } => {
+            let joined_id = e.accept_invite(room_id)?
+            extra_events.push(.RoomOpened { room_id: joined_id })
+        }
+        .DeclineInvite { room_id } => {
+            e.decline_invite(room_id)?
+            notice = .Some("Invitation declined")
+        }
+        .SetFavourite { room_id, favourite } => e.set_favourite(room_id, favourite)?
+        .SetRoomName { room_id, name } => {
+            e.set_room_name(room_id, name)?
+            notice = .Some("Room name updated")
+        }
+        .SetRoomTopic { room_id, topic } => {
+            e.set_room_topic(room_id, topic)?
+            notice = .Some("Room topic updated")
+        }
+        .StartDirectChat { user_id } => {
+            let dm_room_id = e.start_direct_chat(user_id)?
+            extra_events.push(.RoomOpened { room_id: dm_room_id })
+        }
+        .FetchLinkPreview { room_id, event_id, url } => {
+            let preview = (try e.fetch_link_preview(url)).ok() ?? .None
+            return [.LinkPreviewReady { room_id: room_id.clone(), event_id: event_id.clone(), preview }]
+        }
+        .LoadEventContext { room_id, event_id } => {
+            let (found, msg) = e.load_event_context(room_id, event_id, 5)?
+            extra_events.push(.EventContextResult {
+                room_id: room_id.clone(),
+                event_id: event_id.clone(),
+                found,
+                message: msg,
+            })
+        }
         .Shutdown => return [.Stopped]
     }
-    let out: Vec<EngineEvent> = [.Snapshot(e.snapshot()?)]
+    let snap = e.snapshot() catch {
+        err => {
+            if sent_ok is .Some((lid, rid, ev_id)) {
+                return [
+                    .SendResult { local_id: lid, room_id: rid, event_id: .Some(ev_id), error: .None },
+                    .Error { message: std.text.show(err) },
+                ]
+            }
+            fail err
+        }
+    }
+    let out: Vec<EngineEvent> = [.Snapshot(snap)]
+    for ev in move extra_events {
+        out.push(move ev)
+    }
     if notice is .Some(msg) {
         out.push(.Notice { message: msg })
     }
@@ -219,17 +393,43 @@ pub fn run_worker_with_key(
         }
         if cmd is .Shutdown { return }
         if cmd is .SyncNow { last_sync_ms = now_ms() }
+        let send_meta: Option<(u64, str)> = match cmd {
+            .SendMessage { local_id, room_id, .. } => .Some((local_id, room_id.clone()))
+            .SendThreadReply { local_id, room_id, .. } => .Some((local_id, room_id.clone()))
+            .SendAttachment { local_id, req } => .Some((local_id, req.room_id.clone()))
+            .SendAttachmentPath { local_id, room_id, .. } => .Some((local_id, room_id.clone()))
+            _ => .None
+        }
         let events = dispatch(mut e, cmd, timeout) catch {
             err => {
                 if err is Error.Matrix { err: plasma.matrix.Error.Api { errcode, .. } } && errcode == "M_UNKNOWN_TOKEN" {
                     let _ = (try e.logout()).ok()
-                    let out_tok: Vec<EngineEvent> = [.LoggedOut, .Error { message: "Session expired; please sign in again." }]
+                    let out_tok: Vec<EngineEvent> = []
+                    if send_meta is .Some((lid, rid)) {
+                        out_tok.push(.SendResult {
+                            local_id: lid,
+                            room_id: rid,
+                            event_id: .None,
+                            error: .Some("Session expired; please sign in again."),
+                        })
+                    }
+                    out_tok.push(.LoggedOut)
+                    out_tok.push(.Error { message: "Session expired; please sign in again." })
                     out_tok
                 } else {
-                    let ev = if cmd is .Login { EngineEvent.LoginFailed { message: std.text.show(err) } }
-                    else { EngineEvent.Error { message: std.text.show(err) } }
-                    let out_err: Vec<EngineEvent> = [ev]
-                    out_err
+                    let err_str = std.text.show(err)
+                    if send_meta is .Some((lid, rid)) {
+                        let out_send_err: Vec<EngineEvent> = [
+                            .SendResult { local_id: lid, room_id: rid, event_id: .None, error: .Some(err_str.clone()) },
+                            .Error { message: err_str },
+                        ]
+                        out_send_err
+                    } else {
+                        let ev = if cmd is .Login { EngineEvent.LoginFailed { message: err_str } }
+                        else { EngineEvent.Error { message: err_str } }
+                        let out_err: Vec<EngineEvent> = [ev]
+                        out_err
+                    }
                 }
             }
         }

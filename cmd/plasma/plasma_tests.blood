@@ -82,12 +82,13 @@ test "MIME and msgtype inference covers images, audio, video, and files" {
 test "action_to_cmd maps all Phase 1-4 UiAction variants including file attachments" {
     provide { std.sys.Host } {
         let c1 = action_to_cmd(.SendMessage {
+            local_id: 42u64,
             room_id: "!r:x",
             body: "hi",
             reply_to_event_id: .Some(r"$e1"),
         })?
-        assert c1 is .Some(.SendMessage { room_id, body, reply_to })
-            && room_id == "!r:x" && body == "hi" && reply_to == .Some(r"$e1")
+        assert c1 is .Some(.SendMessage { local_id, room_id, body, reply_to })
+            && local_id == 42u64 && room_id == "!r:x" && body == "hi" && reply_to == .Some(r"$e1")
 
         assert (action_to_cmd(.SelectRoom { room_id: "!r:x" })?) is .None
 
@@ -97,9 +98,9 @@ test "action_to_cmd maps all Phase 1-4 UiAction variants including file attachme
         let c_rr = action_to_cmd(.SendReadReceipt { room_id: "!r:x", event_id: r"$ev9" })?
         assert c_rr is .Some(.SendReadReceipt { room_id, event_id }) && room_id == "!r:x" && event_id == r"$ev9"
 
-        let c_thr = action_to_cmd(.SendThreadReply { room_id: "!r:x", thread_root_id: r"$root", body: "reply" })?
-        assert c_thr is .Some(.SendThreadReply { room_id, thread_root_id, body })
-            && room_id == "!r:x" && thread_root_id == r"$root" && body == "reply"
+        let c_thr = action_to_cmd(.SendThreadReply { local_id: 77u64, room_id: "!r:x", thread_root_id: r"$root", body: "reply" })?
+        assert c_thr is .Some(.SendThreadReply { local_id, room_id, thread_root_id, body })
+            && local_id == 77u64 && room_id == "!r:x" && thread_root_id == r"$root" && body == "reply"
 
         assert (action_to_cmd(.PinEvent { room_id: "!r:x", event_id: r"$p1" })?)
             is .Some(.PinEvent { room_id, event_id }) && room_id == "!r:x" && event_id == r"$p1"
@@ -147,24 +148,19 @@ test "action_to_cmd maps all Phase 1-4 UiAction variants including file attachme
         assert (action_to_cmd(.SetSlopMode { enabled: true })?)
             is .Some(.SetVibeSynergy { enabled }) && enabled
 
-        // SendAttachment reads real file bytes and infers filename/MIME/msgtype
-        let tmp_dir = std.path.join(std.sys.temp_dir_for(std.path.host_flavor()), "plasma-cmd-attach-test")
-        std.sys.Fs.make_dir_all(tmp_dir)?
-        let tmp_file = std.path.join(tmp_dir, "hello.wav")
-        let payload: Vec<u8> = [0x52u8, 0x49u8, 0x46u8, 0x46u8]
-        std.sys.Fs.write(tmp_file, payload)?
-        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+        // SendAttachment delegates path loading off the UI thread via SendAttachmentPath
+        let c_att = action_to_cmd(.SendAttachment { local_id: 99u64, room_id: "!r:x", file_path: "/tmp/hello.wav" })?
+        assert c_att is .Some(.SendAttachmentPath { local_id, room_id, file_path })
+            && local_id == 99u64
+            && room_id == "!r:x"
+            && file_path == "/tmp/hello.wav"
 
-        let c_att = action_to_cmd(.SendAttachment { room_id: "!r:x", file_path: tmp_file })?
-        assert c_att is .Some(.SendAttachment { req })
-            && req.room_id == "!r:x"
-            && req.filename == "hello.wav"
-            && req.mime == "audio/wav"
-            && req.msgtype == "m.audio"
-            && req.data.len() == 4
-
-        let bad_att = try action_to_cmd(.SendAttachment { room_id: "!r:x", file_path: "/nonexistent/plasma-missing-file.png" })
-        assert bad_att.is_err()
+        // Nonexistent paths do not fail synchronously on the UI thread; worker reports correlated SendResult
+        let missing_att = action_to_cmd(.SendAttachment { local_id: 100u64, room_id: "!r:x", file_path: "/nonexistent/plasma-missing-file.png" })?
+        assert missing_att is .Some(.SendAttachmentPath { local_id, room_id, file_path })
+            && local_id == 100u64
+            && room_id == "!r:x"
+            && file_path == "/nonexistent/plasma-missing-file.png"
     }
 }
 
@@ -432,4 +428,395 @@ test "auto-updater semver comparison, 24h throttle, GitHub JSON parsing, URL all
     let expected = parse_sha256sum_for_file(sums, "plasma-v0.1.5-linux-x86_64.tar.gz").get()?
     assert verify_sha256_bytes(b"abc", expected)
     assert !verify_sha256_bytes(b"abd", expected)
+}
+
+test "action_to_cmd maps Stage 3 room, invite, favourite, DM, preview, context, and picker actions" {
+    provide { std.sys.Host } {
+        assert (action_to_cmd(.AcceptInvite { room_id: "!inv:x" })?)
+            is .Some(.AcceptInvite { room_id }) && room_id == "!inv:x"
+        assert (action_to_cmd(.DeclineInvite { room_id: "!inv:x" })?)
+            is .Some(.DeclineInvite { room_id }) && room_id == "!inv:x"
+        assert (action_to_cmd(.SetFavourite { room_id: "!r:x", favourite: true })?)
+            is .Some(.SetFavourite { room_id, favourite }) && room_id == "!r:x" && favourite
+        assert (action_to_cmd(.SetRoomName { room_id: "!r:x", name: "Engineering" })?)
+            is .Some(.SetRoomName { room_id, name }) && room_id == "!r:x" && name == "Engineering"
+        assert (action_to_cmd(.SetRoomTopic { room_id: "!r:x", topic: "Build fast" })?)
+            is .Some(.SetRoomTopic { room_id, topic }) && room_id == "!r:x" && topic == "Build fast"
+        assert (action_to_cmd(.StartDirectChat { user_id: "@aria:matrix.org" })?)
+            is .Some(.StartDirectChat { user_id }) && user_id == "@aria:matrix.org"
+        assert (action_to_cmd(.FetchLinkPreview { room_id: "!r:x", event_id: r"$ev1", url: "https://blood-lang.org" })?)
+            is .Some(.FetchLinkPreview { room_id, event_id, url })
+            && room_id == "!r:x" && event_id == r"$ev1" && url == "https://blood-lang.org"
+        assert (action_to_cmd(.LoadEventContext { room_id: "!r:x", event_id: r"$old9" })?)
+            is .Some(.LoadEventContext { room_id, event_id }) && room_id == "!r:x" && event_id == r"$old9"
+        assert (action_to_cmd(.PickAttachmentFile { room_id: "!r:x" })?) is .None
+    }
+}
+
+test "apply_engine_event handles SendResult, LinkPreviewReady, EventContextResult, RoomOpened, and UiPrefsLoaded theme sync" {
+    let s = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    s.demo_mode = false
+    s.now_ms = 5000
+    let media: Vec<PendingMedia> = []
+    let tracker = NotificationTracker {}
+    let notifs: Vec<plasma.platform.NotificationRequest> = []
+
+    // SendResult: error keeps pending send as .Failed, success removes it and updates local echo
+    s.pending_sends.push(plasma.ui.PendingSend { local_id: 10u64, room_id: "!hq_general:plasma.chat", body: "fail me" })
+    s.pending_sends.push(plasma.ui.PendingSend { local_id: 11u64, room_id: "!hq_general:plasma.chat", body: "ok msg" })
+    assert apply_engine_event(
+        mut s,
+        .SendResult { local_id: 10u64, room_id: "!hq_general:plasma.chat", event_id: .None, error: .Some("network timeout") },
+        mut media, mut tracker, mut notifs,
+    )
+    assert s.pending_sends.len() == 2
+    assert s.pending_sends[0].status == .Failed && s.pending_sends[0].error == .Some("network timeout")
+
+    assert apply_engine_event(
+        mut s,
+        .SendResult { local_id: 11u64, room_id: "!hq_general:plasma.chat", event_id: .Some(r"$srv_11"), error: .None },
+        mut media, mut tracker, mut notifs,
+    )
+    assert s.pending_sends.len() == 1 && s.pending_sends[0].local_id == 10u64
+
+    // LinkPreviewReady attaches preview onto matching event
+    let target_ev = r"$ev_hq_2"
+    let pv = plasma.model.LinkPreview {
+        url: "https://blood-lang.org",
+        title: "Blood Language",
+        description: "Systems programming with algebraic effects",
+        site_name: "blood-lang.org",
+    }
+    assert apply_engine_event(
+        mut s,
+        .LinkPreviewReady { room_id: "!hq_general:plasma.chat", event_id: target_ev.clone(), preview: .Some(pv) },
+        mut media, mut tracker, mut notifs,
+    )
+    let found_pv = false
+    if s.snapshot.messages_by_room.get_view("!hq_general:plasma.chat") is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if msgs[i].event_id == target_ev && msgs[i].link_preview is .Some(lp) && lp.title == "Blood Language" {
+                found_pv = true
+                break
+            }
+        }
+    }
+    assert found_pv
+
+    // EventContextResult (found and not-found, gated by matching PendingJump)
+    s.pending_jump = .Some(plasma.ui.PendingJump {
+        room_id: "!hq_general:plasma.chat",
+        event_id: r"$ev_hq_1",
+        loading: true,
+        error: .None,
+        gen: s.jump_gen,
+    })
+    assert apply_engine_event(
+        mut s,
+        .EventContextResult { room_id: "!hq_general:plasma.chat", event_id: r"$ev_hq_1", found: true, message: "" },
+        mut media, mut tracker, mut notifs,
+    )
+    assert s.pending_jump.is_none()
+    assert s.flash_event_id == .Some(r"$ev_hq_1")
+    assert s.flash_until_ms == 7500
+
+    s.pending_jump = .Some(plasma.ui.PendingJump {
+        room_id: "!hq_general:plasma.chat",
+        event_id: r"$missing",
+        loading: true,
+        error: .None,
+        gen: s.jump_gen,
+    })
+    assert apply_engine_event(
+        mut s,
+        .EventContextResult { room_id: "!hq_general:plasma.chat", event_id: r"$missing", found: false, message: "Event not found" },
+        mut media, mut tracker, mut notifs,
+    )
+    assert s.pending_jump is .Some(pj) && !pj.loading && pj.error == .Some("Event not found")
+    assert s.toast_text == .Some("Event not found")
+
+    // RoomOpened switches room, workspace_view = .Chat, clears modal, syncs selected_space_id
+    s.workspace_view = .Explore
+    s.modal = .Directory
+    let dm_room_id = ""
+    let space_room_id = ""
+    let expected_space_id = ""
+    for r in s.snapshot.rooms {
+        if r.kind is .DirectMessage && dm_room_id.is_empty() {
+            dm_room_id = r.room_id.clone()
+        }
+        if r.kind is .Channel && r.parent_space_id is .Some(sp) && space_room_id.is_empty() {
+            space_room_id = r.room_id.clone()
+            expected_space_id = sp.clone()
+        }
+    }
+    assert !dm_room_id.is_empty() && !space_room_id.is_empty()
+
+    assert apply_engine_event(mut s, .RoomOpened { room_id: dm_room_id.clone() }, mut media, mut tracker, mut notifs)
+    assert s.selected_room_id == .Some(dm_room_id)
+    assert s.workspace_view == .Chat
+    assert s.modal == .None
+    assert s.selected_space_id.is_none()
+
+    s.workspace_view = .Settings
+    assert apply_engine_event(mut s, .RoomOpened { room_id: space_room_id.clone() }, mut media, mut tracker, mut notifs)
+    assert s.selected_room_id == .Some(space_room_id)
+    assert s.workspace_view == .Chat
+    assert s.selected_space_id == .Some(expected_space_id)
+
+    // UiPrefsLoaded syncs s.mode from prefs.theme_preset unless s.mode is .Slop
+    let light_prefs = plasma.model.UiPrefs { theme_preset: "alabaster" }
+    assert apply_engine_event(mut s, .UiPrefsLoaded { prefs: light_prefs }, mut media, mut tracker, mut notifs)
+    assert s.mode == .Light && s.prefs.theme_preset == "alabaster"
+
+    let dark_prefs = plasma.model.UiPrefs { theme_preset: "tokyonight" }
+    assert apply_engine_event(mut s, .UiPrefsLoaded { prefs: dark_prefs }, mut media, mut tracker, mut notifs)
+    assert s.mode == .Dark && s.prefs.theme_preset == "tokyonight"
+
+    s.mode = .Slop
+    let alabaster_again = plasma.model.UiPrefs { theme_preset: "alabaster" }
+    assert apply_engine_event(mut s, .UiPrefsLoaded { prefs: alabaster_again }, mut media, mut tracker, mut notifs)
+    assert s.mode == .Slop && s.prefs.theme_preset == "alabaster"
+}
+
+test "CLI --preset and --render-view flags parse cleanly, reject invalid inputs, and configure render state" {
+    let args = parse_args([
+        "--preset", "TokyoNight",
+        "--render-view", "Settings",
+        "--headless-render", "/tmp/settings.png",
+    ])?
+    assert args.preset == .Some("tokyonight")
+    assert args.render_view == .Some("settings")
+    assert args.mode == .Dark
+
+    let light_args = parse_args(["--preset", "alabaster", "--render-view", "explore"])?
+    assert light_args.preset == .Some("alabaster")
+    assert light_args.mode == .Light
+    assert light_args.render_view == .Some("explore")
+
+    let sys_args = parse_args(["--preset", "system", "--render-view", "roominfo"])?
+    assert sys_args.preset == .Some("system")
+    assert sys_args.render_view == .Some("roominfo")
+
+    let usage = usage_text()
+    assert usage.contains("--preset")
+    assert usage.contains("--render-view")
+
+    assert (try parse_args(["--preset"])).is_err()
+    assert (try parse_args(["--preset", "invalid-theme"])).is_err()
+    assert (try parse_args(["--render-view"])).is_err()
+    assert (try parse_args(["--render-view", "unknown"])).is_err()
+
+    // apply_render_view & apply_theme_preset
+    let st = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    st.system_theme_colors = .Some(to_system_palette_input(plasma.platform.SystemThemeColors {
+        background: 0xf5f5f5u32,
+        foreground: 0x111111u32,
+        accent: 0x3b82f6u32,
+        urgent: 0xef4444u32,
+        source: "omarchy",
+    }))
+    apply_theme_preset(mut st, "system")
+    assert st.prefs.theme_preset == "system"
+    assert st.mode == .Light
+
+    apply_render_view(mut st, "settings")
+    assert st.workspace_view == .Settings
+    apply_render_view(mut st, "search")
+    assert st.workspace_view == .Search
+    apply_render_view(mut st, "explore")
+    assert st.workspace_view == .Explore
+    apply_render_view(mut st, "roominfo")
+    assert st.workspace_view == .Chat && st.right_panel == .RoomInfo && st.show_members
+    apply_render_view(mut st, "thread")
+    assert st.workspace_view == .Chat && st.active_thread_root_id.is_some() && st.right_panel is .Thread { .. }
+    apply_render_view(mut st, "chat")
+    assert st.workspace_view == .Chat && st.right_panel == .None && !st.show_members
+}
+
+test "reconcile_bottom_read_receipt clears unreads and deduplicates receipts only in visible Chat view" {
+    let s = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    s.demo_mode = false
+    s.selected_room_id = .Some("!hq_e2ee:plasma.chat")
+    s.active_unread_divider_id = .Some(r"$ev_e2ee_1")
+    s.unread_below_count = 2
+    s.workspace_view = .Settings
+
+    // Not in Chat view -> must not clear or send receipt
+    let r0 = reconcile_bottom_read_receipt(mut s, 1280.0, false)
+    assert r0.is_none()
+    assert s.unread_below_count == 2 && s.active_unread_divider_id.is_some()
+
+    // In Chat view at medium width (960.0) with RoomInfo drawer covering timeline -> must not clear or send receipt
+    s.workspace_view = .Chat
+    s.right_panel = .RoomInfo
+    s.show_members = true
+    let r_drawer = reconcile_bottom_read_receipt(mut s, 960.0, false)
+    assert r_drawer.is_none()
+    assert s.unread_below_count == 2 && s.active_unread_divider_id.is_some()
+
+    // In Chat view at narrow width with compact sidebar covering timeline -> must not clear
+    s.right_panel = .None
+    s.show_members = false
+    s.compact_show_sidebar = true
+    let r_sidebar = reconcile_bottom_read_receipt(mut s, 600.0, false)
+    assert r_sidebar.is_none()
+    assert s.unread_below_count == 2 && s.active_unread_divider_id.is_some()
+    s.compact_show_sidebar = false
+
+    // In Chat view with visible timeline but scrolled up -> must not clear
+    let r1 = reconcile_bottom_read_receipt(mut s, 1280.0, true)
+    assert r1.is_none()
+    assert s.timeline_scrolled_up
+
+    // In Chat view at bottom -> clears divider, unread_below_count, room unreads, and emits (room_id, event_id)
+    let r2 = reconcile_bottom_read_receipt(mut s, 1280.0, false)
+    assert r2 is .Some((rid2, ev2)) && rid2 == "!hq_e2ee:plasma.chat" && !ev2.is_empty()
+    assert s.unread_below_count == 0 && s.active_unread_divider_id.is_none()
+    for r in s.snapshot.rooms {
+        if r.room_id == "!hq_e2ee:plasma.chat" {
+            assert r.unread_count == 0 && r.highlight_count == 0
+        }
+    }
+
+    // Re-triggering with same latest event deduplicates receipt while still clearing unread_below_count
+    s.unread_below_count = 1
+    let r3 = reconcile_bottom_read_receipt(mut s, 1280.0, false)
+    assert r3.is_none()
+    assert s.unread_below_count == 0
+
+    // New main-feed tail event arrives while anchored at bottom -> advances receipt
+    if s.snapshot.messages_by_room.get_cloned("!hq_e2ee:plasma.chat") is .Some(msgs) {
+        msgs.push(plasma.model.TimelineItem {
+            event_id: r"$ev_e2ee_new_tail",
+            room_id: "!hq_e2ee:plasma.chat",
+            sender: "@aria:matrix.org",
+            sender_name: "Aria Chen",
+            origin_server_ts: 1735090000000,
+            kind: .Text,
+            body: "Fresh main-feed tail message",
+        })
+        s.snapshot.messages_by_room.insert("!hq_e2ee:plasma.chat", move msgs)
+    }
+    let r4 = reconcile_bottom_read_receipt(mut s, 1280.0, false)
+    assert r4 == .Some(("!hq_e2ee:plasma.chat", r"$ev_e2ee_new_tail"))
+    assert s.last_receipt_event_id == r"$ev_e2ee_new_tail"
+}
+
+test "reconcile_bottom_read_receipt ignores synthetic local/pending and thread-only rooms" {
+    let s = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    s.demo_mode = false
+    s.workspace_view = .Chat
+    s.right_panel = .None
+    s.show_members = false
+
+    // Room containing only synthetic $local_ / $pending_ echoes -> must return .None
+    let synth_rid = "!synth_only:plasma.chat"
+    s.snapshot.rooms.push(plasma.model.RoomSummary {
+        room_id: synth_rid.clone(),
+        name: "synth",
+        unread_count: 1,
+    })
+    s.snapshot.messages_by_room.insert(synth_rid.clone(), [
+        plasma.model.TimelineItem {
+            event_id: r"$local_1",
+            room_id: synth_rid.clone(),
+            sender: "@grier:plasma.chat",
+            sender_name: "Grier",
+            origin_server_ts: 1735091000000,
+            kind: .Text,
+            body: "sending...",
+            pending_local_echo: true,
+        },
+        plasma.model.TimelineItem {
+            event_id: r"$pending_2",
+            room_id: synth_rid.clone(),
+            sender: "@grier:plasma.chat",
+            sender_name: "Grier",
+            origin_server_ts: 1735091001000,
+            kind: .Text,
+            body: "still sending...",
+        },
+    ])
+    s.selected_room_id = .Some(synth_rid.clone())
+    s.unread_below_count = 1
+    assert reconcile_bottom_read_receipt(mut s, 1280.0, false).is_none()
+
+    // Room containing only thread replies -> must return .None
+    let thread_rid = "!thread_only:plasma.chat"
+    s.snapshot.rooms.push(plasma.model.RoomSummary {
+        room_id: thread_rid.clone(),
+        name: "threads",
+        unread_count: 1,
+    })
+    s.snapshot.messages_by_room.insert(thread_rid.clone(), [
+        plasma.model.TimelineItem {
+            event_id: r"$ev_thread_reply_1",
+            room_id: thread_rid.clone(),
+            sender: "@aria:matrix.org",
+            sender_name: "Aria",
+            origin_server_ts: 1735092000000,
+            kind: .Text,
+            body: "hidden in thread",
+            thread_root_id: .Some(r"$ev_root_0"),
+        },
+    ])
+    s.selected_room_id = .Some(thread_rid.clone())
+    s.unread_below_count = 1
+    assert reconcile_bottom_read_receipt(mut s, 1280.0, false).is_none()
+}
+
+test "RoomOpened delegates to switch_active_room saving drafts, restoring destination draft, and clearing compose state" {
+    let s = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    s.demo_mode = false
+    let room_a = "!hq_general:plasma.chat"
+    let room_b = "!hq_e2ee:plasma.chat"
+    s.selected_room_id = .Some(room_a.clone())
+    s.composer.set_multiline("outgoing draft line 1\nline 2")
+    s.active_thread_root_id = .Some(r"$ev_hq_4")
+    s.right_panel = .Thread { root_id: r"$ev_hq_4" }
+    s.thread_composer.set_multiline("thread draft in room A")
+    s.reply_to = .Some(plasma.model.ReplyRef {
+        event_id: r"$ev_hq_1",
+        sender: "@aria:matrix.org",
+        sender_name: "Aria Chen",
+        preview: "Earlier message",
+    })
+    s.editing_event_id = .Some(r"$ev_hq_2")
+    s.pre_edit_draft = .Some("preserved pre-edit draft")
+    s.workspace_view = .Explore
+    s.modal = .Directory
+
+    // Seed destination draft for room_b
+    s.drafts_by_context.insert(plasma.ui.draft_key(room_b, .None), "restored draft for e2ee")
+
+    let media: Vec<PendingMedia> = []
+    let tracker = NotificationTracker {}
+    let notifs: Vec<plasma.platform.NotificationRequest> = []
+    assert apply_engine_event(mut s, .RoomOpened { room_id: room_b.clone() }, mut media, mut tracker, mut notifs)
+
+    assert s.selected_room_id == .Some(room_b)
+    assert s.workspace_view == .Chat
+    assert s.modal == .None
+    assert s.composer.value == "restored draft for e2ee"
+    assert s.reply_to.is_none()
+    assert s.editing_event_id.is_none()
+    assert s.pre_edit_draft.is_none()
+    assert s.active_thread_root_id.is_none()
+    assert s.drafts_by_room.get_cloned(room_a) == .Some("preserved pre-edit draft")
+    assert s.drafts_by_context.get_cloned(plasma.ui.draft_key(room_a, .Some(r"$ev_hq_4"))) == .Some("thread draft in room A")
+}
+
+test "action_to_cmd delegates SendAttachment with local_id to SendAttachmentPath" {
+    provide { std.sys.Host } {
+        let cmd = action_to_cmd(.SendAttachment {
+            local_id: 42u64,
+            room_id: "!hq_general:plasma.chat",
+            file_path: "/tmp/diagram.png",
+        })?
+        assert cmd is .Some(.SendAttachmentPath { local_id, room_id, file_path })
+            && local_id == 42u64
+            && room_id == "!hq_general:plasma.chat"
+            && file_path == "/tmp/diagram.png"
+    }
 }

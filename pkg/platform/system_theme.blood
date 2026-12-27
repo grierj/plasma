@@ -1,0 +1,182 @@
+namespace plasma.platform
+
+priv const DEFAULT_URGENT_RGB: u32 = 0xf2555au32
+
+@derive(Eq, Show)
+pub struct SystemThemeColors {
+    pub background: u32
+    pub foreground: u32
+    pub accent: u32
+    pub urgent: u32
+    pub source: str = ""
+}
+
+pub fn parse_hex_rgb(raw: str) -> Option<u32>
+    ensures { r => match r { .Some(v) => v <= 0xFFFFFFu32, .None => true } } {
+    let trimmed = raw.trim()
+    let hex: view str = if trimmed.starts_with("#") {
+        trimmed[1u64..]
+    } else {
+        trimmed[0u64..]
+    }
+    if hex.len() != 6u64 {
+        return .None
+    }
+    let out: u32 = 0u32
+    for i in 0u64..6u64 {
+        let nib = std.enc.hex_nibble(hex.byte(i))
+        if nib is .Some(n) {
+            out = (out << 4u32) | n.to_u32()
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_toml_hex_value(val_raw: str) -> Option<u32> {
+    let trimmed = val_raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let first = trimmed.byte(0)
+    if first == '"' || first == '\'' {
+        let close_idx: Option<u64> = .None
+        for i in 1u64..trimmed.len() {
+            if trimmed.byte(i) == first {
+                close_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(end_idx) = close_idx else {
+            return .None
+        }
+        let tail: view str = trimmed[end_idx + 1u64..]
+        let tail_trimmed = tail.trim()
+        if !tail_trimmed.is_empty() && !tail_trimmed.starts_with("#") {
+            return .None
+        }
+        let inner: view str = trimmed[1u64..end_idx]
+        return parse_hex_rgb(inner.to_owned())
+    }
+    let start_search: u64 = if first == '#' { 1u64 } else { 0u64 }
+    let end_idx = trimmed.len()
+    for i in start_search..trimmed.len() {
+        if trimmed.byte(i) == '#' {
+            end_idx = i
+            break
+        }
+    }
+    let slice: view str = trimmed[0u64..end_idx]
+    parse_hex_rgb(slice.to_owned())
+}
+
+pub fn parse_omarchy_colors_toml(content: str) -> Option<SystemThemeColors> {
+    let bg: Option<u32> = .None
+    let fg: Option<u32> = .None
+    let accent: Option<u32> = .None
+    let saw_accent = false
+    let color4: Option<u32> = .None
+    let cursor: Option<u32> = .None
+    let urgent: Option<u32> = .None
+    let color1: Option<u32> = .None
+
+    for line in content.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("[") {
+            continue
+        }
+        let eq_idx: Option<u64> = .None
+        for i in 0u64..trimmed.len() {
+            if trimmed.byte(i) == '=' {
+                eq_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(pos) = eq_idx else {
+            continue
+        }
+        let key_view: view str = trimmed[0u64..pos]
+        let key = key_view.trim()
+        let val_view: view str = trimmed[pos + 1u64..]
+        let parsed = parse_toml_hex_value(val_view.to_owned())
+
+        if key == "background" {
+            bg = parsed
+        } else if key == "foreground" {
+            fg = parsed
+        } else if key == "accent" {
+            accent = parsed
+            saw_accent = true
+        } else if key == "color4" {
+            color4 = parsed
+        } else if key == "cursor" {
+            cursor = parsed
+        } else if key == "urgent" {
+            urgent = parsed
+        } else if key == "color1" {
+            color1 = parsed
+        }
+    }
+
+    let .Some(background) = bg else { return .None }
+    let .Some(foreground) = fg else { return .None }
+    let resolved_accent: u32 = if accent is .Some(v) {
+        v
+    } else if saw_accent {
+        return .None
+    } else if color4 is .Some(v) {
+        v
+    } else if cursor is .Some(v) {
+        v
+    } else {
+        return .None
+    }
+    let resolved_urgent: u32 = if urgent is .Some(v) {
+        v
+    } else if color1 is .Some(v) {
+        v
+    } else {
+        DEFAULT_URGENT_RGB
+    }
+
+    .Some(SystemThemeColors {
+        background: background
+        foreground: foreground
+        accent: resolved_accent
+        urgent: resolved_urgent
+        source: ""
+    })
+}
+
+priv fn omarchy_theme_colors_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return .Some(std.path.join(xdg, "omarchy/current/theme/colors.toml"))
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return .Some(std.path.join(home, ".config/omarchy/current/theme/colors.toml"))
+    }
+    .None
+}
+
+pub fn load_system_theme_colors() -> Option<SystemThemeColors> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = omarchy_theme_colors_path() else {
+        return .None
+    }
+    let content = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        _ => return .None
+    }
+    let .Some(parsed) = parse_omarchy_colors_toml(content) else {
+        return .None
+    }
+    .Some(SystemThemeColors {
+        background: parsed.background
+        foreground: parsed.foreground
+        accent: parsed.accent
+        urgent: parsed.urgent
+        source: "omarchy"
+    })
+}

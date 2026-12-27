@@ -2,7 +2,7 @@ namespace plasma.ui
 
 /// Root declarative frame builder for Plasma (`ui.app.Runner`, `ui.app.run`, and `ui.Scene`).
 pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
-    let p = palette(s.mode)
+    let p = palette_for(s)
 
     // Safe global shortcuts: ONLY cmd-modified chords and conditional Escape (never bare letters!).
     if s.logged_in {
@@ -31,10 +31,14 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
     let has_escape_target = s.modal is .None
         && (s.room_context_menu is .Some(_)
             || s.message_context_menu is .Some(_)
-            || s.active_thread_root_id is .Some(_)
+            || s.confirm_delete is .Some(_)
+            || s.quick_react_event_id is .Some(_)
             || s.show_autocomplete
             || s.reply_to is .Some(_)
             || s.editing_event_id is .Some(_)
+            || !(s.workspace_view is .Chat)
+            || s.active_thread_root_id is .Some(_)
+            || !(s.right_panel is .None)
             || s.selected_event_id is .Some(_))
     if has_escape_target {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .EscapePressed)
@@ -48,18 +52,48 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
         if !s.logged_in {
             draw_login(s, p, mut v)
         } else {
+            let vw = v.width()
+            let thread_open = s.active_thread_root_id.is_some() || s.right_panel is .Thread { .. }
+            let right_open = thread_open || s.right_panel is .RoomInfo || s.show_members
+            let lay = compute_workspace_layout(vw, s.workspace_view, right_open, s.compact_show_sidebar)
+
             v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                draw_rail(s, p, mut v)
-                v.rect("div_rail", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
-                draw_sidebar(s, p, mut v)
-                v.rect("div_sidebar", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
-                draw_timeline(s, p, mut v)
-                if s.active_thread_root_id is .Some(_) {
-                    v.rect("div_thread", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
-                    draw_thread_panel(s, p, mut v)
-                } else if s.show_members {
-                    v.rect("div_members", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
-                    draw_members(s, p, mut v)
+                if lay.show_rail {
+                    draw_rail(s, p, mut v)
+                    v.rect("div_rail", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+                }
+                if lay.show_sidebar {
+                    draw_sidebar(s, p, mut v)
+                    v.rect("div_sidebar", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+                }
+                match s.workspace_view {
+                    .Settings => {
+                        draw_settings_view(s, p, mut v)
+                    }
+                    .Search => {
+                        draw_search_view(s, p, mut v)
+                    }
+                    .Explore => {
+                        draw_explore_view(s, p, mut v)
+                    }
+                    .Chat => {
+                        if lay.show_timeline {
+                            draw_timeline(s, p, mut v)
+                        }
+                        if lay.show_drawer {
+                            if thread_open {
+                                if lay.show_timeline {
+                                    v.rect("div_thread", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+                                }
+                                draw_thread_panel(s, p, mut v)
+                            } else {
+                                if lay.show_timeline {
+                                    v.rect("div_members", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+                                }
+                                draw_members(s, p, mut v)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -354,72 +388,39 @@ priv fn clear_room_unreads(mut s: PlasmaUiState, room_id: str) {
 }
 
 priv fn latest_event_id_in_room(s: PlasmaUiState, room_id: str) -> Option<str> {
-    if s.snapshot.messages_by_room.get_view(room_id) is .Some(msgs) {
-        if msgs.len() > 0 {
-            return .Some(msgs[msgs.len() - 1].event_id.clone())
+    latest_main_event_id_in_room(s.snapshot, room_id)
+}
+
+priv fn save_thread_draft(mut s: PlasmaUiState) {
+    if s.selected_room_id is .Some(rid) && s.active_thread_root_id is .Some(root_id) {
+        let dk = draft_key(rid, .Some(root_id.clone()))
+        if !s.thread_composer.value.trim().is_empty() {
+            s.drafts_by_context.insert(dk, s.thread_composer.value.clone())
+        } else {
+            let _ = s.drafts_by_context.remove(dk)
         }
     }
-    .None
+}
+
+priv fn restore_thread_draft(mut s: PlasmaUiState, room_id: str, root_id: str) {
+    let dk = draft_key(room_id, .Some(root_id.clone()))
+    let restored = s.drafts_by_context.get_cloned(dk) ?? ""
+    s.thread_composer.set_multiline(restored)
 }
 
 priv fn activate_room(mut s: PlasmaUiState, room_id: str, sync_space: bool, mut cmds: ui.Cmds<PlasmaMsg>) {
-    let prev_rid = s.selected_room_id.clone()
-    let switched = match prev_rid {
-        .Some(prid) => prid != room_id
-        .None => true
-    }
-    if switched {
-        if prev_rid is .Some(prid) {
-            if s.typing_active {
-                s.actions.push(.SendTyping { room_id: prid.clone(), typing: false })
-                s.typing_active = false
-            }
-            if s.editing_event_id.is_none() {
-                if !s.composer.value.trim().is_empty() {
-                    s.drafts_by_room.insert(prid.clone(), s.composer.value.clone())
-                } else {
-                    let _ = s.drafts_by_room.remove(prid)
-                }
-            }
-        }
-        let restored = s.drafts_by_room.get_cloned(room_id) ?? ""
-        s.composer.set(restored)
-    }
-
-    if sync_space {
-        for r in s.snapshot.rooms {
-            if r.room_id == room_id {
-                if r.kind is .DirectMessage {
-                    s.selected_space_id = .None
-                } else if r.parent_space_id is .Some(ps) {
-                    s.selected_space_id = .Some(ps.clone())
-                } else {
-                    s.selected_space_id = .None
-                }
-                break
-            }
-        }
-    }
-    s.selected_room_id = .Some(room_id.clone())
-    s.room_context_menu = .None
-    s.message_context_menu = .None
-    s.active_thread_root_id = .None
-    s.reply_to = .None
-    s.editing_event_id = .None
-    s.selected_event_id = .None
-    s.show_autocomplete = false
-    s.autocomplete_items = []
-    s.autocomplete_selected_ix = 0
-    s.active_unread_divider_id = valid_unread_divider_for_room(s.snapshot, room_id)
-    s.unread_below_count = 0
-    s.timeline_scrolled_up = false
-    request_timeline_scroll(mut s, if s.active_unread_divider_id.is_some() { .UnreadOrBottom } else { .Bottom })
-    clear_room_unreads(mut s, room_id)
+    let _ = switch_active_room(mut s, room_id.clone(), sync_space)
+    s.workspace_view = .Chat
+    s.compact_show_sidebar = false
     s.actions.push(.SelectRoom { room_id: room_id.clone() })
-    if latest_event_id_in_room(s, room_id) is .Some(last_ev) {
-        if last_ev != s.last_receipt_event_id {
-            s.last_receipt_event_id = last_ev.clone()
-            s.actions.push(.SendReadReceipt { room_id: room_id.clone(), event_id: last_ev })
+    // Only mark room read and emit a read receipt when landing at the bottom (no unread divider).
+    if s.active_unread_divider_id.is_none() {
+        clear_room_unreads(mut s, room_id)
+        if latest_event_id_in_room(s, room_id) is .Some(last_ev) {
+            if last_ev != s.last_receipt_event_id {
+                s.last_receipt_event_id = last_ev.clone()
+                s.actions.push(.SendReadReceipt { room_id: room_id.clone(), event_id: last_ev })
+            }
         }
     }
     cmds.focus(composer_field_id())
@@ -466,12 +467,24 @@ priv fn sync_member_power_levels(mut s: PlasmaUiState, room_id: str, pl: plasma.
 priv fn run_local_message_search(mut s: PlasmaUiState, query: str) {
     let q = ascii_lower(query.trim())
     let hits: Vec<plasma.model.SearchHit> = []
+    let srv_rooms: u64 = 0
+    let enc_rooms: u64 = 0
+    let scanned: u64 = 0
     if !q.is_empty() {
         for r in s.snapshot.rooms {
+            if s.search_scope_room_id is .Some(scope_rid) && r.room_id != scope_rid {
+                continue
+            }
+            if r.is_encrypted {
+                enc_rooms += 1
+            } else {
+                srv_rooms += 1
+            }
             if s.snapshot.messages_by_room.get_view(r.room_id) is .Some(msgs) {
                 for i in 0..msgs.len() {
                     let m = msgs[i]
                     if m.redacted { continue }
+                    if r.is_encrypted { scanned += 1 }
                     let body_lo = ascii_lower(m.body)
                     let who_lo = ascii_lower(m.sender_name)
                     if body_lo.contains(q) || who_lo.contains(q) {
@@ -492,6 +505,16 @@ priv fn run_local_message_search(mut s: PlasmaUiState, query: str) {
         }
     }
     s.snapshot.search_results = move hits
+    s.snapshot.search_stats = if q.is_empty() {
+        .None
+    } else {
+        .Some(plasma.model.SearchStats {
+            query: query.trim(),
+            server_rooms: srv_rooms,
+            encrypted_rooms: enc_rooms,
+            scanned_messages: scanned,
+        })
+    }
 }
 
 priv fn infer_attachment_kind_and_mime(file_path: str) -> (plasma.model.MessageKind, str) {
@@ -530,6 +553,7 @@ priv fn append_local_message(
     move rep: Option<plasma.model.ReplyRef>,
     thread_root: Option<str>,
     move media: Option<plasma.model.MediaInfo>,
+    local_send_id: u64 = 0,
 ) -> str {
     let me_id = current_user_id(s)
     let is_enc = match active_room_index(s) {
@@ -542,6 +566,8 @@ priv fn append_local_message(
     }
     let next_ts: i64 = if existing.len() > 0 {
         existing[existing.len() - 1].origin_server_ts + 30000
+    } else if s.now_ms > 0 {
+        s.now_ms
     } else {
         1735082000000
     }
@@ -583,6 +609,8 @@ priv fn append_local_message(
         verified_sender: true,
         sender_trust: .VerifiedCrossSigned,
         pending_local_echo: true,
+        local_send_id,
+        delivery_status: if local_send_id != 0 { .Sending } else { .Sent },
     })
     s.snapshot.messages_by_room.insert(room_id.clone(), move existing)
 
@@ -603,6 +631,117 @@ priv fn append_local_message(
         request_timeline_scroll(mut s, .Bottom)
     }
     local_ev_id
+}
+
+priv fn alloc_local_send_id(mut s: PlasmaUiState) -> u64 {
+    let id = s.next_local_send_id
+    s.next_local_send_id = s.next_local_send_id.wrapping_add(1u64)
+    if s.next_local_send_id == 0u64 { s.next_local_send_id = 1u64 }
+    id
+}
+
+priv fn redact_event_local(mut s: PlasmaUiState, rid: str, event_id: str) {
+    if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if msgs[i].event_id == event_id {
+                msgs[i].redacted = true
+                msgs[i].kind = .Redacted
+                msgs[i].body = ""
+                msgs[i].reactions = []
+                break
+            }
+        }
+        s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
+    }
+    if s.editing_event_id is .Some(ed) && ed == event_id {
+        s.editing_event_id = .None
+        let restored = std.mem.replace(mut s.pre_edit_draft, .None) ?? ""
+        s.composer.set_multiline(restored)
+    }
+    if s.reply_to is .Some(rep) && rep.event_id == event_id {
+        s.reply_to = .None
+    }
+    s.actions.push(.RedactMessage { room_id: rid.clone(), event_id: event_id.clone() })
+}
+
+priv fn leave_room_local(mut s: PlasmaUiState, room_id: str) {
+    s.room_context_menu = .None
+    s.room_info_confirm_leave = false
+    let r_label = room_id.clone()
+    let kept_rooms: Vec<plasma.model.RoomSummary> = []
+    for r in s.snapshot.rooms {
+        if r.room_id == room_id {
+            let prefix = if r.kind is .DirectMessage { "@" } else { "#" }
+            r_label = "${prefix}${r.name}"
+        } else {
+            kept_rooms.push(r.clone())
+        }
+    }
+    s.snapshot.rooms = move kept_rooms
+    for sp in mut s.snapshot.spaces {
+        let old_children = std.mem.replace(mut sp.child_room_ids, [])
+        let kept_children: Vec<str> = []
+        for cid in old_children {
+            if cid != room_id {
+                kept_children.push(cid.clone())
+            }
+        }
+        sp.child_room_ids = move kept_children
+    }
+    let _ = s.snapshot.messages_by_room.remove(room_id)
+    let _ = s.snapshot.members_by_room.remove(room_id)
+    let _ = s.snapshot.threads_by_room.remove(room_id)
+    let _ = s.staged_attachments_by_room.remove(room_id)
+    if s.search_scope_room_id is .Some(scope_rid) && scope_rid == room_id {
+        s.search_scope_room_id = .None
+    }
+    s.actions.push(.LeaveRoom { room_id: room_id.clone() })
+    if s.selected_room_id is .Some(cur) && cur == room_id {
+        let fallback: str = match default_room_for_space(s.snapshot, s.selected_space_id) {
+            .Some(rid) => rid
+            .None => if s.snapshot.rooms.get_view(0) is .Some(first) {
+                first.room_id.clone()
+            } else {
+                ""
+            }
+        }
+        let _ = switch_active_room(mut s, fallback, true)
+    }
+    let _ = s.drafts_by_room.remove(room_id)
+    let _ = s.drafts_by_context.remove(draft_key(room_id, .None))
+    s.toast_text = .Some("Left ${ellipsize(r_label, 28)}")
+}
+
+priv fn dispatch_attachment_path(mut s: PlasmaUiState, rid: str, path: str) {
+    let is_enc = match active_room_index(s) {
+        .Some(rix) => s.snapshot.rooms[rix].is_encrypted
+        .None => false
+    }
+    let (kind, mime) = infer_attachment_kind_and_mime(path)
+    let fname = basename_of_path(path)
+    let enc_json: Option<str> = if is_enc {
+        .Some(r#"{"v":"v2","alg":"A256CTR"}"#)
+    } else {
+        .None
+    }
+    let local_id = alloc_local_send_id(mut s)
+    let media = plasma.model.MediaInfo {
+        url: "mxc://plasma.chat/local_${s.local_echo_seq}",
+        mime,
+        size: 49152,
+        filename: fname.clone(),
+        encrypted_file_json: enc_json,
+    }
+    s.pending_sends.push(PendingSend {
+        local_id,
+        room_id: rid.clone(),
+        body: fname.clone(),
+        attachment_path: .Some(path.clone()),
+        status: .Sending,
+        created_ts: s.now_ms,
+    })
+    let _ = append_local_message(mut s, rid.clone(), kind, fname, .None, .None, .Some(move media), local_id)
+    s.actions.push(.SendAttachment { room_id: rid.clone(), file_path: path.clone(), local_id })
 }
 
 priv fn pin_event_local(mut s: PlasmaUiState, room_id: str, event_id: str, pinned: bool) {
@@ -837,6 +976,8 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.demo_mode = true
             s.login_busy = false
             s.login_error = .None
+            s.show_members = true
+            s.right_panel = .RoomInfo
             s.selected_space_id = if snap.spaces.get_view(0) is .Some(sp) {
                 .Some(sp.space_id.clone())
             } else {
@@ -869,9 +1010,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             if default_room_for_space(s.snapshot, .Some(space_id)) is .Some(rid) {
                 activate_room(mut s, rid, false, mut cmds)
             } else {
-                s.selected_room_id = .None
-                s.active_thread_root_id = .None
-                s.selected_event_id = .None
+                let _ = switch_active_room(mut s, "", false)
             }
         }
         .SelectRoom { room_id } => {
@@ -900,7 +1039,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
 
         .ComposerChanged(ch) => {
             let was_empty = s.composer.value.trim().is_empty()
-            let act = s.composer.apply_change(ch)
+            let act = s.composer.apply_change_multiline(ch)
             let now_empty = s.composer.value.trim().is_empty()
             s.typing_active = !now_empty
             if act is .Changed && was_empty != now_empty {
@@ -913,9 +1052,12 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.autocomplete_items = move items
             s.autocomplete_selected_ix = 0
         }
+        .ComposerNewline => {
+            let _ = s.composer.insert_newline(0)
+        }
         .PickAutocomplete { item } => {
             let next_val = apply_autocomplete_pick(s.composer.value, item)
-            s.composer.set(next_val)
+            s.composer.set_multiline(next_val)
             s.show_autocomplete = false
             s.autocomplete_items = []
             s.autocomplete_selected_ix = 0
@@ -938,7 +1080,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 let ix = if s.autocomplete_selected_ix < cap { s.autocomplete_selected_ix } else { 0u64 }
                 let picked = s.autocomplete_items[ix].clone()
                 let next_val = apply_autocomplete_pick(s.composer.value, picked)
-                s.composer.set(next_val)
+                s.composer.set_multiline(next_val)
                 s.show_autocomplete = false
                 s.autocomplete_items = []
                 s.autocomplete_selected_ix = 0
@@ -956,10 +1098,11 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                         if msgs[idx].sender == me_id && !msgs[idx].redacted && msgs[idx].kind is .Text {
                             let ev_id = msgs[idx].event_id.clone()
                             let old_body = msgs[idx].body.clone()
+                            s.pre_edit_draft = .Some(s.composer.value.clone())
                             s.reply_to = .None
                             s.selected_event_id = .Some(ev_id.clone())
                             s.editing_event_id = .Some(ev_id)
-                            s.composer.set(old_body)
+                            s.composer.set_multiline(old_body)
                             cmds.focus(composer_field_id())
                             break
                         }
@@ -1022,7 +1165,6 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.autocomplete_items = []
             s.autocomplete_selected_ix = 0
             s.typing_active = false
-            let _ = s.drafts_by_room.remove(rid)
 
             if s.editing_event_id is .Some(edit_ev_id) {
                 let ev_copy = edit_ev_id.clone()
@@ -1038,10 +1180,14 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 }
                 s.actions.push(.EditMessage { room_id: rid, event_id: ev_copy, new_body: body })
                 s.editing_event_id = .None
-                s.composer.set("")
+                let restored = std.mem.replace(mut s.pre_edit_draft, .None) ?? ""
+                s.composer.set_multiline(restored)
                 cmds.focus(composer_field_id())
                 return
             }
+
+            let _ = s.drafts_by_room.remove(rid)
+            let _ = s.drafts_by_context.remove(draft_key(rid, .None))
 
             // Secret local-only Slop Mode slash commands (never sent to Matrix)
             let low_body = ascii_lower(body)
@@ -1068,12 +1214,25 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 .None => .None
             }
 
-            let _ = append_local_message(mut s, rid.clone(), .Text, body.clone(), move rep, .None, .None)
+            let local_id = alloc_local_send_id(mut s)
+            s.pending_sends.push(PendingSend {
+                local_id,
+                room_id: rid.clone(),
+                reply_to: rep.clone(),
+                body: body.clone(),
+                status: .Sending,
+                created_ts: s.now_ms,
+            })
+            let _ = append_local_message(mut s, rid.clone(), .Text, body.clone(), move rep, .None, .None, local_id)
             s.actions.push(.SendMessage {
-                room_id: rid,
+                room_id: rid.clone(),
                 body,
                 reply_to_event_id: rep_id,
+                local_id,
             })
+            if take_staged_attachment_for(mut s, rid) is .Some(att) {
+                dispatch_attachment_path(mut s, rid, att.file_path)
+            }
             s.composer.set("")
             cmds.focus(composer_field_id())
         }
@@ -1100,7 +1259,11 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                             } else {
                                 msgs[i].sender_name.clone()
                             }
-                            s.editing_event_id = .None
+                            if s.editing_event_id.is_some() {
+                                s.editing_event_id = .None
+                                let restored = std.mem.replace(mut s.pre_edit_draft, .None) ?? ""
+                                s.composer.set_multiline(restored)
+                            }
                             s.selected_event_id = .Some(event_id.clone())
                             s.reply_to = .Some(plasma.model.ReplyRef {
                                 event_id,
@@ -1123,10 +1286,13 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                     for i in 0..msgs.len() {
                         if msgs[i].event_id == event_id && msgs[i].sender == me_id && !msgs[i].redacted {
                             let old_body = msgs[i].body.clone()
+                            if s.editing_event_id.is_none() {
+                                s.pre_edit_draft = .Some(s.composer.value.clone())
+                            }
                             s.reply_to = .None
                             s.selected_event_id = .Some(event_id.clone())
                             s.editing_event_id = .Some(event_id)
-                            s.composer.set(old_body)
+                            s.composer.set_multiline(old_body)
                             cmds.focus(composer_field_id())
                             break
                         }
@@ -1137,44 +1303,33 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         .CancelComposeContext => {
             if s.editing_event_id is .Some(_) {
                 s.editing_event_id = .None
-                s.composer.set("")
+                let restored = std.mem.replace(mut s.pre_edit_draft, .None) ?? ""
+                s.composer.set_multiline(restored)
             }
             s.reply_to = .None
         }
-        .ToggleReaction { event_id, key } | .QuickReact { event_id, key } => {
+        .ToggleReaction { event_id, key } => {
+            toggle_reaction_local(mut s, event_id, key)
+        }
+        .QuickReact { event_id, key } => {
+            s.quick_react_event_id = .None
             toggle_reaction_local(mut s, event_id, key)
         }
         .RedactMessage { event_id } => {
             s.message_context_menu = .None
             let .Some(rid) = s.selected_room_id.clone() else { return }
-            if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
-                for i in 0..msgs.len() {
-                    if msgs[i].event_id == event_id {
-                        msgs[i].redacted = true
-                        msgs[i].kind = .Redacted
-                        msgs[i].body = ""
-                        msgs[i].reactions = []
-                        break
-                    }
-                }
-                s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
-            }
-            if s.editing_event_id is .Some(ed) && ed == event_id {
-                s.editing_event_id = .None
-                s.composer.set("")
-            }
-            if s.reply_to is .Some(rep) && rep.event_id == event_id {
-                s.reply_to = .None
-            }
-            s.actions.push(.RedactMessage { room_id: rid, event_id })
+            redact_event_local(mut s, rid, event_id)
         }
 
         .ToggleMembers => {
             if s.active_thread_root_id is .Some(_) {
+                save_thread_draft(mut s)
                 s.active_thread_root_id = .None
                 s.show_members = true
+                s.right_panel = .RoomInfo
             } else {
                 s.show_members = !s.show_members
+                s.right_panel = if s.show_members { .RoomInfo } else { .None }
             }
         }
         .OpenQuickSwitcher => {
@@ -1238,17 +1393,19 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         .CloseModal => {
             s.modal = .None
             s.perm_draft = .None
+            s.show_advanced_security_studio = false
         }
         .EscapePressed => {
             if !(s.modal is .None) {
                 s.modal = .None
                 s.perm_draft = .None
+                s.show_advanced_security_studio = false
             } else if s.room_context_menu is .Some(_) || s.message_context_menu is .Some(_) {
                 s.room_context_menu = .None
                 s.message_context_menu = .None
-            } else if s.active_thread_root_id is .Some(_) {
-                s.active_thread_root_id = .None
-                s.thread_composer.set("")
+            } else if s.confirm_delete is .Some(_) || s.quick_react_event_id is .Some(_) {
+                s.confirm_delete = .None
+                s.quick_react_event_id = .None
             } else if s.show_autocomplete {
                 s.show_autocomplete = false
                 s.autocomplete_items = []
@@ -1256,9 +1413,23 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             } else if s.editing_event_id is .Some(_) || s.reply_to is .Some(_) {
                 if s.editing_event_id is .Some(_) {
                     s.editing_event_id = .None
-                    s.composer.set("")
+                    let restored = std.mem.replace(mut s.pre_edit_draft, .None) ?? ""
+                    s.composer.set_multiline(restored)
                 }
                 s.reply_to = .None
+            } else if !(s.workspace_view is .Chat) {
+                s.workspace_view = .Chat
+                cmds.focus(composer_field_id())
+            } else if s.active_thread_root_id is .Some(_) || s.right_panel is .Thread { .. } {
+                save_thread_draft(mut s)
+                s.active_thread_root_id = .None
+                s.thread_composer.set("")
+                s.right_panel = if s.show_members { .RoomInfo } else { .None }
+                cmds.focus(composer_field_id())
+            } else if s.right_panel is .RoomInfo {
+                s.right_panel = .None
+                s.show_members = false
+                cmds.focus(composer_field_id())
             } else {
                 s.selected_event_id = .None
             }
@@ -1269,8 +1440,8 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.switcher_selected_ix = 0
         }
         .SwitcherMoveSelection { delta } => {
-            let hits = rank_switcher_rooms(s, s.switcher_query.value)
-            let n = hits.len()
+            let entries = build_switcher_entries(s, s.switcher_query.value)
+            let n = entries.len()
             if n > 0 {
                 let cur = if s.switcher_selected_ix < n { s.switcher_selected_ix } else { 0u64 }
                 s.switcher_selected_ix = if delta < 0 {
@@ -1281,12 +1452,19 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             }
         }
         .SwitcherConfirmTop => {
-            let hits = rank_switcher_rooms(s, s.switcher_query.value)
-            if hits.len() > 0 {
-                let ix = if s.switcher_selected_ix < hits.len() { s.switcher_selected_ix } else { 0u64 }
-                let rid = s.snapshot.rooms[hits[ix]].room_id.clone()
+            let entries = build_switcher_entries(s, s.switcher_query.value)
+            if !entries.is_empty() {
+                let ix = if s.switcher_selected_ix < entries.len() { s.switcher_selected_ix } else { 0u64 }
+                let entry = entries[ix].clone()
                 s.modal = .None
-                activate_room(mut s, rid, true, mut cmds)
+                if entry.kind == "room" {
+                    activate_room(mut s, entry.target, true, mut cmds)
+                } else if entry.kind == "join" {
+                    let alias_opt: Option<str> = if entry.target.starts_with("#") { .Some(entry.target.clone()) } else { .None }
+                    on(mut s, .JoinOrKnockDirectoryRoom { room_id: entry.target, alias: alias_opt, join_rule: "public" }, mut cmds)
+                } else {
+                    on(mut s, .SwitcherRunIntent { intent: entry.kind, target: entry.target }, mut cmds)
+                }
             }
         }
         .SwitcherPickRoom { room_id } => {
@@ -1530,7 +1708,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 is_public: is_pub,
             })
             s.modal = .None
-            s.selected_room_id = .Some(new_rid)
+            let _ = switch_active_room(mut s, new_rid, false)
             cmds.focus(composer_field_id())
         }
         .SubmitCreateSpace => {
@@ -1582,7 +1760,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.actions.push(.CreateSpace { name, topic })
             s.modal = .None
             s.selected_space_id = .Some(new_sid)
-            s.selected_room_id = .Some(gen_rid)
+            let _ = switch_active_room(mut s, gen_rid, true)
             cmds.focus(composer_field_id())
         }
 
@@ -1683,10 +1861,17 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         .ToggleTheme => {
             s.emblem_clicks = 0u8
             match s.mode {
-                .Dark => { s.mode = .Light }
-                .Light => { s.mode = .Dark }
+                .Dark => {
+                    s.mode = .Light
+                    s.prefs.theme_preset = "alabaster"
+                }
+                .Light => {
+                    s.mode = .Dark
+                    s.prefs.theme_preset = "obsidian"
+                }
                 .Slop => {
                     s.mode = if s.pre_slop_mode is .Slop { .Dark } else { s.pre_slop_mode }
+                    s.prefs.theme_preset = if s.mode is .Light { "alabaster" } else { "obsidian" }
                     s.actions.push(.SetSlopMode { enabled: false })
                 }
             }
@@ -1751,24 +1936,46 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
 
         .OpenThread { root_event_id } => {
             s.message_context_menu = .None
-            s.active_thread_root_id = .Some(root_event_id)
-            s.thread_composer.set("")
+            save_thread_draft(mut s)
+            s.active_thread_root_id = .Some(root_event_id.clone())
+            s.right_panel = .Thread { root_id: root_event_id.clone() }
+            if s.selected_room_id is .Some(rid) {
+                restore_thread_draft(mut s, rid, root_event_id)
+            } else {
+                s.thread_composer.set("")
+            }
             cmds.focus(thread_composer_id())
         }
         .CloseThread => {
+            save_thread_draft(mut s)
             s.active_thread_root_id = .None
+            s.right_panel = if s.show_members { .RoomInfo } else { .None }
             s.thread_composer.set("")
+            cmds.focus(composer_field_id())
         }
         .ThreadComposerChanged(ch) => {
-            let _ = s.thread_composer.apply_change(ch)
+            let _ = s.thread_composer.apply_change_multiline(ch)
+        }
+        .ThreadComposerNewline => {
+            let _ = s.thread_composer.insert_newline(0)
         }
         .SendThreadReply => {
             let body = s.thread_composer.value.trim()
             if body.is_empty() { return }
             let .Some(rid) = s.selected_room_id.clone() else { return }
             let .Some(root_id) = s.active_thread_root_id.clone() else { return }
-            let _ = append_local_message(mut s, rid.clone(), .Text, body.clone(), .None, .Some(root_id.clone()), .None)
-            s.actions.push(.SendThreadReply { room_id: rid, thread_root_id: root_id, body })
+            let _ = s.drafts_by_context.remove(draft_key(rid, .Some(root_id.clone())))
+            let local_id = alloc_local_send_id(mut s)
+            s.pending_sends.push(PendingSend {
+                local_id,
+                room_id: rid.clone(),
+                thread_root_id: .Some(root_id.clone()),
+                body: body.clone(),
+                status: .Sending,
+                created_ts: s.now_ms,
+            })
+            let _ = append_local_message(mut s, rid.clone(), .Text, body.clone(), .None, .Some(root_id.clone()), .None, local_id)
+            s.actions.push(.SendThreadReply { room_id: rid, thread_root_id: root_id, body, local_id })
             s.thread_composer.set("")
             cmds.focus(thread_composer_id())
         }
@@ -1805,13 +2012,10 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         .SubmitSearch => {
             let q = s.search_query_field.value.trim()
             run_local_message_search(mut s, q.clone())
-            s.actions.push(.SearchMessages { query: q, room_id: .None })
+            s.actions.push(.SearchMessages { query: q, room_id: s.search_scope_room_id.clone() })
         }
         .SearchJumpToHit { room_id, event_id } => {
-            s.modal = .None
-            activate_room(mut s, room_id, true, mut cmds)
-            s.selected_event_id = .Some(event_id.clone())
-            request_timeline_scroll(mut s, .ToEvent { event_id })
+            on(mut s, .JumpToEvent { room_id, event_id }, mut cmds)
         }
 
         .AttachPathChanged(ch) => {
@@ -1821,26 +2025,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             let path = s.attach_path_field.value.trim()
             if path.is_empty() { return }
             let .Some(rid) = s.selected_room_id.clone() else { return }
-            let is_enc = match active_room_index(s) {
-                .Some(rix) => s.snapshot.rooms[rix].is_encrypted
-                .None => false
-            }
-            let (kind, mime) = infer_attachment_kind_and_mime(path)
-            let fname = basename_of_path(path)
-            let enc_json: Option<str> = if is_enc {
-                .Some(r#"{"v":"v2","alg":"A256CTR"}"#)
-            } else {
-                .None
-            }
-            let media = plasma.model.MediaInfo {
-                url: "mxc://plasma.chat/local_${s.local_echo_seq}",
-                mime,
-                size: 49152,
-                filename: fname.clone(),
-                encrypted_file_json: enc_json,
-            }
-            let _ = append_local_message(mut s, rid.clone(), kind, fname, .None, .None, .Some(move media))
-            s.actions.push(.SendAttachment { room_id: rid, file_path: path })
+            dispatch_attachment_path(mut s, rid, path)
             s.attach_path_field.set("")
             s.modal = .None
             cmds.focus(composer_field_id())
@@ -1976,7 +2161,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
         .ApplySlopTransform { kind } => {
             let next_draft = slop_transform_draft(kind, s.composer.value)
-            s.composer.set(next_draft)
+            s.composer.set_multiline(next_draft)
             cmds.focus(composer_field_id())
         }
         .CycleSlopModel => {
@@ -1996,6 +2181,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.force_show_jump_latest = false
             request_timeline_scroll(mut s, .Bottom)
             if s.selected_room_id is .Some(rid) {
+                clear_room_unreads(mut s, rid)
                 for rix in 0..s.snapshot.rooms.len() {
                     if s.snapshot.rooms[rix].room_id == rid {
                         s.snapshot.rooms[rix].unread_divider_event_id = .None
@@ -2189,49 +2375,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             cmds.focus(invite_user_id())
         }
         .ContextLeaveRoom { room_id } => {
-            s.room_context_menu = .None
-            let r_label = room_id.clone()
-            let kept_rooms: Vec<plasma.model.RoomSummary> = []
-            for r in s.snapshot.rooms {
-                if r.room_id == room_id {
-                    let prefix = if r.kind is .DirectMessage { "@" } else { "#" }
-                    r_label = "${prefix}${r.name}"
-                } else {
-                    kept_rooms.push(r.clone())
-                }
-            }
-            s.snapshot.rooms = move kept_rooms
-            for sp in mut s.snapshot.spaces {
-                let old_children = std.mem.replace(mut sp.child_room_ids, [])
-                let kept_children: Vec<str> = []
-                for cid in old_children {
-                    if cid != room_id {
-                        kept_children.push(cid.clone())
-                    }
-                }
-                sp.child_room_ids = move kept_children
-            }
-            let _ = s.snapshot.messages_by_room.remove(room_id)
-            let _ = s.snapshot.members_by_room.remove(room_id)
-            let _ = s.snapshot.threads_by_room.remove(room_id)
-            s.actions.push(.LeaveRoom { room_id: room_id.clone() })
-            if s.selected_room_id is .Some(cur) && cur == room_id {
-                let fallback: Option<str> = match default_room_for_space(s.snapshot, s.selected_space_id) {
-                    .Some(rid) => .Some(rid)
-                    .None => if s.snapshot.rooms.get_view(0) is .Some(first) {
-                        .Some(first.room_id.clone())
-                    } else {
-                        .None
-                    }
-                }
-                s.selected_room_id = fallback
-                s.active_thread_root_id = .None
-                s.reply_to = .None
-                s.editing_event_id = .None
-                s.selected_event_id = .None
-                s.active_unread_divider_id = .None
-            }
-            s.toast_text = .Some("Left ${ellipsize(r_label, 28)}")
+            leave_room_local(mut s, room_id)
         }
         .ToggleSecurityUser { user_id } => {
             if s.expanded_security_users.contains(user_id) {
@@ -2325,17 +2469,507 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.login_password.set("")
             s.login_password_visible = false
             s.modal = .None
+            s.workspace_view = .Chat
+            s.right_panel = .None
+            s.show_members = false
             s.room_context_menu = .None
             s.message_context_menu = .None
             s.drafts_by_room.clear()
+            s.drafts_by_context.clear()
+            s.pending_sends = []
+            s.staged_attachment = .None
+            s.staged_attachments_by_room.clear()
+            s.cached_link_previews.clear()
+            s.reveal_link_preview_events.clear()
+            s.search_scope_room_id = .None
+            s.pending_jump = .None
+            s.jump_gen = s.jump_gen.wrapping_add(1u64)
+            s.confirm_delete = .None
+            s.quick_react_event_id = .None
             s.perm_draft = .None
             s.active_thread_root_id = .None
             s.reply_to = .None
             s.editing_event_id = .None
+            s.pre_edit_draft = .None
             s.selected_event_id = .None
             s.show_autocomplete = false
             s.autocomplete_items = []
             s.autocomplete_selected_ix = 0
+            s.show_advanced_security_studio = false
+        }
+
+        .SetWorkspaceView { view } => {
+            s.modal = .None
+            s.room_context_menu = .None
+            s.message_context_menu = .None
+            s.workspace_view = view
+            match view {
+                .Search => cmds.focus(search_view_input_id())
+                .Explore => cmds.focus(explore_view_input_id())
+                .Chat => cmds.focus(composer_field_id())
+                .Settings => {}
+            }
+        }
+        .SetRightPanel { panel } => {
+            let was_thread = s.active_thread_root_id.is_some()
+            if was_thread {
+                save_thread_draft(mut s)
+            }
+            match move panel {
+                .None => {
+                    s.right_panel = .None
+                    s.active_thread_root_id = .None
+                    s.show_members = false
+                    cmds.focus(composer_field_id())
+                }
+                .RoomInfo => {
+                    s.right_panel = .RoomInfo
+                    s.active_thread_root_id = .None
+                    s.show_members = true
+                }
+                .Thread { root_id } => {
+                    s.active_thread_root_id = .Some(root_id.clone())
+                    s.right_panel = .Thread { root_id: root_id.clone() }
+                    if s.selected_room_id is .Some(rid) {
+                        restore_thread_draft(mut s, rid, root_id)
+                    } else {
+                        s.thread_composer.set("")
+                    }
+                    cmds.focus(thread_composer_id())
+                }
+            }
+        }
+        .ToggleRoomInfo => {
+            if s.right_panel is .RoomInfo && s.active_thread_root_id.is_none() {
+                s.right_panel = .None
+                s.show_members = false
+            } else {
+                save_thread_draft(mut s)
+                s.active_thread_root_id = .None
+                s.right_panel = .RoomInfo
+                s.show_members = true
+            }
+        }
+        .SetSettingsSection { section } => {
+            s.settings_section = section
+        }
+        .SetThemePreset { preset } => {
+            let norm = plasma.model.normalize_theme_preset(preset)
+            let was_slop = s.mode is .Slop
+            let next = s.prefs.normalized()
+            next.theme_preset = norm.clone()
+            s.apply_prefs(next)
+            let resolved = palette_by_preset(norm, s.system_theme_colors)
+            s.mode = resolved.mode
+            if was_slop {
+                s.actions.push(.SetSlopMode { enabled: false })
+            }
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+        }
+        .ToggleHideRoomPreviews => {
+            let next = s.prefs.normalized()
+            next.hide_room_previews = !next.hide_room_previews
+            s.apply_prefs(next)
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+        }
+        .ToggleLinkPreviews => {
+            let next = s.prefs.normalized()
+            next.link_previews_enabled = !next.link_previews_enabled
+            s.apply_prefs(next)
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+        }
+        .RequestDeleteMessage { event_id } => {
+            s.message_context_menu = .None
+            let .Some(rid) = s.selected_room_id.clone() else { return }
+            let preview = "this message"
+            let tr_id: Option<str> = .None
+            if s.snapshot.messages_by_room.get_view(rid) is .Some(msgs) {
+                for i in 0..msgs.len() {
+                    if msgs[i].event_id == event_id {
+                        preview = if msgs[i].body.is_empty() { "[attachment]" } else { ellipsize(msgs[i].body, 72) }
+                        tr_id = msgs[i].thread_root_id.clone()
+                        break
+                    }
+                }
+            }
+            s.confirm_delete = .Some(ConfirmDeleteTarget {
+                room_id: rid,
+                event_id,
+                preview,
+                thread_root_id: tr_id,
+            })
+        }
+        .ConfirmDeleteMessage => {
+            if std.mem.replace(mut s.confirm_delete, .None) is .Some(target) {
+                redact_event_local(mut s, target.room_id, target.event_id)
+            }
+        }
+        .CancelDeleteMessage => {
+            s.confirm_delete = .None
+        }
+        .RetryPendingSend { local_id } => {
+            let found_idx: Option<u64> = .None
+            for i in 0..s.pending_sends.len() {
+                if s.pending_sends[i].local_id == local_id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            if found_idx is .Some(ix) {
+                s.pending_sends[ix].status = .Sending
+                s.pending_sends[ix].error = .None
+                let ps = s.pending_sends[ix].clone()
+                if s.snapshot.messages_by_room.get_cloned(ps.room_id) is .Some(msgs) {
+                    for i in 0..msgs.len() {
+                        if msgs[i].local_send_id == local_id && local_id != 0 {
+                            msgs[i].delivery_status = .Sending
+                            msgs[i].send_failed = false
+                            msgs[i].send_error = .None
+                            msgs[i].pending_local_echo = true
+                            break
+                        }
+                    }
+                    s.snapshot.messages_by_room.insert(ps.room_id.clone(), move msgs)
+                }
+                if ps.attachment_path is .Some(ap) {
+                    s.actions.push(.SendAttachment { room_id: ps.room_id, file_path: ap, local_id })
+                } else if ps.thread_root_id is .Some(tr) {
+                    s.actions.push(.SendThreadReply { room_id: ps.room_id, thread_root_id: tr, body: ps.body, local_id })
+                } else {
+                    let rep_id: Option<str> = match ps.reply_to {
+                        .Some(r) => .Some(r.event_id)
+                        .None => .None
+                    }
+                    s.actions.push(.SendMessage { room_id: ps.room_id, body: ps.body, reply_to_event_id: rep_id, local_id })
+                }
+            }
+        }
+        .EditPendingSend { local_id } => {
+            let extracted: Option<PendingSend> = .None
+            let kept: Vec<PendingSend> = []
+            for ps in s.pending_sends {
+                if ps.local_id == local_id && extracted.is_none() {
+                    extracted = .Some(ps.clone())
+                } else {
+                    kept.push(ps.clone())
+                }
+            }
+            s.pending_sends = move kept
+            if extracted is .Some(ps) {
+                if s.snapshot.messages_by_room.get_cloned(ps.room_id) is .Some(msgs) {
+                    let kept_msgs: Vec<plasma.model.TimelineItem> = []
+                    for m in msgs {
+                        if !(m.local_send_id == local_id && local_id != 0) {
+                            kept_msgs.push(m.clone())
+                        }
+                    }
+                    s.snapshot.messages_by_room.insert(ps.room_id.clone(), move kept_msgs)
+                }
+                if ps.thread_root_id is .Some(_) {
+                    let next_val = if s.thread_composer.value.trim().is_empty() {
+                        ps.body.clone()
+                    } else {
+                        let combined = s.thread_composer.value.clone()
+                        combined.push("\n")
+                        combined.push(ps.body)
+                        combined
+                    }
+                    s.thread_composer.set_multiline(next_val)
+                    cmds.focus(thread_composer_id())
+                } else {
+                    let next_val = if s.composer.value.trim().is_empty() {
+                        ps.body.clone()
+                    } else {
+                        let combined = s.composer.value.clone()
+                        combined.push("\n")
+                        combined.push(ps.body)
+                        combined
+                    }
+                    s.composer.set_multiline(next_val)
+                    if ps.reply_to is .Some(rep) && s.reply_to.is_none() {
+                        s.reply_to = .Some(rep)
+                    }
+                    cmds.focus(composer_field_id())
+                }
+            }
+        }
+        .DiscardPendingSend { local_id } => {
+            let discarded_rid: Option<str> = .None
+            let kept: Vec<PendingSend> = []
+            for ps in s.pending_sends {
+                if ps.local_id == local_id && discarded_rid.is_none() {
+                    discarded_rid = .Some(ps.room_id.clone())
+                } else {
+                    kept.push(ps.clone())
+                }
+            }
+            s.pending_sends = move kept
+            if discarded_rid is .Some(rid) {
+                if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
+                    let kept_msgs: Vec<plasma.model.TimelineItem> = []
+                    for m in msgs {
+                        if !(m.local_send_id == local_id && local_id != 0) {
+                            kept_msgs.push(m.clone())
+                        }
+                    }
+                    s.snapshot.messages_by_room.insert(rid.clone(), move kept_msgs)
+                }
+            }
+        }
+        .ToggleQuickReact { event_id } => {
+            let same = match s.quick_react_event_id {
+                .Some(cur) => cur == event_id
+                .None => false
+            }
+            s.quick_react_event_id = if same { .None } else { .Some(event_id) }
+        }
+        .AcceptInvite { room_id } => {
+            let kept: Vec<plasma.model.RoomInvite> = []
+            for inv in s.snapshot.invites {
+                if inv.room_id != room_id {
+                    kept.push(inv.clone())
+                }
+            }
+            s.snapshot.invites = move kept
+            s.actions.push(.AcceptInvite { room_id: room_id.clone() })
+            s.toast_text = .Some("Joining invited room...")
+        }
+        .DeclineInvite { room_id } => {
+            let kept: Vec<plasma.model.RoomInvite> = []
+            for inv in s.snapshot.invites {
+                if inv.room_id != room_id {
+                    kept.push(inv.clone())
+                }
+            }
+            s.snapshot.invites = move kept
+            s.actions.push(.DeclineInvite { room_id })
+            s.toast_text = .Some("Declined invite")
+        }
+        .ToggleFavourite { room_id } => {
+            for rix in 0..s.snapshot.rooms.len() {
+                if s.snapshot.rooms[rix].room_id == room_id {
+                    let next_fav = !s.snapshot.rooms[rix].favourite
+                    s.snapshot.rooms[rix].favourite = next_fav
+                    s.actions.push(.SetFavourite { room_id: room_id.clone(), favourite: next_fav })
+                    s.toast_text = .Some(if next_fav { "Added to Favourites" } else { "Removed from Favourites" })
+                    break
+                }
+            }
+        }
+        .RequestLinkPreview { event_id, url } => {
+            let .Some(rid) = s.selected_room_id.clone() else { return }
+            let _ = s.reveal_link_preview_events.insert(event_id.clone())
+            s.actions.push(.FetchLinkPreview { room_id: rid, event_id, url })
+        }
+        .PickAttachmentFile => {
+            if s.selected_room_id.clone() is .Some(rid) {
+                s.actions.push(.PickAttachmentFile { room_id: rid })
+            }
+        }
+        .ClearStagedAttachment => {
+            if s.selected_room_id.clone() is .Some(rid) {
+                let _ = take_staged_attachment_for(mut s, rid)
+            } else {
+                s.staged_attachment = .None
+            }
+        }
+        .StageAttachmentPath { file_path } => {
+            s.set_staged_attachment_path(file_path)
+            cmds.focus(composer_field_id())
+        }
+        .SendStagedAttachment => {
+            let .Some(rid) = s.selected_room_id.clone() else { return }
+            if take_staged_attachment_for(mut s, rid) is .Some(att) {
+                dispatch_attachment_path(mut s, rid, att.file_path)
+                cmds.focus(composer_field_id())
+            }
+        }
+        .SetSearchScope { room_id } => {
+            s.search_scope_room_id = room_id.clone()
+            let q = s.search_query_field.value.trim()
+            if !q.is_empty() {
+                run_local_message_search(mut s, q.clone())
+                s.actions.push(.SearchMessages { query: q, room_id })
+            }
+        }
+        .MemberFilterChanged(ch) => {
+            let _ = s.member_filter.apply_change(ch)
+        }
+        .StartRoomInfoEdit { kind } => {
+            if active_room_index(s) is .Some(rix) {
+                let init_val = if kind == "name" {
+                    s.snapshot.rooms[rix].name.clone()
+                } else {
+                    s.snapshot.rooms[rix].topic.clone()
+                }
+                s.room_info_editing = kind
+                s.room_info_edit_field.set(init_val)
+                cmds.focus(room_info_edit_id())
+            }
+        }
+        .RoomInfoEditChanged(ch) => {
+            let _ = s.room_info_edit_field.apply_change(ch)
+        }
+        .CommitRoomInfoEdit => {
+            if active_room_index(s) is .Some(rix) {
+                let rid = s.snapshot.rooms[rix].room_id.clone()
+                let val = s.room_info_edit_field.value.trim()
+                if s.room_info_editing == "name" && !val.is_empty() {
+                    s.snapshot.rooms[rix].name = val.clone()
+                    s.actions.push(.SetRoomName { room_id: rid, name: val })
+                    s.toast_text = .Some("Updated room name")
+                } else if s.room_info_editing == "topic" {
+                    s.snapshot.rooms[rix].topic = val.clone()
+                    s.actions.push(.SetRoomTopic { room_id: rid, topic: val })
+                    s.toast_text = .Some("Updated room topic")
+                }
+            }
+            s.room_info_editing = ""
+        }
+        .CancelRoomInfoEdit => {
+            s.room_info_editing = ""
+        }
+        .ToggleRoomInfoNotifyPicker => {
+            s.room_info_picking_notify = !s.room_info_picking_notify
+        }
+        .SetRoomPushLevel { room_id, level } => {
+            s.room_info_picking_notify = false
+            for rix in 0..s.snapshot.rooms.len() {
+                if s.snapshot.rooms[rix].room_id == room_id {
+                    s.snapshot.rooms[rix].push_level = level
+                    s.actions.push(.SetPushLevel { room_id: room_id.clone(), level })
+                    s.toast_text = .Some("Notifications: ${push_level_label(level)}")
+                    break
+                }
+            }
+        }
+        .ToggleRoomInfoConfirmLeave => {
+            s.room_info_confirm_leave = !s.room_info_confirm_leave
+        }
+        .ConfirmLeaveRoom { room_id } => {
+            leave_room_local(mut s, room_id)
+        }
+        .StartDirectChat { user_id } => {
+            s.modal = .None
+            let clean = user_id.trim()
+            if !clean.is_empty() {
+                s.actions.push(.StartDirectChat { user_id: clean.clone() })
+                s.toast_text = .Some("Starting direct chat with ${ellipsize(clean, 24)}...")
+            }
+        }
+        .SwitcherRunIntent { intent, target } => {
+            s.modal = .None
+            if intent == "search" {
+                s.workspace_view = .Search
+                if !target.trim().is_empty() {
+                    s.search_query_field.set(target.trim())
+                    run_local_message_search(mut s, target.trim())
+                    s.actions.push(.SearchMessages { query: target.trim(), room_id: s.search_scope_room_id.clone() })
+                }
+                cmds.focus(search_view_input_id())
+            } else if intent == "settings" {
+                s.workspace_view = .Settings
+            } else if intent == "explore" {
+                s.workspace_view = .Explore
+                if !target.trim().is_empty() {
+                    s.directory_query_field.set(target.trim())
+                    s.actions.push(.SearchDirectory { query: target.trim() })
+                }
+                cmds.focus(explore_view_input_id())
+            } else if intent == "create_room" {
+                s.create_name.set(target.trim())
+                s.create_topic.set("")
+                s.create_encrypted = true
+                s.create_public = false
+                s.modal = .CreateRoom
+                cmds.focus(create_name_id())
+            } else if intent == "create_space" {
+                s.create_name.set(target.trim())
+                s.create_topic.set("")
+                s.modal = .CreateSpace
+                cmds.focus(create_name_id())
+            } else if intent == "verify" {
+                s.workspace_view = .Settings
+                s.settings_section = .Encryption
+            } else if intent == "dm" && !target.trim().is_empty() {
+                s.actions.push(.StartDirectChat { user_id: target.trim() })
+                s.toast_text = .Some("Starting direct chat with ${ellipsize(target.trim(), 24)}...")
+            } else if intent == "join" && !target.trim().is_empty() {
+                let clean = target.trim()
+                s.actions.push(.JoinRoom { room_id_or_alias: clean.clone() })
+                s.toast_text = .Some("Joining ${ellipsize(clean, 28)}...")
+            } else if intent == "room" && !target.is_empty() {
+                activate_room(mut s, target, true, mut cmds)
+            }
+        }
+        .CopyText { text } => {
+            if !text.is_empty() {
+                s.actions.push(.CopyToClipboard { text })
+                s.toast_text = .Some("Copied to clipboard")
+            }
+        }
+        .ToggleCompactSidebar => {
+            s.compact_show_sidebar = !s.compact_show_sidebar
+        }
+        .JumpToEvent { room_id, event_id } => {
+            s.modal = .None
+            s.workspace_view = .Chat
+            activate_room(mut s, room_id.clone(), true, mut cmds)
+            s.jump_gen = s.jump_gen.wrapping_add(1u64)
+            if s.jump_gen == 0u64 { s.jump_gen = 1u64 }
+            let already_loaded = false
+            let target_tr: Option<str> = .None
+            if s.snapshot.messages_by_room.get_view(room_id) is .Some(msgs) {
+                for i in 0..msgs.len() {
+                    if msgs[i].event_id == event_id {
+                        already_loaded = true
+                        target_tr = msgs[i].thread_root_id.clone()
+                        break
+                    }
+                }
+            }
+            if already_loaded {
+                complete_event_jump(mut s, room_id, event_id, target_tr)
+            } else {
+                s.pending_jump = .Some(PendingJump {
+                    room_id: room_id.clone(),
+                    event_id: event_id.clone(),
+                    loading: true,
+                    error: .None,
+                    gen: s.jump_gen,
+                })
+                s.actions.push(.LoadEventContext { room_id, event_id })
+            }
+        }
+        .OpenVerifyFlow => {
+            s.modal = .None
+            s.workspace_view = .Settings
+            s.settings_section = .Encryption
+        }
+        .ToggleVerifyRecoveryMode => {
+            s.verify_recovery_mode = !s.verify_recovery_mode
+            if s.verify_recovery_mode {
+                cmds.focus(verify_recovery_input_id())
+            }
+        }
+        .ToggleVerifyConfirmReset => {
+            s.verify_confirm_reset = !s.verify_confirm_reset
+        }
+        .ToggleAdvancedSecurity => {
+            if s.modal is .Security {
+                s.modal = .None
+                s.show_advanced_security_studio = false
+            } else {
+                s.modal = .Security
+                s.show_advanced_security_studio = true
+            }
+        }
+        .CopyRecoveryKey => {
+            let rk = s.snapshot.cross_signing.recovery_key_display.trim()
+            if !rk.is_empty() {
+                s.actions.push(.CopyToClipboard { text: rk })
+                s.toast_text = .Some("Copied recovery key to clipboard")
+            }
         }
     }
 }

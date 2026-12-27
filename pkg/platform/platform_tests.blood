@@ -322,3 +322,113 @@ test "lookup_master_key_readonly never creates a key when backend is empty or un
         assert res.key.is_none() && (res.backend == "secret-tool-empty" || res.backend == "none")
     }
 }
+
+test "parse_file_picker_output handles plain paths, spaces, file URIs, and rejects multiline or unsafe output" {
+    assert parse_file_picker_output("/home/alice/report.pdf\n") == .Some("/home/alice/report.pdf")
+    assert parse_file_picker_output("/home/alice/report.pdf\r\n") == .Some("/home/alice/report.pdf")
+    // Filenames with internal, leading, or trailing spaces survive untouched (only single trailing \r\n or \n stripped)
+    assert parse_file_picker_output("/home/alice/my doc .pdf\n") == .Some("/home/alice/my doc .pdf")
+    assert parse_file_picker_output("/home/alice/trailing space \n") == .Some("/home/alice/trailing space ")
+    assert parse_file_picker_output("/home/alice/trailing space \r\n") == .Some("/home/alice/trailing space ")
+    assert parse_file_picker_output(" /home/alice/leading space.txt\n") == .Some(" /home/alice/leading space.txt")
+    // Plain filesystem paths keep literal percent sequences untouched
+    assert parse_file_picker_output("/tmp/100%20real.txt\n") == .Some("/tmp/100%20real.txt")
+    // file:// URIs strip prefix and percent-decode %XX, preserving trailing spaces
+    assert parse_file_picker_output("file:///home/alice/My%20Pictures/cat%201.jpg\n") == .Some("/home/alice/My Pictures/cat 1.jpg")
+    assert parse_file_picker_output("file:///home/alice/My%20Pictures/note%20\r\n") == .Some("/home/alice/My Pictures/note ")
+    assert parse_file_picker_output("file://localhost/home/alice/My%20File.txt") == .Some("/home/alice/My File.txt")
+    assert parse_file_picker_output("relative/dir/file.txt") == .Some("relative/dir/file.txt")
+
+    // Reject ambiguous multiline output (multiple files, leading blank lines, extra trailing newlines, embedded CR)
+    assert parse_file_picker_output("/home/alice/first.png\n/home/alice/second.png\n").is_none()
+    assert parse_file_picker_output("\n/home/alice/first.png\n").is_none()
+    assert parse_file_picker_output("/home/alice/first.png\n\n").is_none()
+    assert parse_file_picker_output("/home/alice/first.png\r/home/alice/second.png").is_none()
+    assert parse_file_picker_output("file:///home/alice/a.png\nfile:///home/alice/b.png\n").is_none()
+
+    // Reject empty, whitespace, CLI flags, remote file URIs, malformed percent escapes, and control chars
+    assert parse_file_picker_output("").is_none()
+    assert parse_file_picker_output("\n").is_none()
+    assert parse_file_picker_output("\r\n").is_none()
+    assert parse_file_picker_output("   \n").is_none()
+    assert parse_file_picker_output("   \n\t  \n").is_none()
+    assert parse_file_picker_output("--help").is_none()
+    assert parse_file_picker_output("file://remotehost/share/a.txt").is_none()
+    assert parse_file_picker_output("file:///tmp/bad%ZZ.txt").is_none()
+    assert parse_file_picker_output("file:///tmp/bad%2").is_none()
+    assert parse_file_picker_output("file:///tmp/bad%00.txt").is_none()
+    assert parse_file_picker_output("file:///tmp/bad%0A.txt").is_none()
+    assert !is_safe_picked_path("")
+    assert !is_safe_picked_path("   ")
+    assert !is_safe_picked_path("-rf")
+    assert !is_safe_picked_path("/tmp/a\nb")
+    assert is_safe_picked_path("/tmp/a b.png")
+    assert is_safe_picked_path("/tmp/a b.png ")
+    assert is_safe_picked_path("attachments/photo.png")
+}
+
+test "pick_attachment_file returns None gracefully under test process layer" {
+    provide { std.sys.Process.Test } {
+        assert pick_attachment_file().is_none()
+    }
+}
+
+test "load_system_theme_colors loads Omarchy colors.toml from XDG_CONFIG_HOME and HOME fallback" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_theme_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let cfg_home = td.join("cfg")?
+        let theme_dir = std.path.join(cfg_home, "omarchy/current/theme")
+        std.sys.Fs.make_dir_all(theme_dir)?
+        let colors_file = std.path.join(theme_dir, "colors.toml")
+        std.sys.write_text(colors_file, "# Catppuccin Mocha\nbackground = \"#1e1e2e\"\nforeground = \"#cdd6f4\"\naccent = \"#89b4fa\" # blue\ncolor1 = \"#f38ba8\"\n")?
+
+        let patch_xdg = std.sys.EnvPatch.new()
+            .set("XDG_CONFIG_HOME", cfg_home)?
+            .unset("HOME")
+
+        provide { std.sys.Env.Overlay(move patch_xdg) } {
+            let loaded = load_system_theme_colors()
+            assert loaded == .Some(SystemThemeColors {
+                background: 0x1e1e2eu32
+                foreground: 0xcdd6f4u32
+                accent: 0x89b4fau32
+                urgent: 0xf38ba8u32
+                source: "omarchy"
+            })
+        }
+
+        // Test HOME/.config fallback when XDG_CONFIG_HOME is unset
+        let fake_home = td.join("home")?
+        let home_theme_dir = std.path.join(fake_home, ".config/omarchy/current/theme")
+        std.sys.Fs.make_dir_all(home_theme_dir)?
+        let home_colors_file = std.path.join(home_theme_dir, "colors.toml")
+        std.sys.write_text(home_colors_file, "background = '#10141c'\nforeground = '#eef2ff'\ncolor4 = '#5e81ac'\n")?
+
+        let patch_home = std.sys.EnvPatch.new()
+            .unset("XDG_CONFIG_HOME")
+            .set("HOME", fake_home)?
+
+        provide { std.sys.Env.Overlay(move patch_home) } {
+            let loaded = load_system_theme_colors()
+            assert loaded == .Some(SystemThemeColors {
+                background: 0x10141cu32
+                foreground: 0xeef2ffu32
+                accent: 0x5e81acu32
+                urgent: 0xf2555au32
+                source: "omarchy"
+            })
+        }
+
+        // Missing colors.toml returns .None cleanly
+        let empty_cfg = td.join("empty_cfg")?
+        let patch_missing = std.sys.EnvPatch.new()
+            .set("XDG_CONFIG_HOME", empty_cfg)?
+            .unset("HOME")
+
+        provide { std.sys.Env.Overlay(move patch_missing) } {
+            assert load_system_theme_colors().is_none()
+        }
+    }
+}

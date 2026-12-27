@@ -646,7 +646,8 @@ priv fn members_fingerprint(m: ui.engine.Membership, fields: [ui.engine.FieldBin
     for f in fields {
         let fk: u64 = if f.kind is .SingleLine { 1u64 } else { 2u64 }
         let fr: u64 = if f.read_only { 4u64 } else { 0u64 }
-        h = std.hash.mix64(h ^ f.id.bits ^ ((fk | fr) << 56))
+        let fe: u64 = if f.editor is .Some(_) { 8u64 } else { 0u64 }
+        h = std.hash.mix64(h ^ f.id.bits ^ ((fk | fr | fe) << 56))
     }
     h
 }
@@ -1554,7 +1555,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                 sync_scene_hover_sidecars(mut w)
             }
             ui.engine.ensure_field_text(w.slab.v.fields.view_of(), w.eph, mut w.slab.shown)
-            ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
+            ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, mut w.eph)
             let scrolled = w.scroll_moved || w.slab.shown.scrolling || w.slab.prev.scrolling
             w.scroll_moved = false
             // Whatever moved on its own may have left the pointer, or come under it.
@@ -1583,7 +1584,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                         if w.auto_confirm && w.slab.v.decl.has_overlay && w.release_occluded() {
                             ui.engine.sync_focus_shown(w.slab.v.decl, w.eph, mut w.slab.shown)
                             sync_scene_hover_sidecars(mut w)
-                            ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
+                            ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, mut w.eph)
                             ui.engine.project(w.slab.v.decl, w.slab.shown, projects_paint, mut w.slab.out)
                         }
                         let _ = w.routing.prepare_at(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
@@ -1966,6 +1967,7 @@ struct InputDriver {
     caret_unit: ui.CaretUnit = ui.CaretUnit.Grapheme
     caret_right: bool = false
     caret_shift: bool = false
+    caret_vertical: bool = false
 }
 
 priv const DRV_SKIP: u8 = 1u8
@@ -2112,6 +2114,7 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
     d.caret_unit = ui.CaretUnit.Grapheme
     d.caret_right = false
     d.caret_shift = false
+    d.caret_vertical = false
     w.input_stashed = .None
     w.input_pending_msg.clear()
     w.input_pending_grip = .None
@@ -2604,13 +2607,14 @@ fn apply_input_plan<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, move plan: ui
                     d.next_drag = next
                     .Draw
                 }
-                ui.InputAction.Caret { unit, right, shift } => {
+                ui.InputAction.Caret { unit, right, shift, vertical } => {
                     ui.begin_draft(mut w)
                     w.draft.clear_simple_field_rollback()
                     d.phase = .AfterCaretDraw
                     d.caret_unit = unit
                     d.caret_right = right
                     d.caret_shift = shift
+                    d.caret_vertical = vertical
                     .Draw
                 }
                 ui.InputAction.Tick { now_ns, rem } => {
@@ -3596,7 +3600,11 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             let had_drag = w.eph.drag is .Some(_)
             ui.finish_refresh_live(mut w)
             arm_leave_if_drag_cleared(mut d, mut w, had_drag)
-            let cn = ui.engine.step_caret_key(mut w, d.caret_unit, d.caret_right, d.caret_shift)
+            let cn = if d.caret_vertical {
+                ui.engine.step_multiline_vertical_caret(mut w, d.caret_right, d.caret_shift)
+            } else {
+                ui.engine.step_caret_key(mut w, d.caret_unit, d.caret_right, d.caret_shift)
+            }
             d.need = d.need.join(cn)
             if finish_or_continue_input(mut d, mut w) is .Some(p) { return p }
             d.phase = .Done
@@ -3739,11 +3747,17 @@ pub fn Scene.dispatch_pick<A: App<Msg>, Msg: std.Clone>(mut w: Scene<Msg>, mut a
     pump_input_app(mut w, mut app, mut drv, move pump)
 }
 
-/// Internal to `pkg/ui`: starts a scratch single-line field edit request if `id` is admitted.
+/// Internal to `pkg/ui`: starts a scratch text field edit request if `id` is admitted
+/// (single-line or standalone multiline `TextField`, never a `SharedDocument` editor).
 fn begin_edit_field<Msg>(mut w: Scene<Msg>, id: ui.Id, change: ui.FieldChange) -> bool {
     w.hover_only_paint = false
     let .Some(route) = w.field_route(id) else { return false }
-    if !(route.kind is .SingleLine) { return false }
+    if route.kind is .MultiLine {
+        for link in w.routing.displayed.editors {
+            if link.field == id { return false }
+        }
+        if ui.engine.current_field(w, id) is .Some(f) && f.editor is .Some(_) { return false }
+    }
     begin_request(mut w, ui.engine.FieldRequest { route, change: change.clone() })
     true
 }
@@ -3959,7 +3973,7 @@ enum InputAction<Msg> {
     Commit { pending: ui.engine.PendingField, had: bool }
     Drag { key: u64, event: ui.DragEvent, next: Option<ui.engine.DragGrip> = .None }
     Tick { now_ns: u64, rem: u64 }
-    Caret { unit: ui.CaretUnit, right: bool, shift: bool }
+    Caret { unit: ui.CaretUnit, right: bool, shift: bool, vertical: bool = false }
 }
 
 @budget(max_heap_allocs: 0)
@@ -3991,6 +4005,18 @@ priv fn caret_action<Msg>(mut w: ui.Scene<Msg>, unit: ui.CaretUnit, go_right: bo
         }
     }
     (ui.engine.step_caret_key(mut w, unit, go_right, shift), .Done)
+}
+
+priv fn vertical_caret_action<Msg>(mut w: ui.Scene<Msg>, down: bool, shift: bool) -> (ui.engine.FrameKind, InputAction<Msg>) {
+    let stale = w.pending is .Rebuild { cause } && !(cause is .Motion)
+    if stale && !w.staged && w.latch.routes().stamp.rev == w.routing.revision {
+        if w.eph.caret is .Some(value)
+            && !(w.authority.right(value.field.bits) is .Some(_) && w.field_route(value.field) is .None)
+            && ui.engine.current_span(w, value.field) is .Some(_) {
+            return (.Idle, .Caret { unit: .Line, right: down, shift, vertical: true })
+        }
+    }
+    (ui.engine.step_multiline_vertical_caret(mut w, down, shift), .Done)
 }
 
 /// Editing chords decode once through `ui.edit_key`, the table `TextField.key` reads too: arrows
@@ -4034,7 +4060,11 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             (ui.engine.FrameKind.Idle, .Done)
         }
         ui.KeyIn.Up | ui.KeyIn.Down => {
-            if !std.os.macos() || ui.engine.focused_single_field(w) is .None { return (.Idle, .Done) }
+            let .Some(ff) = ui.engine.focused_single_field(w) else { return (.Idle, .Done) }
+            if ff.kind is .MultiLine {
+                return vertical_caret_action(mut w, key is ui.KeyIn.Down, mods.shift)
+            }
+            if !std.os.macos() || !(ff.kind is .SingleLine) { return (.Idle, .Done) }
             caret_action(mut w, .Line, key is ui.KeyIn.Down, mods.shift)
         }
         ui.KeyIn.Escape => (ui.engine.collapse_field_selection(mut w), .Done)
@@ -4278,7 +4308,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             let focused = focus_button(mut w.eph, id)
             w.eph.pointer_focus = !id.is_none()
             let modality = w.eph.pointer_focus != was_ptr
-            let placed = if id.is_none() { false } else { ui.engine.place_field_hit(mut w, id, x, keep) }
+            let placed = if id.is_none() { false } else { ui.engine.place_field_hit(mut w, id, x, y, keep) }
             let down_need = paint_if(pressed || focused || modality || placed)
             let next_grip: Option<ui.engine.DragGrip> = if picked is .Some(p)
                 && std.f32.is_finite(x) && std.f32.is_finite(y)

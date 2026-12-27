@@ -103,8 +103,11 @@ pub struct DisplayedField {
     text_rect: ui.Rect
     align: ui.TextAlign
     slide_dx: f32
+    slide_dy: f32 = 0.0
     wide_field: bool
     line_w: f32
+    line_h: f32 = 0.0
+    char_adv: f32 = 0.0
     value_len: u32
 }
 
@@ -234,20 +237,28 @@ fn push_field(mut r: Routing, target: ui.authority.Target, decl: Decl, laid: Lai
         r.scratch.fields.push(ui.authority.FieldRoute {
             target, kind: f.kind, text_rev: f.text_rev, first_stop, stop_count: f.stop_count
         })
-        if f.kind is .SingleLine {
+        if f.editor is .None {
             let i = f.node.to_u64()
             let at = if i < shown.presented.len() { shown.presented[i] } else { ui.Rect.zero() }
             let st = if i < shown.style.len() { shown.style[i] } else { decl.style_of(i) }
-            let text_rect = button_text_rect_in(at, st.pad, laid.is_cell_medium())
+            let text_rect = if f.kind is .MultiLine {
+                editor_text_rect_in(at, st.pad, laid.is_cell_medium())
+            } else {
+                button_text_rect_in(at, st.pad, laid.is_cell_medium())
+            }
             let font = if i < decl.font.len() { decl.font[i] } else { ui.Font.body() }
-            let (slide_dx, slide_min_w) = field_slide_info(shown, i, mut slide)
+            let (slide_dx, slide_dy, slide_min_w) = field_slide_info(shown, i, mut slide)
+            let (line_h, char_adv) = field_metrics_for(shown, i)
             r.staged.fields.push(DisplayedField {
                 target
                 text_rect
                 align: field_text_align(st, font)
                 slide_dx
+                slide_dy
                 wide_field: slide_min_w > text_rect.w
                 line_w: field_line_width(decl, laid, f, stops)
+                line_h
+                char_adv
                 value_len: f.value_len
             })
         }
@@ -337,7 +348,7 @@ priv fn focused_offscreen_field(window: u64, m: Membership, d: Decl, shown: Show
     fields: [FieldBinding]) -> Option<ui.authority.FieldRoute> {
     let n = d.len()
     for f in fields {
-        if !(f.kind is .SingleLine) || f.read_only { continue }
+        if f.editor is .Some(_) || f.read_only { continue }
         let i = f.node.to_u64()
         if i >= n || i >= shown.state.len() || i >= shown.presented.len() || i >= shown.alpha.len() || i >= shown.clip.len() {
             continue

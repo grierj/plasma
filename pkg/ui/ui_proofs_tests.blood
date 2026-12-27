@@ -1,0 +1,1947 @@
+namespace plasma.ui
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 1. Escape Precedence Formal Proof (`verify.Model` + `explore` + `verify.breaks`)
+//
+// Models the complete Plasma Escape dismissal stack from highest to lowest:
+//   1. modal
+//   2. context_menu (room / message context menu)
+//   3. confirm_delete
+//   4. quick_react
+//   5. autocomplete
+//   6. compose_ctx (reply / edit)
+//   7. non_chat_view (Settings / Search / Explore)
+//   8. right_panel (Thread -> RoomInfo -> None)
+//   9. selection (selected_event_id)
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum EscRightPanel {
+    None
+    RoomInfo
+    Thread
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct EscapeStackState {
+    modal: bool
+    context_menu: bool
+    confirm_delete: bool
+    quick_react: bool
+    autocomplete: bool
+    compose_ctx: bool
+    non_chat_view: bool
+    right_panel: EscRightPanel
+    selection: bool
+    skipped_inner_layer: bool
+    dismissed_multiple: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum EscapeStackAct {
+    OpenModal
+    OpenContextMenu
+    OpenConfirmDelete
+    OpenQuickReact
+    OpenAutocomplete
+    OpenComposeCtx
+    OpenNonChatView
+    OpenRoomInfo
+    OpenThread
+    SelectMessage
+    PressEscape
+}
+
+@derive(Copy)
+priv struct EscapeStackModel {
+    bug_close_thread_before_autocomplete: bool = false
+    bug_close_view_before_modal: bool = false
+    bug_close_right_panel_before_confirm_delete: bool = false
+    bug_close_thread_before_compose_ctx: bool = false
+}
+
+impl verify.Named<EscapeStackAct> for EscapeStackModel {
+    fn action_name(_m: Self, a: EscapeStackAct) -> str {
+        match a {
+            .OpenModal => "open_modal"
+            .OpenContextMenu => "open_context_menu"
+            .OpenConfirmDelete => "open_confirm_delete"
+            .OpenQuickReact => "open_quick_react"
+            .OpenAutocomplete => "open_autocomplete"
+            .OpenComposeCtx => "open_compose_ctx"
+            .OpenNonChatView => "open_non_chat_view"
+            .OpenRoomInfo => "open_room_info"
+            .OpenThread => "open_thread"
+            .SelectMessage => "select_message"
+            .PressEscape => "press_escape"
+        }
+    }
+}
+
+priv fn escape_highest_active_layer(s: EscapeStackState) -> u8 {
+    if s.modal { 1u8 }
+    else if s.context_menu { 2u8 }
+    else if s.confirm_delete { 3u8 }
+    else if s.quick_react { 4u8 }
+    else if s.autocomplete { 5u8 }
+    else if s.compose_ctx { 6u8 }
+    else if s.non_chat_view { 7u8 }
+    else if !(s.right_panel is .None) { 8u8 }
+    else if s.selection { 9u8 }
+    else { 0u8 }
+}
+
+priv fn escape_count_cleared(before: EscapeStackState, after: EscapeStackState) -> u8 {
+    let n: u8 = 0u8
+    if before.modal && !after.modal { n += 1u8 }
+    if before.context_menu && !after.context_menu { n += 1u8 }
+    if before.confirm_delete && !after.confirm_delete { n += 1u8 }
+    if before.quick_react && !after.quick_react { n += 1u8 }
+    if before.autocomplete && !after.autocomplete { n += 1u8 }
+    if before.compose_ctx && !after.compose_ctx { n += 1u8 }
+    if before.non_chat_view && !after.non_chat_view { n += 1u8 }
+    if before.right_panel != after.right_panel { n += 1u8 }
+    if before.selection && !after.selection { n += 1u8 }
+    n
+}
+
+priv fn escape_cleared_layer(before: EscapeStackState, after: EscapeStackState) -> u8 {
+    if before.modal && !after.modal { 1u8 }
+    else if before.context_menu && !after.context_menu { 2u8 }
+    else if before.confirm_delete && !after.confirm_delete { 3u8 }
+    else if before.quick_react && !after.quick_react { 4u8 }
+    else if before.autocomplete && !after.autocomplete { 5u8 }
+    else if before.compose_ctx && !after.compose_ctx { 6u8 }
+    else if before.non_chat_view && !after.non_chat_view { 7u8 }
+    else if before.right_panel != after.right_panel { 8u8 }
+    else if before.selection && !after.selection { 9u8 }
+    else { 0u8 }
+}
+
+impl verify.Model<EscapeStackState, EscapeStackAct> for EscapeStackModel {
+    fn init(_m: Self, mut out: Vec<EscapeStackState>) {
+        out.push(EscapeStackState {
+            modal: false,
+            context_menu: false,
+            confirm_delete: false,
+            quick_react: false,
+            autocomplete: false,
+            compose_ctx: false,
+            non_chat_view: false,
+            right_panel: .None,
+            selection: false,
+            skipped_inner_layer: false,
+            dismissed_multiple: false,
+        })
+    }
+
+    fn actions(_m: Self, s: EscapeStackState, mut out: Vec<EscapeStackAct>) {
+        if !s.modal { out.push(.OpenModal) }
+        if !s.context_menu { out.push(.OpenContextMenu) }
+        if !s.confirm_delete { out.push(.OpenConfirmDelete) }
+        if !s.quick_react { out.push(.OpenQuickReact) }
+        if !s.autocomplete { out.push(.OpenAutocomplete) }
+        if !s.compose_ctx { out.push(.OpenComposeCtx) }
+        if !s.non_chat_view { out.push(.OpenNonChatView) }
+        if s.right_panel is .None { out.push(.OpenRoomInfo) }
+        if !(s.right_panel is .Thread) { out.push(.OpenThread) }
+        if !s.selection { out.push(.SelectMessage) }
+        out.push(.PressEscape)
+    }
+
+    fn step(m: Self, s: EscapeStackState, a: EscapeStackAct) -> Option<EscapeStackState> {
+        let next = s
+        match a {
+            .OpenModal => { next.modal = true; .Some(next) }
+            .OpenContextMenu => { next.context_menu = true; .Some(next) }
+            .OpenConfirmDelete => { next.confirm_delete = true; .Some(next) }
+            .OpenQuickReact => { next.quick_react = true; .Some(next) }
+            .OpenAutocomplete => { next.autocomplete = true; .Some(next) }
+            .OpenComposeCtx => { next.compose_ctx = true; .Some(next) }
+            .OpenNonChatView => { next.non_chat_view = true; .Some(next) }
+            .OpenRoomInfo => { next.right_panel = .RoomInfo; .Some(next) }
+            .OpenThread => { next.right_panel = .Thread; .Some(next) }
+            .SelectMessage => { next.selection = true; .Some(next) }
+            .PressEscape => {
+                let expected = escape_highest_active_layer(s)
+                if expected == 0u8 {
+                    return .Some(s)
+                }
+
+                // Mutant bugs that violate Escape precedence by skipping an active inner layer.
+                if m.bug_close_view_before_modal && s.non_chat_view && s.modal {
+                    next.non_chat_view = false
+                } else if m.bug_close_right_panel_before_confirm_delete && !(s.right_panel is .None) && s.confirm_delete {
+                    next.right_panel = .None
+                } else if m.bug_close_thread_before_autocomplete && s.right_panel is .Thread && s.autocomplete {
+                    next.right_panel = .None
+                } else if m.bug_close_thread_before_compose_ctx && s.right_panel is .Thread && s.compose_ctx {
+                    next.right_panel = .None
+                } else if s.modal {
+                    next.modal = false
+                } else if s.context_menu {
+                    next.context_menu = false
+                } else if s.confirm_delete {
+                    next.confirm_delete = false
+                } else if s.quick_react {
+                    next.quick_react = false
+                } else if s.autocomplete {
+                    next.autocomplete = false
+                } else if s.compose_ctx {
+                    next.compose_ctx = false
+                } else if s.non_chat_view {
+                    next.non_chat_view = false
+                } else if s.right_panel is .Thread {
+                    next.right_panel = .RoomInfo
+                } else if s.right_panel is .RoomInfo {
+                    next.right_panel = .None
+                } else if s.selection {
+                    next.selection = false
+                }
+
+                let cleared_count = escape_count_cleared(s, next)
+                let cleared_layer = escape_cleared_layer(s, next)
+                if cleared_count != 1u8 {
+                    next.dismissed_multiple = true
+                }
+                if cleared_layer != expected {
+                    next.skipped_inner_layer = true
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: EscapeStackState, mut broken: Vec<verify.FailureId>) {
+        if s.skipped_inner_layer {
+            broken.push(verify.FailureId.invariant("escape_precedence", .Custom("skipped_active_inner_layer")))
+        }
+        if s.dismissed_multiple {
+            broken.push(verify.FailureId.invariant("escape_single_step", .Custom("dismissed_multiple_layers_at_once")))
+        }
+    }
+}
+
+test "formal proof: Escape precedence strictly dismisses highest-priority layer without skipping inner layers" {
+    let sp = verify.spec<EscapeStackModel, EscapeStackState, EscapeStackAct>(EscapeStackModel {})
+    let space = sp.explore(.{ name: "escape_precedence_stack", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 768
+
+    let m_thr_ac = verify.spec<EscapeStackModel, EscapeStackState, EscapeStackAct>(
+        EscapeStackModel { bug_close_thread_before_autocomplete: true }
+    ).try_explore(.{ name: "esc_mut_thread_before_ac" }).verdict
+    let m_view_mod = verify.spec<EscapeStackModel, EscapeStackState, EscapeStackAct>(
+        EscapeStackModel { bug_close_view_before_modal: true }
+    ).try_explore(.{ name: "esc_mut_view_before_modal" }).verdict
+    let m_rp_del = verify.spec<EscapeStackModel, EscapeStackState, EscapeStackAct>(
+        EscapeStackModel { bug_close_right_panel_before_confirm_delete: true }
+    ).try_explore(.{ name: "esc_mut_rp_before_confirm_delete" }).verdict
+    let m_thr_ctx = verify.spec<EscapeStackModel, EscapeStackState, EscapeStackAct>(
+        EscapeStackModel { bug_close_thread_before_compose_ctx: true }
+    ).try_explore(.{ name: "esc_mut_thread_before_compose_ctx" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("close_thread_before_autocomplete", m_thr_ac, op: .Some("escape_precedence"), kind: .Some(.Custom("skipped_active_inner_layer"))),
+        verify.breaks("close_view_before_modal", m_view_mod, op: .Some("escape_precedence"), kind: .Some(.Custom("skipped_active_inner_layer"))),
+        verify.breaks("close_right_panel_before_confirm_delete", m_rp_del, op: .Some("escape_precedence"), kind: .Some(.Custom("skipped_active_inner_layer"))),
+        verify.breaks("close_thread_before_compose_ctx", m_thr_ctx, op: .Some("escape_precedence"), kind: .Some(.Custom("skipped_active_inner_layer"))),
+    ])
+
+    // Cross-check the live plasma.ui.on(.EscapePressed) reducer unwinds every layer in exact order.
+    let s = PlasmaUiState.new_demo(.Dark)
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    s.selected_event_id = .Some(r"$ev_hq_1")
+    s.show_members = true
+    s.active_thread_root_id = .Some(r"$ev_hq_4")
+    s.right_panel = .Thread { root_id: r"$ev_hq_4" }
+    s.workspace_view = .Search
+    s.reply_to = .Some(plasma.model.ReplyRef {
+        event_id: r"$ev_hq_1",
+        sender: "@aria:plasma.chat",
+        sender_name: "Aria",
+        preview: "hi",
+    })
+    s.show_autocomplete = true
+    s.autocomplete_items = ["/me"]
+    s.confirm_delete = .Some(ConfirmDeleteTarget {
+        room_id: "!hq_general:plasma.chat",
+        event_id: r"$ev_hq_1",
+        preview: "hi",
+    })
+    s.room_context_menu = .Some(RoomContextMenu { room_id: "!hq_general:plasma.chat", x: 100.0, y: 100.0 })
+    s.modal = .QuickSwitcher
+
+    // 1. Modal dismissed first; everything underneath remains intact
+    on(mut s, .EscapePressed, mut cmds)
+    assert s.modal is .None && s.room_context_menu.is_some() && s.confirm_delete.is_some()
+    // 2. Context menu dismissed next
+    on(mut s, .EscapePressed, mut cmds)
+    assert s.room_context_menu.is_none() && s.confirm_delete.is_some() && s.show_autocomplete
+    // 3. Confirm delete dismissed next
+    on(mut s, .EscapePressed, mut cmds)
+    assert s.confirm_delete.is_none() && s.show_autocomplete && s.reply_to.is_some()
+    // 4. Autocomplete dismissed next (Thread still open!)
+    on(mut s, .EscapePressed, mut cmds)
+    assert !s.show_autocomplete && s.reply_to.is_some() && s.active_thread_root_id.is_some()
+    // 5. Compose context (reply) dismissed next (WorkspaceView & Thread still open!)
+    on(mut s, .EscapePressed, mut cmds)
+    assert s.reply_to.is_none() && s.workspace_view == .Search && s.active_thread_root_id.is_some()
+    // 6. Non-chat WorkspaceView dismissed next -> back to Chat
+    on(mut s, .EscapePressed, mut cmds)
+    assert s.workspace_view == .Chat && s.active_thread_root_id.is_some()
+    // 7. Thread closed -> falls back to RoomInfo
+    on(mut s, .EscapePressed, mut cmds)
+    assert s.active_thread_root_id.is_none() && s.right_panel == .RoomInfo && s.selected_event_id.is_some()
+    // 8. RoomInfo closed -> right_panel None
+    on(mut s, .EscapePressed, mut cmds)
+    assert s.right_panel == .None && !s.show_members && s.selected_event_id.is_some()
+    // 9. Message selection cleared last
+    on(mut s, .EscapePressed, mut cmds)
+    assert s.selected_event_id.is_none()
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2. Read-Receipt Timing Safety Formal Proof (`verify.Model` + `explore` + `verify.breaks`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct ReadReceiptState {
+    room_open: bool
+    latest_seq: u8          // 0 = none, 1..=3 = latest server message sequence
+    last_receipt_seq: u8    // 0 = none sent, 1..=3 = last emitted receipt
+    has_unread_divider: bool
+    scrolled_up: bool
+    unread_below: u8
+    premature_receipt_on_divider: bool
+    receipt_while_scrolled_up: bool
+    missed_unread_below_inc: bool
+    duplicate_receipt_emitted: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum ReadReceiptAct {
+    OpenRoomNoDivider
+    OpenRoomWithDivider
+    ScrollUp
+    ScrollToBottom
+    RecvNewMessage
+    JumpToLatest
+    MarkAllRead
+}
+
+@derive(Copy)
+priv struct ReadReceiptModel {
+    bug_receipt_on_divider_open: bool = false
+    bug_receipt_while_scrolled_up: bool = false
+    bug_skip_unread_below_inc: bool = false
+    bug_duplicate_receipt: bool = false
+}
+
+impl verify.Named<ReadReceiptAct> for ReadReceiptModel {
+    fn action_name(_m: Self, a: ReadReceiptAct) -> str {
+        match a {
+            .OpenRoomNoDivider => "open_room_no_divider"
+            .OpenRoomWithDivider => "open_room_with_divider"
+            .ScrollUp => "scroll_up"
+            .ScrollToBottom => "scroll_to_bottom"
+            .RecvNewMessage => "recv_new_message"
+            .JumpToLatest => "jump_to_latest"
+            .MarkAllRead => "mark_all_read"
+        }
+    }
+}
+
+impl verify.Model<ReadReceiptState, ReadReceiptAct> for ReadReceiptModel {
+    fn init(_m: Self, mut out: Vec<ReadReceiptState>) {
+        out.push(ReadReceiptState {
+            room_open: false,
+            latest_seq: 0u8,
+            last_receipt_seq: 0u8,
+            has_unread_divider: false,
+            scrolled_up: false,
+            unread_below: 0u8,
+            premature_receipt_on_divider: false,
+            receipt_while_scrolled_up: false,
+            missed_unread_below_inc: false,
+            duplicate_receipt_emitted: false,
+        })
+    }
+
+    fn actions(_m: Self, s: ReadReceiptState, mut out: Vec<ReadReceiptAct>) {
+        if !s.room_open {
+            out.push(.OpenRoomNoDivider)
+            out.push(.OpenRoomWithDivider)
+            return
+        }
+        if !s.scrolled_up {
+            out.push(.ScrollUp)
+        }
+        if s.scrolled_up || s.has_unread_divider {
+            out.push(.ScrollToBottom)
+        }
+        if s.latest_seq < 3u8 {
+            out.push(.RecvNewMessage)
+        }
+        out.push(.JumpToLatest)
+        out.push(.MarkAllRead)
+    }
+
+    fn step(m: Self, s: ReadReceiptState, a: ReadReceiptAct) -> Option<ReadReceiptState> {
+        let next = s
+        match a {
+            .OpenRoomNoDivider => {
+                if s.room_open { return .None }
+                next.room_open = true
+                next.latest_seq = 1u8
+                next.has_unread_divider = false
+                next.scrolled_up = false
+                next.unread_below = 0u8
+                // Landing at bottom with no divider immediately acknowledges latest_seq once.
+                next.last_receipt_seq = 1u8
+                .Some(next)
+            }
+            .OpenRoomWithDivider => {
+                if s.room_open { return .None }
+                next.room_open = true
+                next.latest_seq = 2u8
+                next.has_unread_divider = true
+                next.scrolled_up = true
+                next.unread_below = 1u8
+                if m.bug_receipt_on_divider_open {
+                    next.last_receipt_seq = 2u8
+                    next.premature_receipt_on_divider = true
+                } else {
+                    next.last_receipt_seq = 0u8
+                }
+                .Some(next)
+            }
+            .ScrollUp => {
+                if !s.room_open || s.scrolled_up { return .None }
+                next.scrolled_up = true
+                .Some(next)
+            }
+            .ScrollToBottom => {
+                if !s.room_open || (!s.scrolled_up && !s.has_unread_divider) { return .None }
+                next.scrolled_up = false
+                next.has_unread_divider = false
+                next.unread_below = 0u8
+                if s.last_receipt_seq == s.latest_seq {
+                    if m.bug_duplicate_receipt {
+                        next.duplicate_receipt_emitted = true
+                    }
+                } else {
+                    next.last_receipt_seq = s.latest_seq
+                }
+                .Some(next)
+            }
+            .RecvNewMessage => {
+                if !s.room_open || s.latest_seq >= 3u8 { return .None }
+                next.latest_seq = s.latest_seq + 1u8
+                if s.scrolled_up || s.has_unread_divider {
+                    if m.bug_skip_unread_below_inc {
+                        next.missed_unread_below_inc = true
+                    } else if next.unread_below < 3u8 {
+                        next.unread_below = s.unread_below + 1u8
+                    }
+                    if m.bug_receipt_while_scrolled_up && s.scrolled_up && !s.has_unread_divider {
+                        next.last_receipt_seq = next.latest_seq
+                        next.receipt_while_scrolled_up = true
+                    }
+                } else {
+                    // User is actively anchored at bottom without an unread divider.
+                    next.unread_below = 0u8
+                    next.last_receipt_seq = next.latest_seq
+                }
+                .Some(next)
+            }
+            .JumpToLatest => {
+                if !s.room_open { return .None }
+                next.has_unread_divider = false
+                next.scrolled_up = false
+                next.unread_below = 0u8
+                if s.last_receipt_seq == s.latest_seq {
+                    if m.bug_duplicate_receipt {
+                        next.duplicate_receipt_emitted = true
+                    }
+                } else {
+                    next.last_receipt_seq = s.latest_seq
+                }
+                .Some(next)
+            }
+            .MarkAllRead => {
+                if !s.room_open { return .None }
+                next.has_unread_divider = false
+                next.unread_below = 0u8
+                if s.last_receipt_seq == s.latest_seq {
+                    if m.bug_duplicate_receipt {
+                        next.duplicate_receipt_emitted = true
+                    }
+                } else {
+                    next.last_receipt_seq = s.latest_seq
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ReadReceiptState, mut broken: Vec<verify.FailureId>) {
+        if s.premature_receipt_on_divider || (s.room_open && s.has_unread_divider && s.last_receipt_seq == s.latest_seq) {
+            broken.push(verify.FailureId.invariant("receipt_no_premature_divider", .Custom("emitted_receipt_with_unread_divider")))
+        }
+        if s.receipt_while_scrolled_up {
+            broken.push(verify.FailureId.invariant("receipt_not_while_scrolled_up", .Custom("emitted_receipt_while_scrolled_up")))
+        }
+        if s.missed_unread_below_inc {
+            broken.push(verify.FailureId.invariant("unread_below_tracked", .Custom("missed_unread_below_increment")))
+        }
+        if s.duplicate_receipt_emitted {
+            broken.push(verify.FailureId.invariant("receipt_deduped", .Custom("emitted_duplicate_read_receipt")))
+        }
+        if s.room_open && !s.scrolled_up && !s.has_unread_divider && (s.unread_below != 0u8 || s.last_receipt_seq != s.latest_seq) {
+            broken.push(verify.FailureId.invariant("bottom_clears_and_acks", .Custom("unreads_or_receipt_stale_at_bottom")))
+        }
+    }
+}
+
+test "formal proof: read-receipt timing prevents premature acknowledgement, tracks scrolled-up unreads, and dedupes receipts" {
+    let sp = verify.spec<ReadReceiptModel, ReadReceiptState, ReadReceiptAct>(ReadReceiptModel {})
+    let space = sp.explore(.{ name: "read_receipt_timing_safety", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 12
+
+    let m_div = verify.spec<ReadReceiptModel, ReadReceiptState, ReadReceiptAct>(
+        ReadReceiptModel { bug_receipt_on_divider_open: true }
+    ).try_explore(.{ name: "rr_mut_divider_open" }).verdict
+    let m_scr = verify.spec<ReadReceiptModel, ReadReceiptState, ReadReceiptAct>(
+        ReadReceiptModel { bug_receipt_while_scrolled_up: true }
+    ).try_explore(.{ name: "rr_mut_scrolled_up" }).verdict
+    let m_inc = verify.spec<ReadReceiptModel, ReadReceiptState, ReadReceiptAct>(
+        ReadReceiptModel { bug_skip_unread_below_inc: true }
+    ).try_explore(.{ name: "rr_mut_unread_below" }).verdict
+    let m_dup = verify.spec<ReadReceiptModel, ReadReceiptState, ReadReceiptAct>(
+        ReadReceiptModel { bug_duplicate_receipt: true }
+    ).try_explore(.{ name: "rr_mut_duplicate" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("receipt_on_divider_open", m_div, op: .Some("receipt_no_premature_divider"), kind: .Some(.Custom("emitted_receipt_with_unread_divider"))),
+        verify.breaks("receipt_while_scrolled_up", m_scr, op: .Some("receipt_not_while_scrolled_up"), kind: .Some(.Custom("emitted_receipt_while_scrolled_up"))),
+        verify.breaks("skip_unread_below_inc", m_inc, op: .Some("unread_below_tracked"), kind: .Some(.Custom("missed_unread_below_increment"))),
+        verify.breaks("duplicate_receipt", m_dup, op: .Some("receipt_deduped"), kind: .Some(.Custom("emitted_duplicate_read_receipt"))),
+    ])
+
+    // Cross-check the live reducer: selecting a room with an unread divider MUST NOT emit SendReadReceipt,
+    // new messages while scrolled up increment unread_below_count, and JumpToLatest emits the receipt once.
+    let s = PlasmaUiState.new_demo(.Dark)
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    for i in 0..s.snapshot.rooms.len() {
+        if s.snapshot.rooms[i].room_id == "!hq_e2ee:plasma.chat" {
+            s.snapshot.rooms[i].unread_divider_event_id = .Some(r"$ev_e2_1")
+            s.snapshot.rooms[i].unread_count = 2
+            break
+        }
+    }
+    let _ = s.drain_actions()
+    on(mut s, .SelectRoom { room_id: "!hq_e2ee:plasma.chat" }, mut cmds)
+    let open_acts = s.drain_actions()
+    let emitted_rr_on_open = for a in open_acts {
+        if a is .SendReadReceipt { .. } { break true }
+    } else {
+        false
+    }
+    assert !emitted_rr_on_open && s.active_unread_divider_id == .Some(r"$ev_e2_1")
+
+    // Receiving a message while scrolled up increments unread_below_count and emits no receipt.
+    s.timeline_scrolled_up = true
+    let next_snap = s.snapshot.clone()
+    if next_snap.messages_by_room.get_cloned("!hq_e2ee:plasma.chat") is .Some(msgs) {
+        msgs.push(plasma.model.TimelineItem {
+            event_id: r"$ev_e2_new_1",
+            room_id: "!hq_e2ee:plasma.chat",
+            sender: "@aria:plasma.chat",
+            sender_name: "Aria",
+            origin_server_ts: 1735089999000,
+            kind: .Text,
+            body: "New incoming message while reading history",
+        })
+        next_snap.messages_by_room.insert("!hq_e2ee:plasma.chat", move msgs)
+    }
+    s.apply_snapshot(move next_snap)
+    assert s.unread_below_count == 1
+    assert s.drain_actions().is_empty()
+
+    // JumpToLatest clears unreads and emits SendReadReceipt exactly once; repeating JumpToLatest is deduped.
+    on(mut s, .JumpToLatest, mut cmds)
+    assert s.unread_below_count == 0 && s.active_unread_divider_id.is_none() && !s.timeline_scrolled_up
+    let jump_acts_1 = s.drain_actions()
+    let rr_count_1: u64 = 0
+    for a in jump_acts_1 {
+        if a is .SendReadReceipt { event_id, .. } && event_id == r"$ev_e2_new_1" {
+            rr_count_1 += 1
+        }
+    }
+    assert rr_count_1 == 1
+
+    on(mut s, .JumpToLatest, mut cmds)
+    let jump_acts_2 = s.drain_actions()
+    let rr_count_2: u64 = 0
+    for a in jump_acts_2 {
+        if a is .SendReadReceipt { .. } { rr_count_2 += 1 }
+    }
+    assert rr_count_2 == 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3. Draft Isolation & Send Recovery Formal Proof
+//    (`verify.Model` + `explore` + `verify.breaks`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum PendingPhase {
+    None
+    Sending
+    Failed
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct DraftSendState {
+    active_room: u8         // 0 = Room A, 1 = Room B
+    thread_open: bool       // Thread inside Room A
+    room_a_draft: u8        // 0 = empty, 1 = original, 2 = newer, 3 = merged (newer + recovered)
+    room_b_draft: u8        // 0 = empty, 1 = room B text
+    thread_a_draft: u8      // 0 = empty, 1 = original, 2 = newer, 3 = merged (newer + recovered)
+    pending_phase: PendingPhase
+    pending_in_thread: bool // false = Room A, true = Thread A
+    pending_body_intact: bool
+    draft_leaked: bool
+    pending_lost_on_snapshot: bool
+    edit_clobbered_draft: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum DraftSendAct {
+    TypeRoomDraft
+    TypeThreadDraft
+    SwitchRoom
+    OpenThread
+    CloseThread
+    SendRoom
+    SendThread
+    ApplySnapshot
+    SendResultOk
+    SendResultErr
+    RetryFailed
+    EditFailed
+    DiscardFailed
+}
+
+@derive(Copy)
+priv struct DraftSendModel {
+    bug_leak_draft_on_room_switch: bool = false
+    bug_thread_overwrites_room_draft: bool = false
+    bug_drop_pending_on_snapshot: bool = false
+    bug_edit_clobbers_draft: bool = false
+}
+
+impl verify.Named<DraftSendAct> for DraftSendModel {
+    fn action_name(_m: Self, a: DraftSendAct) -> str {
+        match a {
+            .TypeRoomDraft => "type_room_draft"
+            .TypeThreadDraft => "type_thread_draft"
+            .SwitchRoom => "switch_room"
+            .OpenThread => "open_thread"
+            .CloseThread => "close_thread"
+            .SendRoom => "send_room"
+            .SendThread => "send_thread"
+            .ApplySnapshot => "apply_snapshot"
+            .SendResultOk => "send_result_ok"
+            .SendResultErr => "send_result_err"
+            .RetryFailed => "retry_failed"
+            .EditFailed => "edit_failed"
+            .DiscardFailed => "discard_failed"
+        }
+    }
+}
+
+impl verify.Model<DraftSendState, DraftSendAct> for DraftSendModel {
+    fn init(_m: Self, mut out: Vec<DraftSendState>) {
+        out.push(DraftSendState {
+            active_room: 0u8,
+            thread_open: false,
+            room_a_draft: 0u8,
+            room_b_draft: 0u8,
+            thread_a_draft: 0u8,
+            pending_phase: .None,
+            pending_in_thread: false,
+            pending_body_intact: false,
+            draft_leaked: false,
+            pending_lost_on_snapshot: false,
+            edit_clobbered_draft: false,
+        })
+    }
+
+    fn actions(_m: Self, s: DraftSendState, mut out: Vec<DraftSendAct>) {
+        out.push(.TypeRoomDraft)
+        out.push(.SwitchRoom)
+        out.push(.ApplySnapshot)
+        if s.active_room == 0u8 {
+            if !s.thread_open {
+                out.push(.OpenThread)
+            } else {
+                out.push(.TypeThreadDraft)
+                out.push(.CloseThread)
+                if s.pending_phase is .None && s.thread_a_draft != 0u8 {
+                    out.push(.SendThread)
+                }
+            }
+            if s.pending_phase is .None && s.room_a_draft != 0u8 {
+                out.push(.SendRoom)
+            }
+        }
+        if s.pending_phase is .Sending {
+            out.push(.SendResultOk)
+            out.push(.SendResultErr)
+        }
+        if s.pending_phase is .Failed {
+            out.push(.RetryFailed)
+            out.push(.EditFailed)
+            out.push(.DiscardFailed)
+        }
+    }
+
+    fn step(m: Self, s: DraftSendState, a: DraftSendAct) -> Option<DraftSendState> {
+        let next = s
+        match a {
+            .TypeRoomDraft => {
+                if s.active_room == 0u8 {
+                    if s.room_a_draft == 0u8 {
+                        next.room_a_draft = if !(s.pending_phase is .None) && !s.pending_in_thread { 2u8 } else { 1u8 }
+                    } else {
+                        return .None
+                    }
+                } else {
+                    if s.room_b_draft == 0u8 {
+                        next.room_b_draft = 1u8
+                    } else {
+                        return .None
+                    }
+                }
+                .Some(next)
+            }
+            .TypeThreadDraft => {
+                if s.active_room != 0u8 || !s.thread_open || s.thread_a_draft != 0u8 { return .None }
+                next.thread_a_draft = if !(s.pending_phase is .None) && s.pending_in_thread { 2u8 } else { 1u8 }
+                .Some(next)
+            }
+            .SwitchRoom => {
+                let target_room = if s.active_room == 0u8 { 1u8 } else { 0u8 }
+                next.active_room = target_room
+                next.thread_open = false
+                if m.bug_leak_draft_on_room_switch && s.active_room == 0u8 && s.room_a_draft != 0u8 && s.room_b_draft == 0u8 {
+                    // Forgetting to isolate room drafts leaks Room A draft into Room B.
+                    next.room_b_draft = 1u8
+                    next.draft_leaked = true
+                }
+                .Some(next)
+            }
+            .OpenThread => {
+                if s.active_room != 0u8 || s.thread_open { return .None }
+                next.thread_open = true
+                if m.bug_thread_overwrites_room_draft && s.room_a_draft != 0u8 {
+                    // Sharing one composer buffer between room and thread clobbers room draft.
+                    next.room_a_draft = s.thread_a_draft
+                    next.draft_leaked = true
+                }
+                .Some(next)
+            }
+            .CloseThread => {
+                if !s.thread_open { return .None }
+                next.thread_open = false
+                .Some(next)
+            }
+            .SendRoom => {
+                if s.active_room != 0u8 || !(s.pending_phase is .None) || s.room_a_draft == 0u8 { return .None }
+                next.room_a_draft = 0u8
+                next.pending_phase = .Sending
+                next.pending_in_thread = false
+                next.pending_body_intact = true
+                .Some(next)
+            }
+            .SendThread => {
+                if s.active_room != 0u8 || !s.thread_open || !(s.pending_phase is .None) || s.thread_a_draft == 0u8 { return .None }
+                next.thread_a_draft = 0u8
+                next.pending_phase = .Sending
+                next.pending_in_thread = true
+                next.pending_body_intact = true
+                .Some(next)
+            }
+            .ApplySnapshot => {
+                if s.pending_phase is .Sending || s.pending_phase is .Failed {
+                    if m.bug_drop_pending_on_snapshot {
+                        next.pending_phase = .None
+                        next.pending_in_thread = false
+                        next.pending_body_intact = false
+                        next.pending_lost_on_snapshot = true
+                    }
+                }
+                .Some(next)
+            }
+            .SendResultOk => {
+                if !(s.pending_phase is .Sending) { return .None }
+                next.pending_phase = .None
+                next.pending_in_thread = false
+                next.pending_body_intact = false
+                .Some(next)
+            }
+            .SendResultErr => {
+                if !(s.pending_phase is .Sending) { return .None }
+                next.pending_phase = .Failed
+                next.pending_body_intact = true
+                .Some(next)
+            }
+            .RetryFailed => {
+                if !(s.pending_phase is .Failed) { return .None }
+                next.pending_phase = .Sending
+                next.pending_body_intact = true
+                .Some(next)
+            }
+            .EditFailed => {
+                if !(s.pending_phase is .Failed) { return .None }
+                next.pending_phase = .None
+                next.pending_body_intact = false
+                if s.pending_in_thread {
+                    next.pending_in_thread = false
+                    if s.thread_a_draft == 0u8 {
+                        next.thread_a_draft = 1u8
+                    } else if m.bug_edit_clobbers_draft {
+                        next.thread_a_draft = 1u8
+                        next.edit_clobbered_draft = true
+                    } else {
+                        next.thread_a_draft = 3u8
+                    }
+                } else {
+                    if s.room_a_draft == 0u8 {
+                        next.room_a_draft = 1u8
+                    } else if m.bug_edit_clobbers_draft {
+                        next.room_a_draft = 1u8
+                        next.edit_clobbered_draft = true
+                    } else {
+                        next.room_a_draft = 3u8
+                    }
+                }
+                .Some(next)
+            }
+            .DiscardFailed => {
+                if !(s.pending_phase is .Failed) { return .None }
+                next.pending_phase = .None
+                next.pending_in_thread = false
+                next.pending_body_intact = false
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: DraftSendState, mut broken: Vec<verify.FailureId>) {
+        if s.draft_leaked {
+            broken.push(verify.FailureId.invariant("draft_isolation", .Custom("draft_leaked_or_overwritten")))
+        }
+        if s.pending_lost_on_snapshot || ((s.pending_phase is .Sending || s.pending_phase is .Failed) && !s.pending_body_intact) {
+            broken.push(verify.FailureId.invariant("pending_survives_snapshot", .Custom("pending_lost_body_or_dropped")))
+        }
+        if s.edit_clobbered_draft {
+            broken.push(verify.FailureId.invariant("edit_preserves_newer_draft", .Custom("edit_clobbered_non_empty_draft")))
+        }
+    }
+}
+
+test "formal proof: room and thread drafts stay isolated and failed sends survive snapshots without clobbering newer drafts" {
+    let sp = verify.spec<DraftSendModel, DraftSendState, DraftSendAct>(DraftSendModel {})
+    let space = sp.explore(.{ name: "draft_isolation_and_send_recovery", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 100
+
+    let m_leak = verify.spec<DraftSendModel, DraftSendState, DraftSendAct>(
+        DraftSendModel { bug_leak_draft_on_room_switch: true }
+    ).try_explore(.{ name: "ds_mut_room_leak" }).verdict
+    let m_thr = verify.spec<DraftSendModel, DraftSendState, DraftSendAct>(
+        DraftSendModel { bug_thread_overwrites_room_draft: true }
+    ).try_explore(.{ name: "ds_mut_thread_overwrite" }).verdict
+    let m_snap = verify.spec<DraftSendModel, DraftSendState, DraftSendAct>(
+        DraftSendModel { bug_drop_pending_on_snapshot: true }
+    ).try_explore(.{ name: "ds_mut_drop_snapshot" }).verdict
+    let m_clob = verify.spec<DraftSendModel, DraftSendState, DraftSendAct>(
+        DraftSendModel { bug_edit_clobbers_draft: true }
+    ).try_explore(.{ name: "ds_mut_edit_clobber" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("leak_draft_on_room_switch", m_leak, op: .Some("draft_isolation"), kind: .Some(.Custom("draft_leaked_or_overwritten"))),
+        verify.breaks("thread_overwrites_room_draft", m_thr, op: .Some("draft_isolation"), kind: .Some(.Custom("draft_leaked_or_overwritten"))),
+        verify.breaks("drop_pending_on_snapshot", m_snap, op: .Some("pending_survives_snapshot"), kind: .Some(.Custom("pending_lost_body_or_dropped"))),
+        verify.breaks("edit_clobbers_draft", m_clob, op: .Some("edit_preserves_newer_draft"), kind: .Some(.Custom("edit_clobbered_non_empty_draft"))),
+    ])
+
+    // Cross-check the live reducer for draft isolation, snapshot survival, and non-clobbering EditPendingSend.
+    let s = PlasmaUiState.new_demo(.Dark)
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    s.composer.set("Main room draft A")
+    on(mut s, .OpenThread { root_event_id: r"$ev_hq_4" }, mut cmds)
+    s.thread_composer.set("Thread draft T1")
+    on(mut s, .SelectRoom { room_id: "!hq_e2ee:plasma.chat" }, mut cmds)
+    assert s.composer.value == ""
+    s.composer.set("Room B draft")
+    on(mut s, .SelectRoom { room_id: "!hq_general:plasma.chat" }, mut cmds)
+    assert s.composer.value == "Main room draft A"
+    on(mut s, .OpenThread { root_event_id: r"$ev_hq_4" }, mut cmds)
+    assert s.thread_composer.value == "Thread draft T1"
+    assert s.composer.value == "Main room draft A"
+
+    // Send main room message, replace snapshot, fail it, type newer draft, then EditPendingSend -> preserves BOTH!
+    let _ = s.drain_actions()
+    on(mut s, .SendComposer, mut cmds)
+    let send_acts = s.drain_actions()
+    let sent_local_id: u64 = 0
+    for a in send_acts {
+        if a is .SendMessage { local_id, .. } {
+            sent_local_id = local_id
+            break
+        }
+    }
+    assert sent_local_id != 0 && s.pending_sends.len() == 1
+    let fresh_snap = plasma.model.build_demo_workspace()
+    s.apply_snapshot(move fresh_snap)
+    assert s.pending_sends.len() == 1 && s.pending_sends[0].body == "Main room draft A"
+    s.apply_send_result(sent_local_id, "!hq_general:plasma.chat", .None, .Some("timeout"))
+    assert s.pending_sends.len() == 1 && s.pending_sends[0].status == .Failed
+    s.composer.set("Newer draft text")
+    on(mut s, .EditPendingSend { local_id: sent_local_id }, mut cmds)
+    assert s.pending_sends.is_empty()
+    assert s.composer.value.contains("Newer draft text") && s.composer.value.contains("Main room draft A")
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 4. Property Proof — Responsive `compute_workspace_layout` Geometric Safety
+// ═════════════════════════════════════════════════════════════════════════════
+
+test "formal proof: compute_workspace_layout preserves geometric invariants across 320..3840px and all modes" {
+    let views: [WorkspaceView; 4] = [.Chat, .Settings, .Search, .Explore]
+
+    // Deterministic edge checks at exact tier boundaries & degenerate widths
+    let edges: [f32; 10] = [0.0, -50.0, 320.0, 488.0, 489.0, 749.0, 750.0, 1061.0, 1062.0, 3840.0]
+    for ei in 0u64..10u64 {
+        let vw = edges[ei]
+        let clamped_vw = if vw > 0.0 { vw } else { 0.0 }
+        for vi in 0u64..4u64 {
+            for ri in 0u64..2u64 {
+                for ci in 0u64..2u64 {
+                    let lay = compute_workspace_layout(vw, views[vi], ri == 1u64, ci == 1u64)
+                    assert std.f32.is_finite(lay.rail_w) && lay.rail_w >= 0.0
+                    assert std.f32.is_finite(lay.sidebar_w) && lay.sidebar_w >= 0.0
+                    assert std.f32.is_finite(lay.drawer_w) && lay.drawer_w >= 0.0
+                    assert std.f32.is_finite(lay.timeline_w) && lay.timeline_w >= 0.0
+                    let sum = (if lay.show_rail { lay.rail_w } else { 0.0 })
+                        + (if lay.show_sidebar { lay.sidebar_w } else { 0.0 })
+                        + (if lay.show_timeline { lay.timeline_w } else { 0.0 })
+                        + (if lay.show_drawer { lay.drawer_w } else { 0.0 })
+                    assert sum <= clamped_vw + 1.0
+                    if lay.show_timeline && lay.show_drawer {
+                        assert lay.timeline_w >= MIN_CONVERSATION_W
+                    }
+                    if views[vi] is .Chat {
+                        assert lay.show_sidebar || lay.show_timeline || lay.show_drawer
+                    }
+                }
+            }
+        }
+    }
+
+    verify.property(.{ name: "compute_workspace_layout_geometric_safety", seed: 602601, trials: 300 }) { mut t =>
+        let vw = 320.0 + (t.uint_span(0u64, 352000u64).to_f32() / 100.0)
+        let view_ix = t.uint_span(0u64, 3u64)
+        let view = views[view_ix]
+        let right_open = t.uint_span(0u64, 1u64) == 1u64
+        let compact_sb = t.uint_span(0u64, 1u64) == 1u64
+
+        // Verify the fuzzed tuple AND all 4 views at this viewport width
+        for vi in 0u64..4u64 {
+            let v_cur = if vi == 0u64 { view } else { views[vi] }
+            let lay = compute_workspace_layout(vw, v_cur, right_open, compact_sb)
+            if !std.f32.is_finite(lay.rail_w) || lay.rail_w < 0.0 { return false }
+            if !std.f32.is_finite(lay.sidebar_w) || lay.sidebar_w < 0.0 { return false }
+            if !std.f32.is_finite(lay.drawer_w) || lay.drawer_w < 0.0 { return false }
+            if !std.f32.is_finite(lay.timeline_w) || lay.timeline_w < 0.0 { return false }
+
+            let sum = (if lay.show_rail { lay.rail_w } else { 0.0 })
+                + (if lay.show_sidebar { lay.sidebar_w } else { 0.0 })
+                + (if lay.show_timeline { lay.timeline_w } else { 0.0 })
+                + (if lay.show_drawer { lay.drawer_w } else { 0.0 })
+            if !std.f32.is_finite(sum) || sum > vw + 1.0 { return false }
+
+            if lay.show_timeline && lay.show_drawer {
+                if lay.timeline_w < MIN_CONVERSATION_W { return false }
+            }
+            if v_cur is .Chat {
+                if !(lay.show_sidebar || lay.show_timeline || lay.show_drawer) { return false }
+            }
+        }
+        true
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 5. Property Proof — Palette & System Theme Derivation Safety
+// ═════════════════════════════════════════════════════════════════════════════
+
+priv fn color_channels_valid(c: ui.Color) -> bool {
+    std.f32.is_finite(c.r) && c.r >= 0.0 && c.r <= 1.0
+        && std.f32.is_finite(c.g) && c.g >= 0.0 && c.g <= 1.0
+        && std.f32.is_finite(c.b) && c.b >= 0.0 && c.b <= 1.0
+        && std.f32.is_finite(c.a) && c.a >= 0.0 && c.a <= 1.0
+}
+
+priv fn palette_channels_valid(p: PlasmaPalette) -> bool {
+    color_channels_valid(p.rail_bg)
+        && color_channels_valid(p.sidebar_bg)
+        && color_channels_valid(p.canvas_bg)
+        && color_channels_valid(p.elevated_bg)
+        && color_channels_valid(p.code_bg)
+        && color_channels_valid(p.input_bg)
+        && color_channels_valid(p.hover_bg)
+        && color_channels_valid(p.active_bg)
+        && color_channels_valid(p.pressed_bg)
+        && color_channels_valid(p.border)
+        && color_channels_valid(p.accent)
+        && color_channels_valid(p.accent_hover)
+        && color_channels_valid(p.accent_tint)
+        && color_channels_valid(p.accent_border)
+        && color_channels_valid(p.on_accent)
+        && color_channels_valid(p.emerald)
+        && color_channels_valid(p.emerald_tint)
+        && color_channels_valid(p.amber)
+        && color_channels_valid(p.amber_tint)
+        && color_channels_valid(p.coral)
+        && color_channels_valid(p.coral_tint)
+        && color_channels_valid(p.text_primary)
+        && color_channels_valid(p.text_secondary)
+        && color_channels_valid(p.text_muted)
+        && color_channels_valid(p.link)
+        && color_channels_valid(p.link_hover)
+        && color_channels_valid(p.role_owner)
+        && color_channels_valid(p.role_admin)
+        && color_channels_valid(p.role_moderator)
+        && color_channels_valid(p.role_trusted)
+        && color_channels_valid(p.role_member)
+        && color_channels_valid(p.role_muted)
+        && color_channels_valid(p.scrim)
+}
+
+priv fn color_lum_f32(c: ui.Color) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+test "formal proof: palette presets, color_luminance monotonicity, contrast_ink_for, and derive_system_palette safety" {
+    // Extrema checks for color_luminance
+    assert color_luminance(0x000000u32) == 0.0
+    let white_lum = color_luminance(0xFFFFFFu32)
+    assert white_lum >= 0.999 && white_lum <= 1.001
+
+    // All 7 presets (including system without and with input) produce valid channel bounds
+    let presets: [str; 7] = [
+        "obsidian", "alabaster", "tokyonight", "catppuccin", "gruvbox", "matte", "system",
+    ]
+    for pi in 0u64..7u64 {
+        let p = palette_by_preset(presets[pi], .None)
+        assert palette_channels_valid(p)
+    }
+
+    verify.property(.{ name: "palette_and_system_theme_derivation_safety", seed: 602602, trials: 200 }) { mut t =>
+        let bg = t.uint_span(0u64, 0xFFFFFFu64).to_u32()
+        let fg = t.uint_span(0u64, 0xFFFFFFu64).to_u32()
+        let acc = t.uint_span(0u64, 0xFFFFFFu64).to_u32()
+        let urg = t.uint_span(0u64, 0xFFFFFFu64).to_u32()
+
+        let sys = SystemPaletteInput {
+            background: bg,
+            foreground: fg,
+            accent: acc,
+            urgent: urg,
+            source: "fuzz",
+        }
+        let derived = derive_system_palette(sys)
+        if !palette_channels_valid(derived) { return false }
+
+        // Preset lookup with "system" + sys matches derive_system_palette
+        let via_preset = palette_by_preset("system", .Some(SystemPaletteInput {
+            background: bg,
+            foreground: fg,
+            accent: acc,
+            urgent: urg,
+            source: "fuzz",
+        }))
+        if !palette_channels_valid(via_preset) { return false }
+        if via_preset.mode != derived.mode { return false }
+
+        // ThemeMode strictly tracks background luminance threshold (> 0.5 => Light, <= 0.5 => Dark)
+        let bg_lum = color_luminance(bg)
+        if !std.f32.is_finite(bg_lum) || bg_lum < 0.0 || bg_lum > 1.001 { return false }
+        if bg_lum > 0.5 && !(derived.mode is .Light) { return false }
+        if bg_lum <= 0.5 && !(derived.mode is .Dark) { return false }
+
+        // Explicit dark vs light inputs must always produce distinct ThemeModes
+        let dark_r = t.uint_span(0u64, 80u64).to_u32()
+        let dark_g = t.uint_span(0u64, 80u64).to_u32()
+        let dark_b = t.uint_span(0u64, 80u64).to_u32()
+        let dark_bg = (dark_r << 16) | (dark_g << 8) | dark_b
+        let light_r = t.uint_span(180u64, 255u64).to_u32()
+        let light_g = t.uint_span(180u64, 255u64).to_u32()
+        let light_b = t.uint_span(180u64, 255u64).to_u32()
+        let light_bg = (light_r << 16) | (light_g << 8) | light_b
+        let p_dark = derive_system_palette(SystemPaletteInput { background: dark_bg, foreground: fg, accent: acc, urgent: urg })
+        let p_light = derive_system_palette(SystemPaletteInput { background: light_bg, foreground: fg, accent: acc, urgent: urg })
+        if !(p_dark.mode is .Dark) || !(p_light.mode is .Light) { return false }
+        if p_dark.mode == p_light.mode { return false }
+
+        // Strict brightness monotonicity: increasing any channel strictly increases luminance
+        let r0 = t.uint_span(0u64, 254u64).to_u32()
+        let g0 = t.uint_span(0u64, 254u64).to_u32()
+        let b0 = t.uint_span(0u64, 254u64).to_u32()
+        let base_rgb = (r0 << 16) | (g0 << 8) | b0
+        let base_lum = color_luminance(base_rgb)
+        if color_luminance(((r0 + 1u32) << 16) | (g0 << 8) | b0) <= base_lum { return false }
+        if color_luminance((r0 << 16) | ((g0 + 1u32) << 8) | b0) <= base_lum { return false }
+        if color_luminance((r0 << 16) | (g0 << 8) | (b0 + 1u32)) <= base_lum { return false }
+
+        // contrast_ink_for picks dark ink on bright fills and white ink on dark fills with meaningful separation
+        let fill = color_hex(acc, 1.0)
+        let ink = contrast_ink_for(fill)
+        if !color_channels_valid(ink) { return false }
+        let fill_lum = color_lum_f32(fill)
+        let ink_lum = color_lum_f32(ink)
+        if fill_lum > 0.52 {
+            if ink_lum >= 0.20 { return false }
+        } else {
+            if ink_lum <= 0.90 { return false }
+        }
+        let sep = if fill_lum > ink_lum { fill_lum - ink_lum } else { ink_lum - fill_lum }
+        if sep < 0.40 { return false }
+
+        true
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 6. Headless Strict Layout-Lint Matrix Test (`ui.lint_layout`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+priv fn check_matrix_frame_clean(s: PlasmaUiState, vw: f32, vh: f32, label: str, mut fail_count: u64) {
+    let w = ui.Scene.open<PlasmaMsg>(1024, vw, vh)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let cfg = ui.LayoutLintConfig {
+        theme: active_kit_theme(s),
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW,
+    }
+    let findings = ui.lint_layout(w, cfg)
+    if !findings.is_empty() {
+        fail_count += findings.len()
+        for fi in 0..findings.len() {
+            let f0 = findings[fi]
+            let msg = "MATRIX FAIL (${label} @ ${vw}x${vh}) [${f0.rule.slug()}] node=${f0.node} other=${f0.other}: ${f0.detail} rect=(${f0.rect.x},${f0.rect.y},${f0.rect.w},${f0.rect.h}) measured=${f0.measured} limit=${f0.limit}"
+            let _ = dbg(msg)
+        }
+    }
+}
+
+test "layout-lint matrix: all 6 curated presets + dark/light system themes, all 4 views, 6 Settings sections, both drawers, and 3 responsive breakpoints" {
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    let fail_count: u64 = 0
+
+    // 1. All 6 curated presets + dark & light system themes at Wide (1440x900)
+    let presets: [str; 6] = [
+        "obsidian", "alabaster", "tokyonight", "catppuccin", "gruvbox", "matte",
+    ]
+    for pi in 0u64..6u64 {
+        let s = PlasmaUiState.new_demo(.Dark)
+        let pname = presets[pi].clone()
+        on(mut s, .SetThemePreset { preset: pname.clone() }, mut cmds)
+        check_matrix_frame_clean(s, 1440.0, 900.0, "preset_${pname}", mut fail_count)
+    }
+
+    // Dark system theme
+    let s_sys_dark = PlasmaUiState.new_demo(.Dark)
+    s_sys_dark.system_theme_colors = .Some(SystemPaletteInput {
+        background: 0x161925,
+        foreground: 0xe6edf7,
+        accent: 0x5c9eff,
+        urgent: 0xf2555a,
+        source: "omarchy-dark",
+    })
+    on(mut s_sys_dark, .SetThemePreset { preset: "system" }, mut cmds)
+    assert palette_for(s_sys_dark).mode == .Dark
+    check_matrix_frame_clean(s_sys_dark, 1440.0, 900.0, "system_dark", mut fail_count)
+
+    // Light system theme
+    let s_sys_light = PlasmaUiState.new_demo(.Dark)
+    s_sys_light.system_theme_colors = .Some(SystemPaletteInput {
+        background: 0xf4f6fb,
+        foreground: 0x1e2433,
+        accent: 0x3b66f5,
+        urgent: 0xd93848,
+        source: "omarchy-light",
+    })
+    on(mut s_sys_light, .SetThemePreset { preset: "system" }, mut cmds)
+    assert palette_for(s_sys_light).mode == .Light
+    check_matrix_frame_clean(s_sys_light, 1440.0, 900.0, "system_light", mut fail_count)
+
+    // 2. All 6 SettingsSection views across all 3 responsive breakpoints (1440x900, 960x720, 640x720)
+    let sections: [SettingsSection; 6] = [
+        .About, .Account, .Appearance, .Messages, .Notifications, .Encryption,
+    ]
+    let bp_w: [f32; 3] = [1440.0, 960.0, 640.0]
+    let bp_h: [f32; 3] = [900.0, 720.0, 720.0]
+
+    for si in 0u64..6u64 {
+        let s = PlasmaUiState.new_demo(.Dark)
+        on(mut s, .SetWorkspaceView { view: .Settings }, mut cmds)
+        on(mut s, .SetSettingsSection { section: sections[si] }, mut cmds)
+        for bi in 0u64..3u64 {
+            check_matrix_frame_clean(s, bp_w[bi], bp_h[bi], "settings_sec_${si}", mut fail_count)
+        }
+    }
+
+    // 3. Search view with live query & populated results across all 3 responsive breakpoints
+    let s_search = PlasmaUiState.new_demo(.Dark)
+    on(mut s_search, .SetWorkspaceView { view: .Search }, mut cmds)
+    s_search.search_query_field.set("Plasma")
+    on(mut s_search, .SubmitSearch, mut cmds)
+    assert !s_search.snapshot.search_results.is_empty()
+    for bi in 0u64..3u64 {
+        check_matrix_frame_clean(s_search, bp_w[bi], bp_h[bi], "search_with_results", mut fail_count)
+    }
+
+    // 4. Explore view across all 3 responsive breakpoints
+    let s_explore = PlasmaUiState.new_demo(.Dark)
+    on(mut s_explore, .SetWorkspaceView { view: .Explore }, mut cmds)
+    for bi in 0u64..3u64 {
+        check_matrix_frame_clean(s_explore, bp_w[bi], bp_h[bi], "explore", mut fail_count)
+    }
+
+    // 5. Chat view with both right drawers (RoomInfo and Thread) across all 3 responsive breakpoints
+    //    Wide (1440x900): timeline + drawer side-by-side
+    //    Medium (960x720): drawer replaces timeline cleanly
+    //    Narrow (640x720): drawer or timeline or sidebar individually
+    let s_info = PlasmaUiState.new_demo(.Dark)
+    on(mut s_info, .SetWorkspaceView { view: .Chat }, mut cmds)
+    on(mut s_info, .SetRightPanel { panel: .RoomInfo }, mut cmds)
+    for bi in 0u64..3u64 {
+        check_matrix_frame_clean(s_info, bp_w[bi], bp_h[bi], "chat_room_info", mut fail_count)
+    }
+
+    let s_thread = PlasmaUiState.new_demo(.Dark)
+    on(mut s_thread, .SetWorkspaceView { view: .Chat }, mut cmds)
+    on(mut s_thread, .SetRightPanel { panel: .Thread { root_id: r"$ev_hq_4" } }, mut cmds)
+    for bi in 0u64..3u64 {
+        check_matrix_frame_clean(s_thread, bp_w[bi], bp_h[bi], "chat_thread", mut fail_count)
+    }
+
+    // Narrow timeline-only and compact-sidebar states at 640x720
+    let s_narrow_tl = PlasmaUiState.new_demo(.Dark)
+    on(mut s_narrow_tl, .SetRightPanel { panel: .None }, mut cmds)
+    check_matrix_frame_clean(s_narrow_tl, 640.0, 720.0, "chat_narrow_timeline", mut fail_count)
+
+    let s_narrow_sb = PlasmaUiState.new_demo(.Dark)
+    on(mut s_narrow_sb, .SetRightPanel { panel: .None }, mut cmds)
+    on(mut s_narrow_sb, .ToggleCompactSidebar, mut cmds)
+    check_matrix_frame_clean(s_narrow_sb, 640.0, 720.0, "chat_narrow_sidebar", mut fail_count)
+
+    assert fail_count == 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 7. Production-Driven Proofs & Counterexample Tests (Real `PlasmaUiState`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+priv fn fuzz_multiline_text(seed_a: u64, seed_b: u64, line_count: u64) -> str {
+    let words: [str; 8] = [
+        "alpha", "megolm", "plasma", "review", "draft", "matrix", "render", "verify",
+    ]
+    let out = ""
+    let n = if line_count == 0u64 { 1u64 } else { line_count }
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        let w1 = words[(seed_a + i * 3u64) % 8u64]
+        let w2 = words[(seed_b + i * 5u64) % 8u64]
+        out.push(w1)
+        out.push(" ")
+        out.push(w2)
+        out.push("_")
+        std.text.push_u64(mut out, (seed_a + seed_b + i) % 997u64)
+    }
+    out
+}
+
+priv fn fuzz_file_path(prefix: str, dir_ix: u64, name_ix: u64, ext_ix: u64, seq: u64) -> str {
+    let dirs: [str; 4] = ["docs", "media", "exports", "notes"]
+    let names: [str; 4] = ["spec", "capture", "trace", "report"]
+    let exts: [str; 6] = ["png", "jpg", "pdf", "txt", "mp4", "bin"]
+    let out = prefix.clone()
+    out.push("/")
+    out.push(dirs[dir_ix % 4u64])
+    out.push("/")
+    out.push(names[name_ix % 4u64])
+    out.push("_")
+    std.text.push_u64(mut out, seq)
+    out.push(".")
+    out.push(exts[ext_ix % 6u64])
+    out
+}
+
+priv fn snapshot_with_historical_body(
+    room_id: str,
+    sender: str,
+    body: str,
+    seq: u64,
+) -> plasma.model.UiSnapshot {
+    let snap = plasma.model.build_demo_workspace()
+    let msgs = snap.messages_by_room.get_cloned(room_id) ?? []
+    let hist_id = r"$hist_same_"
+    std.text.push_u64(mut hist_id, seq)
+    msgs.push(plasma.model.TimelineItem {
+        event_id: move hist_id,
+        room_id: room_id.clone(),
+        sender: sender.clone(),
+        sender_name: "Grier",
+        origin_server_ts: 1735082000000 + (seq.to_i64() * 1000),
+        kind: .Text,
+        body: body.clone(),
+        encrypted: true,
+        verified_sender: true,
+        local_send_id: 0,
+        delivery_status: .Sent,
+    })
+    let peer_id = r"$peer_tick_"
+    std.text.push_u64(mut peer_id, seq)
+    msgs.push(plasma.model.TimelineItem {
+        event_id: move peer_id,
+        room_id: room_id.clone(),
+        sender: "@aria:matrix.org",
+        sender_name: "Aria Chen",
+        origin_server_ts: 1735082000500 + (seq.to_i64() * 1000),
+        kind: .Text,
+        body: "sync heartbeat",
+        encrypted: true,
+        verified_sender: true,
+        local_send_id: 0,
+        delivery_status: .Sent,
+    })
+    snap.messages_by_room.insert(room_id.clone(), move msgs)
+    snap
+}
+
+test "formal proof (production): room-scoped staged attachments and switch_active_room draft isolation" {
+    verify.property(.{ name: "prod_room_scoped_attachments_and_draft_isolation", seed: 602701, trials: 120 }) { mut t =>
+        let s = PlasmaUiState.new_demo(.Dark)
+        let cmds = ui.Cmds.new<PlasmaMsg>()
+        let room_a = "!hq_general:plasma.chat"
+        let room_b = "!hq_e2ee:plasma.chat"
+
+        let draft_a = fuzz_multiline_text(
+            t.uint_span(0u64, 500u64),
+            t.uint_span(0u64, 500u64),
+            t.uint_span(2u64, 4u64),
+        )
+        let msg_b = fuzz_multiline_text(
+            t.uint_span(501u64, 1000u64),
+            t.uint_span(501u64, 1000u64),
+            t.uint_span(1u64, 3u64),
+        )
+        let file_a = fuzz_file_path(
+            "/tmp/room_a",
+            t.uint_span(0u64, 3u64),
+            t.uint_span(0u64, 3u64),
+            t.uint_span(0u64, 5u64),
+            t.uint_span(1u64, 9999u64),
+        )
+        let stage_b = t.uint_span(0u64, 1u64) == 1u64
+        let file_b = fuzz_file_path(
+            "/tmp/room_b",
+            t.uint_span(0u64, 3u64),
+            t.uint_span(0u64, 3u64),
+            t.uint_span(0u64, 5u64),
+            t.uint_span(1u64, 9999u64),
+        )
+        let ctx_mode = t.uint_span(0u64, 2u64)
+
+        // Stage file + multiline draft + optional reply/edit compose context in Room A
+        s.composer.set_multiline(draft_a.clone())
+        set_staged_attachment_path_for(mut s, room_a, file_a.clone())
+        match staged_attachment_for(s, room_a) {
+            .Some(att) => {
+                if att.file_path != file_a || att.room_id != room_a { return false }
+            }
+            .None => { return false }
+        }
+        match s.staged_attachment {
+            .Some(cur_att) => {
+                if cur_att.file_path != file_a || cur_att.room_id != room_a { return false }
+            }
+            .None => { return false }
+        }
+
+        if ctx_mode == 1u64 {
+            on(mut s, .StartReply { event_id: r"$ev_hq_1" }, mut cmds)
+            if s.reply_to.is_none() { return false }
+        } else if ctx_mode == 2u64 {
+            on(mut s, .StartEdit { event_id: r"$ev_hq_5" }, mut cmds)
+            if s.editing_event_id != .Some(r"$ev_hq_5") { return false }
+            if s.pre_edit_draft != .Some(draft_a.clone()) { return false }
+        }
+
+        // Switch to Room B: resets reply_to/editing_event_id/pre_edit_draft and hides Room A's file
+        let switched = switch_active_room(mut s, room_b, false)
+        if !switched || s.selected_room_id != .Some(room_b.clone()) { return false }
+        if s.reply_to.is_some() || s.editing_event_id.is_some() || s.pre_edit_draft.is_some() { return false }
+        if !s.composer.value.is_empty() { return false }
+        if s.staged_attachment.is_some() || staged_attachment_for(s, room_b).is_some() { return false }
+        match staged_attachment_for(s, room_a) {
+            .Some(att) => {
+                if att.file_path != file_a || att.room_id != room_a { return false }
+            }
+            .None => { return false }
+        }
+
+        // Optionally stage a distinct file in Room B
+        if stage_b {
+            set_staged_attachment_path_for(mut s, room_b, file_b.clone())
+            match staged_attachment_for(s, room_b) {
+                .Some(att) => {
+                    if att.file_path != file_b || att.room_id != room_b { return false }
+                }
+                .None => { return false }
+            }
+        }
+
+        // Send a message in Room B: Room A's file MUST NEVER leak into Room B's UiActions
+        s.composer.set_multiline(msg_b.clone())
+        let _ = s.drain_actions()
+        on(mut s, .SendComposer, mut cmds)
+        let acts = s.drain_actions()
+        let msg_b_sent: u64 = 0
+        let att_b_sent: u64 = 0
+        for a in acts {
+            match a {
+                .SendMessage { room_id, body, .. } => {
+                    if room_id != room_b || body != msg_b { return false }
+                    msg_b_sent += 1
+                }
+                .SendAttachment { room_id, file_path, .. } => {
+                    if room_id == room_a || file_path == file_a { return false }
+                    if !stage_b || room_id != room_b || file_path != file_b { return false }
+                    att_b_sent += 1
+                }
+                _ => {}
+            }
+        }
+        if msg_b_sent != 1u64 { return false }
+        if stage_b && att_b_sent != 1u64 { return false }
+        if !stage_b && att_b_sent != 0u64 { return false }
+        if s.staged_attachment.is_some() || staged_attachment_for(s, room_b).is_some() { return false }
+
+        // Switch back to Room A: exact multiline draft and staged attachment are preserved
+        let back = switch_active_room(mut s, room_a, false)
+        if !back || s.selected_room_id != .Some(room_a.clone()) { return false }
+        if s.composer.value != draft_a { return false }
+        if s.reply_to.is_some() || s.editing_event_id.is_some() || s.pre_edit_draft.is_some() { return false }
+        match s.staged_attachment {
+            .Some(att) => {
+                if att.file_path != file_a || att.room_id != room_a { return false }
+            }
+            .None => { return false }
+        }
+        match staged_attachment_for(s, room_a) {
+            .Some(att) => {
+                if att.file_path != file_a || att.room_id != room_a { return false }
+            }
+            .None => { return false }
+        }
+
+        // Background staging in Room B must not clobber active Room A's staged attachment
+        set_staged_attachment_path_for(mut s, room_b, file_b.clone())
+        match s.staged_attachment {
+            .Some(att) => {
+                if att.file_path != file_a || att.room_id != room_a { return false }
+            }
+            .None => { return false }
+        }
+
+        // Logout must clear ALL room-scoped staged attachments, active attachment, drafts, and compose state
+        on(mut s, .Logout, mut cmds)
+        if s.logged_in { return false }
+        if s.staged_attachment.is_some() || !s.staged_attachments_by_room.is_empty() { return false }
+        if staged_attachment_for(s, room_a).is_some() || staged_attachment_for(s, room_b).is_some() { return false }
+        if !s.drafts_by_room.is_empty() || !s.drafts_by_context.is_empty() { return false }
+        if s.reply_to.is_some() || s.editing_event_id.is_some() || s.pre_edit_draft.is_some() { return false }
+
+        true
+    }
+}
+
+test "formal proof (production): repeated message bodies survive snapshot replacement until SendResult" {
+    // Explicit deterministic regression check for the classic repeated "OK" counterexample
+    let s0 = PlasmaUiState.new_demo(.Dark)
+    let cmds0 = ui.Cmds.new<PlasmaMsg>()
+    let rid0 = "!hq_general:plasma.chat"
+    let me0 = current_user_id(s0)
+    apply_snapshot(mut s0, snapshot_with_historical_body(rid0, me0, "OK", 1u64))
+    s0.composer.set("OK")
+    let _ = s0.drain_actions()
+    on(mut s0, .SendComposer, mut cmds0)
+    let lid0: u64 = 0
+    for a in s0.drain_actions() {
+        if a is .SendMessage { local_id, .. } {
+            lid0 = local_id
+            break
+        }
+    }
+    assert lid0 != 0 && s0.pending_sends.len() == 1
+    apply_snapshot(mut s0, snapshot_with_historical_body(rid0, me0, "OK", 2u64))
+    assert s0.pending_sends.len() == 1 && s0.pending_sends[0].local_id == lid0 && s0.pending_sends[0].status == .Sending
+    apply_send_result(mut s0, lid0, rid0, .None, .Some("network timeout"))
+    assert s0.pending_sends.len() == 1 && s0.pending_sends[0].status == .Failed
+    apply_snapshot(mut s0, snapshot_with_historical_body(rid0, me0, "OK", 3u64))
+    assert s0.pending_sends.len() == 1 && s0.pending_sends[0].status == .Failed
+    let _ = s0.drain_actions()
+    on(mut s0, .RetryPendingSend { local_id: lid0 }, mut cmds0)
+    assert s0.pending_sends.len() == 1 && s0.pending_sends[0].status == .Sending
+    apply_send_result(mut s0, lid0, rid0, .Some(r"$srv_ok"), .None)
+    assert s0.pending_sends.is_empty()
+
+    verify.property(.{ name: "prod_repeated_body_survives_snapshot_until_send_result", seed: 602702, trials: 100 }) { mut t =>
+        let s = PlasmaUiState.new_demo(.Dark)
+        let cmds = ui.Cmds.new<PlasmaMsg>()
+        let room_id = "!hq_general:plasma.chat"
+        let me = current_user_id(s)
+
+        let base_bodies: [str; 6] = [
+            "OK",
+            "yes",
+            "LGTM",
+            "sounds good",
+            "Line 1\nOK",
+            "done",
+        ]
+        let pick = t.uint_span(0u64, 5u64)
+        let repeated_body = base_bodies[pick].clone()
+        if t.uint_span(0u64, 1u64) == 1u64 && pick != 0u64 {
+            repeated_body.push(" #")
+            std.text.push_u64(mut repeated_body, t.uint_span(1u64, 999u64))
+        }
+        let errors: [str; 4] = [
+            "network timeout",
+            "M_LIMIT_EXCEEDED",
+            "connection reset by peer",
+            "homeserver 502",
+        ]
+        let err_msg = errors[t.uint_span(0u64, 3u64)]
+
+        // Pre-populate room with an already-confirmed historical message having the EXACT same body & sender
+        apply_snapshot(mut s, snapshot_with_historical_body(room_id, me, repeated_body.clone(), 10u64))
+
+        // Send a second identical message via SendComposer
+        s.composer.set_multiline(repeated_body.clone())
+        let _ = s.drain_actions()
+        on(mut s, .SendComposer, mut cmds)
+        let local_id: u64 = 0
+        for a in s.drain_actions() {
+            if a is .SendMessage { room_id: r, body: b, local_id: lid, .. } {
+                if r != room_id || b != repeated_body { return false }
+                local_id = lid
+                break
+            }
+        }
+        if local_id == 0 || s.pending_sends.len() != 1u64 { return false }
+        if s.pending_sends[0].status != .Sending || s.pending_sends[0].body != repeated_body { return false }
+
+        // Unrelated snapshot containing the identical historical body (local_send_id == 0) must NOT drop pending_send
+        apply_snapshot(mut s, snapshot_with_historical_body(room_id, me, repeated_body.clone(), 11u64))
+        if s.pending_sends.len() != 1u64 { return false }
+        if s.pending_sends[0].local_id != local_id || s.pending_sends[0].status != .Sending { return false }
+        let merged_sending = merge_pending_sends_into_room(s, room_id, .None)
+        if merged_sending.len() != 1u64 || merged_sending[0].body != repeated_body || !merged_sending[0].pending_local_echo {
+            return false
+        }
+
+        // SendResult failure transitions cleanly to .Failed
+        apply_send_result(mut s, local_id, room_id, .None, .Some(err_msg.clone()))
+        if s.pending_sends.len() != 1u64 { return false }
+        if s.pending_sends[0].status != .Failed || s.pending_sends[0].error != .Some(err_msg.clone()) { return false }
+        let merged_failed = merge_pending_sends_into_room(s, room_id, .None)
+        if merged_failed.len() != 1u64 || !merged_failed[0].send_failed || merged_failed[0].pending_local_echo {
+            return false
+        }
+
+        // Further snapshots while .Failed must NOT evict or reset the failed send
+        apply_snapshot(mut s, snapshot_with_historical_body(room_id, me, repeated_body.clone(), 12u64))
+        if s.pending_sends.len() != 1u64 { return false }
+        if s.pending_sends[0].local_id != local_id || s.pending_sends[0].status != .Failed { return false }
+        if s.pending_sends[0].error != .Some(err_msg.clone()) { return false }
+
+        // RetryPendingSend transitions back to .Sending and emits SendMessage with same local_id & body
+        let _ = s.drain_actions()
+        on(mut s, .RetryPendingSend { local_id }, mut cmds)
+        if s.pending_sends.len() != 1u64 { return false }
+        if s.pending_sends[0].status != .Sending || s.pending_sends[0].error.is_some() { return false }
+        let retry_emitted = false
+        for a in s.drain_actions() {
+            if a is .SendMessage { room_id: r, body: b, local_id: lid, .. } {
+                if r == room_id && b == repeated_body && lid == local_id {
+                    retry_emitted = true
+                }
+            }
+        }
+        if !retry_emitted { return false }
+
+        // Another unrelated snapshot during retry still preserves the pending send
+        apply_snapshot(mut s, snapshot_with_historical_body(room_id, me, repeated_body.clone(), 13u64))
+        if s.pending_sends.len() != 1u64 || s.pending_sends[0].status != .Sending { return false }
+
+        // Cleanly removed ONLY upon SendResult success
+        apply_send_result(mut s, local_id, room_id, .Some(r"$srv_ok"), .None)
+        if !s.pending_sends.is_empty() { return false }
+        if !merge_pending_sends_into_room(s, room_id, .None).is_empty() { return false }
+
+        true
+    }
+}
+
+test "formal proof (production): JumpToEvent routes thread replies to Thread panel and rejects stale EventContextResult" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    let room_a = "!hq_general:plasma.chat"
+    let room_b = "!hq_e2ee:plasma.chat"
+
+    // 1. Main-feed loaded jump from another room & non-Chat view scrolls main timeline and keeps Thread panel closed
+    let _ = switch_active_room(mut s, room_b, false)
+    on(mut s, .SetWorkspaceView { view: .Search }, mut cmds)
+    s.modal = .Search
+    let _ = s.drain_actions()
+    on(mut s, .JumpToEvent { room_id: room_a.clone(), event_id: r"$ev_hq_2" }, mut cmds)
+    assert s.modal is .None
+    assert s.workspace_view is .Chat
+    assert s.selected_room_id == .Some(room_a.clone())
+    assert s.pending_jump.is_none()
+    assert s.selected_event_id == .Some(r"$ev_hq_2")
+    assert s.flash_event_id == .Some(r"$ev_hq_2")
+    assert s.active_thread_root_id.is_none()
+    assert !(s.right_panel is .Thread { .. })
+    assert s.scroll_req_mode == .ToEvent { event_id: r"$ev_hq_2" }
+    for a in s.drain_actions() {
+        assert !(a is .LoadEventContext { .. })
+    }
+
+    // 2. Loaded thread-reply jump opens Thread panel for its root_id and restores any saved thread draft
+    s.drafts_by_context.insert(draft_key(room_a, .Some(r"$ev_hq_4")), "Thread draft line 1\nThread draft line 2")
+    on(mut s, .JumpToEvent { room_id: room_a.clone(), event_id: r"$ev_hq_6" }, mut cmds)
+    assert s.pending_jump.is_none()
+    assert s.selected_event_id == .Some(r"$ev_hq_6")
+    assert s.flash_event_id == .Some(r"$ev_hq_6")
+    assert s.active_thread_root_id == .Some(r"$ev_hq_4")
+    assert s.right_panel == .Thread { root_id: r"$ev_hq_4" }
+    assert s.thread_composer.value == "Thread draft line 1\nThread draft line 2"
+
+    // 3. Unloaded Jump A superseded by Unloaded Jump B in another room -> stale EventContextResult for A is rejected
+    let _ = s.drain_actions()
+    on(mut s, .JumpToEvent { room_id: room_a.clone(), event_id: r"$ev_stale_a" }, mut cmds)
+    assert s.pending_jump is .Some(pj_a) && pj_a.room_id == room_a && pj_a.event_id == r"$ev_stale_a" && pj_a.loading
+    let gen_a = s.jump_gen
+    let requested_a = false
+    for a in s.drain_actions() {
+        if a is .LoadEventContext { room_id, event_id } {
+            if room_id == room_a && event_id == r"$ev_stale_a" {
+                requested_a = true
+            }
+        }
+    }
+    assert requested_a
+
+    on(mut s, .JumpToEvent { room_id: room_b.clone(), event_id: r"$ev_b_thread_reply" }, mut cmds)
+    assert s.jump_gen > gen_a
+    assert s.selected_room_id == .Some(room_b.clone())
+    assert s.active_thread_root_id.is_none()
+    assert s.pending_jump is .Some(pj_b) && pj_b.room_id == room_b && pj_b.event_id == r"$ev_b_thread_reply" && pj_b.loading
+    let requested_b = false
+    for a in s.drain_actions() {
+        if a is .LoadEventContext { room_id, event_id } {
+            if room_id == room_b && event_id == r"$ev_b_thread_reply" {
+                requested_b = true
+            }
+        }
+    }
+    assert requested_b
+
+    // Deliver stale success AND stale error for Jump A + stale event in Room B: all MUST be ignored
+    s.toast_text = .None
+    apply_event_context_result(mut s, room_a, r"$ev_stale_a", true, "")
+    assert s.pending_jump is .Some(pj_still_1) && pj_still_1.room_id == room_b && pj_still_1.event_id == r"$ev_b_thread_reply" && pj_still_1.loading
+    assert s.selected_event_id != .Some(r"$ev_stale_a")
+    assert s.selected_room_id == .Some(room_b.clone())
+    assert s.active_thread_root_id.is_none()
+
+    apply_event_context_result(mut s, room_a, r"$ev_stale_a", false, "stale failure")
+    assert s.pending_jump is .Some(pj_still_2) && pj_still_2.room_id == room_b && pj_still_2.event_id == r"$ev_b_thread_reply" && pj_still_2.loading && pj_still_2.error.is_none()
+    assert s.toast_text.is_none()
+
+    apply_event_context_result(mut s, room_b, r"$ev_wrong_in_b", true, "")
+    assert s.pending_jump is .Some(pj_still_3) && pj_still_3.event_id == r"$ev_b_thread_reply" && pj_still_3.loading
+
+    // Now deliver the matching thread-reply event into Room B's timeline and complete Jump B -> opens Thread panel!
+    let b_msgs = s.snapshot.messages_by_room.get_cloned(room_b) ?? []
+    b_msgs.push(plasma.model.TimelineItem {
+        event_id: r"$ev_b_thread_reply",
+        room_id: room_b.clone(),
+        sender: "@aria:matrix.org",
+        sender_name: "Aria Chen",
+        origin_server_ts: 1735089000000,
+        kind: .Text,
+        body: "Fetched historical thread reply",
+        thread_root_id: .Some(r"$ev_e2_1"),
+        encrypted: true,
+        verified_sender: true,
+    })
+    s.snapshot.messages_by_room.insert(room_b.clone(), move b_msgs)
+    apply_event_context_result(mut s, room_b, r"$ev_b_thread_reply", true, "")
+    assert s.pending_jump.is_none()
+    assert s.selected_event_id == .Some(r"$ev_b_thread_reply")
+    assert s.flash_event_id == .Some(r"$ev_b_thread_reply")
+    assert s.active_thread_root_id == .Some(r"$ev_e2_1")
+    assert s.right_panel == .Thread { root_id: r"$ev_e2_1" }
+
+    // 4. Switching rooms cancels an in-flight jump so a late EventContextResult cannot hijack the new room
+    on(mut s, .JumpToEvent { room_id: room_b.clone(), event_id: r"$ev_abandoned" }, mut cmds)
+    assert s.pending_jump.is_some()
+    let _ = switch_active_room(mut s, room_a, false)
+    assert s.pending_jump.is_none()
+    s.toast_text = .None
+    apply_event_context_result(mut s, room_b, r"$ev_abandoned", true, "")
+    apply_event_context_result(mut s, room_b, r"$ev_abandoned", false, "late error")
+    assert s.selected_room_id == .Some(room_a.clone())
+    assert s.pending_jump.is_none()
+    assert s.selected_event_id.is_none()
+    assert s.toast_text.is_none()
+}
+
+test "formal proof (production): keyboard Quick Switcher intents, multiline edit draft restoration, and thread delete confirmation" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    let room_a = "!hq_general:plasma.chat"
+
+    // 1. Quick Switcher keyboard intent: `@peer:matrix.org` -> top entry is DM and SwitcherConfirmTop emits StartDirectChat
+    let dm_entries = build_switcher_entries(s, "@peer:matrix.org")
+    assert !dm_entries.is_empty()
+    assert dm_entries[0].kind == "dm" && dm_entries[0].target == "@peer:matrix.org"
+    on(mut s, .OpenQuickSwitcher, mut cmds)
+    s.switcher_query.set("@peer:matrix.org")
+    let _ = s.drain_actions()
+    on(mut s, .SwitcherConfirmTop, mut cmds)
+    assert s.modal is .None
+    let saw_dm = false
+    for a in s.drain_actions() {
+        if a is .StartDirectChat { user_id } {
+            if user_id == "@peer:matrix.org" {
+                saw_dm = true
+            }
+        }
+    }
+    assert saw_dm
+
+    // 2. Quick Switcher keyboard intent: `#linux:matrix.org` -> top entry is Join and SwitcherConfirmTop emits JoinRoom
+    let join_entries = build_switcher_entries(s, "#linux:matrix.org")
+    assert !join_entries.is_empty()
+    assert join_entries[0].kind == "join" && join_entries[0].target == "#linux:matrix.org"
+    on(mut s, .OpenQuickSwitcher, mut cmds)
+    s.switcher_query.set("#linux:matrix.org")
+    let _ = s.drain_actions()
+    on(mut s, .SwitcherConfirmTop, mut cmds)
+    assert s.modal is .None
+    let saw_join = false
+    for a in s.drain_actions() {
+        if a is .JoinRoom { room_id_or_alias } {
+            if room_id_or_alias == "#linux:matrix.org" {
+                saw_join = true
+            }
+        }
+    }
+    assert saw_join
+
+    // 3. StartEdit on a multiline message while a multiline draft exists -> CancelComposeContext restores exact multiline draft
+    let orig_draft = "Draft paragraph 1\nDraft paragraph 2\n  indented line 3"
+    s.composer.set_multiline(orig_draft.clone())
+    on(mut s, .StartEdit { event_id: r"$ev_hq_5" }, mut cmds)
+    assert s.editing_event_id == .Some(r"$ev_hq_5")
+    assert s.pre_edit_draft == .Some(orig_draft.clone())
+    assert s.composer.value.contains("\n")
+    assert s.composer.value.contains("m.room.power_levels")
+
+    on(mut s, .CancelComposeContext, mut cmds)
+    assert s.editing_event_id.is_none()
+    assert s.pre_edit_draft.is_none()
+    assert s.composer.value == orig_draft
+
+    // EscapePressed while editing must also restore the exact multiline draft
+    on(mut s, .StartEdit { event_id: r"$ev_hq_5" }, mut cmds)
+    assert s.editing_event_id == .Some(r"$ev_hq_5")
+    on(mut s, .EscapePressed, mut cmds)
+    assert s.editing_event_id.is_none()
+    assert s.pre_edit_draft.is_none()
+    assert s.composer.value == orig_draft
+
+    // 4. RequestDeleteMessage on a thread reply sets confirm_delete.thread_root_id == .Some(root_id)
+    on(mut s, .RequestDeleteMessage { event_id: r"$ev_hq_5" }, mut cmds)
+    match s.confirm_delete {
+        .Some(cd) => {
+            assert cd.room_id == room_a
+            assert cd.event_id == r"$ev_hq_5"
+            assert cd.thread_root_id == .Some(r"$ev_hq_4")
+        }
+        .None => {
+            assert false
+        }
+    }
+
+    // Main-feed message delete confirmation leaves thread_root_id == .None
+    on(mut s, .RequestDeleteMessage { event_id: r"$ev_hq_1" }, mut cmds)
+    match s.confirm_delete {
+        .Some(cd) => {
+            assert cd.room_id == room_a
+            assert cd.event_id == r"$ev_hq_1"
+            assert cd.thread_root_id.is_none()
+        }
+        .None => {
+            assert false
+        }
+    }
+    on(mut s, .CancelDeleteMessage, mut cmds)
+    assert s.confirm_delete.is_none()
+}
+
+test "formal proof (production): latest_main_event_id_in_room ignores thread replies and synthetic local/pending events" {
+    // Demo room has thread replies $ev_hq_5 and $ev_hq_6 at the tail -> must return $ev_hq_4
+    let demo = plasma.model.build_demo_workspace()
+    assert latest_main_event_id_in_room(demo, "!hq_general:plasma.chat") == .Some(r"$ev_hq_4")
+    assert latest_main_event_id_in_room(demo, "!missing_room:plasma.chat").is_none()
+
+    verify.property(.{ name: "prod_latest_main_event_id_filters_threads_and_synthetic", seed: 602705, trials: 120 }) { mut t =>
+        let snap = plasma.model.UiSnapshot {}
+        let room_id = "!fuzz_room:plasma.chat"
+        let len = t.uint_span(0u64, 20u64)
+        let only_non_eligible = t.uint_span(0u64, 4u64) == 0u64
+
+        let msgs: Vec<plasma.model.TimelineItem> = []
+        let expected_latest: Option<str> = .None
+
+        for i in 0u64..len {
+            let kind = if only_non_eligible {
+                t.uint_span(1u64, 6u64)
+            } else {
+                t.uint_span(0u64, 6u64)
+            }
+            let item = if kind == 0u64 {
+                let ev = r"$srv_"
+                std.text.push_u64(mut ev, i)
+                expected_latest = .Some(ev.clone())
+                plasma.model.TimelineItem {
+                    event_id: move ev,
+                    room_id: room_id.clone(),
+                    sender: "@aria:matrix.org",
+                    sender_name: "Aria Chen",
+                    origin_server_ts: 1735090000000 + i.to_i64(),
+                    body: "real main message",
+                }
+            } else if kind == 1u64 {
+                let ev = r"$srv_tr_"
+                std.text.push_u64(mut ev, i)
+                plasma.model.TimelineItem {
+                    event_id: move ev,
+                    room_id: room_id.clone(),
+                    sender: "@aria:matrix.org",
+                    sender_name: "Aria Chen",
+                    origin_server_ts: 1735090000000 + i.to_i64(),
+                    body: "thread reply",
+                    thread_root_id: .Some(r"$srv_root"),
+                }
+            } else if kind == 2u64 {
+                let ev = r"$srv_echo_"
+                std.text.push_u64(mut ev, i)
+                plasma.model.TimelineItem {
+                    event_id: move ev,
+                    room_id: room_id.clone(),
+                    sender: "@grier:plasma.chat",
+                    sender_name: "Grier",
+                    origin_server_ts: 1735090000000 + i.to_i64(),
+                    body: "local echo",
+                    pending_local_echo: true,
+                }
+            } else if kind == 3u64 {
+                let ev = r"$srv_fail_"
+                std.text.push_u64(mut ev, i)
+                plasma.model.TimelineItem {
+                    event_id: move ev,
+                    room_id: room_id.clone(),
+                    sender: "@grier:plasma.chat",
+                    sender_name: "Grier",
+                    origin_server_ts: 1735090000000 + i.to_i64(),
+                    body: "failed send",
+                    send_failed: true,
+                }
+            } else if kind == 4u64 {
+                let ev = r"$local_"
+                std.text.push_u64(mut ev, i)
+                plasma.model.TimelineItem {
+                    event_id: move ev,
+                    room_id: room_id.clone(),
+                    sender: "@grier:plasma.chat",
+                    sender_name: "Grier",
+                    origin_server_ts: 1735090000000 + i.to_i64(),
+                    body: "synthetic local id",
+                }
+            } else if kind == 5u64 {
+                let ev = r"$pending_"
+                std.text.push_u64(mut ev, i)
+                plasma.model.TimelineItem {
+                    event_id: move ev,
+                    room_id: room_id.clone(),
+                    sender: "@grier:plasma.chat",
+                    sender_name: "Grier",
+                    origin_server_ts: 1735090000000 + i.to_i64(),
+                    body: "synthetic pending id",
+                }
+            } else {
+                plasma.model.TimelineItem {
+                    event_id: "",
+                    room_id: room_id.clone(),
+                    sender: "@aria:matrix.org",
+                    sender_name: "Aria Chen",
+                    origin_server_ts: 1735090000000 + i.to_i64(),
+                    body: "empty id",
+                }
+            }
+            msgs.push(move item)
+        }
+
+        snap.messages_by_room.insert(room_id.clone(), move msgs)
+        let got = latest_main_event_id_in_room(snap, room_id)
+        if got != expected_latest { return false }
+        if got is .Some(ev_id) {
+            if ev_id.is_empty()
+                || ev_id.starts_with(r"$local_")
+                || ev_id.starts_with(r"$pending_")
+                || ev_id.starts_with(r"$srv_tr_")
+                || ev_id.starts_with(r"$srv_echo_")
+                || ev_id.starts_with(r"$srv_fail_")
+                || !ev_id.starts_with(r"$srv_") {
+                return false
+            }
+        }
+        true
+    }
+}
