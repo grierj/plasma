@@ -361,11 +361,16 @@ priv fn index_message_json(
 pub fn retry_undecrypted_events(mut mgr: E2eeManager, mut store: plasma.store.PlasmaStore, room_id: str) needs { std.sys.Fs } fails { Error } {
     let rows = store.load_undecrypted_events(room_id) catch { err => fail Error.Store { err } }
     for row in rows {
+        // Do not decrypt or re-index events that have already been redacted in this room.
+        let reds = store.load_event_relations(room_id, row.event_id, "m.redaction") catch { err => fail Error.Store { err } }
+        if !reds.is_empty() { continue }
         let .Ok(doc) = try document(row.raw_json) else { continue }
         let .Some(content) = doc.root().get("content") else { continue }
-        if decrypt_content(mgr, mut store, room_id, row.sender, row.event_id, content)? is .Some(plain) {
+        if decrypt_content(mgr, mut store, room_id, row.sender, row.event_id, content)? is .Some(raw_plain) {
+            let plain = merge_outer_relates_to(row.raw_json, raw_plain)
             store.update_event_decrypted(row.event_id, plain) catch { err => fail Error.Store { err } }
             index_message_json(mut store, room_id, row.event_id, row.sender, row.origin_server_ts, plain)?
+            ingest_relations_and_mentions(mut store, room_id, row.event_id, row.sender, row.origin_server_ts, plain, mgr.user_id)?
         }
     }
 }

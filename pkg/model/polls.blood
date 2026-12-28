@@ -1,0 +1,661 @@
+namespace plasma.model
+
+/// Deployed Element-compatible MSC3381 poll event types.
+pub const EVENT_MSC3381_POLL_START: str = "org.matrix.msc3381.poll.start"
+pub const EVENT_MSC3381_POLL_RESPONSE: str = "org.matrix.msc3381.poll.response"
+pub const EVENT_MSC3381_POLL_END: str = "org.matrix.msc3381.poll.end"
+pub const POLL_KIND_MSC3381_DISCLOSED: str = "org.matrix.msc3381.poll.disclosed"
+pub const POLL_KIND_MSC3381_UNDISCLOSED: str = "org.matrix.msc3381.poll.undisclosed"
+
+/// Proposed stable Matrix poll event types (supported on read for forward compatibility).
+pub const EVENT_STABLE_POLL_START: str = "m.poll.start"
+pub const EVENT_STABLE_POLL_RESPONSE: str = "m.poll.response"
+pub const EVENT_STABLE_POLL_END: str = "m.poll.end"
+pub const POLL_KIND_STABLE_DISCLOSED: str = "m.poll.disclosed"
+pub const POLL_KIND_STABLE_UNDISCLOSED: str = "m.poll.undisclosed"
+pub const POLL_KIND_PROPOSED_DISCLOSED: str = "m.disclosed"
+pub const POLL_KIND_PROPOSED_UNDISCLOSED: str = "m.undisclosed"
+
+/// Plasma extension keys layered on MSC3381 polls and optional plain-text fallback messages.
+pub const POLL_EXT_KEY: str = "dev.plasmahq.poll"
+pub const POLL_REF_KEY: str = "dev.plasmahq.poll_ref"
+
+pub const POLL_MAX_QUESTION_CHARS: u64 = 300
+pub const POLL_MAX_OPTIONS: u64 = 10
+pub const POLL_MAX_OPTION_CHARS: u64 = 80
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PollKind {
+    Disclosed
+    Undisclosed
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PollReveal {
+    AfterVote
+    Always
+    AfterClose
+}
+
+pub fn poll_reveal_to_str(r: PollReveal) -> str {
+    match r {
+        .AfterVote => "after_vote"
+        .Always => "always"
+        .AfterClose => "after_close"
+    }
+}
+
+pub fn poll_reveal_from_str(raw: str) -> PollReveal {
+    match std.text.lower(raw.trim()) {
+        "always" => .Always
+        "after_close" => .AfterClose
+        _ => .AfterVote
+    }
+}
+
+@derive(Eq, Show)
+pub struct PollAnswer {
+    pub id: str
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct PollDefinition {
+    pub event_id: str
+    pub room_id: str
+    pub creator: str
+    pub created_ts: i64
+    pub question: str
+    pub answers: Vec<PollAnswer>
+    pub kind: PollKind = .Disclosed
+    pub max_selections: u64 = 1
+    pub reveal: PollReveal = .AfterVote
+    pub closes_at: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct PollVoteEvent {
+    pub event_id: str
+    pub sender: str
+    pub origin_server_ts: i64
+    pub answers: Vec<str> = []
+    pub redacted: bool = false
+}
+
+@derive(Eq, Show)
+pub struct PollEndEvent {
+    pub event_id: str
+    pub sender: str
+    pub origin_server_ts: i64
+    pub can_close: bool = false
+    pub redacted: bool = false
+}
+
+@derive(Eq, Show)
+pub struct PollVoter {
+    pub user_id: str
+    pub display_name: str
+}
+
+@derive(Eq, Show)
+pub struct PollOptionTally {
+    pub id: str
+    pub text: str
+    pub count: u64 = 0
+    pub pct: u64 = 0
+    pub voted_by_me: bool = false
+    pub voters: Vec<PollVoter> = []
+}
+
+@derive(Eq, Show)
+pub struct PollView {
+    pub poll_id: str
+    pub question: str
+    pub kind: PollKind = .Disclosed
+    pub reveal: PollReveal = .AfterVote
+    pub max_selections: u64 = 1
+    pub creator: str = ""
+    pub closed: bool = false
+    pub closed_ts: Option<i64> = .None
+    pub closes_at: Option<i64> = .None
+    pub total_voters: u64 = 0
+    pub my_selections: Vec<str> = []
+    pub show_results: bool = false
+    pub options: Vec<PollOptionTally> = []
+    pub incomplete_results: bool = false
+}
+
+pub fn is_poll_start_type(event_type: str) -> bool {
+    event_type == EVENT_MSC3381_POLL_START || event_type == EVENT_STABLE_POLL_START
+}
+
+pub fn is_poll_response_type(event_type: str) -> bool {
+    event_type == EVENT_MSC3381_POLL_RESPONSE || event_type == EVENT_STABLE_POLL_RESPONSE
+}
+
+pub fn is_poll_end_type(event_type: str) -> bool {
+    event_type == EVENT_MSC3381_POLL_END || event_type == EVENT_STABLE_POLL_END
+}
+
+pub fn poll_template(template_id: str) -> (str, Vec<str>, u64) {
+    match template_id {
+        "yes_no" => ("", ["Yes", "No"], 1u64)
+        "pick_day" => ("Which day works best?", ["Friday", "Saturday", "Sunday"], 2u64)
+        "game_night" => ("What are we playing tonight?", ["Minecraft", "Valorant", "Helldivers 2", "Party games"], 1u64)
+        _ => ("", ["", ""], 1u64)
+    }
+}
+
+pub fn format_poll_fallback_text(question: str, answers: [PollAnswer]) -> str {
+    let out = question.clone()
+    for i in 0..answers.len {
+        out.push("\n")
+        std.text.push_u64(mut out, i + 1)
+        out.push(". ")
+        out.push(answers[i].text)
+    }
+    out
+}
+
+/// Encodes an Element-compatible `org.matrix.msc3381.poll.start` payload with MSC1767 text
+/// fallback and Plasma-exclusive presentation extensions under `dev.plasmahq.poll`.
+pub fn encode_poll_start_msc3381(
+    question: str,
+    answers: [PollAnswer],
+    kind: PollKind,
+    max_selections: u64,
+    reveal: PollReveal,
+    closes_at: Option<i64>,
+) -> str {
+    let eff_max = if max_selections == 0 { 1u64 } else { std.num.min(max_selections, std.num.max(1u64, answers.len)) }
+    let kind_str = match kind {
+        .Disclosed => POLL_KIND_MSC3381_DISCLOSED
+        .Undisclosed => POLL_KIND_MSC3381_UNDISCLOSED
+    }
+    let fallback = format_poll_fallback_text(question, answers)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("org.matrix.msc1767.text", fallback)
+    w.key(EVENT_MSC3381_POLL_START)
+    w.begin_object()
+    w.key("question")
+    w.begin_object()
+    w.field_str("org.matrix.msc1767.text", question)
+    w.end_object()
+    w.field_str("kind", kind_str)
+    w.field_u64("max_selections", eff_max)
+    w.key("answers")
+    w.begin_array()
+    for a in answers {
+        w.begin_object()
+        w.field_str("id", a.id)
+        w.field_str("org.matrix.msc1767.text", a.text)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.key(POLL_EXT_KEY)
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("reveal", poll_reveal_to_str(reveal))
+    if closes_at is .Some(ts) && ts > 0 {
+        w.field_i64("closes_at", ts)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Optional plain-text `m.room.message` paired with a native poll so ultra-minimal Matrix clients
+/// that ignore unknown event types still see the poll summary. Plasma collapses it via `dev.plasmahq.poll_ref`.
+pub fn encode_poll_fallback_message(poll_event_id: str, question: str, answers: [PollAnswer]) -> str {
+    let body = "Poll: ${format_poll_fallback_text(question, answers)}\n(Vote in Plasma or a poll-capable Matrix client)"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("msgtype", "m.text")
+    w.field_str("body", body)
+    w.field_str(POLL_REF_KEY, poll_event_id)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes an Element-compatible `org.matrix.msc3381.poll.response` payload referencing `poll_event_id`.
+pub fn encode_poll_response_msc3381(poll_event_id: str, answer_ids: [str]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("m.relates_to")
+    w.begin_object()
+    w.field_str("rel_type", "m.reference")
+    w.field_str("event_id", poll_event_id)
+    w.end_object()
+    w.key(EVENT_MSC3381_POLL_RESPONSE)
+    w.begin_object()
+    w.key("answers")
+    w.begin_array()
+    for aid in answer_ids { w.str(aid) }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes an Element-compatible `org.matrix.msc3381.poll.end` payload referencing `poll_event_id`.
+pub fn encode_poll_end_msc3381(poll_event_id: str, summary_text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("m.relates_to")
+    w.begin_object()
+    w.field_str("rel_type", "m.reference")
+    w.field_str("event_id", poll_event_id)
+    w.end_object()
+    w.key(EVENT_MSC3381_POLL_END)
+    w.begin_object()
+    w.end_object()
+    w.field_str("org.matrix.msc1767.text", if summary_text.is_empty() { "Poll closed." } else { summary_text })
+    w.end_object()
+    w.finish()
+}
+
+priv fn extract_extensible_text(node: std.json.DocNode) -> str {
+    if node.as_str() is .Some(s) { return s }
+    if node.get("org.matrix.msc1767.text") is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    if node.get("body") is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    if node.get("m.text") is .Some(mt) {
+        if mt.as_str() is .Some(s) { return s }
+        if mt.is_array() {
+            let it = mt.elems()
+            while it.next(mt) is .Some(el) {
+                if el.get("body") is .Some(b) {
+                    if b.as_str() is .Some(s) { return s }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn extract_rel_target(root: std.json.DocNode) -> Option<str> {
+    let .Some(rel) = root.get("m.relates_to") else { return .None }
+    let rt = match rel.get("rel_type") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if rt != "m.reference" { return .None }
+    let eid = match rel.get("event_id") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if eid.is_empty() { .None } else { .Some(eid) }
+}
+
+/// Decodes either deployed `org.matrix.msc3381.poll.start` or proposed `m.poll.start` content JSON.
+pub fn decode_poll_start(
+    event_id: str,
+    room_id: str,
+    creator: str,
+    created_ts: i64,
+    content_json: str,
+) -> Option<PollDefinition> {
+    let doc = std.json.Doc.parse(content_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+
+    let inner_opt: Option<std.json.DocNode> = match root.get(EVENT_MSC3381_POLL_START) {
+        .Some(v) => .Some(v)
+        .None => root.get("m.poll")
+    }
+    let .Some(inner) = inner_opt else { return .None }
+    if !inner.is_object() { return .None }
+
+    let question = match inner.get("question") {
+        .Some(q) => extract_extensible_text(q)
+        .None => ""
+    }
+    if question.trim().is_empty() { return .None }
+
+    let kind_raw = match inner.get("kind") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    // Fail closed to Undisclosed for any missing/unrecognized kind; allowlist explicit disclosed kinds.
+    let kind: PollKind = if kind_raw == POLL_KIND_MSC3381_DISCLOSED
+        || kind_raw == POLL_KIND_STABLE_DISCLOSED
+        || kind_raw == POLL_KIND_PROPOSED_DISCLOSED {
+        .Disclosed
+    } else {
+        .Undisclosed
+    }
+
+    let max_sel: u64 = match inner.get("max_selections") {
+        .Some(v) => std.num.max(1u64, v.as_u64() ?? 1u64)
+        .None => 1u64
+    }
+
+    let answers: Vec<PollAnswer> = []
+    let seen_ids: Set<str> = Set.new()
+    if inner.get("answers") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            let aid = match el.get("id") {
+                .Some(v) => v.as_str() ?? ""
+                .None => match el.get("m.id") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => ""
+                }
+            }
+            let atext = extract_extensible_text(el)
+            if aid.is_empty() || atext.trim().is_empty() || seen_ids.contains(aid) { continue }
+            let _ = seen_ids.insert(aid.clone())
+            answers.push(PollAnswer { id: aid, text: atext })
+            if answers.len() >= 20 { break }
+        }
+    }
+    if answers.len() < 2 { return .None }
+
+    let reveal: PollReveal = if kind is .Undisclosed { .AfterClose } else { .AfterVote }
+    let closes_at: Option<i64> = .None
+    if root.get(POLL_EXT_KEY) is .Some(ext) && ext.is_object() {
+        if ext.get("reveal") is .Some(rv) {
+            if rv.as_str() is .Some(rs) {
+                reveal = poll_reveal_from_str(rs)
+            }
+        }
+        if ext.get("closes_at") is .Some(cv) {
+            if cv.as_i64() is .Some(ts) && ts > 0 {
+                closes_at = .Some(ts)
+            }
+        }
+    }
+
+    .Some(PollDefinition {
+        event_id: event_id.clone(),
+        room_id: room_id.clone(),
+        creator: creator.clone(),
+        created_ts,
+        question,
+        answers: move answers,
+        kind,
+        max_selections: std.num.min(max_sel, 20u64),
+        reveal,
+        closes_at,
+    })
+}
+
+/// Decodes either deployed `org.matrix.msc3381.poll.response` or proposed `m.poll.response` content JSON.
+pub fn decode_poll_response(
+    event_id: str,
+    sender: str,
+    origin_server_ts: i64,
+    content_json: str,
+    redacted: bool,
+) -> Option<(str, PollVoteEvent)> {
+    let doc = std.json.Doc.parse(content_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(poll_id) = extract_rel_target(root) else { return .None }
+
+    let answers: Vec<str> = []
+    if !redacted {
+        let arr_opt: Option<std.json.DocNode> = match root.get(EVENT_MSC3381_POLL_RESPONSE) {
+            .Some(inner) => inner.get("answers")
+            .None => match root.get("m.selections") {
+                .Some(s) => .Some(s)
+                .None => match root.get(EVENT_STABLE_POLL_RESPONSE) {
+                    .Some(inner) => inner.get("answers")
+                    .None => .None
+                }
+            }
+        }
+        if arr_opt is .Some(arr) && arr.is_array() {
+            let it = arr.elems()
+            while it.next(arr) is .Some(el) {
+                if el.as_str() is .Some(aid) && !aid.is_empty() {
+                    answers.push(aid)
+                }
+            }
+        }
+    }
+
+    .Some((poll_id, PollVoteEvent {
+        event_id: event_id.clone(),
+        sender: sender.clone(),
+        origin_server_ts,
+        answers: move answers,
+        redacted,
+    }))
+}
+
+/// Decodes either deployed `org.matrix.msc3381.poll.end` or proposed `m.poll.end` content JSON.
+pub fn decode_poll_end(
+    event_id: str,
+    sender: str,
+    origin_server_ts: i64,
+    content_json: str,
+    can_close: bool,
+    redacted: bool,
+) -> Option<(str, PollEndEvent)> {
+    let doc = std.json.Doc.parse(content_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(poll_id) = extract_rel_target(root) else { return .None }
+    .Some((poll_id, PollEndEvent {
+        event_id: event_id.clone(),
+        sender: sender.clone(),
+        origin_server_ts,
+        can_close,
+        redacted,
+    }))
+}
+
+priv fn vote_is_newer(cand: PollVoteEvent, cur: PollVoteEvent) -> bool {
+    if cand.origin_server_ts != cur.origin_server_ts {
+        return cand.origin_server_ts > cur.origin_server_ts
+    }
+    cand.event_id > cur.event_id
+}
+
+/// Pure, order-independent, idempotent poll reducer.
+pub fn reduce_poll(
+    def: PollDefinition,
+    votes: [PollVoteEvent],
+    ends: [PollEndEvent],
+    member_names: Map<str, str>,
+    me: str,
+) -> PollView {
+    reduce_poll_with_status(def, votes, ends, member_names, me, 0, false)
+}
+
+/// Pure, order-independent, idempotent poll reducer with deadline and completeness awareness.
+///
+/// Guarantees:
+/// - Earliest non-redacted authorized `PollEndEvent` (or elapsed `closes_at` deadline when `now_ms > 0`)
+///   closes the poll; post-closure votes are ignored.
+/// - Duplicate ingestion or event reordering produces the exact same `PollView`.
+/// - Each Matrix user contributes at most one active ballot (latest surviving non-redacted vote).
+/// - Empty `answers` cleanly withdraws a user's vote.
+/// - Redacting a user's latest vote rolls back to their previous valid vote automatically.
+/// - Every user's active selection count is strictly `<= def.max_selections` with unique valid answer IDs.
+pub fn reduce_poll_with_status(
+    def: PollDefinition,
+    votes: [PollVoteEvent],
+    ends: [PollEndEvent],
+    member_names: Map<str, str>,
+    me: str,
+    now_ms: i64,
+    incomplete: bool,
+) -> PollView {
+    let valid_ids: Set<str> = Set.new()
+    for a in def.answers {
+        let _ = valid_ids.insert(a.id.clone())
+    }
+
+    // 1. Determine earliest valid closure timestamp (explicit end event or elapsed advisory deadline).
+    let closed = false
+    let closed_ts: Option<i64> = .None
+    for e in ends {
+        if e.redacted || !e.can_close { continue }
+        if !closed {
+            closed = true
+            closed_ts = .Some(e.origin_server_ts)
+        } else if closed_ts is .Some(prev) && e.origin_server_ts < prev {
+            closed_ts = .Some(e.origin_server_ts)
+        }
+    }
+    if def.closes_at is .Some(dl) && dl > 0 && now_ms > 0 && now_ms >= dl {
+        if !closed {
+            closed = true
+            closed_ts = .Some(dl)
+        } else if closed_ts is .Some(prev) && dl < prev {
+            closed_ts = .Some(dl)
+        }
+    }
+
+    // 2. Select latest valid non-redacted vote per sender (order-independent & idempotent).
+    let latest_by_user: Map<str, PollVoteEvent> = Map.new()
+    for v in votes {
+        if v.redacted || v.sender.is_empty() { continue }
+        if closed {
+            if closed_ts is .Some(ct) && v.origin_server_ts > ct { continue }
+        }
+        match latest_by_user.get_cloned(v.sender) {
+            .Some(prev) => {
+                if v.event_id != prev.event_id && vote_is_newer(v, prev) {
+                    latest_by_user.insert(v.sender.clone(), v.clone())
+                }
+            }
+            .None => {
+                latest_by_user.insert(v.sender.clone(), v.clone())
+            }
+        }
+    }
+
+    // 3. Deduplicate and clamp each user's selections to valid IDs & `max_selections`.
+    let eff_max = if def.max_selections == 0 { 1u64 } else { def.max_selections }
+    let option_voters: Map<str, Vec<PollVoter>> = Map.new()
+    let total_voters: u64 = 0
+    let my_selections: Vec<str> = []
+
+    // Deterministic sender ordering for voter lists.
+    let senders: Vec<str> = []
+    latest_by_user.for_each { uid, _ => senders.push(uid.clone()) }
+    senders.sort()
+
+    for uid in senders {
+        let .Some(vote) = latest_by_user.get_cloned(uid) else { continue }
+        // Empty answers is an explicit withdrawal.
+        if vote.answers.is_empty() { continue }
+        // Element / MSC3381 ballot validation: spoil ballot if any answer ID is invalid;
+        // truncate to `max_selections` BEFORE deduplicating.
+        let spoiled = false
+        for aid in vote.answers {
+            if !valid_ids.contains(aid) {
+                spoiled = true
+                break
+            }
+        }
+        if spoiled { continue }
+        let take_n = std.num.min(vote.answers.len(), eff_max)
+        let chosen: Vec<str> = []
+        for idx in 0..take_n {
+            let aid = vote.answers[idx]
+            if !chosen.contains(aid) {
+                chosen.push(aid.clone())
+            }
+        }
+        if chosen.is_empty() { continue }
+        total_voters += 1
+        let disp = member_names.get_cloned(uid) ?? uid.clone()
+        if uid == me {
+            my_selections = chosen.clone()
+        }
+        for aid in chosen {
+            let list = option_voters.remove(aid) ?? []
+            list.push(PollVoter { user_id: uid.clone(), display_name: disp.clone() })
+            option_voters.insert(aid.clone(), move list)
+        }
+    }
+
+    // 4. Build option tallies.
+    let options: Vec<PollOptionTally> = []
+    for a in def.answers {
+        let voters = option_voters.get_cloned(a.id) ?? []
+        let cnt = voters.len()
+        let pct: u64 = if total_voters > 0 { (cnt * 100u64 + total_voters / 2u64) / total_voters } else { 0u64 }
+        options.push(PollOptionTally {
+            id: a.id.clone(),
+            text: a.text.clone(),
+            count: cnt,
+            pct,
+            voted_by_me: my_selections.contains(a.id),
+            voters: move voters,
+        })
+    }
+
+    // 5. Result visibility policy.
+    let show_results = if closed {
+        true
+    } else if def.kind is .Undisclosed {
+        false
+    } else {
+        match def.reveal {
+            .Always => true
+            .AfterVote => !my_selections.is_empty()
+            .AfterClose => false
+        }
+    }
+
+    PollView {
+        poll_id: def.event_id.clone(),
+        question: def.question.clone(),
+        kind: def.kind,
+        reveal: def.reveal,
+        max_selections: eff_max,
+        creator: def.creator.clone(),
+        closed,
+        closed_ts,
+        closes_at: def.closes_at,
+        total_voters,
+        my_selections: move my_selections,
+        show_results,
+        options: move options,
+        incomplete_results: incomplete,
+    }
+}
+
+/// Formats a compact human-readable deadline label for Poll cards and the Polls Drawer.
+pub fn poll_deadline_label(closes_at: Option<i64>, now_ms: i64, closed: bool) -> str {
+    let .Some(dl) = closes_at else { return "" }
+    if dl <= 0 { return "" }
+    if closed || (now_ms > 0 && now_ms >= dl) {
+        return "Ended"
+    }
+    if now_ms <= 0 {
+        return "Has deadline"
+    }
+    let rem_s = (dl - now_ms) / 1000
+    if rem_s < 60 { return "Closes in <1m" }
+    let rem_m = rem_s / 60
+    if rem_m < 60 {
+        let s = "Closes in "
+        std.text.push_u64(mut s, rem_m.to_u64())
+        s.push("m")
+        return s
+    }
+    let rem_h = rem_m / 60
+    if rem_h < 48 {
+        let s = "Closes in "
+        std.text.push_u64(mut s, rem_h.to_u64())
+        s.push("h")
+        return s
+    }
+    let rem_d = rem_h / 24
+    let s = "Closes in "
+    std.text.push_u64(mut s, rem_d.to_u64())
+    s.push("d")
+    s
+}

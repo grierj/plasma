@@ -765,3 +765,147 @@ test "production proof: worker SendAttachmentPath emits SendResult error on miss
         }
     }
 }
+
+test "formal proof (production): Sliding Sync account-data updates never synthesize unencrypted rooms or clobber invites" {
+    verify.property(.{ name: "sliding_sync_account_data_and_invite_safety", seed: 702801, trials: 120 }) { mut t =>
+        let has_invite = t.bool()
+        let has_room_ad = t.bool()
+        let has_joined = t.bool()
+        let inv_rid = "!inv_room:matrix.test"
+        let ad_only_rid = "!ad_only:matrix.test"
+        let joined_rid = "!joined_room:matrix.test"
+
+        let rooms_entries: Vec<str> = []
+        if has_invite {
+            rooms_entries.push("\"${inv_rid}\":{\"invite_state\":[{\"type\":\"m.room.member\",\"state_key\":\"@me:matrix.test\",\"sender\":\"@alice:matrix.test\",\"content\":{\"membership\":\"invite\"}}]}")
+        }
+        if has_joined {
+            rooms_entries.push("\"${joined_rid}\":{\"required_state\":[{\"type\":\"m.room.encryption\",\"state_key\":\"\",\"sender\":\"@alice:matrix.test\",\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}],\"timeline\":[]}")
+        }
+        let ad_entries: Vec<str> = []
+        if has_room_ad {
+            ad_entries.push("\"${ad_only_rid}\":[{\"type\":\"m.fully_read\",\"content\":{\"event_id\":\"$$e1\"}}]")
+        }
+        if has_invite && t.bool() {
+            // Invite room ALSO carries account data in the same sync response!
+            ad_entries.push("\"${inv_rid}\":[{\"type\":\"m.tag\",\"content\":{\"tags\":{}}}]")
+        }
+
+        let rooms_json = "{"
+        for i in 0..rooms_entries.len() {
+            if i > 0 { rooms_json.push(",") }
+            rooms_json.push(rooms_entries[i])
+        }
+        rooms_json.push("}")
+        let ad_json = "{"
+        for i in 0..ad_entries.len() {
+            if i > 0 { ad_json.push(",") }
+            ad_json.push(ad_entries[i])
+        }
+        ad_json.push("}")
+
+        let body = "{\"pos\":\"1\",\"rooms\":${rooms_json},\"extensions\":{\"account_data\":{\"rooms\":${ad_json}}}}"
+        let .Ok(parsed) = try plasma.matrix.parse_sliding_sync_response(body) else { return false }
+
+        // 1. Account-data-only room MUST NEVER appear in `parsed.joined`!
+        for j in parsed.joined {
+            if j.room_id == ad_only_rid { return false }
+            if has_invite && j.room_id == inv_rid { return false }
+        }
+        // 2. If account data existed for ad_only_rid, it MUST reside in `parsed.room_account_data`
+        if has_room_ad && !parsed.room_account_data.contains(ad_only_rid) { return false }
+        // 3. Invited room MUST remain in `parsed.invited` even when paired with room account data
+        if has_invite {
+            let found_inv = false
+            for iv in parsed.invited {
+                if iv.room_id == inv_rid { found_inv = true; break }
+            }
+            if !found_inv { return false }
+        }
+        true
+    }
+}
+
+test "formal proof (production): mentions honor explicit m.mentions, check @room power levels, and respect redaction tombstones" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_mentions_proof_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("mentions.db")?
+        let store = plasma.store.PlasmaStore.open(db_path)?
+        defer plasma.store.PlasmaStore.close(move store)
+
+        let me = "@alice:matrix.test"
+        let room = "!mentions_room:matrix.test"
+
+        verify.property(.{ name: "mentions_metadata_power_and_tombstone", seed: 702802, trials: 80 }) { mut t =>
+            let seq = t.uint_span(1u64, 999999u64)
+            let ev_id = r"$m_"
+            std.text.push_u64(mut ev_id, seq)
+
+            let sender_can_room = t.bool()
+            let pre_redacted = t.bool()
+            let mode = t.pick(5)
+            // mode 0: explicit empty m.mentions: {} with "@alice" in body -> MUST NOT mention
+            // mode 1: explicit m.mentions.user_ids: [me] -> Direct mention (unless pre_redacted)
+            // mode 2: explicit m.mentions.room: true -> Room mention iff sender_can_room (and !pre_redacted)
+            // mode 3: legacy body "@alice2 hi" (no m.mentions) -> MUST NOT match @alice
+            // mode 4: legacy body "hey @alice!" (no m.mentions) -> Direct mention (unless pre_redacted)
+
+            let pl = plasma.model.PowerLevels { notifications_room: 50 }
+            pl.users.insert("@bob:matrix.test", if sender_can_room { 50 } else { 0 })
+            let _ = try store.upsert_room(plasma.model.RoomSummary {
+                room_id: room.clone(),
+                name: "Mentions",
+                power_levels: pl,
+            })
+
+            if pre_redacted {
+                let red_ev = r"$red_"
+                std.text.push_u64(mut red_ev, seq)
+                let _ = try store.upsert_event_relation(plasma.store.StoredEventRelation {
+                    room_id: room.clone(),
+                    root_event_id: ev_id.clone(),
+                    event_id: red_ev,
+                    relation_type: "m.redaction",
+                    event_type: "m.room.redaction",
+                    sender: "@bob:matrix.test",
+                    origin_server_ts: 2000,
+                    content_json: "{}",
+                })
+            }
+
+            let ev_json = match mode {
+                0 => "{\"type\":\"m.room.message\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"hey @alice @room\",\"m.mentions\":{}}}"
+                1 => "{\"type\":\"m.room.message\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"ping\",\"m.mentions\":{\"user_ids\":[\"@alice:matrix.test\"]}}}"
+                2 => "{\"type\":\"m.room.message\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"@room news\",\"m.mentions\":{\"room\":true}}}"
+                3 => "{\"type\":\"m.room.message\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"hello @alice2 and @alice_bot\"}}"
+                _ => "{\"type\":\"m.room.message\",\"content\":{\"msgtype\":\"m.text\",\"body\":\"hey @alice! check this\"}}"
+            }
+
+            let _ = try ingest_relations_and_mentions_ex(mut store, room, ev_id.clone(), "@bob:matrix.test", 1500, ev_json, me, false)
+            let .Ok(rows) = try store.load_mentions(200) else { return false }
+            let found = false
+            for row in rows {
+                if row.event_id == ev_id {
+                    found = true
+                    break
+                }
+            }
+
+            let want_indexed = if pre_redacted {
+                false
+            } else {
+                match mode {
+                    0 => false
+                    1 => true
+                    2 => sender_can_room
+                    3 => false
+                    _ => true
+                }
+            }
+            // Clean up mention row for next trial
+            let _ = try store.delete_mention(room, ev_id)
+            found == want_indexed
+        }
+    }
+}

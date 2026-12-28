@@ -9,15 +9,18 @@ pub fn PlasmaEngine.send_typing(mut e: PlasmaEngine, room_id: str, typing: bool)
 pub fn PlasmaEngine.send_read_receipt(mut e: PlasmaEngine, room_id: str, event_id: str)
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
     let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let ts = now_ms()
     plasma.matrix.send_read_receipt(mut e.mc, room_id, event_id) catch { err => fail Error.Matrix { err } }
     let _ = try plasma.matrix.set_read_markers(mut e.mc, room_id, event_id, .Some(event_id.clone()))
     e.store.upsert_read_receipt(room_id, plasma.model.ReadReceipt {
         user_id: mgr.user_id.clone(),
         event_id: event_id.clone(),
-        ts: now_ms(),
+        ts,
     }) catch { err => fail Error.Store { err } }
     let ad_json = "{\"event_id\":${std.json.encode(event_id)}}"
     e.store.set_account_data(room_id, "m.fully_read", ad_json) catch { err => fail Error.Store { err } }
+    e.store.mark_room_mentions_read_before(room_id, ts) catch { err => fail Error.Store { err } }
+    e.store.set_meta("last_clock_ms", "$ts") catch { err => fail Error.Store { err } }
     if lookup_room(mut e.store, room_id)? is .Some(room) {
         room.unread_count = 0
         room.highlight_count = 0
@@ -310,7 +313,7 @@ pub fn PlasmaEngine.save_custom_roles(mut e: PlasmaEngine, room_id: str, roles: 
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
     let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
     let encoded = plasma.model.encode_custom_roles(roles)
-    let ev_id = plasma.matrix.send_state_event(mut e.mc, room_id, "org.plasma.roles", "", encoded) catch {
+    let ev_id = plasma.matrix.send_state_event(mut e.mc, room_id, plasma.model.EVENT_CUSTOM_ROLES, "", encoded) catch {
         err => fail Error.Matrix { err }
     }
     e.store.save_custom_roles(room_id, roles) catch { err => fail Error.Store { err } }
@@ -333,16 +336,49 @@ pub fn PlasmaEngine.save_role_template(mut e: PlasmaEngine, template: plasma.mod
     e.store.save_role_template(template.id, template.name, encoded) catch { err => fail Error.Store { err } }
 }
 
-priv fn space_child_rooms(mut store: plasma.store.PlasmaStore, space_id: str) -> Vec<plasma.model.RoomSummary>
-    needs { std.sys.Fs } fails { Error } {
-    let links = store.load_space_children(space_id) catch { err => fail Error.Store { err } }
-    let child_ids: Set<str> = Set.new()
-    for link in links { let _ = child_ids.insert(link.child_id.clone()) }
+priv fn space_child_rooms_scoped(
+    mut store: plasma.store.PlasmaStore,
+    space_id: str,
+    include_nested_groups: bool,
+) -> Vec<plasma.model.RoomSummary> needs { std.sys.Fs } fails { Error } {
+    let all_links = store.load_all_space_children() catch { err => fail Error.Store { err } }
+    let edges: Vec<plasma.model.SpaceEdge> = []
+    for link in all_links {
+        edges.push(plasma.model.SpaceEdge {
+            space_id: link.space_id.clone(),
+            child_id: link.child_id.clone(),
+            sort_order: link.sort_order.clone(),
+            suggested: link.suggested,
+            via: decode_via_json(link.via_json),
+            origin_server_ts: link.origin_server_ts,
+        })
+    }
     let all_rooms = store.load_rooms() catch { err => fail Error.Store { err } }
-    let out: Vec<plasma.model.RoomSummary> = []
+    let all_spaces: Vec<plasma.model.RoomSummary> = []
+    let all_channels: Vec<plasma.model.RoomSummary> = []
     for room in all_rooms {
-        if room.kind == .Space { continue }
-        if child_ids.contains(room.room_id) || room.parent_space_id == .Some(space_id.clone()) {
+        if room.kind == .Space {
+            all_spaces.push(room.clone())
+        } else if room.kind == .Channel {
+            let r_copy = room.clone()
+            if r_copy.direct_parent_space_id.is_none() {
+                r_copy.direct_parent_space_id = r_copy.parent_space_id.clone()
+            }
+            all_channels.push(r_copy)
+        }
+    }
+    let target_ids = plasma.model.collect_space_role_target_ids(
+        space_id,
+        all_spaces.view_of(),
+        all_channels.view_of(),
+        edges.view_of(),
+        include_nested_groups,
+    )
+    let target_set: Set<str> = Set.new()
+    for tid in target_ids { let _ = target_set.insert(tid.clone()) }
+    let out: Vec<plasma.model.RoomSummary> = []
+    for room in all_channels {
+        if target_set.contains(room.room_id) {
             let hydrated = room.clone()
             hydrate_room(mut store, mut hydrated)?
             out.push(hydrated)
@@ -355,8 +391,9 @@ pub fn PlasmaEngine.preview_space_role_propagation(
     mut e: PlasmaEngine,
     space_id: str,
     template: plasma.model.SpaceRoleTemplate,
+    include_nested_groups: bool = true,
 ) -> Vec<plasma.model.ChannelOverrideDiff> needs { std.sys.Fs } fails { Error } {
-    let children = space_child_rooms(mut e.store, space_id)?
+    let children = space_child_rooms_scoped(mut e.store, space_id, include_nested_groups)?
     plasma.model.compute_space_role_diff(template, children)
 }
 
@@ -364,12 +401,18 @@ pub fn PlasmaEngine.apply_role_template_to_space(
     mut e: PlasmaEngine,
     space_id: str,
     template: plasma.model.SpaceRoleTemplate,
+    include_nested_groups: bool = true,
+    explicit_target_ids: Vec<str> = [],
 ) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
     if e.e2ee.is_none() { fail .NotLoggedIn }
     e.save_role_template(template)?
-    let children = space_child_rooms(mut e.store, space_id)?
+    let children = space_child_rooms_scoped(mut e.store, space_id, include_nested_groups)?
+    let filter_set: Set<str> = Set.new()
+    for tid in explicit_target_ids { let _ = filter_set.insert(tid.clone()) }
+    let has_filter = !filter_set.is_empty()
     let updated: u64 = 0
     for child in children {
+        if has_filter && !filter_set.contains(child.room_id) { continue }
         // Propagate thresholds, event overrides, and custom roles while strictly preserving
         // each child room's existing per-user power-level assignments (matches preview).
         let merged = template.power_levels.clone()
@@ -667,6 +710,12 @@ pub fn PlasmaEngine.execute_slash_command(mut e: PlasmaEngine, room_id: str, inp
         }
         .Pin { event_id } => e.pin_event(room_id, event_id)?
         .Search { query } => { let _ = e.search_messages(query, .Some(room_id.clone()))? }
+        .Poll { question } => {
+            let q_trim = question.trim()
+            if !q_trim.is_empty() {
+                let _ = e.create_poll(room_id, q_trim, ["Yes", "No"], 1, true, .AfterVote, false)?
+            }
+        }
         .Shrug { text } => {
             let body = if text.is_empty() { "¯\\_(ツ)_/¯" } else { "$text ¯\\_(ツ)_/¯" }
             let _ = e.send_message(room_id, body, .None)?
@@ -674,4 +723,699 @@ pub fn PlasmaEngine.execute_slash_command(mut e: PlasmaEngine, room_id: str, inp
         .Plain { text } => { let _ = e.send_message(room_id, text, .None)? }
     }
     true
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Phase 1: Native Encrypted Polls, Space Group Subs & Global Mentions Inbox
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub fn PlasmaEngine.create_poll(
+    mut e: PlasmaEngine,
+    room_id: str,
+    question: str,
+    options: Vec<str>,
+    max_selections: u64,
+    disclosed: bool,
+    reveal: plasma.model.PollReveal,
+    include_text_fallback: bool,
+    closes_at: Option<i64> = .None,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let q_trim = question.trim()
+    if q_trim.is_empty() { fail Error.InvalidState { message: "Poll question cannot be empty" } }
+    let answers: Vec<plasma.model.PollAnswer> = []
+    let idx: u64 = 1
+    for opt in options {
+        let t = opt.trim()
+        if t.is_empty() { continue }
+        let aid = "opt_"
+        std.text.push_u64(mut aid, idx)
+        answers.push(plasma.model.PollAnswer { id: aid, text: t })
+        idx += 1
+        if answers.len() >= plasma.model.POLL_MAX_OPTIONS { break }
+    }
+    if answers.len() < 2 { fail Error.InvalidState { message: "Poll needs at least 2 answers" } }
+    let kind: plasma.model.PollKind = if disclosed { .Disclosed } else { .Undisclosed }
+    let now = now_ms()
+    e.store.set_meta("last_clock_ms", "$now") catch { err => fail Error.Store { err } }
+    let content = plasma.model.encode_poll_start_msc3381(
+        q_trim,
+        answers.view_of(),
+        kind,
+        max_selections,
+        reveal,
+        closes_at,
+    )
+    let poll_ev_id = send_content(mut e, room_id, plasma.model.EVENT_MSC3381_POLL_START, content)?
+    if include_text_fallback {
+        let fb = plasma.model.encode_poll_fallback_message(poll_ev_id, q_trim, answers.view_of())
+        let _ = try send_content(mut e, room_id, "m.room.message", fb)
+    }
+    // If the homeserver advertises Matrix v1.20 / MSC4140 delayed events and the room is unencrypted
+    // (delayed event payloads are sent directly), schedule a server-side auto-close event.
+    if closes_at is .Some(dl) && dl > now && e.delayed_events_supported {
+        let room = summary(mut e.store, room_id)?
+        if !room.is_encrypted {
+            let delay_ms = (dl - now).to_u64()
+            let end_content = plasma.model.encode_poll_end_msc3381(poll_ev_id, "Poll closed automatically at deadline.")
+            let _ = try plasma.matrix.send_delayed_event(mut e.mc, room_id, plasma.model.EVENT_MSC3381_POLL_END, end_content, delay_ms)
+        }
+    }
+    poll_ev_id
+}
+
+pub fn PlasmaEngine.vote_poll(
+    mut e: PlasmaEngine,
+    room_id: str,
+    poll_event_id: str,
+    answer_ids: Vec<str>,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let content = plasma.model.encode_poll_response_msc3381(poll_event_id, answer_ids.view_of())
+    send_content(mut e, room_id, plasma.model.EVENT_MSC3381_POLL_RESPONSE, content)?
+}
+
+pub fn PlasmaEngine.end_poll(
+    mut e: PlasmaEngine,
+    room_id: str,
+    poll_event_id: str,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let content = plasma.model.encode_poll_end_msc3381(poll_event_id, "Poll closed.")
+    send_content(mut e, room_id, plasma.model.EVENT_MSC3381_POLL_END, content)?
+}
+
+pub fn PlasmaEngine.backfill_poll_relations(
+    mut e: PlasmaEngine,
+    room_id: str,
+    poll_event_id: str,
+) -> u64 needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let total: u64 = 0
+    let from = ""
+    let pending = e.store.load_pending_poll_backfills(100) catch { err => fail Error.Store { err } }
+    for row in pending {
+        if row.room_id == room_id && row.poll_event_id == poll_event_id {
+            from = row.next_batch.clone()
+            break
+        }
+    }
+    let complete = false
+    let page_i: u64 = 0
+    while page_i < 2 {
+        let page = plasma.matrix.get_relations(mut e.mc, room_id, poll_event_id, .Some("m.reference"), from, 50) catch {
+            err => fail Error.Matrix { err }
+        }
+        for ev in page.chunk {
+            append_remote(mgr, mut e.store, room_id, ev)?
+            total += 1
+        }
+        match page.end {
+            .Some(next_tok) if !next_tok.is_empty() && next_tok != from => {
+                from = next_tok
+                page_i += 1
+            }
+            _ => {
+                complete = true
+                from = ""
+                break
+            }
+        }
+    }
+    e.store.upsert_poll_backfill(plasma.store.StoredPollBackfill {
+        room_id: room_id.clone(),
+        poll_event_id: poll_event_id.clone(),
+        next_batch: from,
+        complete,
+    }) catch { err => fail Error.Store { err } }
+    total
+}
+
+/// Automatically drains up to `max_polls` pending poll relation backfills (resuming pagination
+/// across sync ticks until complete).
+pub fn PlasmaEngine.backfill_pending_polls(mut e: PlasmaEngine, max_polls: u64) -> u64 needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { return 0 }
+    let pending = e.store.load_pending_poll_backfills(max_polls) catch { err => fail Error.Store { err } }
+    let hydrated: u64 = 0
+    for row in pending {
+        if (try e.backfill_poll_relations(row.room_id, row.poll_event_id)) is .Ok(cnt) {
+            hydrated += cnt
+        }
+    }
+    hydrated
+}
+
+priv fn load_via_for_room(mut store: plasma.store.PlasmaStore, room_id: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let all = store.load_all_space_children() catch { err => fail Error.Store { err } }
+    for ch in all {
+        if ch.child_id == room_id {
+            let via = decode_via_json(ch.via_json)
+            if !via.is_empty() { return via }
+        }
+    }
+    let hier = store.load_all_hierarchy_rows() catch { err => fail Error.Store { err } }
+    for hr in hier {
+        if hr.room_id == room_id {
+            let via = decode_via_json(hr.via_json)
+            if !via.is_empty() { return via }
+        }
+    }
+    []
+}
+
+/// Fetches Matrix `/hierarchy` for `space_id` and caches discoverable child Spaces & suggested channels
+/// so Browse Groups can display unjoined groups and join suggested channels with `via` routing.
+pub fn PlasmaEngine.fetch_space_hierarchy(mut e: PlasmaEngine, space_id: str) -> u64 needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let raw = plasma.matrix.get_space_hierarchy(mut e.mc, space_id, 100) catch { err => fail Error.Matrix { err } }
+    let parsed = plasma.matrix.parse_space_hierarchy(space_id, raw) catch { err => fail Error.Matrix { err } }
+    let rows: Vec<plasma.store.StoredHierarchyRow> = []
+    for dr in parsed {
+        rows.push(plasma.store.StoredHierarchyRow {
+            space_id: dr.space_id.clone(),
+            room_id: dr.room_id.clone(),
+            name: dr.name.clone(),
+            topic: dr.topic.clone(),
+            is_space: dr.is_space,
+            parent_id: dr.parent_id.clone(),
+            sort_order: dr.sort_order.clone(),
+            suggested: dr.suggested,
+            via_json: std.json.encode(dr.via),
+        })
+    }
+    e.store.replace_space_hierarchy(space_id, rows.view_of()) catch { err => fail Error.Store { err } }
+    rows.len()
+}
+
+priv fn valid_channels_for_group(mut store: plasma.store.PlasmaStore, group_id: str) -> Set<str> needs { std.sys.Fs } fails { Error } {
+    let out: Set<str> = Set.new()
+    let chs = store.load_space_children(group_id) catch { err => fail Error.Store { err } }
+    for c in chs { let _ = out.insert(c.child_id.clone()) }
+    let hier = store.load_all_hierarchy_rows() catch { err => fail Error.Store { err } }
+    for h in hier {
+        if h.parent_id == group_id && !h.is_space {
+            let _ = out.insert(h.room_id.clone())
+        }
+    }
+    out
+}
+
+priv fn group_belongs_to_space(mut store: plasma.store.PlasmaStore, space_id: str, group_id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let chs = store.load_space_children(space_id) catch { err => fail Error.Store { err } }
+    for c in chs {
+        if c.child_id == group_id { return true }
+    }
+    let hier = store.load_all_hierarchy_rows() catch { err => fail Error.Store { err } }
+    for h in hier {
+        if h.space_id == space_id && h.room_id == group_id && h.is_space { return true }
+    }
+    if (store.load_room(group_id) catch { err => fail Error.Store { err } }) is .Some(rm) {
+        if rm.parent_space_id == .Some(space_id.clone()) { return true }
+    }
+    false
+}
+
+pub fn PlasmaEngine.follow_group(
+    mut e: PlasmaEngine,
+    space_id: str,
+    group_id: str,
+    join_channel_ids: Vec<str>,
+) -> u64 needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let raw = (e.store.get_account_data(space_id, plasma.model.ACCOUNT_DATA_GROUP_SUBS) catch { err => fail Error.Store { err } }) ?? "{}"
+    let sub = plasma.model.decode_group_subscription(raw).with_follow(group_id)
+    let encoded = plasma.model.encode_group_subscription(sub)
+    plasma.matrix.set_room_account_data(mut e.mc, space_id, plasma.model.ACCOUNT_DATA_GROUP_SUBS, encoded) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.set_account_data(space_id, plasma.model.ACCOUNT_DATA_GROUP_SUBS, encoded) catch { err => fail Error.Store { err } }
+
+    // Validate root-to-group relationship before auto-joining an unjoined group Space.
+    if !group_belongs_to_space(mut e.store, space_id, group_id)? {
+        return 0
+    }
+    if (e.store.load_room(group_id) catch { err => fail Error.Store { err } }).is_none() {
+        let gvia = load_via_for_room(mut e.store, group_id)?
+        let _ = try e.join_room_with_via(group_id, gvia.view_of())
+    }
+
+    // Fail-closed validation: only join requested channels that explicitly belong to `group_id`.
+    let allowed = valid_channels_for_group(mut e.store, group_id)?
+    let joined_count: u64 = 0
+    for cid in join_channel_ids {
+        if cid.is_empty() || !allowed.contains(cid) { continue }
+        let via = load_via_for_room(mut e.store, cid)?
+        if (try e.join_room_with_via(cid, via.view_of())) is .Ok(_) {
+            joined_count += 1
+        }
+    }
+    joined_count
+}
+
+pub fn PlasmaEngine.unfollow_group(
+    mut e: PlasmaEngine,
+    space_id: str,
+    group_id: str,
+    also_mute: bool,
+) needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let raw = (e.store.get_account_data(space_id, plasma.model.ACCOUNT_DATA_GROUP_SUBS) catch { err => fail Error.Store { err } }) ?? "{}"
+    let sub = plasma.model.decode_group_subscription(raw).with_unfollow(group_id, also_mute)
+    let encoded = plasma.model.encode_group_subscription(sub)
+    plasma.matrix.set_room_account_data(mut e.mc, space_id, plasma.model.ACCOUNT_DATA_GROUP_SUBS, encoded) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.set_account_data(space_id, plasma.model.ACCOUNT_DATA_GROUP_SUBS, encoded) catch { err => fail Error.Store { err } }
+}
+
+/// Persists the user's ordered cross-Space Favorite Groups to global Matrix account data
+/// (`dev.plasmahq.favorite_groups`) and local SQLite cache.
+pub fn PlasmaEngine.save_favorite_groups(
+    mut e: PlasmaEngine,
+    favorite_groups: Vec<plasma.model.FavoriteGroupRef>,
+) needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(_mgr) = e.e2ee else { fail .NotLoggedIn }
+    let encoded = plasma.model.encode_favorite_groups(favorite_groups.view_of())
+    plasma.matrix.set_account_data(mut e.mc, plasma.model.ACCOUNT_DATA_FAVORITE_GROUPS, encoded) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.set_account_data("", plasma.model.ACCOUNT_DATA_FAVORITE_GROUPS, encoded) catch {
+        err => fail Error.Store { err }
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Phase 2: Group Admin Workflows, Space Home, Room Views & Forums
+// ═════════════════════════════════════════════════════════════════════════════
+
+priv fn own_server_name(user_id: str) -> str {
+    match try plasma.model.UserId.parse(user_id) {
+        .Ok(u) => u.server()
+        .Err(_) => "localhost"
+    }
+}
+
+pub fn PlasmaEngine.create_group(
+    mut e: PlasmaEngine,
+    root_space_id: str,
+    name: str,
+    icon: str,
+    description: str,
+    policy: plasma.model.GroupPolicy,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let clean_name = name.trim()
+    if clean_name.is_empty() { fail Error.InvalidState { message: "Group name cannot be empty" } }
+    let group_id = e.create_space(clean_name, description.trim())?
+    let srv = own_server_name(mgr.user_id)
+    let existing = e.store.load_space_children(root_space_id) catch { err => fail Error.Store { err } }
+    let ord_n = existing.len() + 1
+    let sort_order = if ord_n < 10 { "0$ord_n" } else { "$ord_n" }
+    let via: Vec<str> = [srv.clone()]
+    plasma.matrix.set_space_child(mut e.mc, root_space_id, group_id, via.clone(), sort_order, policy is .Default || policy is .Suggested) catch {
+        err => fail Error.Matrix { err }
+    }
+    let _ = try plasma.matrix.set_space_parent(mut e.mc, group_id, root_space_id, via.clone(), true)
+    let def = plasma.model.GroupDefinition {
+        space_id: root_space_id.clone(),
+        group_id: group_id.clone(),
+        policy,
+        archived: false,
+        icon: icon.trim(),
+        description: description.trim(),
+    }
+    let def_json = plasma.model.encode_group_definition(def)
+    let ev_id = plasma.matrix.send_state_event(mut e.mc, root_space_id, plasma.model.EVENT_SPACE_GROUPS, group_id, def_json) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.upsert_space_child(plasma.store.SpaceChildRow {
+        space_id: root_space_id.clone(),
+        child_id: group_id.clone(),
+        sort_order,
+        suggested: policy is .Default || policy is .Suggested,
+        via_json: std.json.encode(via),
+        origin_server_ts: now_ms(),
+    }) catch { err => fail Error.Store { err } }
+    e.store.upsert_group_definition(plasma.store.StoredGroupDef {
+        space_id: root_space_id.clone(),
+        group_id: group_id.clone(),
+        event_id: ev_id,
+        content_json: def_json,
+    }) catch { err => fail Error.Store { err } }
+    // Auto-follow the newly created group for the creator.
+    let _ = try e.follow_group(root_space_id, group_id, [])
+    group_id
+}
+
+pub fn PlasmaEngine.update_group(
+    mut e: PlasmaEngine,
+    root_space_id: str,
+    group_id: str,
+    policy: plasma.model.GroupPolicy,
+    icon: str,
+    description: str,
+    archived: bool,
+    sort_order: str,
+) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    // Only update public `m.space.child` ordering if this group is ALREADY advertised via `m.space.child`
+    // (never accidentally publish a private parent-only group into public root Space state).
+    let is_public_child = false
+    let existing_children = e.store.load_space_children(root_space_id) catch { err => fail Error.Store { err } }
+    for ch in existing_children {
+        if ch.child_id == group_id {
+            is_public_child = true
+            break
+        }
+    }
+    if !is_public_child {
+        return
+    }
+    let def = plasma.model.GroupDefinition {
+        space_id: root_space_id.clone(),
+        group_id: group_id.clone(),
+        policy,
+        archived,
+        icon: icon.trim(),
+        description: description.trim(),
+    }
+    let def_json = plasma.model.encode_group_definition(def)
+    let ev_id = plasma.matrix.send_state_event(mut e.mc, root_space_id, plasma.model.EVENT_SPACE_GROUPS, group_id, def_json) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.upsert_group_definition(plasma.store.StoredGroupDef {
+        space_id: root_space_id.clone(),
+        group_id: group_id.clone(),
+        event_id: ev_id,
+        content_json: def_json,
+    }) catch { err => fail Error.Store { err } }
+    if !sort_order.is_empty() && sort_order != "zz_private" {
+        let via = load_via_for_room(mut e.store, group_id)?
+        if via.is_empty() { via.push(own_server_name(mgr.user_id)) }
+        let sug = policy is .Default || policy is .Suggested
+        plasma.matrix.set_space_child(mut e.mc, root_space_id, group_id, via.clone(), sort_order, sug) catch {
+            err => fail Error.Matrix { err }
+        }
+        e.store.upsert_space_child(plasma.store.SpaceChildRow {
+            space_id: root_space_id.clone(),
+            child_id: group_id.clone(),
+            sort_order: sort_order.clone(),
+            suggested: sug,
+            via_json: std.json.encode(via),
+            origin_server_ts: now_ms(),
+        }) catch { err => fail Error.Store { err } }
+    }
+}
+
+/// Non-destructive Group deletion: moves all channels in `group_id` back to `root_space_id` (`Home`),
+/// then detaches `group_id` from `root_space_id` and clears its `dev.plasmahq.space.groups` entry.
+pub fn PlasmaEngine.delete_group(
+    mut e: PlasmaEngine,
+    root_space_id: str,
+    group_id: str,
+) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let srv = own_server_name(mgr.user_id)
+    let group_children = e.store.load_space_children(group_id) catch { err => fail Error.Store { err } }
+    let moved: u64 = 0
+    for ch in group_children {
+        let via = decode_via_json(ch.via_json)
+        if via.is_empty() { via.push(srv.clone()) }
+        plasma.matrix.set_space_child(mut e.mc, root_space_id, ch.child_id, via.clone(), ch.sort_order, ch.suggested) catch {
+            err => fail Error.Matrix { err }
+        }
+        let _ = try plasma.matrix.set_space_parent(mut e.mc, ch.child_id, root_space_id, via.clone(), true)
+        let _ = try plasma.matrix.remove_space_parent(mut e.mc, ch.child_id, group_id)
+        let _ = try plasma.matrix.remove_space_child(mut e.mc, group_id, ch.child_id)
+        e.store.delete_space_child(group_id, ch.child_id) catch { err => fail Error.Store { err } }
+        e.store.upsert_space_child(plasma.store.SpaceChildRow {
+            space_id: root_space_id.clone(),
+            child_id: ch.child_id.clone(),
+            sort_order: ch.sort_order.clone(),
+            suggested: ch.suggested,
+            via_json: std.json.encode(via),
+            origin_server_ts: now_ms(),
+        }) catch { err => fail Error.Store { err } }
+        moved += 1
+    }
+    plasma.matrix.remove_space_child(mut e.mc, root_space_id, group_id) catch { err => fail Error.Matrix { err } }
+    let _ = try plasma.matrix.remove_space_parent(mut e.mc, group_id, root_space_id)
+    let _ = try plasma.matrix.send_state_event(mut e.mc, root_space_id, plasma.model.EVENT_SPACE_GROUPS, group_id, "{}")
+    e.store.delete_space_child(root_space_id, group_id) catch { err => fail Error.Store { err } }
+    e.store.delete_group_definition(root_space_id, group_id) catch { err => fail Error.Store { err } }
+    if lookup_room(mut e.store, group_id)? is .Some(grm) {
+        if grm.parent_space_id == .Some(root_space_id.clone()) {
+            grm.parent_space_id = .None
+            grm.direct_parent_space_id = .None
+            e.store.upsert_room(grm) catch { err => fail Error.Store { err } }
+        }
+    }
+    moved
+}
+
+/// Moves `room_id` between `Home` (`target_group_id == .None`) and any group Space under `root_space_id`.
+pub fn PlasmaEngine.move_channel_to_group(
+    mut e: PlasmaEngine,
+    root_space_id: str,
+    room_id: str,
+    target_group_id: Option<str>,
+) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let target_space = match target_group_id {
+        .Some(gid) if !gid.is_empty() => gid.clone()
+        _ => root_space_id.clone()
+    }
+    let via = load_via_for_room(mut e.store, room_id)?
+    if via.is_empty() { via.push(own_server_name(mgr.user_id)) }
+
+    // Inspect existing parent links under this community first (read-only) so we preserve sort_order/suggested,
+    // then WRITE destination links BEFORE detaching old ones so a failed move NEVER orphans the channel.
+    let root_children = e.store.load_space_children(root_space_id) catch { err => fail Error.Store { err } }
+    let candidate_parents: Vec<str> = [root_space_id.clone()]
+    for rc in root_children {
+        if !candidate_parents.contains(rc.child_id) {
+            candidate_parents.push(rc.child_id.clone())
+        }
+    }
+    let sort_order = ""
+    let suggested = false
+    let old_parents: Vec<str> = []
+    for pid in candidate_parents {
+        if pid == target_space { continue }
+        let p_children = e.store.load_space_children(pid) catch { err => fail Error.Store { err } }
+        for pc in p_children {
+            if pc.child_id == room_id {
+                if sort_order.is_empty() { sort_order = pc.sort_order.clone() }
+                if pc.suggested { suggested = true }
+                old_parents.push(pid.clone())
+                break
+            }
+        }
+    }
+
+    // 1. Add destination edge & reciprocal parent first.
+    plasma.matrix.set_space_child(mut e.mc, target_space, room_id, via.clone(), sort_order, suggested) catch {
+        err => fail Error.Matrix { err }
+    }
+    let _ = try plasma.matrix.set_space_parent(mut e.mc, room_id, target_space, via.clone(), true)
+    e.store.upsert_space_child(plasma.store.SpaceChildRow {
+        space_id: target_space.clone(),
+        child_id: room_id.clone(),
+        sort_order,
+        suggested,
+        via_json: std.json.encode(via),
+        origin_server_ts: now_ms(),
+    }) catch { err => fail Error.Store { err } }
+
+    // 2. Detach obsolete source edges only after destination succeeded.
+    for old_pid in old_parents {
+        if (try plasma.matrix.remove_space_child(mut e.mc, old_pid, room_id)) is .Ok(_) {
+            e.store.delete_space_child(old_pid, room_id) catch { err => fail Error.Store { err } }
+        }
+        let _ = try plasma.matrix.remove_space_parent(mut e.mc, room_id, old_pid)
+    }
+    if lookup_room(mut e.store, room_id)? is .Some(rm) {
+        rm.parent_space_id = .Some(target_space.clone())
+        rm.direct_parent_space_id = .Some(target_space)
+        e.store.upsert_room(rm) catch { err => fail Error.Store { err } }
+    }
+}
+
+pub fn PlasmaEngine.save_space_home(
+    mut e: PlasmaEngine,
+    space_id: str,
+    config: plasma.model.SpaceHomeConfig,
+) needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let encoded = plasma.model.encode_space_home_config(config)
+    let _ = plasma.matrix.send_state_event(mut e.mc, space_id, plasma.model.EVENT_SPACE_HOME, "", encoded) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.upsert_space_home(space_id, encoded) catch { err => fail Error.Store { err } }
+}
+
+pub fn PlasmaEngine.set_room_view(
+    mut e: PlasmaEngine,
+    room_id: str,
+    config: plasma.model.RoomViewConfig,
+) needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let encoded = plasma.model.encode_room_view_config(config)
+    let _ = plasma.matrix.send_state_event(mut e.mc, room_id, plasma.model.EVENT_ROOM_VIEW, "", encoded) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.upsert_room_view(room_id, encoded) catch { err => fail Error.Store { err } }
+}
+
+pub fn PlasmaEngine.create_forum_post(
+    mut e: PlasmaEngine,
+    room_id: str,
+    title: str,
+    body: str,
+    tags: Vec<str>,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    if title.trim().is_empty() { fail Error.InvalidState { message: "Post title cannot be empty" } }
+    let content = plasma.model.encode_forum_post_content(title, body, tags.view_of())
+    send_content(mut e, room_id, "m.room.message", content)?
+}
+
+pub fn PlasmaEngine.mark_mention_read(mut e: PlasmaEngine, room_id: str, event_id: str) needs { std.sys.Fs } fails { Error } {
+    e.store.mark_mention_read(room_id, event_id) catch { err => fail Error.Store { err } }
+}
+
+pub fn PlasmaEngine.mark_all_mentions_read(mut e: PlasmaEngine) needs { std.sys.Fs } fails { Error } {
+    e.store.mark_all_mentions_read() catch { err => fail Error.Store { err } }
+}
+
+// ── Phase 3: Calendar Events, Availability Grids, Tasks, Personal Collections & Stickers ──
+
+pub fn PlasmaEngine.create_calendar_event(
+    mut e: PlasmaEngine,
+    room_id: str,
+    title: str,
+    description: str,
+    location: str,
+    start_ts: i64,
+    end_ts: i64,
+    source_poll_id: Option<str>,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    if title.trim().is_empty() { fail Error.InvalidState { message: "Event title cannot be empty" } }
+    let content = plasma.model.encode_calendar_event(title, description, location, start_ts, end_ts, source_poll_id)
+    let ev_id = send_content(mut e, room_id, plasma.model.EVENT_CALENDAR, content)?
+    // For unencrypted public/community rooms, also mirror active event as room state (state_key = event_id)
+    // so late joiners immediately discover upcoming events with zero scrollback. Encrypted rooms stay 100% E2EE!
+    if lookup_room(mut e.store, room_id)? is .Some(rm) && !rm.is_encrypted {
+        if (try plasma.matrix.send_state_event(mut e.mc, room_id, plasma.model.EVENT_CALENDAR, ev_id, content)) is .Ok(_) {
+            if e.e2ee is .Some(mgr) {
+                let eff_end = if end_ts > start_ts { end_ts } else { start_ts + 3600000 }
+                let _ = try e.store.upsert_calendar_event(plasma.store.StoredCalendarEvent {
+                    room_id: room_id.clone(),
+                    event_id: ev_id.clone(),
+                    creator: mgr.user_id.clone(),
+                    created_ts: now_ms(),
+                    start_ts,
+                    end_ts: eff_end,
+                    content_json: content,
+                    is_state: true,
+                })
+            }
+        }
+    }
+    ev_id
+}
+
+pub fn PlasmaEngine.rsvp_calendar_event(
+    mut e: PlasmaEngine,
+    room_id: str,
+    event_id: str,
+    status: plasma.model.RsvpStatus,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    if event_id.trim().is_empty() { fail Error.InvalidState { message: "Missing calendar event id" } }
+    let content = plasma.model.encode_calendar_rsvp(event_id, status)
+    send_content(mut e, room_id, plasma.model.EVENT_CALENDAR_RSVP, content)?
+}
+
+pub fn PlasmaEngine.create_schedule_grid(
+    mut e: PlasmaEngine,
+    room_id: str,
+    title: str,
+    day_labels: Vec<str>,
+    slot_labels: Vec<str>,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    if title.trim().is_empty() { fail Error.InvalidState { message: "Schedule title cannot be empty" } }
+    if day_labels.is_empty() || slot_labels.is_empty() {
+        fail Error.InvalidState { message: "Schedule requires at least one day and one time slot" }
+    }
+    let content = plasma.model.encode_schedule_def(title, day_labels.view_of(), slot_labels.view_of())
+    send_content(mut e, room_id, plasma.model.EVENT_SCHEDULE, content)?
+}
+
+pub fn PlasmaEngine.submit_schedule_avail(
+    mut e: PlasmaEngine,
+    room_id: str,
+    schedule_event_id: str,
+    bitmask: u64,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    if schedule_event_id.trim().is_empty() { fail Error.InvalidState { message: "Missing schedule event id" } }
+    let content = plasma.model.encode_schedule_avail(schedule_event_id, bitmask)
+    send_content(mut e, room_id, plasma.model.EVENT_SCHEDULE_AVAIL, content)?
+}
+
+pub fn PlasmaEngine.create_task(
+    mut e: PlasmaEngine,
+    room_id: str,
+    title: str,
+    description: str,
+    column: plasma.model.TaskColumn,
+    assignee: str,
+    tags: Vec<str>,
+    source_event_id: Option<str>,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    if title.trim().is_empty() { fail Error.InvalidState { message: "Task title cannot be empty" } }
+    let content = plasma.model.encode_task_def(title, description, column, assignee, tags.view_of(), source_event_id)
+    send_content(mut e, room_id, plasma.model.EVENT_TASK, content)?
+}
+
+pub fn PlasmaEngine.update_task(
+    mut e: PlasmaEngine,
+    room_id: str,
+    task_event_id: str,
+    column: Option<plasma.model.TaskColumn>,
+    assignee: Option<str>,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    if task_event_id.trim().is_empty() { fail Error.InvalidState { message: "Missing task event id" } }
+    let content = plasma.model.encode_task_update(task_event_id, column, assignee)
+    send_content(mut e, room_id, plasma.model.EVENT_TASK_UPDATE, content)?
+}
+
+pub fn PlasmaEngine.save_personal_groups(
+    mut e: PlasmaEngine,
+    groups: Vec<plasma.model.PersonalGroup>,
+) needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(_mgr) = e.e2ee else { fail .NotLoggedIn }
+    let encoded = plasma.model.encode_personal_groups(groups.view_of())
+    plasma.matrix.set_account_data(mut e.mc, plasma.model.ACCOUNT_DATA_PERSONAL_GROUPS, encoded) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.set_account_data("", plasma.model.ACCOUNT_DATA_PERSONAL_GROUPS, encoded) catch {
+        err => fail Error.Store { err }
+    }
+}
+
+pub fn PlasmaEngine.send_sticker(
+    mut e: PlasmaEngine,
+    room_id: str,
+    body: str,
+    mxc_uri: str,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    if mxc_uri.trim().is_empty() { fail Error.InvalidState { message: "Sticker URL cannot be empty" } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("body", if body.trim().is_empty() { "Sticker" } else { body.trim() })
+    w.field_str("url", mxc_uri.trim())
+    w.key("info")
+    w.begin_object()
+    w.field_str("mimetype", "image/png")
+    w.field_u64("w", 128)
+    w.field_u64("h", 128)
+    w.end_object()
+    w.end_object()
+    send_content(mut e, room_id, plasma.model.EVENT_STICKER, w.finish())?
 }

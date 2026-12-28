@@ -8,6 +8,10 @@ priv fn on_view_explore_change(move ch: ui.FieldChange) -> PlasmaMsg {
     .DirectoryQueryChanged(move ch)
 }
 
+priv fn on_settings_search_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .SettingsSearchChanged(move ch)
+}
+
 priv fn settings_section_title(sec: SettingsSection) -> str {
     match sec {
         .Appearance => "Appearance"
@@ -243,12 +247,30 @@ pub fn draw_settings_view(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Pla
     let active_preset = plasma.model.normalize_theme_preset(prefs.theme_preset)
 
     v.col("settings_view", ui.Box { w: .Fill, h: .Fill, gap: SPACE_0, style: canvas_st }) { mut v =>
-        // Unified HEADER_H (56pt) top header bar with seamless 1pt bottom divider
+        // Unified HEADER_H (56pt) top header bar with Settings search box and seamless 1pt bottom divider
+        let srch_in_st = v.style(ui.Style {
+            bg: .Some(p.input_bg),
+            border_w: 1.0,
+            border: .Some(p.border),
+            hover_border: .Some(p.accent_border),
+            radius: R_MD,
+            pad: ui.Insets.xy(SPACE_12, SPACE_4),
+            color: .Some(p.text_primary),
+            caret_ink: .Some(p.accent),
+            font: ui.Font.sized(TYPE_UI, ui.FACE_REGULAR),
+        })
+        let srch_spec = ui.FieldSpec {
+            w: .Fixed { pt: if view_w < 540.0 { 148.0 } else { 220.0 } },
+            h: .Fixed { pt: CTRL_SM },
+            font: .Some(ui.Font.sized(TYPE_UI, ui.FACE_REGULAR)),
+            style: srch_in_st,
+        }
         v.row("settings_hdr", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: SPACE_12, style: hdr_st }) { mut v =>
             v.col("settings_hdr_titles", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
                 v.text("ttl", "Settings", hdr_title_st)
                 v.text("sub", settings_section_title(s.settings_section), hdr_sub_st)
             }
+            v.text_field("settings_search_in", "Search settings…", s.settings_search_field, srch_spec, on_settings_search_change)
             v.button_box("settings_close_btn", "x", .Fixed { pt: CTRL_SM }, .Fixed { pt: CTRL_SM }, close_btn_st, .SetWorkspaceView { view: .Chat })
         }
         v.rect("settings_hdr_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
@@ -393,6 +415,86 @@ priv fn draw_settings_content(
                             }
                         }
                     }
+                    // Accessibility Suite: Shaped Colorblind Status Dots, Hover-Only GIFs, Color Desaturation
+                    v.col("a11y_card", ui.Box { w: .Fill, gap: SPACE_12, style: card_st }) { mut v =>
+                        v.text("l", "ACCESSIBILITY", lbl_st)
+                        v.row("a11y_dots", ui.Box { w: .Fill, align: .Center, gap: SPACE_12 }) { mut v =>
+                            v.col("t", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_4 }) { mut v =>
+                                v.text("h", "Shaped Status Dots (Colorblind Safe)", row_lbl_st)
+                                v.text_box("s", "Distinguish Online (circle), Away (crescent), and Offline (ring) by shape", .Fill, .Hug, sec_sub_st)
+                                v.row("dots_preview", ui.Box { w: .Fill, align: .Center, gap: SPACE_16 }) { mut v =>
+                                    v.row("dp_on", ui.Box { w: .Hug, align: .Center, gap: SPACE_6 }) { mut v =>
+                                        draw_status_dot("d_on", .Online, prefs.shaped_status_dots, 12.0, p, mut v)
+                                        v.text("l", "Online", sec_sub_st)
+                                    }
+                                    v.row("dp_aw", ui.Box { w: .Hug, align: .Center, gap: SPACE_6 }) { mut v =>
+                                        draw_status_dot("d_aw", .Unavailable, prefs.shaped_status_dots, 12.0, p, mut v)
+                                        v.text("l", "Away", sec_sub_st)
+                                    }
+                                    v.row("dp_off", ui.Box { w: .Hug, align: .Center, gap: SPACE_6 }) { mut v =>
+                                        draw_status_dot("d_off", .Offline, prefs.shaped_status_dots, 12.0, p, mut v)
+                                        v.text("l", "Offline", sec_sub_st)
+                                    }
+                                }
+                            }
+                            v.button_box("btn_shaped_dots", if prefs.shaped_status_dots { "ON" } else { "OFF" }, .Hug, .Fixed { pt: CTRL_SM }, if prefs.shaped_status_dots { on_pill_st } else { off_pill_st }, .ToggleShapedStatusDots)
+                        }
+                        v.row("a11y_gifs", ui.Box { w: .Fill, align: .Center, gap: SPACE_12 }) { mut v =>
+                            v.col("t", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                                v.text("h", "Hover-Only Animated Media", row_lbl_st)
+                                v.text_box("s", "Keep animated GIFs paused until hovered to reduce visual motion", .Fill, .Hug, sec_sub_st)
+                            }
+                            v.button_box("btn_hover_gifs", if prefs.hover_only_gifs { "ON" } else { "OFF" }, .Hug, .Fixed { pt: CTRL_SM }, if prefs.hover_only_gifs { on_pill_st } else { off_pill_st }, .ToggleHoverOnlyGifs)
+                        }
+                        let d0 = prefs.desaturation < 0.12
+                        let d25 = prefs.desaturation >= 0.12 && prefs.desaturation < 0.37
+                        let d50 = prefs.desaturation >= 0.37 && prefs.desaturation < 0.62
+                        let d75 = prefs.desaturation >= 0.62 && prefs.desaturation < 0.87
+                        let d100 = prefs.desaturation >= 0.87
+                        v.col("a11y_desat", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                            v.text("h", "Color Desaturation", row_lbl_st)
+                            v.row("desat_btns", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                                v.button_box("ds_0", "0%", .Hug, .Fixed { pt: CTRL_SM }, if d0 { seg_active_st } else { seg_idle_st }, .SetDesaturation { amount: 0.0 })
+                                v.button_box("ds_25", "25%", .Hug, .Fixed { pt: CTRL_SM }, if d25 { seg_active_st } else { seg_idle_st }, .SetDesaturation { amount: 0.25 })
+                                v.button_box("ds_50", "50%", .Hug, .Fixed { pt: CTRL_SM }, if d50 { seg_active_st } else { seg_idle_st }, .SetDesaturation { amount: 0.50 })
+                                v.button_box("ds_75", "75%", .Hug, .Fixed { pt: CTRL_SM }, if d75 { seg_active_st } else { seg_idle_st }, .SetDesaturation { amount: 0.75 })
+                                v.button_box("ds_100", "100%", .Hug, .Fixed { pt: CTRL_SM }, if d100 { seg_active_st } else { seg_idle_st }, .SetDesaturation { amount: 1.0 })
+                            }
+                        }
+                    }
+
+                    // Customizable Group Navigation Keyboard Shortcuts
+                    v.col("shortcuts_card", ui.Box { w: .Fill, gap: SPACE_12, style: card_st }) { mut v =>
+                        v.text("l", "KEYBOARD SHORTCUTS · FAVORITE GROUPS", lbl_st)
+                        let cyc = prefs.shortcut_cycle_groups
+                        v.col("sc_cycle", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                            v.text("h", "Cycle Favorite Group Views", row_lbl_st)
+                            v.row("cyc_btns", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                                v.button_box("cy_tab", "Ctrl+Tab", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "ctrl+tab" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "ctrl+tab" })
+                                v.button_box("cy_cb", "Ctrl+[ / ]", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "ctrl+bracket" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "ctrl+bracket" })
+                                v.button_box("cy_ab", "Alt+[ / ]", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "alt+bracket" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "alt+bracket" })
+                                v.button_box("cy_off", "Off", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "off" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "off" })
+                            }
+                        }
+                        let unr = prefs.shortcut_next_unread_group
+                        v.col("sc_unread", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                            v.text("h", "Jump to Next Unread Group", row_lbl_st)
+                            v.row("unr_btns", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                                v.button_box("un_dn", "Ctrl+Shift+Down", .Hug, .Fixed { pt: CTRL_SM }, if unr == "ctrl+shift+down" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "ctrl+shift+down" })
+                                v.button_box("un_j", "Ctrl+J", .Hug, .Fixed { pt: CTRL_SM }, if unr == "ctrl+j" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "ctrl+j" })
+                                v.button_box("un_n", "Ctrl+Shift+N", .Hug, .Fixed { pt: CTRL_SM }, if unr == "ctrl+shift+n" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "ctrl+shift+n" })
+                                v.button_box("un_off", "Off", .Hug, .Fixed { pt: CTRL_SM }, if unr == "off" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "off" })
+                            }
+                        }
+                        v.row("sc_digits", ui.Box { w: .Fill, align: .Center, gap: SPACE_12 }) { mut v =>
+                            v.col("t", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                                v.text("h", "Direct Home & Favorite Group Jump (Ctrl+1..9)", row_lbl_st)
+                                v.text_box("s", "Ctrl+1 switches to Home & DMs; Ctrl+2..9 jumps straight to Favorite Groups 1..8", .Fill, .Hug, sec_sub_st)
+                            }
+                            v.button_box("btn_sc_digits", if prefs.shortcut_direct_group_digits { "ON" } else { "OFF" }, .Hug, .Fixed { pt: CTRL_SM }, if prefs.shortcut_direct_group_digits { on_pill_st } else { off_pill_st }, .ToggleGroupShortcutDigits)
+                        }
+                    }
+
                     if s.mode is .Slop {
                         v.row("slop_escape_card", ui.Box { w: .Fill, align: .Center, gap: SPACE_12, style: card_st }) { mut v =>
                             v.col("se_txt", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
@@ -656,6 +758,48 @@ priv fn draw_settings_content(
                             v.row("dm_apply_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_12 }) { mut v =>
                                 v.text_box("sum", dm_sum, .Fill, .Hug, sec_sub_st)
                                 v.button_box("apply_dms_btn", "Apply to all DMs", .Hug, .Fixed { pt: CTRL_MD }, apply_btn_st, .ApplyDefaultPushToAll { scope: .DirectMessages })
+                            }
+                        }
+                    }
+
+                    // Do Not Disturb (with room exceptions) & Timed Mutes ("Muted now")
+                    v.col("not_dnd_card", ui.Box { w: .Fill, gap: SPACE_12, style: card_st }) { mut v =>
+                        v.text("l", "DO NOT DISTURB & TIMED MUTES", lbl_st)
+                        v.row("dnd_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_12 }) { mut v =>
+                            v.col("t", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                                v.text("h", "Do Not Disturb", row_lbl_st)
+                                v.text_box("s", "Silence desktop notifications except for allowed rooms or people below.", .Fill, .Hug, sec_sub_st)
+                            }
+                            v.button_box("btn_dnd", if prefs.dnd_enabled { "ON" } else { "OFF" }, .Hug, .Fixed { pt: CTRL_SM }, if prefs.dnd_enabled { on_pill_st } else { off_pill_st }, .ToggleDnd)
+                        }
+                        if s.selected_room_id is .Some(cur_rid) {
+                            let is_exc = prefs.dnd_except_rooms.contains(cur_rid)
+                            let cur_name = cur_rid.clone()
+                            for r in s.snapshot.rooms {
+                                if r.room_id == cur_rid { cur_name = r.name.clone(); break }
+                            }
+                            v.row("dnd_exc_cur", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                                v.text("l", "Exception for #${ellipsize(cur_name, 22)}", body_st)
+                                v.space()
+                                v.button_box("btn_exc_cur", if is_exc { "Allowed" } else { "+ Allow" }, .Hug, .Fixed { pt: CTRL_SM }, if is_exc { seg_active_st } else { seg_idle_st }, .ToggleDndExceptRoom { room_id: cur_rid.clone() })
+                            }
+                        }
+                        let active_mutes = plasma.model.prune_expired_mutes(prefs.timed_mutes.view_of(), s.now_ms)
+                        v.text("ml", "MUTED NOW (${active_mutes.len()})", lbl_st)
+                        if active_mutes.is_empty() {
+                            v.text("no_m", "No timed room mutes active. Right-click any channel to mute for 1h, 8h, or 24h.", sec_sub_st)
+                        } else {
+                            for mi in 0..active_mutes.len() {
+                                let tm = active_mutes[mi]
+                                let rname = tm.room_id.clone()
+                                for r in s.snapshot.rooms {
+                                    if r.room_id == tm.room_id { rname = r.name.clone(); break }
+                                }
+                                v.row_at("tm_row", mi, ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                                    v.text("rn", "#${ellipsize(rname, 26)}", row_lbl_st)
+                                    v.space()
+                                    v.button_box("unmute_btn", "Unmute", .Hug, .Fixed { pt: CTRL_SM }, seg_idle_st, .ClearTimedMute { room_id: tm.room_id.clone() })
+                                }
                             }
                         }
                     }

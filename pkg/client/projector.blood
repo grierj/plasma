@@ -48,6 +48,30 @@ priv fn media_info(content: std.json.DocNode) -> Option<plasma.model.MediaInfo> 
         if info.get("size") is .Some(size) { media.size = size.as_u64() ?? 0 }
         if info.get("w") is .Some(w) { media.w = std.num.min(w.as_u64() ?? 0, 4294967295).to_u32() }
         if info.get("h") is .Some(h) { media.h = std.num.min(h.as_u64() ?? 0, 4294967295).to_u32() }
+        if info.get("duration") is .Some(dur) { media.duration_ms = dur.as_u64() ?? 0 }
+    }
+    if content.get("org.matrix.msc3245.voice").is_some() {
+        media.is_voice = true
+    }
+    if content.get("org.matrix.msc1767.audio") is .Some(aud) {
+        if aud.get("duration") is .Some(dur) {
+            let d = dur.as_u64() ?? 0
+            if d > 0 { media.duration_ms = d }
+        }
+        if aud.get("waveform") is .Some(wf) && wf.is_array() {
+            let raw_wf: Vec<u16> = []
+            let wit = wf.elems()
+            while wit.next(wf) is .Some(el) {
+                let sample = std.num.min(el.as_u64() ?? 0, 1024u64).to_u16()
+                raw_wf.push(sample)
+            }
+            if !raw_wf.is_empty() {
+                media.waveform = plasma.model.normalize_voice_waveform(raw_wf.view_of())
+            }
+        }
+    }
+    if media.is_voice && media.waveform.is_empty() {
+        media.waveform = plasma.model.normalize_voice_waveform([])
     }
     .Some(media)
 }
@@ -94,11 +118,32 @@ priv fn event_sender_trust(ev: plasma.store.StoredEvent, device_trust_map: Map<s
     device_trust_map.get_cloned("${ev.sender}\x00$key") ?? .Unverified
 }
 
+priv fn decode_via_json(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(doc) = try document(raw) else { return out }
+    let root = doc.root()
+    if !root.is_array() { return out }
+    let it = root.elems()
+    while it.next(root) is .Some(el) {
+        if el.as_str() is .Some(s) && !s.is_empty() {
+            out.push(s)
+        }
+    }
+    out
+}
+
 priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.model.RoomMember>,
     device_trust_map: Map<str, plasma.model.DeviceTrust>, pinned: [str], receipts: [plasma.model.ReadReceipt],
-    me: str) -> (Vec<plasma.model.TimelineItem>, Vec<plasma.model.ThreadSummary>) {
+    ref_relations: [plasma.store.StoredEventRelation], redaction_relations: [plasma.store.StoredEventRelation],
+    incomplete_polls: Set<str>, now_ts: i64,
+    room_pl: plasma.model.PowerLevels, room_is_encrypted: bool, me: str) -> (Vec<plasma.model.TimelineItem>, Vec<plasma.model.ThreadSummary>) {
     events.sort_by_key { ev => ev.origin_server_ts }
     let removed = redactions(events)
+    for rr in redaction_relations {
+        if !rr.root_event_id.is_empty() {
+            let _ = removed.insert(rr.root_event_id.clone())
+        }
+    }
     let pinned_set: Set<str> = Set.new()
     for pid in pinned { let _ = pinned_set.insert(pid.clone()) }
     let items: Vec<plasma.model.TimelineItem> = []
@@ -112,12 +157,206 @@ priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.
         }
     }
 
+    // Pre-collect interactive reference-backed cards: Polls, Calendar Events, Availability Grids, and Tasks.
+    let poll_defs: Map<str, plasma.model.PollDefinition> = Map.new()
+    let poll_creators_all: Map<str, str> = Map.new()
+    let poll_votes_by_id: Map<str, Vec<plasma.model.PollVoteEvent>> = Map.new()
+    let poll_ends_by_id: Map<str, Vec<plasma.model.PollEndEvent>> = Map.new()
+    let polls_with_undecrypted: Set<str> = Set.new()
+    let cal_defs: Map<str, plasma.model.CalendarEventDef> = Map.new()
+    let cal_rsvps_by_id: Map<str, Vec<plasma.model.CalendarRsvpEvent>> = Map.new()
+    let sched_defs: Map<str, plasma.model.ScheduleDef> = Map.new()
+    let sched_avails_by_id: Map<str, Vec<plasma.model.ScheduleAvailEvent>> = Map.new()
+    let task_defs: Map<str, plasma.model.TaskDef> = Map.new()
+    let task_updates_by_id: Map<str, Vec<plasma.model.TaskUpdateEvent>> = Map.new()
+    let seen_ref_rel_ids: Set<str> = Set.new()
+
+    for ev in events {
+        // Fast-skip ordinary unencrypted AND encrypted text messages without full JSON DOM parsing!
+        if ev.decrypted_json is .Some(dj) {
+            if !dj.contains(".poll.start")
+                && !dj.contains("\"m.poll\"")
+                && !dj.contains(plasma.model.EVENT_CALENDAR)
+                && !dj.contains(plasma.model.EVENT_SCHEDULE)
+                && !dj.contains(plasma.model.EVENT_TASK)
+            {
+                continue
+            }
+        } else if !plasma.model.is_poll_start_type(ev.event_type)
+            && ev.event_type != plasma.model.EVENT_CALENDAR
+            && ev.event_type != plasma.model.EVENT_SCHEDULE
+            && ev.event_type != plasma.model.EVENT_TASK
+        {
+            continue
+        }
+        let .Ok(doc) = try document(ev.decrypted_json.clone() ?? ev.raw_json.clone()) else { continue }
+        let root = doc.root()
+        let kind = field(root, "type") ?? ev.event_type.clone()
+        if plasma.model.is_poll_start_type(kind) {
+            poll_creators_all.insert(ev.event_id.clone(), ev.sender.clone())
+            if removed.contains(ev.event_id) { continue }
+            let .Some(content) = root.get("content") else { continue }
+            if plasma.model.decode_poll_start(ev.event_id, ev.room_id, ev.sender, ev.origin_server_ts, content.encode()) is .Some(pdef) {
+                poll_defs.insert(ev.event_id.clone(), pdef)
+            }
+        } else if kind == plasma.model.EVENT_CALENDAR && !removed.contains(ev.event_id) {
+            let .Some(content) = root.get("content") else { continue }
+            if plasma.model.decode_calendar_event(ev.event_id, ev.room_id, ev.sender, ev.origin_server_ts, content.encode()) is .Some(cdef) {
+                cal_defs.insert(ev.event_id.clone(), cdef)
+            }
+        } else if kind == plasma.model.EVENT_SCHEDULE && !removed.contains(ev.event_id) {
+            let .Some(content) = root.get("content") else { continue }
+            if plasma.model.decode_schedule_def(ev.event_id, ev.room_id, ev.sender, ev.origin_server_ts, content.encode()) is .Some(sdef) {
+                sched_defs.insert(ev.event_id.clone(), sdef)
+            }
+        } else if kind == plasma.model.EVENT_TASK && !removed.contains(ev.event_id) {
+            let .Some(content) = root.get("content") else { continue }
+            if plasma.model.decode_task_def(ev.event_id, ev.room_id, ev.sender, ev.origin_server_ts, content.encode()) is .Some(tdef) {
+                task_defs.insert(ev.event_id.clone(), tdef)
+            }
+        }
+    }
+
+    let has_any_ref_cards = !poll_defs.is_empty() || !cal_defs.is_empty() || !sched_defs.is_empty() || !task_defs.is_empty()
+    if has_any_ref_cards {
+        for rel in ref_relations {
+            if seen_ref_rel_ids.contains(rel.event_id) { continue }
+            let _ = seen_ref_rel_ids.insert(rel.event_id.clone())
+            let is_red = removed.contains(rel.event_id)
+            if rel.event_type == "m.room.encrypted" && !is_red && !rel.root_event_id.is_empty() {
+                let _ = polls_with_undecrypted.insert(rel.root_event_id.clone())
+            } else if plasma.model.is_poll_response_type(rel.event_type) {
+                if plasma.model.decode_poll_response(rel.event_id, rel.sender, rel.origin_server_ts, rel.content_json, is_red) is .Some((pid, vote)) {
+                    let list = poll_votes_by_id.remove(pid) ?? []
+                    list.push(vote)
+                    poll_votes_by_id.insert(pid, list)
+                }
+            } else if plasma.model.is_poll_end_type(rel.event_type) {
+                let can_close = match poll_defs.get_view(rel.root_event_id) {
+                    .Some(pd) => rel.sender == pd.creator || room_pl.can_redact(rel.sender)
+                    .None => room_pl.can_redact(rel.sender)
+                }
+                if plasma.model.decode_poll_end(rel.event_id, rel.sender, rel.origin_server_ts, rel.content_json, can_close, is_red) is .Some((pid, end_ev)) {
+                    let list = poll_ends_by_id.remove(pid) ?? []
+                    list.push(end_ev)
+                    poll_ends_by_id.insert(pid, list)
+                }
+            } else if rel.event_type == plasma.model.EVENT_CALENDAR_RSVP {
+                if plasma.model.decode_calendar_rsvp(rel.event_id, rel.sender, rel.origin_server_ts, rel.content_json, is_red) is .Some((cid, rsvp)) {
+                    let list = cal_rsvps_by_id.remove(cid) ?? []
+                    list.push(rsvp)
+                    cal_rsvps_by_id.insert(cid, list)
+                }
+            } else if rel.event_type == plasma.model.EVENT_SCHEDULE_AVAIL {
+                if plasma.model.decode_schedule_avail(rel.event_id, rel.sender, rel.origin_server_ts, rel.content_json, is_red) is .Some((sid, avail)) {
+                    let list = sched_avails_by_id.remove(sid) ?? []
+                    list.push(avail)
+                    sched_avails_by_id.insert(sid, list)
+                }
+            } else if rel.event_type == plasma.model.EVENT_TASK_UPDATE {
+                if plasma.model.decode_task_update(rel.event_id, rel.sender, rel.origin_server_ts, rel.content_json, is_red) is .Some((tid, upd)) {
+                    let list = task_updates_by_id.remove(tid) ?? []
+                    list.push(upd)
+                    task_updates_by_id.insert(tid, list)
+                }
+            }
+        }
+
+        for ev in events {
+            if seen_ref_rel_ids.contains(ev.event_id) { continue }
+            if room_is_encrypted && ev.decrypted_json.is_none() { continue }
+            if ev.decrypted_json is .Some(dj) {
+                if !dj.contains(".poll.")
+                    && !dj.contains(plasma.model.EVENT_CALENDAR_RSVP)
+                    && !dj.contains(plasma.model.EVENT_SCHEDULE_AVAIL)
+                    && !dj.contains(plasma.model.EVENT_TASK_UPDATE)
+                {
+                    continue
+                }
+            } else if !plasma.model.is_poll_response_type(ev.event_type)
+                && !plasma.model.is_poll_end_type(ev.event_type)
+                && ev.event_type != plasma.model.EVENT_CALENDAR_RSVP
+                && ev.event_type != plasma.model.EVENT_SCHEDULE_AVAIL
+                && ev.event_type != plasma.model.EVENT_TASK_UPDATE
+            {
+                continue
+            }
+            let .Ok(doc) = try document(ev.decrypted_json.clone() ?? ev.raw_json.clone()) else { continue }
+            let root = doc.root()
+            let kind = field(root, "type") ?? ev.event_type.clone()
+            let .Some(content) = root.get("content") else { continue }
+            let is_red = removed.contains(ev.event_id)
+            if plasma.model.is_poll_response_type(kind) {
+                let _ = seen_ref_rel_ids.insert(ev.event_id.clone())
+                if plasma.model.decode_poll_response(ev.event_id, ev.sender, ev.origin_server_ts, content.encode(), is_red) is .Some((pid, vote)) {
+                    let list = poll_votes_by_id.remove(pid) ?? []
+                    list.push(vote)
+                    poll_votes_by_id.insert(pid, list)
+                }
+            } else if plasma.model.is_poll_end_type(kind) {
+                let _ = seen_ref_rel_ids.insert(ev.event_id.clone())
+                let target_pid = if content.get("m.relates_to") is .Some(r) { value(r, "event_id") } else { "" }
+                let can_close = match poll_defs.get_view(target_pid) {
+                    .Some(pd) => ev.sender == pd.creator || room_pl.can_redact(ev.sender)
+                    .None => room_pl.can_redact(ev.sender)
+                }
+                if plasma.model.decode_poll_end(ev.event_id, ev.sender, ev.origin_server_ts, content.encode(), can_close, is_red) is .Some((pid, end_ev)) {
+                    let list = poll_ends_by_id.remove(pid) ?? []
+                    list.push(end_ev)
+                    poll_ends_by_id.insert(pid, list)
+                }
+            } else if kind == plasma.model.EVENT_CALENDAR_RSVP {
+                let _ = seen_ref_rel_ids.insert(ev.event_id.clone())
+                if plasma.model.decode_calendar_rsvp(ev.event_id, ev.sender, ev.origin_server_ts, content.encode(), is_red) is .Some((cid, rsvp)) {
+                    let list = cal_rsvps_by_id.remove(cid) ?? []
+                    list.push(rsvp)
+                    cal_rsvps_by_id.insert(cid, list)
+                }
+            } else if kind == plasma.model.EVENT_SCHEDULE_AVAIL {
+                let _ = seen_ref_rel_ids.insert(ev.event_id.clone())
+                if plasma.model.decode_schedule_avail(ev.event_id, ev.sender, ev.origin_server_ts, content.encode(), is_red) is .Some((sid, avail)) {
+                    let list = sched_avails_by_id.remove(sid) ?? []
+                    list.push(avail)
+                    sched_avails_by_id.insert(sid, list)
+                }
+            } else if kind == plasma.model.EVENT_TASK_UPDATE {
+                let _ = seen_ref_rel_ids.insert(ev.event_id.clone())
+                if plasma.model.decode_task_update(ev.event_id, ev.sender, ev.origin_server_ts, content.encode(), is_red) is .Some((tid, upd)) {
+                    let list = task_updates_by_id.remove(tid) ?? []
+                    list.push(upd)
+                    task_updates_by_id.insert(tid, list)
+                }
+            }
+        }
+    }
+
     for ev in events {
         let .Ok(doc) = try document(ev.decrypted_json.clone() ?? ev.raw_json.clone()) else { continue }
         let root = doc.root()
         let kind = field(root, "type") ?? ev.event_type.clone()
         let .Some(content) = root.get("content") else { continue }
         let redacted = removed.contains(ev.event_id)
+
+        // Suppress background poll vote/end and Phase 3 coordination relation events from visible stream.
+        if plasma.model.is_poll_response_type(kind)
+            || plasma.model.is_poll_end_type(kind)
+            || kind == plasma.model.EVENT_CALENDAR_RSVP
+            || kind == plasma.model.EVENT_SCHEDULE_AVAIL
+            || kind == plasma.model.EVENT_TASK_UPDATE
+        {
+            continue
+        }
+
+        // Collapse optional compatibility fallback text message when its paired native poll exists (even if redacted).
+        if kind == "m.room.message" && !redacted && !poll_creators_all.is_empty() {
+            let pref = value(content, plasma.model.POLL_REF_KEY)
+            if !pref.is_empty() {
+                if poll_creators_all.get_view(pref) is .Some(creator) && creator == ev.sender {
+                    continue
+                }
+            }
+        }
+
         let item = plasma.model.TimelineItem {
             room_id: ev.room_id.clone(),
             event_id: ev.event_id.clone(),
@@ -155,6 +394,99 @@ priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.
                 }
             }
         }
+        if plasma.model.is_poll_start_type(kind) {
+            if redacted {
+                item.kind = .Redacted
+            } else if poll_defs.remove(ev.event_id) is .Some(pdef) {
+                let votes = poll_votes_by_id.remove(ev.event_id) ?? []
+                let ends = poll_ends_by_id.remove(ev.event_id) ?? []
+                let is_inc = incomplete_polls.contains(ev.event_id) || polls_with_undecrypted.contains(ev.event_id)
+                let pview = plasma.model.reduce_poll_with_status(pdef, votes.view_of(), ends.view_of(), member_names, me, now_ts, is_inc)
+                item.kind = .Poll
+                item.body = pdef.question.clone()
+                item.poll = .Some(pview)
+                let trust = event_sender_trust(ev, device_trust_map)
+                item.sender_trust = trust
+                item.verified_sender = trust == .VerifiedCrossSigned || trust == .VerifiedLocal
+            } else {
+                continue
+            }
+            indexes.insert(ev.event_id.clone(), items.len())
+            items.push(item)
+            continue
+        }
+        if kind == plasma.model.EVENT_CALENDAR {
+            if redacted {
+                item.kind = .Redacted
+            } else if cal_defs.remove(ev.event_id) is .Some(cdef) {
+                let rsvps = cal_rsvps_by_id.remove(ev.event_id) ?? []
+                let cview = plasma.model.reduce_calendar_event(cdef, rsvps.view_of(), me)
+                item.kind = .CalendarEvent
+                item.body = cview.title.clone()
+                item.calendar_event = .Some(cview)
+                let trust = event_sender_trust(ev, device_trust_map)
+                item.sender_trust = trust
+                item.verified_sender = trust == .VerifiedCrossSigned || trust == .VerifiedLocal
+            } else {
+                continue
+            }
+            indexes.insert(ev.event_id.clone(), items.len())
+            items.push(item)
+            continue
+        }
+        if kind == plasma.model.EVENT_SCHEDULE {
+            if redacted {
+                item.kind = .Redacted
+            } else if sched_defs.remove(ev.event_id) is .Some(sdef) {
+                let avails = sched_avails_by_id.remove(ev.event_id) ?? []
+                let sview = plasma.model.reduce_schedule(sdef, avails.view_of(), me)
+                item.kind = .ScheduleGrid
+                item.body = sview.title.clone()
+                item.schedule = .Some(sview)
+                let trust = event_sender_trust(ev, device_trust_map)
+                item.sender_trust = trust
+                item.verified_sender = trust == .VerifiedCrossSigned || trust == .VerifiedLocal
+            } else {
+                continue
+            }
+            indexes.insert(ev.event_id.clone(), items.len())
+            items.push(item)
+            continue
+        }
+        if kind == plasma.model.EVENT_TASK {
+            if redacted {
+                item.kind = .Redacted
+            } else if task_defs.remove(ev.event_id) is .Some(tdef) {
+                let updates = task_updates_by_id.remove(ev.event_id) ?? []
+                let tview = plasma.model.reduce_task(tdef, updates.view_of())
+                item.kind = .TaskItem
+                item.body = tview.title.clone()
+                item.task = .Some(tview)
+                let trust = event_sender_trust(ev, device_trust_map)
+                item.sender_trust = trust
+                item.verified_sender = trust == .VerifiedCrossSigned || trust == .VerifiedLocal
+            } else {
+                continue
+            }
+            indexes.insert(ev.event_id.clone(), items.len())
+            items.push(item)
+            continue
+        }
+        if kind == plasma.model.EVENT_STICKER {
+            if redacted {
+                item.kind = .Redacted
+            } else {
+                item.kind = .Sticker
+                item.body = value(content, "body")
+                item.media = media_info(content)
+                let trust = event_sender_trust(ev, device_trust_map)
+                item.sender_trust = trust
+                item.verified_sender = trust == .VerifiedCrossSigned || trust == .VerifiedLocal
+            }
+            indexes.insert(ev.event_id.clone(), items.len())
+            items.push(item)
+            continue
+        }
         if kind != "m.room.message" && kind != "m.room.encrypted" { continue }
         if redacted {
             item.kind = .Redacted
@@ -164,6 +496,10 @@ priv fn timeline(mut events: Vec<plasma.store.StoredEvent>, members: Vec<plasma.
             item.kind = message_kind(value(content, "msgtype"))
             render_body(mut item, content)
             item.media = media_info(content)
+            // Only serialize & decode forum post metadata when the event actually carries it!
+            if content.get(plasma.model.POST_EXT_KEY).is_some() {
+                item.forum_post = plasma.model.decode_forum_post_meta(content.encode())
+            }
             let trust = event_sender_trust(ev, device_trust_map)
             item.sender_trust = trust
             item.verified_sender = trust == .VerifiedCrossSigned || trust == .VerifiedLocal
@@ -409,22 +745,74 @@ pub fn project_snapshot_with_presence(
     }
     let rooms = store.load_rooms() catch { err => fail Error.Store { err } }
     let children = store.load_all_space_children() catch { err => fail Error.Store { err } }
+    let stored_group_defs = store.load_all_group_definitions() catch { err => fail Error.Store { err } }
+    let room_view_map = store.load_all_room_views() catch { err => fail Error.Store { err } }
+    let space_home_map = store.load_all_space_homes() catch { err => fail Error.Store { err } }
+    let stored_hier = store.load_all_hierarchy_rows() catch { err => fail Error.Store { err } }
+    let discovered_rooms: Vec<plasma.model.DiscoveredRoom> = []
+    for hr in stored_hier {
+        discovered_rooms.push(plasma.model.DiscoveredRoom {
+            space_id: hr.space_id.clone(),
+            room_id: hr.room_id.clone(),
+            name: hr.name.clone(),
+            topic: hr.topic.clone(),
+            is_space: hr.is_space,
+            parent_id: hr.parent_id.clone(),
+            sort_order: hr.sort_order.clone(),
+            suggested: hr.suggested,
+            via: decode_via_json(hr.via_json),
+        })
+    }
+    snap.discovered_rooms = discovered_rooms.clone()
+    let last_now_ts = std.num.parse_i64((store.get_meta("last_clock_ms") catch { err => fail Error.Store { err } }) ?? "0") ?? 0
+    let space_edges: Vec<plasma.model.SpaceEdge> = []
+    for ch in children {
+        space_edges.push(plasma.model.SpaceEdge {
+            space_id: ch.space_id.clone(),
+            child_id: ch.child_id.clone(),
+            sort_order: ch.sort_order.clone(),
+            suggested: ch.suggested,
+            via: decode_via_json(ch.via_json),
+            origin_server_ts: ch.origin_server_ts,
+        })
+    }
+    let group_defs: Vec<plasma.model.GroupDefinition> = []
+    for gd in stored_group_defs {
+        if plasma.model.decode_group_definition(gd.space_id, gd.group_id, gd.content_json) is .Some(parsed) {
+            group_defs.push(parsed)
+        }
+    }
+
+    // Pre-index space_children by child_id so room parent lookup is O(1) instead of O(R * E).
+    let child_parent_map: Map<str, (str, str)> = Map.new()
+    for ch in children {
+        if !child_parent_map.contains(ch.child_id) {
+            child_parent_map.insert(ch.child_id.clone(), (ch.space_id.clone(), ch.sort_order.clone()))
+        }
+    }
+
+    let all_space_rooms: Vec<plasma.model.RoomSummary> = []
+    let joined_space_ids: Set<str> = Set.new()
     let joined_room_ids: Set<str> = Set.new()
     for room in mut rooms {
         hydrate_room(mut store, mut room)?
         if room.kind == .Space {
-            let space = plasma.model.SpaceSummary {
-                space_id: room.room_id.clone(), name: room.name.clone(), initials: initials(room.name),
-                topic: room.topic.clone(), avatar_mxc: room.avatar_mxc.clone()
-            }
-            for child in children {
-                if child.space_id == room.room_id { space.child_room_ids.push(child.child_id.clone()) }
-            }
-            snap.spaces.push(space)
+            let _ = joined_space_ids.insert(room.room_id.clone())
+            all_space_rooms.push(room.clone())
             continue
         }
-        for child in children {
-            if child.child_id == room.room_id && room.parent_space_id.is_none() { room.parent_space_id = .Some(child.space_id.clone()) }
+        if room_view_map.get_view(room.room_id) is .Some(rv_json) {
+            room.view_config = plasma.model.decode_room_view_config(rv_json)
+        }
+        if child_parent_map.get_view(room.room_id) is .Some(cp) {
+            if room.parent_space_id.is_none() { room.parent_space_id = .Some(cp.0.clone()) }
+            if room.direct_parent_space_id.is_none() { room.direct_parent_space_id = .Some(cp.0.clone()) }
+            if room.sort_order.is_empty() && !cp.1.is_empty() {
+                room.sort_order = cp.1.clone()
+            }
+        }
+        if room.direct_parent_space_id.is_none() {
+            room.direct_parent_space_id = room.parent_space_id.clone()
         }
         let members = store.load_members(room.room_id) catch { err => fail Error.Store { err } }
         for member in mut members {
@@ -447,7 +835,61 @@ pub fn project_snapshot_with_presence(
         let limit = std.num.min(std.num.parse_u64(window ?? "200") ?? 200, 1000u64)
         let events = store.load_recent_events(room.room_id, limit) catch { err => fail Error.Store { err } }
         let receipts = store.load_read_receipts(room.room_id) catch { err => fail Error.Store { err } }
-        let (items, threads) = timeline(mut events, members, device_trust_map, room.pinned_event_ids, receipts, me)
+        // Only query m.reference relations when the loaded window actually contains a poll or
+        // Phase 3 coordination card (or an encrypted event whose plaintext contains one).
+        let window_may_have_poll = false
+        let window_may_have_refs = false
+        for ev in events {
+            if plasma.model.is_poll_start_type(ev.event_type) {
+                window_may_have_poll = true
+                window_may_have_refs = true
+                break
+            }
+            if ev.event_type == plasma.model.EVENT_CALENDAR
+                || ev.event_type == plasma.model.EVENT_SCHEDULE
+                || ev.event_type == plasma.model.EVENT_TASK
+            {
+                window_may_have_refs = true
+            }
+            if ev.decrypted_json is .Some(dj) {
+                if dj.contains(".poll.start") || dj.contains("\"m.poll\"") {
+                    window_may_have_poll = true
+                    window_may_have_refs = true
+                    break
+                }
+                if dj.contains(plasma.model.EVENT_CALENDAR)
+                    || dj.contains(plasma.model.EVENT_SCHEDULE)
+                    || dj.contains(plasma.model.EVENT_TASK)
+                {
+                    window_may_have_refs = true
+                }
+            }
+        }
+        let ref_rels: Vec<plasma.store.StoredEventRelation> = if window_may_have_refs {
+            store.load_room_relations(room.room_id, "m.reference") catch { err => fail Error.Store { err } }
+        } else {
+            []
+        }
+        let red_rels = store.load_room_relations(room.room_id, "m.redaction") catch { err => fail Error.Store { err } }
+        let inc_polls: Set<str> = if window_may_have_poll {
+            store.load_incomplete_poll_ids(room.room_id) catch { err => fail Error.Store { err } }
+        } else {
+            Set.new()
+        }
+        let (items, threads) = timeline(
+            mut events,
+            members,
+            device_trust_map,
+            room.pinned_event_ids,
+            receipts,
+            ref_rels.view_of(),
+            red_rels.view_of(),
+            inc_polls,
+            last_now_ts,
+            room.power_levels,
+            room.is_encrypted,
+            me,
+        )
         if !items.is_empty() {
             let last = items.len() - 1
             room.last_message_preview = items[last].body.clone()
@@ -462,16 +904,126 @@ pub fn project_snapshot_with_presence(
         snap.audit_by_room.insert(room.room_id.clone(), audit)
         snap.rooms.push(room.clone())
     }
-    for space in mut snap.spaces {
-        for room in snap.rooms {
-            if room.parent_space_id == .Some(space.space_id.clone()) && !space.child_room_ids.contains(room.room_id) {
-                space.child_room_ids.push(room.room_id.clone())
+
+    // Identify nested child Group Spaces so they appear inside their parent Space's group strip
+    // rather than cluttering the top-level left Space rail. Guard against pure cycles (A -> B -> A)
+    // so every cyclic Space component still keeps a deterministic root representative on the rail.
+    let child_group_space_ids: Set<str> = Set.new()
+    for edge in space_edges {
+        if joined_space_ids.contains(edge.space_id) && joined_space_ids.contains(edge.child_id) && edge.space_id != edge.child_id {
+            let _ = child_group_space_ids.insert(edge.child_id.clone())
+        }
+    }
+    for sp in all_space_rooms {
+        if sp.parent_space_id is .Some(ps) && joined_space_ids.contains(ps) && ps != sp.room_id {
+            let _ = child_group_space_ids.insert(sp.room_id.clone())
+        }
+    }
+    if !all_space_rooms.is_empty() {
+        let has_any_root = for sp in all_space_rooms {
+            if !child_group_space_ids.contains(sp.room_id) { break true }
+        } else {
+            false
+        }
+        if !has_any_root {
+            let best_id = all_space_rooms[0].room_id.clone()
+            for sp in all_space_rooms {
+                if sp.room_id < best_id { best_id = sp.room_id.clone() }
             }
-            if space.child_room_ids.contains(room.room_id) {
-                space.unread_count += room.unread_count
-                space.highlight_count += room.highlight_count
+            let _ = child_group_space_ids.remove(best_id)
+        }
+    }
+
+    // Build root Space summaries with cycle-safe Group projection and deduplicated unread totals.
+    let room_to_root_space: Map<str, str> = Map.new()
+    let room_to_group: Map<str, (str, str)> = Map.new()
+    for sp in all_space_rooms {
+        if child_group_space_ids.contains(sp.room_id) { continue }
+        let raw_sub = (store.get_account_data(sp.room_id, plasma.model.ACCOUNT_DATA_GROUP_SUBS) catch { err => fail Error.Store { err } }) ?? "{}"
+        let sub = plasma.model.decode_group_subscription(raw_sub)
+        let proj = plasma.model.project_space_groups_with_hierarchy(
+            sp.room_id,
+            all_space_rooms.view_of(),
+            snap.rooms.view_of(),
+            space_edges.view_of(),
+            group_defs.view_of(),
+            sub,
+            discovered_rooms.view_of(),
+        )
+        let all_children: Vec<str> = proj.home_room_ids.clone()
+        for rid in proj.home_room_ids {
+            room_to_root_space.insert(rid.clone(), sp.room_id.clone())
+        }
+        for g in proj.groups {
+            for cid in g.channel_ids {
+                if !all_children.contains(cid) { all_children.push(cid.clone()) }
+                room_to_root_space.insert(cid.clone(), sp.room_id.clone())
+                room_to_group.insert(cid.clone(), (g.group_id.clone(), g.name.clone()))
+                for r in mut snap.rooms {
+                    if r.room_id == cid {
+                        if !r.group_ids.contains(g.group_id) { r.group_ids.push(g.group_id.clone()) }
+                        r.parent_space_id = .Some(sp.room_id.clone())
+                        break
+                    }
+                }
             }
         }
+        let home_cfg: Option<plasma.model.SpaceHomeConfig> = match space_home_map.get_cloned(sp.room_id) {
+            .Some(hj) => plasma.model.decode_space_home_config(hj)
+            .None => .None
+        }
+        snap.spaces.push(plasma.model.SpaceSummary {
+            space_id: sp.room_id.clone(),
+            name: sp.name.clone(),
+            initials: initials(sp.name),
+            topic: sp.topic.clone(),
+            avatar_mxc: sp.avatar_mxc.clone(),
+            child_room_ids: move all_children,
+            home_room_ids: move proj.home_room_ids,
+            groups: move proj.groups,
+            home_config: home_cfg,
+            can_manage: !me.is_empty() && sp.power_levels.can_edit_power_levels(me),
+            unread_count: proj.total_unread,
+            highlight_count: proj.total_highlight,
+        })
+    }
+
+    // Project global Mentions Inbox from local decrypted mentions_index.
+    let room_name_map: Map<str, str> = Map.new()
+    for r in snap.rooms { room_name_map.insert(r.room_id.clone(), r.name.clone()) }
+    let stored_mentions = store.load_mentions(100) catch { err => fail Error.Store { err } }
+    for m in stored_mentions {
+        let rname = room_name_map.get_cloned(m.room_id) ?? m.room_id.clone()
+        let sname = m.sender.clone()
+        if snap.members_by_room.get_view(m.room_id) is .Some(mems) {
+            for mi in 0..mems.len() {
+                if mems[mi].user_id == m.sender && !mems[mi].display_name.is_empty() {
+                    sname = mems[mi].display_name.clone()
+                    break
+                }
+            }
+        }
+        let sp_id = room_to_root_space.get_cloned(m.room_id)
+        let grp_id: Option<str> = .None
+        let grp_name = if sp_id.is_some() { "Home" } else { "" }
+        if room_to_group.get_cloned(m.room_id) is .Some((gid, gname)) {
+            grp_id = .Some(gid)
+            grp_name = gname
+        }
+        snap.mentions.push(plasma.model.MentionItem {
+            room_id: m.room_id.clone(),
+            room_name: rname,
+            space_id: sp_id,
+            group_id: grp_id,
+            group_name: grp_name,
+            event_id: m.event_id.clone(),
+            sender: m.sender.clone(),
+            sender_name: sname,
+            body: m.body.clone(),
+            ts: m.origin_server_ts,
+            kind: m.kind,
+            is_read: m.is_read,
+        })
     }
     let stored_invites = load_stored_invites(mut store)?
     for inv in stored_invites {
@@ -485,6 +1037,79 @@ pub fn project_snapshot_with_presence(
             topic: inv.topic.clone(),
             is_encrypted: inv.is_encrypted,
         })
+    }
+    let raw_fav_groups = (store.get_account_data("", plasma.model.ACCOUNT_DATA_FAVORITE_GROUPS) catch { err => fail Error.Store { err } }) ?? "{}"
+    snap.favorite_groups = plasma.model.decode_favorite_groups(raw_fav_groups)
+    let raw_personal_groups = (store.get_account_data("", plasma.model.ACCOUNT_DATA_PERSONAL_GROUPS) catch { err => fail Error.Store { err } }) ?? "{}"
+    snap.personal_groups = plasma.model.decode_personal_groups(raw_personal_groups)
+    if (store.get_account_data("", plasma.model.ACCOUNT_DATA_USER_EMOTES) catch { err => fail Error.Store { err } }) is .Some(ue_json) {
+        if plasma.model.decode_emote_pack("user_emotes", .None, ue_json) is .Some(upack) {
+            snap.custom_emote_packs.push(upack)
+        }
+    }
+    let room_emote_rows = store.load_room_account_data_by_type(plasma.model.EVENT_ROOM_EMOTES) catch { err => fail Error.Store { err } }
+    for pair in room_emote_rows {
+        let rid = pair.0
+        let re_json = pair.1
+        if !joined_room_ids.contains(rid) { continue }
+        if plasma.model.decode_emote_pack("room:${rid}", .Some(rid.clone()), re_json) is .Some(rpack) {
+            snap.custom_emote_packs.push(rpack)
+        }
+    }
+
+    // Project persistent scrollback-independent Calendar Events Hub (indexed in `calendar_events`).
+    let stored_cals = store.load_all_calendar_events() catch { err => fail Error.Store { err } }
+    if !stored_cals.is_empty() {
+        let room_enc_map: Map<str, bool> = Map.new()
+        for r in snap.rooms { room_enc_map.insert(r.room_id.clone(), r.is_encrypted) }
+        let cal_rooms: Set<str> = Set.new()
+        for sc in stored_cals {
+            if room_name_map.contains(sc.room_id) {
+                let _ = cal_rooms.insert(sc.room_id.clone())
+            }
+        }
+        let rsvps_by_key: Map<str, Vec<plasma.model.CalendarRsvpEvent>> = Map.new()
+        let redacted_by_room: Map<str, Set<str>> = Map.new()
+        cal_rooms.for_each { rid =>
+            let red_set: Set<str> = Set.new()
+            let r_reds = (try store.load_room_relations(rid, "m.redaction")).ok() ?? []
+            for rr in r_reds {
+                if !rr.root_event_id.is_empty() { let _ = red_set.insert(rr.root_event_id.clone()) }
+            }
+            let r_refs = (try store.load_room_relations(rid, "m.reference")).ok() ?? []
+            for rel in r_refs {
+                if rel.event_type != plasma.model.EVENT_CALENDAR_RSVP { continue }
+                let is_red = red_set.contains(rel.event_id)
+                if plasma.model.decode_calendar_rsvp(rel.event_id, rel.sender, rel.origin_server_ts, rel.content_json, is_red) is .Some((cid, rsvp)) {
+                    let rk = "${rid}\x00${cid}"
+                    let list = rsvps_by_key.remove(rk) ?? []
+                    list.push(rsvp)
+                    rsvps_by_key.insert(rk, list)
+                }
+            }
+            redacted_by_room.insert(rid.clone(), red_set)
+        }
+        for sc in stored_cals {
+            let .Some(rname) = room_name_map.get_cloned(sc.room_id) else { continue }
+            let is_enc = room_enc_map.get_cloned(sc.room_id) ?? false
+            // Privacy guard: never surface unencrypted state-origin events inside an encrypted room.
+            if is_enc && sc.is_state { continue }
+            if redacted_by_room.get_view(sc.room_id) is .Some(rset) && rset.contains(sc.event_id) {
+                continue
+            }
+            if plasma.model.decode_calendar_event(sc.event_id, sc.room_id, sc.creator, sc.created_ts, sc.content_json) is .Some(cdef) {
+                let rk = "${sc.room_id}\x00${sc.event_id}"
+                let rsvps = rsvps_by_key.remove(rk) ?? []
+                let cview = plasma.model.reduce_calendar_event(cdef, rsvps.view_of(), me)
+                snap.upcoming_events.push(plasma.model.CalendarEventEntry {
+                    room_id: sc.room_id.clone(),
+                    room_name: rname,
+                    space_id: room_to_root_space.get_cloned(sc.room_id),
+                    is_encrypted: is_enc,
+                    event: cview,
+                })
+            }
+        }
     }
     snap
 }

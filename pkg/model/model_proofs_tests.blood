@@ -472,3 +472,903 @@ test "formal proof: UiPrefs legacy JSON backward compatibility without new keys"
         true
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Formal Proofs for Room v12 IDs, Space Group Subs Graph Projection, and
+// MSC3381 / Stable Polls Determinism, Idempotence & Closure Safety
+// ═════════════════════════════════════════════════════════════════════════════
+
+test "RoomId.parse accepts both classic and Room v12 domainless room IDs" {
+    let classic = RoomId.parse("!abc123:matrix.org") catch { _ => { assert(false); return } }
+    assert(classic.raw == "!abc123:matrix.org")
+    assert(classic.server() == "matrix.org")
+
+    let v12 = RoomId.parse("!43charBase64UrlRoomV12CreateEventHash_abc") catch { _ => { assert(false); return } }
+    assert(v12.raw == "!43charBase64UrlRoomV12CreateEventHash_abc")
+    assert(v12.server() == "")
+
+    assert((try RoomId.parse("")).is_err())
+    assert((try RoomId.parse("!")).is_err())
+    assert((try RoomId.parse("!:matrix.org")).is_err())
+    assert((try RoomId.parse("!abc:")).is_err())
+    assert((try RoomId.parse("!bad id")).is_err())
+    assert((try RoomId.parse("#alias:matrix.org")).is_err())
+}
+
+test "formal proof: Space Group projection terminates on cyclic graphs and deduplicates unreads" {
+    verify.property(.{ name: "group_projection_cycle_and_dedup", seed: 302611, trials: 140 }) { mut t =>
+        let root_id = "!root:x"
+        let g1_id = "!g1:x"
+        let g2_id = "!g2:x"
+        let priv_id = "!staff:x"
+        let c_home = "!ch_home:x"
+        let c_shared = "!ch_shared:x"
+        let c_g2 = "!ch_g2:x"
+
+        let spaces: Vec<RoomSummary> = [
+            RoomSummary { room_id: root_id.clone(), name: "Root", kind: .Space },
+            RoomSummary { room_id: g1_id.clone(), name: "G1", kind: .Space },
+            RoomSummary { room_id: g2_id.clone(), name: "G2", kind: .Space },
+            RoomSummary { room_id: priv_id.clone(), name: "Staff", kind: .Space, parent_space_id: .Some(root_id.clone()), join_rule: "invite" },
+        ]
+        let u_home = t.uint_span(0, 5)
+        let u_shared = t.uint_span(0, 5)
+        let u_g2 = t.uint_span(0, 5)
+        let channels: Vec<RoomSummary> = [
+            RoomSummary { room_id: c_home.clone(), name: "home", kind: .Channel, unread_count: u_home, highlight_count: if u_home > 0 { 1 } else { 0 } },
+            RoomSummary { room_id: c_shared.clone(), name: "shared", kind: .Channel, unread_count: u_shared, highlight_count: if u_shared > 0 { 1 } else { 0 } },
+            RoomSummary { room_id: c_g2.clone(), name: "g2-only", kind: .Channel, unread_count: u_g2, highlight_count: 0 },
+        ]
+
+        // Intentionally inject cycles (g1 -> g2 -> g1 -> root) and shared channels across both groups & home!
+        let edges: Vec<SpaceEdge> = [
+            SpaceEdge { space_id: root_id.clone(), child_id: c_home.clone(), sort_order: "01" },
+            SpaceEdge { space_id: root_id.clone(), child_id: g1_id.clone(), sort_order: "02" },
+            SpaceEdge { space_id: root_id.clone(), child_id: g2_id.clone(), sort_order: "03" },
+            SpaceEdge { space_id: g1_id.clone(), child_id: c_shared.clone(), sort_order: "01", suggested: true },
+            SpaceEdge { space_id: g2_id.clone(), child_id: c_shared.clone(), sort_order: "01" },
+            SpaceEdge { space_id: g2_id.clone(), child_id: c_g2.clone(), sort_order: "02" },
+        ]
+        if t.bool() { edges.push(SpaceEdge { space_id: g1_id.clone(), child_id: g2_id.clone(), sort_order: "99" }) }
+        if t.bool() { edges.push(SpaceEdge { space_id: g2_id.clone(), child_id: g1_id.clone(), sort_order: "99" }) }
+        if t.bool() { edges.push(SpaceEdge { space_id: g2_id.clone(), child_id: root_id.clone(), sort_order: "99" }) }
+        if t.bool() { edges.push(SpaceEdge { space_id: root_id.clone(), child_id: c_shared.clone(), sort_order: "05" }) }
+
+        let sub = GroupSubscription {}
+        if t.bool() { sub = sub.with_follow(g1_id) }
+        if t.bool() { sub = sub.with_follow(g2_id) }
+        let g1_policy: GroupPolicy = if t.bool() { .Default } else { .Optional }
+        let defs: Vec<GroupDefinition> = [
+            GroupDefinition { space_id: root_id.clone(), group_id: g1_id.clone(), policy: g1_policy, icon: "G1" },
+            GroupDefinition { space_id: root_id.clone(), group_id: g2_id.clone(), policy: .Optional, icon: "G2" },
+        ]
+
+        let proj = project_space_groups(root_id, spaces.view_of(), channels.view_of(), edges.view_of(), defs.view_of(), sub)
+
+        // 1. Every channel appears at most once in every group
+        for g in proj.groups {
+            let seen: Set<str> = Set.new()
+            for cid in g.channel_ids {
+                if seen.contains(cid) { return false }
+                let _ = seen.insert(cid.clone())
+            }
+            if g.group_id == g1_id && g1_policy is .Default && !g.followed { return false }
+            if g.group_id == priv_id && !g.is_private { return false }
+        }
+
+        // 2. Deduplicated unread count can NEVER exceed sum of unique rooms (u_home + u_shared + u_g2)
+        if proj.total_unread > u_home + u_shared + u_g2 { return false }
+        // 3. Subscription encode/decode round-trips cleanly
+        let round = decode_group_subscription(encode_group_subscription(sub))
+        if round.followed != sub.followed || round.muted != sub.muted { return false }
+        true
+    }
+}
+
+test "formal proof: Poll reducer order-independence, idempotence, single-ballot, redaction rollback & closure" {
+    verify.property(.{ name: "poll_reducer_invariants", seed: 302612, trials: 160 }) { mut t =>
+        let max_sel = t.uint_span(1, 3)
+        let def = PollDefinition {
+            event_id: r"$poll1",
+            room_id: "!r:x",
+            creator: "@alice:x",
+            created_ts: 1000,
+            question: "Friday game?",
+            answers: [
+                PollAnswer { id: "a", text: "Minecraft" },
+                PollAnswer { id: "b", text: "Valorant" },
+                PollAnswer { id: "c", text: "Portal 2" },
+            ],
+            kind: if t.bool() { .Disclosed } else { .Undisclosed },
+            max_selections: max_sel,
+            reveal: .AfterVote,
+            closes_at: .None,
+        }
+
+        // Verify MSC3381 encode -> decode round-trip
+        let wire = encode_poll_start_msc3381(def.question, def.answers.view_of(), def.kind, def.max_selections, def.reveal, def.closes_at)
+        let .Some(decoded) = decode_poll_start(def.event_id, def.room_id, def.creator, def.created_ts, wire) else { return false }
+        if decoded.question != def.question || decoded.answers.len() != def.answers.len() || decoded.kind != def.kind || decoded.max_selections != def.max_selections {
+            return false
+        }
+
+        let users: [str; 3] = ["@alice:x", "@bob:x", "@carol:x"]
+        let ans_pool: [str; 4] = ["a", "b", "c", "invalid_id"]
+        let n_votes = t.uint_span(0, 12)
+        let votes: Vec<PollVoteEvent> = []
+        for i in 0..n_votes {
+            let uid = users[t.pick(3)].clone()
+            let ts = t.int_span(1000, 5000)
+            let k = t.uint_span(0, 4)
+            let picks: Vec<str> = []
+            for _ in 0..k {
+                picks.push(ans_pool[t.pick(4)].clone())
+            }
+            let vid = r"$v_"
+            std.text.push_u64(mut vid, i)
+            votes.push(PollVoteEvent {
+                event_id: move vid,
+                sender: uid,
+                origin_server_ts: ts,
+                answers: move picks,
+                redacted: t.pick(5) == 0,
+            })
+        }
+        let ends: Vec<PollEndEvent> = []
+        if t.bool() {
+            ends.push(PollEndEvent {
+                event_id: r"$end1",
+                sender: "@alice:x",
+                origin_server_ts: t.int_span(1500, 4500),
+                can_close: true,
+                redacted: t.pick(4) == 0,
+            })
+        }
+        if t.bool() {
+            // Unauthorized close attempt must be ignored
+            ends.push(PollEndEvent {
+                event_id: r"$end_unauth",
+                sender: "@carol:x",
+                origin_server_ts: 1100,
+                can_close: false,
+                redacted: false,
+            })
+        }
+
+        let names: Map<str, str> = Map.new()
+        let v1 = reduce_poll(def.clone(), votes.view_of(), ends.view_of(), names, "@alice:x")
+
+        // 1. Order independence: reversed vote order yields identical PollView
+        let rev_votes: Vec<PollVoteEvent> = []
+        let k = votes.len()
+        while k > 0 {
+            k -= 1
+            rev_votes.push(votes[k].clone())
+        }
+        let v_rev = reduce_poll(def.clone(), rev_votes.view_of(), ends.view_of(), names, "@alice:x")
+        if v1 != v_rev { return false }
+
+        // 2. Idempotence: duplicating all votes yields identical PollView
+        let dup_votes = votes.clone()
+        for v in votes { dup_votes.push(v.clone()) }
+        let v_dup = reduce_poll(def.clone(), dup_votes.view_of(), ends.view_of(), names, "@alice:x")
+        if v1 != v_dup { return false }
+
+        // 3. Single-ballot & max_selections invariants
+        if v1.total_voters > 3 { return false }
+        let total_marks: u64 = 0
+        for opt in v1.options {
+            if opt.count != opt.voters.len() { return false }
+            if opt.count > v1.total_voters { return false }
+            total_marks += opt.count
+        }
+        if total_marks > v1.total_voters * v1.max_selections { return false }
+
+        // 4. Post-closure rejection: adding a vote strictly after closed_ts cannot change PollView
+        if v1.closed {
+            if v1.closed_ts is .Some(ct) {
+                let with_late = votes.clone()
+                with_late.push(PollVoteEvent {
+                    event_id: r"$late_vote",
+                    sender: "@dave:x",
+                    origin_server_ts: ct + 1,
+                    answers: ["a"],
+                    redacted: false,
+                })
+                let v_late = reduce_poll(def.clone(), with_late.view_of(), ends.view_of(), names, "@alice:x")
+                if v_late != v1 { return false }
+            }
+        }
+        true
+    }
+}
+
+test "formal proof: poll codec fails closed on unknown kinds, enforces Element ballot validation, and honors deadline expiry" {
+    verify.property(.{ name: "poll_codec_spoiling_and_deadlines", seed: 302613, trials: 180 }) { mut t =>
+        let kind_idx = t.pick(6)
+        let (wire_kind, expect_disclosed): (str, bool) = match kind_idx {
+            0 => ("m.poll.disclosed", true)
+            1 => ("org.matrix.msc3381.poll.disclosed", true)
+            2 => ("m.undisclosed", false)
+            3 => ("m.poll.undisclosed", false)
+            4 => ("org.matrix.msc3381.poll.undisclosed", false)
+            _ => ("com.example.unknown_kind", false)
+        }
+        let max_sel = t.uint_span(1u64, 3u64)
+        let stable_json = "{\"m.poll\":{\"question\":{\"m.text\":[{\"body\":\"Ship?\"}]},\"kind\":\"${wire_kind}\",\"max_selections\":${max_sel},\"answers\":[{\"m.id\":\"1\",\"m.text\":[{\"body\":\"Yes\"}]},{\"m.id\":\"2\",\"m.text\":[{\"body\":\"No\"}]},{\"m.id\":\"3\",\"m.text\":[{\"body\":\"Later\"}]}]}}"
+        let .Some(def) = decode_poll_start(r"$p1", "!r:x", "@a:x", 1000, stable_json) else { return false }
+
+        // 1. Unknown/undisclosed kinds MUST fail closed to Undisclosed (never expose results pre-closure)
+        if expect_disclosed && !(def.kind is .Disclosed) { return false }
+        if !expect_disclosed && !(def.kind is .Undisclosed) { return false }
+        if def.max_selections != max_sel || def.answers.len() != 3u64 { return false }
+
+        // 2. Stable m.selections response round-trip
+        let pick_id = if t.bool() { "1" } else { "2" }
+        let stable_vote = "{\"m.relates_to\":{\"rel_type\":\"m.reference\",\"event_id\":\"$$p1\"},\"m.selections\":[\"${pick_id}\"]}"
+        let .Some((pid, dec_vote)) = decode_poll_response(r"$v_rt", "@b:x", 1200, stable_vote, false) else { return false }
+        if pid != r"$p1" || dec_vote.answers.len() != 1u64 || dec_vote.answers[0] != pick_id { return false }
+
+        // 3. Element SDK ballot validation: ANY invalid ID spoils the whole ballot; truncate BEFORE dedup
+        let spoiled = PollVoteEvent {
+            event_id: r"$v_sp",
+            sender: "@spoiled:x",
+            origin_server_ts: 1500,
+            answers: ["1", "bogus_id"],
+            redacted: false,
+        }
+        // Ballot ["1", "1", "2"] with max_selections = 1 or 2 -> truncated to ["1"] or ["1","1"] -> deduplicated to ["1"]!
+        // With max_selections = 3 -> truncated to ["1","1","2"] -> deduplicated to ["1","2"]!
+        let dup_ballot = PollVoteEvent {
+            event_id: r"$v_dup",
+            sender: "@dup:x",
+            origin_server_ts: 1501,
+            answers: ["1", "1", "2"],
+            redacted: false,
+        }
+        let closes_at = t.int_span(2000, 6000)
+        def.closes_at = .Some(closes_at)
+        let late_ts = closes_at + t.int_span(1, 5000)
+        let late_vote = PollVoteEvent {
+            event_id: r"$v_late",
+            sender: "@late:x",
+            origin_server_ts: late_ts,
+            answers: ["3"],
+            redacted: false,
+        }
+        let now_ms = t.int_span(1600, 11000)
+        let inc_flag = t.bool()
+        let pv = reduce_poll_with_status(def, [spoiled, dup_ballot, late_vote], [], Map.new(), "@a:x", now_ms, inc_flag)
+
+        if pv.incomplete_results != inc_flag { return false }
+        // Spoiled ballot NEVER counts; late ballot only counts if poll is NOT yet closed at now_ms?
+        // Wait: votes strictly after closes_at are ALWAYS rejected once closes_at is set & reached, or ignored after closure.
+        let expected_closed = now_ms >= closes_at
+        if pv.closed != expected_closed { return false }
+        if !expect_disclosed && !pv.closed && pv.show_results { return false }
+
+        // @dup:x ALWAYS counts option "1"; counts option "2" iff max_sel >= 3 (truncation-before-dedup!)
+        if pv.options[0].count != 1u64 { return false }
+        let want_opt2: u64 = if max_sel >= 3u64 { 1u64 } else { 0u64 }
+        if pv.options[1].count != want_opt2 { return false }
+        if pv.closed && pv.options[2].count != 0u64 { return false }
+        if pv.closed && pv.total_voters != 1u64 { return false }
+        true
+    }
+}
+
+test "formal proof: RoomView, SpaceHome, and ForumPost codecs round-trip and normalize idempotently" {
+    verify.property(.{ name: "phase2_codecs_roundtrip_idempotence", seed: 302614, trials: 140 }) { mut t =>
+        let view_mode: RoomViewMode = match t.pick(5) {
+            0 => .Chat
+            1 => .Forum
+            2 => .Media
+            3 => .List
+            _ => .Announcement
+        }
+        let tag_pool: [str; 6] = ["RFC", "Design", "  RFC  ", "", "   ", "Bug"]
+        let n_tags = t.uint_span(0u64, 8u64)
+        let raw_tags: Vec<str> = []
+        for _ in 0..n_tags { raw_tags.push(tag_pool[t.pick(6)].clone()) }
+        let desc = if t.bool() { "Engineering proposals" } else { "" }
+
+        let rv = RoomViewConfig { view: view_mode, tags: raw_tags, description: desc.clone() }
+        let rv1 = decode_room_view_config(encode_room_view_config(rv))
+        let rv2 = decode_room_view_config(encode_room_view_config(rv1.clone()))
+        if rv1 != rv2 { return false }
+        if rv1.view != view_mode || rv1.description != desc { return false }
+        // Every normalized tag must be non-empty, trimmed, and unique
+        let seen_tags: Set<str> = Set.new()
+        for tg in rv1.tags {
+            if tg.trim().is_empty() || tg != tg.trim() || seen_tags.contains(tg) { return false }
+            let _ = seen_tags.insert(tg.clone())
+        }
+
+        let feat_pool: [str; 3] = ["!gen:x", "!rfcs:x", "!gal:x"]
+        let feat: Vec<str> = []
+        for fi in 0..3u64 {
+            if t.bool() { feat.push(feat_pool[fi].clone()) }
+        }
+        let hl = if t.bool() { "Welcome to Plasma HQ" } else { "Space Overview" }
+        let sh = SpaceHomeConfig {
+            headline: hl.clone(),
+            welcome_body: "Encrypted collaboration.",
+            featured_room_ids: feat.clone(),
+            quick_links: if t.bool() { [SpaceQuickLink { label: "Docs", url: "https://plasmahq.dev" }] } else { [] },
+        }
+        let .Some(sh1) = decode_space_home_config(encode_space_home_config(sh.clone())) else { return false }
+        let .Some(sh2) = decode_space_home_config(encode_space_home_config(sh1.clone())) else { return false }
+        if sh1 != sh2 || sh1.headline != hl || sh1.featured_room_ids != feat { return false }
+
+        let post_title = if t.bool() { "Room v12 Support" } else { "Megolm Session Hygiene" }
+        let post_json = encode_forum_post_content(post_title.clone(), "Body text", rv1.tags.view_of())
+        let .Some(pm) = decode_forum_post_meta(post_json) else { return false }
+        if pm.title != post_title || pm.tags != rv1.tags { return false }
+        true
+    }
+}
+
+test "formal proof: hierarchy discovery and Space role target collector preserve membership disjointness, dual-links, and cycle safety" {
+    verify.property(.{ name: "hierarchy_and_role_target_soundness", seed: 302615, trials: 160 }) { mut t =>
+        let root = RoomSummary { room_id: "!root:x", name: "HQ", kind: .Space }
+        let g1 = RoomSummary { room_id: "!eng:x", name: "Engineering", kind: .Space, parent_space_id: .Some("!root:x") }
+        let g2 = RoomSummary { room_id: "!ops:x", name: "Ops", kind: .Space, parent_space_id: .Some("!root:x") }
+        let ch_home = RoomSummary { room_id: "!gen:x", name: "general", kind: .Channel, direct_parent_space_id: .Some("!root:x") }
+        let ch_eng = RoomSummary { room_id: "!e2ee:x", name: "e2ee", kind: .Channel, direct_parent_space_id: .Some("!eng:x") }
+        let ch_dual = RoomSummary { room_id: "!dual:x", name: "dual", kind: .Channel, direct_parent_space_id: .Some("!eng:x") }
+
+        let edges: Vec<SpaceEdge> = [
+            SpaceEdge { space_id: "!root:x", child_id: "!gen:x" },
+            SpaceEdge { space_id: "!root:x", child_id: "!eng:x" },
+            SpaceEdge { space_id: "!root:x", child_id: "!ops:x" },
+            SpaceEdge { space_id: "!eng:x", child_id: "!e2ee:x", suggested: true },
+            SpaceEdge { space_id: "!eng:x", child_id: "!dual:x" },
+        ]
+        // Optionally dual-link !dual:x directly under !root:x AND inject arbitrary Space cycles!
+        let dual_direct = t.bool()
+        if dual_direct { edges.push(SpaceEdge { space_id: "!root:x", child_id: "!dual:x" }) }
+        if t.bool() { edges.push(SpaceEdge { space_id: "!eng:x", child_id: "!ops:x" }) }
+        if t.bool() { edges.push(SpaceEdge { space_id: "!ops:x", child_id: "!eng:x" }) }
+        if t.bool() { edges.push(SpaceEdge { space_id: "!ops:x", child_id: "!root:x" }) }
+
+        let discovered: Vec<DiscoveredRoom> = [
+            DiscoveredRoom { space_id: "!root:x", room_id: "!gaming:x", name: "Gaming", is_space: true, parent_id: "!root:x", sort_order: "05" },
+            DiscoveredRoom { space_id: "!root:x", room_id: "!mc:x", name: "minecraft", is_space: false, parent_id: "!gaming:x", suggested: true },
+            DiscoveredRoom { space_id: "!root:x", room_id: "!val:x", name: "valorant", is_space: false, parent_id: "!gaming:x", suggested: false },
+        ]
+        let spaces: Vec<RoomSummary> = [root.clone(), g1.clone(), g2.clone()]
+        let channels: Vec<RoomSummary> = [ch_home.clone(), ch_eng.clone(), ch_dual.clone()]
+
+        let proj = project_space_groups_with_hierarchy(
+            "!root:x",
+            spaces.view_of(),
+            channels.view_of(),
+            edges.view_of(),
+            [],
+            GroupSubscription {},
+            discovered.view_of(),
+        )
+        // 1. Unjoined discovered group MUST surface with empty joined channel_ids and intact suggested_channel_ids
+        let saw_unjoined = false
+        for g in proj.groups {
+            if g.group_id == "!gaming:x" {
+                saw_unjoined = true
+                if g.is_joined || !g.channel_ids.is_empty() { return false }
+                if g.discoverable_channel_ids.len() != 2u64 || g.suggested_channel_ids.len() != 1u64 || g.suggested_channel_ids[0] != "!mc:x" {
+                    return false
+                }
+            }
+        }
+        if !saw_unjoined { return false }
+
+        // 2. Role target collector: direct-only NEVER leaks nested-only rooms, ALWAYS includes dual-linked direct children
+        let direct = collect_space_role_target_ids("!root:x", spaces.view_of(), channels.view_of(), edges.view_of(), false)
+        let nested = collect_space_role_target_ids("!root:x", spaces.view_of(), channels.view_of(), edges.view_of(), true)
+        if !direct.contains("!gen:x") || direct.contains("!e2ee:x") { return false }
+        if direct.contains("!dual:x") != dual_direct { return false }
+
+        // 3. Nested collector MUST be a duplicate-free superset of direct, containing zero Spaces
+        let seen: Set<str> = Set.new()
+        for rid in nested {
+            if seen.contains(rid) { return false }
+            if rid == "!root:x" || rid == "!eng:x" || rid == "!ops:x" || rid == "!gaming:x" { return false }
+            let _ = seen.insert(rid.clone())
+        }
+        for rid in direct {
+            if !nested.contains(rid) { return false }
+        }
+        if !nested.contains("!e2ee:x") || !nested.contains("!dual:x") { return false }
+        true
+    }
+}
+
+test "formal proof: DND, allowlist exceptions, and timed-mute suppression obey strict priority lattice" {
+    verify.property(.{ name: "notification_suppression_lattice", seed: 302616, trials: 200 }) { mut t =>
+        let dnd_on = t.bool()
+        let room_exempt = t.bool()
+        let user_exempt = t.bool()
+        let mute_mode = t.pick(4) // 0=none, 1=forever(0), 2=active(now<until), 3=expired(now>=until)
+        let now_ms = t.int_span(1000, 100000)
+
+        let mutes: Vec<TimedMute> = []
+        let mute_active = false
+        if mute_mode == 1 {
+            mutes.push(TimedMute { room_id: "!r:x", until_ts: 0 })
+            mute_active = true
+        } else if mute_mode == 2 {
+            let delta = t.int_span(1, 50000)
+            mutes.push(TimedMute { room_id: "!r:x", until_ts: now_ms + delta })
+            mute_active = true
+        } else if mute_mode == 3 {
+            let delta = t.int_span(0, 1000)
+            mutes.push(TimedMute { room_id: "!r:x", until_ts: now_ms - delta })
+            mute_active = false
+        }
+
+        let prefs = UiPrefs {
+            dnd_enabled: dnd_on,
+            dnd_except_rooms: if room_exempt { ["!r:x"] } else { ["!other:x"] },
+            dnd_except_users: if user_exempt { ["@sender:x"] } else { ["@other:x"] },
+            timed_mutes: mutes.clone(),
+        }
+
+        // 1. Timed mute predicate matches expiry boundary exactly
+        if is_room_timed_muted(prefs.timed_mutes.view_of(), "!r:x", now_ms) != mute_active { return false }
+
+        // 2. prune_expired_mutes is idempotent and removes expired mutes while retaining active/forever mutes
+        let p1 = prune_expired_mutes(prefs.timed_mutes.view_of(), now_ms)
+        let p2 = prune_expired_mutes(p1.view_of(), now_ms)
+        if p1 != p2 { return false }
+        if (p1.len() == 1u64) != mute_active { return false }
+
+        // 3. Exact priority lattice:
+        //    Timed mute ALWAYS wins (even over DND room/user allowlists);
+        //    otherwise DND suppresses iff NEITHER room NOR exact sender MXID is exempt.
+        let want_suppressed = mute_active || (dnd_on && !room_exempt && !user_exempt)
+        if should_suppress_notification(prefs, "!r:x", "@sender:x", now_ms) != want_suppressed { return false }
+
+        // 4. Display-name / prefix spoofing MUST NOT match exact MXID allowlist
+        if dnd_on && !room_exempt && user_exempt && !mute_active {
+            if !should_suppress_notification(prefs, "!r:x", "@sender:x.evil", now_ms) { return false }
+        }
+        true
+    }
+}
+
+test "formal proof: Favorite Groups codec, pruning resolution, and next-unread cyclic fairness" {
+    verify.property(.{ name: "favorite_groups_codec_and_unread_fairness", seed: 302617, trials: 180 }) { mut t =>
+        let sp_pool: [str; 4] = ["!sp1:x", "!sp2:x", "!sp_missing:x", ""]
+        let grp_pool: [str; 5] = ["!g1:x", "!g2:x", "!g3:x", "!g_arch:x", ""]
+        let n_in = t.uint_span(0u64, 10u64)
+        let raw_favs: Vec<FavoriteGroupRef> = []
+        for _ in 0..n_in {
+            raw_favs.push(FavoriteGroupRef {
+                space_id: sp_pool[t.pick(4)].clone(),
+                group_id: grp_pool[t.pick(5)].clone(),
+            })
+        }
+
+        // 1. Codec round-trip: deduplicated, no empty IDs, idempotent
+        let dec1 = decode_favorite_groups(encode_favorite_groups(raw_favs.view_of()))
+        let dec2 = decode_favorite_groups(encode_favorite_groups(dec1.view_of()))
+        if dec1 != dec2 { return false }
+        let seen_k: Set<str> = Set.new()
+        for f in dec1 {
+            if f.space_id.is_empty() || f.group_id.is_empty() { return false }
+            let k = "${f.space_id}\n${f.group_id}"
+            if seen_k.contains(k) { return false }
+            let _ = seen_k.insert(k)
+        }
+
+        // 2. Toggle involution & reorder preservation
+        let toggled = toggle_favorite_group(dec1.view_of(), "!sp1:x", "!g1:x")
+        if is_favorite_group(toggled.view_of(), "!sp1:x", "!g1:x") == is_favorite_group(dec1.view_of(), "!sp1:x", "!g1:x") {
+            return false
+        }
+        let reordered = reorder_favorite_group(toggled.view_of(), "!sp1:x", "!g1:x", if t.bool() { -1 } else { 1 })
+        if reordered.len() != toggled.len() { return false }
+
+        // 3. Resolution prunes archived & missing Spaces/Groups while preserving order
+        let u1 = t.uint_span(0u64, 3u64)
+        let h1 = if u1 > 0 && t.bool() { 1u64 } else { 0u64 }
+        let u2 = t.uint_span(0u64, 3u64)
+        let h2 = if u2 > 0 && t.bool() { 1u64 } else { 0u64 }
+        let u3 = t.uint_span(0u64, 3u64)
+        let h3 = if u3 > 0 && t.bool() { 1u64 } else { 0u64 }
+        let spaces: Vec<SpaceSummary> = [
+            SpaceSummary {
+                space_id: "!sp1:x",
+                name: "Space 1",
+                initials: "S1",
+                groups: [
+                    GroupSummary { group_id: "!g1:x", parent_space_id: "!sp1:x", name: "G1", unread_count: u1, highlight_count: h1 },
+                    GroupSummary { group_id: "!g_arch:x", parent_space_id: "!sp1:x", name: "Arch", archived: true, unread_count: 9 },
+                ],
+            },
+            SpaceSummary {
+                space_id: "!sp2:x",
+                name: "Space 2",
+                initials: "S2",
+                groups: [
+                    GroupSummary { group_id: "!g2:x", parent_space_id: "!sp2:x", name: "G2", unread_count: u2, highlight_count: h2 },
+                    GroupSummary { group_id: "!g3:x", parent_space_id: "!sp2:x", name: "G3", unread_count: u3, highlight_count: h3 },
+                ],
+            },
+        ]
+        let resolved = resolve_favorite_groups(dec1.view_of(), spaces.view_of())
+        for rf in resolved {
+            if rf.group.archived || rf.space_id == "!sp_missing:x" { return false }
+        }
+
+        // 4. Next-unread cyclic fairness & highlight priority across [Home, G1, G2, G3]
+        let all_favs: Vec<FavoriteGroupRef> = [
+            FavoriteGroupRef { space_id: "!sp1:x", group_id: "!g1:x" },
+            FavoriteGroupRef { space_id: "!sp2:x", group_id: "!g2:x" },
+            FavoriteGroupRef { space_id: "!sp2:x", group_id: "!g3:x" },
+        ]
+        let r_all = resolve_favorite_groups(all_favs.view_of(), spaces.view_of())
+        let h_un = t.uint_span(0u64, 3u64)
+        let h_hl = if h_un > 0 && t.bool() { 1u64 } else { 0u64 }
+        let start_slot = t.uint_span(0u64, 3u64)
+        let any_unread = (h_un + h_hl + u1 + h1 + u2 + h2 + u3 + h3) > 0u64
+        let next_s = next_unread_home_slot(start_slot, h_un, h_hl, r_all.view_of())
+        if !any_unread && next_s.is_some() { return false }
+        if any_unread {
+            let .Some(ns) = next_s else { return false }
+            let ns_un = if ns == 0u64 { h_un + h_hl } else { r_all[ns - 1].group.unread_count + r_all[ns - 1].group.highlight_count }
+            if ns_un == 0u64 { return false }
+            // If another slot has a highlight, next_unread_home_slot MUST pick a highlighted slot
+            let other_hl = false
+            for slot in 0..4u64 {
+                if slot == start_slot { continue }
+                let hl = if slot == 0u64 { h_hl } else { r_all[slot - 1].group.highlight_count }
+                if hl > 0u64 { other_hl = true; break }
+            }
+            if other_hl {
+                let picked_hl = if ns == 0u64 { h_hl } else { r_all[ns - 1].group.highlight_count }
+                if picked_hl == 0u64 { return false }
+            }
+        }
+        // Cyclic fairness: when all 4 slots have equal unread (no highlights), 4 consecutive jumps visit all 4 distinct slots
+        let eq_spaces: Vec<SpaceSummary> = [
+            SpaceSummary {
+                space_id: "!sp1:x",
+                name: "S1",
+                initials: "S1",
+                groups: [
+                    GroupSummary { group_id: "!g1:x", parent_space_id: "!sp1:x", name: "G1", unread_count: 1 },
+                    GroupSummary { group_id: "!g2:x", parent_space_id: "!sp1:x", name: "G2", unread_count: 1 },
+                    GroupSummary { group_id: "!g3:x", parent_space_id: "!sp1:x", name: "G3", unread_count: 1 },
+                ],
+            },
+        ]
+        let eq_r = resolve_favorite_groups(
+            [
+                FavoriteGroupRef { space_id: "!sp1:x", group_id: "!g1:x" },
+                FavoriteGroupRef { space_id: "!sp1:x", group_id: "!g2:x" },
+                FavoriteGroupRef { space_id: "!sp1:x", group_id: "!g3:x" },
+            ],
+            eq_spaces.view_of(),
+        )
+        let visited: Set<u64> = Set.new()
+        let cur = start_slot
+        for _ in 0..4u64 {
+            let .Some(nxt) = next_unread_home_slot(cur, 1, 0, eq_r.view_of()) else { return false }
+            let _ = visited.insert(nxt)
+            cur = nxt
+        }
+        if visited.len() != 4u64 { return false }
+        true
+    }
+}
+
+test "formal proof: Calendar RSVP reducer is order-independent, idempotent, redaction-rollback safe, and emits valid RFC 5545 .ics" {
+    verify.property(.{ name: "phase3_calendar_rsvp_and_ics", seed: 302620, trials: 180 }) { mut t =>
+        let start_ts: i64 = 1735000000000 + (t.uint_span(0u64, 500000u64).to_i64()) * 1000
+        let end_ts: i64 = start_ts + (t.uint_span(1u64, 180u64).to_i64()) * 60000
+        let raw_title = if t.bool() { "Release Party; v0.9, Team\\Ops\nLine2" } else { "Design Sync" }
+        let raw_loc = if t.bool() { "Voice Stage, Room;1" } else { "" }
+        let enc = encode_calendar_event(raw_title.clone(), "Bring demos;\nnotes", raw_loc.clone(), start_ts, end_ts, .Some(r"$poll1"))
+        let .Some(def) = decode_calendar_event(r"$ev_cal", "!r:x", "@alice:x", start_ts, enc) else { return false }
+        if def.title != raw_title.trim() || def.start_ts != start_ts || def.end_ts != end_ts || def.source_poll_id != .Some(r"$poll1") {
+            return false
+        }
+
+        let users: [str; 4] = ["@alice:x", "@bob:x", "@carol:x", "@dave:x"]
+        let n_rsvps = t.uint_span(0u64, 10u64)
+        let rsvps: Vec<CalendarRsvpEvent> = []
+        for i in 0..n_rsvps {
+            let st: RsvpStatus = match t.pick(3) { 0 => .Going, 1 => .Maybe, _ => .NotGoing }
+            let ev_id = r"$rsvp_"
+            std.text.push_u64(mut ev_id, i)
+            let raw_rsvp = encode_calendar_rsvp(r"$ev_cal", st)
+            let red = t.bool() && t.bool()
+            let .Some((tgt, dec)) = decode_calendar_rsvp(ev_id, users[t.pick(4)].clone(), start_ts + (t.uint_span(0u64, 8u64).to_i64()) * 1000, raw_rsvp, red) else {
+                return false
+            }
+            if tgt != r"$ev_cal" { return false }
+            rsvps.push(dec)
+        }
+
+        // Order independence & idempotence
+        let v1 = reduce_calendar_event(def.clone(), rsvps.view_of(), "@alice:x")
+        let rev: Vec<CalendarRsvpEvent> = []
+        let k = rsvps.len()
+        while k > 0 { k -= 1; rev.push(rsvps[k].clone()) }
+        let v_rev = reduce_calendar_event(def.clone(), rev.view_of(), "@alice:x")
+        if v1 != v_rev { return false }
+        let dup = rsvps.clone()
+        for r in rsvps { dup.push(r.clone()) }
+        let v_dup = reduce_calendar_event(def.clone(), dup.view_of(), "@alice:x")
+        if v1 != v_dup { return false }
+
+        // Mutual exclusivity across Going / Maybe / NotGoing
+        for u in v1.going_users {
+            if v1.maybe_users.contains(u) || v1.not_going_users.contains(u) { return false }
+        }
+        for u in v1.maybe_users {
+            if v1.not_going_users.contains(u) { return false }
+        }
+        // my_rsvp matches exact bucket
+        match v1.my_rsvp {
+            .Some(.Going) => if !v1.going_users.contains("@alice:x") { return false }
+            .Some(.Maybe) => if !v1.maybe_users.contains("@alice:x") { return false }
+            .Some(.NotGoing) => if !v1.not_going_users.contains("@alice:x") { return false }
+            .None => if v1.going_users.contains("@alice:x") || v1.maybe_users.contains("@alice:x") || v1.not_going_users.contains("@alice:x") { return false }
+        }
+
+        // Redaction rollback: an unredacted earlier RSVP is restored when a later RSVP is redacted
+        let rb_events: Vec<CalendarRsvpEvent> = [
+            CalendarRsvpEvent { event_id: r"$rb1", sender: "@bob:x", origin_server_ts: 100, status: .Going, redacted: false },
+            CalendarRsvpEvent { event_id: r"$rb2", sender: "@bob:x", origin_server_ts: 200, status: .NotGoing, redacted: true },
+        ]
+        let v_rb = reduce_calendar_event(def.clone(), rb_events.view_of(), "@bob:x")
+        if v_rb.my_rsvp != .Some(.Going) || !v_rb.going_users.contains("@bob:x") || !v_rb.not_going_users.is_empty() {
+            return false
+        }
+
+        // RFC 5545 .ics export invariants (including required DTSTAMP)
+        let ics = format_event_ics(v1)
+        if !ics.starts_with("BEGIN:VCALENDAR\r\n") || !ics.ends_with("END:VCALENDAR\r\n") { return false }
+        if !ics.contains("BEGIN:VEVENT\r\n") || !ics.contains("END:VEVENT\r\n") || !ics.contains("DTSTAMP:") || !ics.contains("DTSTART:") || !ics.contains("DTEND:") {
+            return false
+        }
+        if raw_title.contains("\n") && !ics.contains("\\n") { return false }
+        if raw_title.contains(";") && !ics.contains("\\;") { return false }
+        true
+    }
+}
+
+test "formal proof: When2Meet Schedule bitmask reducer masks out-of-range bits, converges order-independently, and finds exact optimal slots" {
+    verify.property(.{ name: "phase3_schedule_bitmask_reducer", seed: 302621, trials: 180 }) { mut t =>
+        let n_days = t.uint_span(1u64, 7u64)
+        let n_slots = t.uint_span(1u64, 8u64)
+        let days: Vec<str> = []
+        let slots: Vec<str> = []
+        for d in 0..n_days { let s = "D"; std.text.push_u64(mut s, d); days.push(s) }
+        for sl in 0..n_slots { let s = "S"; std.text.push_u64(mut s, sl); slots.push(s) }
+        let enc = encode_schedule_def("Sync Grid", days.view_of(), slots.view_of())
+        let .Some(def) = decode_schedule_def(r"$sched1", "!r:x", "@alice:x", 1000, enc) else { return false }
+        let total = schedule_total_slots(n_days, n_slots)
+        let valid_mask = schedule_valid_mask(total)
+
+        // Verify 56-bit (bits 53..55) round-trip via Matrix Canonical JSON-safe bitmask_hex
+        // AND malformed/missing bitmask is rejected (never interpreted as silent withdrawal).
+        let hi56: u64 = (1u64 << 55u64) | (1u64 << 53u64) | 1u64
+        let enc_hi56 = encode_schedule_avail(r"$sched1", hi56)
+        if !enc_hi56.contains("\"bitmask_hex\"") { return false }
+        let .Some((_, dec_hi56)) = decode_schedule_avail(r"$hi56", "@alice:x", 999, enc_hi56, false) else { return false }
+        if dec_hi56.bitmask != hi56 { return false }
+        if decode_schedule_avail(r"$bad1", "@alice:x", 999, r#"{"bitmask_hex":"zzzz","m.relates_to":{"rel_type":"m.reference","event_id":"$sched1"}}"#, false).is_some() {
+            return false
+        }
+        if decode_schedule_avail(r"$bad2", "@alice:x", 999, r#"{"m.relates_to":{"rel_type":"m.reference","event_id":"$sched1"}}"#, false).is_some() {
+            return false
+        }
+
+        let users: [str; 4] = ["@alice:x", "@bob:x", "@carol:x", "@dave:x"]
+        let n_ev = t.uint_span(0u64, 10u64)
+        let avails: Vec<ScheduleAvailEvent> = []
+        for i in 0..n_ev {
+            // Deliberately inject high out-of-range bits to prove strict masking!
+            let raw_bits = t.uint_span(0u64, 1000000000u64) | (1u64 << 60u64)
+            let enc_a = encode_schedule_avail(r"$sched1", raw_bits)
+            let eid = r"$av_"
+            std.text.push_u64(mut eid, i)
+            let .Some((tgt, dec)) = decode_schedule_avail(eid, users[t.pick(4)].clone(), 1000 + (t.uint_span(0u64, 6u64).to_i64()) * 100, enc_a, t.bool() && t.bool()) else {
+                return false
+            }
+            if tgt != r"$sched1" { return false }
+            avails.push(dec)
+        }
+
+        let sv1 = reduce_schedule(def.clone(), avails.view_of(), "@alice:x")
+        let rev: Vec<ScheduleAvailEvent> = []
+        let k = avails.len()
+        while k > 0 { k -= 1; rev.push(avails[k].clone()) }
+        let sv_rev = reduce_schedule(def.clone(), rev.view_of(), "@alice:x")
+        if sv1 != sv_rev { return false }
+        let dup = avails.clone()
+        for a in avails { dup.push(a.clone()) }
+        if sv1 != reduce_schedule(def.clone(), dup.view_of(), "@alice:x") { return false }
+
+        // Out-of-range bits NEVER leak into my_bitmask; counts match length
+        if (sv1.my_bitmask & ~valid_mask) != 0u64 { return false }
+        if sv1.slot_counts.len() != total { return false }
+        // Best-slot optimality
+        for bit in 0..total {
+            if sv1.slot_counts[bit] > sv1.max_count { return false }
+            if sv1.slot_counts[bit] == sv1.max_count && sv1.max_count > 0 {
+                if !sv1.best_slot_indices.contains(bit) { return false }
+            } else {
+                if sv1.best_slot_indices.contains(bit) { return false }
+            }
+        }
+        for b in sv1.best_slot_indices {
+            if format_schedule_slot_label(sv1.clone(), b).is_empty() { return false }
+        }
+        true
+    }
+}
+
+test "formal proof: Kanban Task LWW reducer converges per-field independently with tie-breaking and redaction rollback" {
+    verify.property(.{ name: "phase3_task_lww_reducer", seed: 302622, trials: 180 }) { mut t =>
+        let init_col: TaskColumn = match t.pick(3) { 0 => .Todo, 1 => .InProgress, _ => .Done }
+        let enc = encode_task_def("Build Kanban", "Details", init_col, "@alice:x", ["UI", "UI", "E2EE"], .Some(r"$src1"))
+        let .Some(def) = decode_task_def(r"$task1", "!r:x", "@alice:x", 1000, enc) else { return false }
+        if def.tags.len() != 2u64 || def.source_event_id != .Some(r"$src1") { return false }
+
+        let n_up = t.uint_span(0u64, 10u64)
+        let ups: Vec<TaskUpdateEvent> = []
+        for i in 0..n_up {
+            let col_opt: Option<TaskColumn> = if t.bool() {
+                .Some(match t.pick(3) { 0 => .Todo, 1 => .InProgress, _ => .Done })
+            } else {
+                .None
+            }
+            let asg_opt: Option<str> = if t.bool() {
+                .Some(match t.pick(3) { 0 => "@bob:x", 1 => "@carol:x", _ => "" })
+            } else {
+                .None
+            }
+            if col_opt.is_none() && asg_opt.is_none() { continue }
+            let eid = r"$tu_"
+            std.text.push_u64(mut eid, i)
+            let raw_u = encode_task_update(r"$task1", col_opt, asg_opt)
+            let .Some((tgt, dec)) = decode_task_update(eid, "@bob:x", 1000 + (t.uint_span(0u64, 5u64).to_i64()) * 100, raw_u, t.bool() && t.bool()) else {
+                return false
+            }
+            if tgt != r"$task1" { return false }
+            ups.push(dec)
+        }
+
+        let tv1 = reduce_task(def.clone(), ups.view_of())
+        let rev: Vec<TaskUpdateEvent> = []
+        let k = ups.len()
+        while k > 0 { k -= 1; rev.push(ups[k].clone()) }
+        if tv1 != reduce_task(def.clone(), rev.view_of()) { return false }
+        let dup = ups.clone()
+        for u in ups { dup.push(u.clone()) }
+        if tv1 != reduce_task(def.clone(), dup.view_of()) { return false }
+
+        // Independent per-field convergence: column update at t=2000 + assignee-only update at t=3000 preserve BOTH
+        let pf_ups: Vec<TaskUpdateEvent> = [
+            TaskUpdateEvent { event_id: r"$pf1", sender: "@bob:x", origin_server_ts: 2000, column: .Some(.Done), assignee: .None, redacted: false },
+            TaskUpdateEvent { event_id: r"$pf2", sender: "@carol:x", origin_server_ts: 3000, column: .None, assignee: .Some("@carol:x"), redacted: false },
+            TaskUpdateEvent { event_id: r"$pf3", sender: "@dave:x", origin_server_ts: 4000, column: .Some(.Todo), assignee: .Some("@dave:x"), redacted: true },
+        ]
+        let pf_tv = reduce_task(def, pf_ups.view_of())
+        if pf_tv.column != .Done || pf_tv.assignee != "@carol:x" { return false }
+        true
+    }
+}
+
+test "formal proof: Personal Collections, MSC2545 Emote Packs, and MSC3245 voice waveform/speed normalize idempotently" {
+    verify.property(.{ name: "phase3_collections_emotes_voice", seed: 302623, trials: 140 }) { mut t =>
+        let r_pool: [str; 4] = ["!r1:x", "!r2:x", "!r3:x", "!r4:x"]
+        let g1 = PersonalGroup { id: "pg1", name: "Daily", icon: "DF", room_ids: [r_pool[t.pick(4)].clone(), r_pool[t.pick(4)].clone()] }
+        let g2 = PersonalGroup { id: "pg2", name: "Work", icon: "WK", room_ids: [r_pool[t.pick(4)].clone()] }
+        let dec1 = decode_personal_groups(encode_personal_groups([g1.clone(), g2.clone(), g1]))
+        let dec2 = decode_personal_groups(encode_personal_groups(dec1.view_of()))
+        if dec1 != dec2 || dec1.len() != 2u64 { return false }
+
+        // Double toggle restores exact collection membership
+        let pick_r = r_pool[t.pick(4)].clone()
+        let t1 = toggle_room_in_personal_group(dec1.view_of(), "pg1", pick_r.clone())
+        let t2 = toggle_room_in_personal_group(t1.view_of(), "pg1", pick_r)
+        if t2[0].room_ids.len() != dec1[0].room_ids.len() { return false }
+
+        // MSC2545 Emote Pack round-trip
+        let pack = CustomEmotePack {
+            pack_id: "user_emotes",
+            name: "PlasmaHQ",
+            emotes: [
+                CustomEmote { shortcode: "pug", mxc_uri: "mxc://x/1", body: "Pug", is_emoji: true, is_sticker: t.bool() },
+                CustomEmote { shortcode: "ship", mxc_uri: "mxc://x/2", body: "Ship", is_emoji: false, is_sticker: true },
+            ],
+        }
+        let .Some(pdec) = decode_emote_pack("user_emotes", .None, encode_emote_pack(pack)) else { return false }
+        if pdec.emotes.len() != 2u64 || pdec.name != "PlasmaHQ" { return false }
+
+        // MSC3245 Waveform normalization bounds + speed 3-cycle
+        let n_wf = t.uint_span(0u64, 96u64)
+        let raw_wf: Vec<u16> = []
+        for _ in 0..n_wf { raw_wf.push(t.uint_span(0u64, 2500u64).to_u16()) }
+        let norm = normalize_voice_waveform(raw_wf.view_of())
+        if norm.is_empty() || norm.len() > 40u64 { return false }
+        for s in norm { if s > 1024u16 { return false } }
+        let sp0: u8 = match t.pick(3) { 0 => 10u8, 1 => 15u8, _ => 20u8 }
+        if next_voice_speed_x10(next_voice_speed_x10(next_voice_speed_x10(sp0))) != sp0 { return false }
+        true
+    }
+}
+
+test "formal proof: Events Hub filtering, chronological sorting, Space vs Home rollup, and 10m reminder eligibility" {
+    verify.property(.{ name: "events_hub_filter_sort_and_reminders", seed: 302624, trials: 180 }) { mut t =>
+        let now: i64 = 1735081900000
+        let sp_pool: [Option<str>; 3] = [.Some("!spA:x"), .Some("!spB:x"), .None]
+        let rsvp_pool: [Option<RsvpStatus>; 4] = [.None, .Some(.Going), .Some(.Maybe), .Some(.NotGoing)]
+        let n_ev = t.uint_span(0u64, 9u64)
+        let entries: Vec<CalendarEventEntry> = []
+        for i in 0..n_ev {
+            // Mix past, live, inside-10m-window, and far-future events
+            let delta_min: i64 = match t.pick(5) {
+                0 => -120
+                1 => -15
+                2 => 5
+                3 => 10
+                _ => 60 + (t.uint_span(0u64, 500u64).to_i64())
+            }
+            let st = now + delta_min * 60000
+            let en = st + 3600000
+            let eid = r"$ev_"
+            std.text.push_u64(mut eid, i)
+            entries.push(CalendarEventEntry {
+                room_id: "!r:x",
+                room_name: "general",
+                space_id: sp_pool[t.pick(3)].clone(),
+                is_encrypted: t.bool(),
+                event: CalendarEventView {
+                    event_id: eid,
+                    title: "Event",
+                    start_ts: st,
+                    end_ts: en,
+                    my_rsvp: rsvp_pool[t.pick(4)],
+                },
+            })
+        }
+
+        let scope = sp_pool[t.pick(3)].clone()
+        let up = filter_and_sort_events(entries.view_of(), scope.clone(), .Upcoming, now)
+        let go = filter_and_sort_events(entries.view_of(), scope.clone(), .Going, now)
+        let pa = filter_and_sort_events(entries.view_of(), scope.clone(), .Past, now)
+
+        // 1. Count matches filtered Upcoming length and Home rollup >= any Space slice
+        if count_upcoming_events(entries.view_of(), scope.clone(), now) != up.len() { return false }
+        if count_upcoming_events(entries.view_of(), .None, now) < up.len() { return false }
+        // 2. Going is strictly a subset of Upcoming with Going|Maybe RSVPs
+        if go.len() > up.len() { return false }
+        for g in go {
+            if !is_rsvp_reminder_eligible(g.event.my_rsvp) { return false }
+        }
+        // 3. Ascending order for Upcoming/Going, descending for Past
+        for i in 1..up.len() {
+            if up[i].event.start_ts < up[i - 1].event.start_ts { return false }
+        }
+        for i in 1..pa.len() {
+            if pa[i].event.start_ts > pa[i - 1].event.start_ts { return false }
+        }
+        // 4. Reminders fire ONLY for Going/Maybe strictly inside [start_ts - 10m, start_ts) and deduplicate completely
+        let notified: Set<str> = Set.new()
+        let due1 = collect_due_event_reminders(entries.view_of(), now, EVENT_REMINDER_LEAD_MS, notified)
+        for a in due1 {
+            if !is_rsvp_reminder_eligible(.Some(a.rsvp)) { return false }
+            if a.start_ts <= now || (a.start_ts - now) > EVENT_REMINDER_LEAD_MS { return false }
+            if a.minutes_until == 0u64 || a.minutes_until > 10u64 { return false }
+            let _ = notified.insert(a.key.clone())
+        }
+        let due2 = collect_due_event_reminders(entries.view_of(), now, EVENT_REMINDER_LEAD_MS, notified)
+        if !due2.is_empty() { return false }
+        true
+    }
+}

@@ -541,11 +541,58 @@ priv fn apply_state(mut store: plasma.store.PlasmaStore, mut room: plasma.model.
             meta.pinned_event_ids = pins.clone()
             room.pinned_event_ids = pins
         }
-        "org.plasma.roles" => {
+        "dev.plasmahq.roles" => {
             if (try plasma.model.decode_custom_roles(ev.content_json)) is .Ok(roles) {
                 store.save_custom_roles(room.room_id, roles) catch { err => fail Error.Store { err } }
                 room.custom_roles = roles
                 record_audit(mut store, room.room_id, ev, "custom_roles", room.room_id, "Updated custom roles")?
+            }
+        }
+        "dev.plasmahq.space.groups" => {
+            if !key.is_empty() {
+                if plasma.model.decode_group_definition(room.room_id, key, ev.content_json).is_some() {
+                    store.upsert_group_definition(plasma.store.StoredGroupDef {
+                        space_id: room.room_id.clone(),
+                        group_id: key.clone(),
+                        event_id: ev.event_id.clone(),
+                        content_json: ev.content_json.clone(),
+                    }) catch { err => fail Error.Store { err } }
+                } else {
+                    store.delete_group_definition(room.room_id, key) catch { err => fail Error.Store { err } }
+                }
+            }
+        }
+        "dev.plasmahq.room.view" => {
+            store.upsert_room_view(room.room_id, ev.content_json) catch { err => fail Error.Store { err } }
+        }
+        "dev.plasmahq.space.home" => {
+            store.upsert_space_home(room.room_id, ev.content_json) catch { err => fail Error.Store { err } }
+        }
+        "im.ponies.room_emotes" => {
+            if key.is_empty() {
+                store.set_account_data(room.room_id, plasma.model.EVENT_ROOM_EMOTES, ev.content_json) catch {
+                    err => fail Error.Store { err }
+                }
+            }
+        }
+        "dev.plasmahq.event" => {
+            // Unencrypted rooms mirror active events into room state (state_key = event_id) so late joiners
+            // immediately see upcoming events with zero scrollback. Encrypted rooms NEVER trust unencrypted state!
+            if !key.is_empty() && !room.is_encrypted {
+                if plasma.model.decode_calendar_event(key, room.room_id, ev.sender, ev.origin_server_ts, ev.content_json) is .Some(cdef) {
+                    store.upsert_calendar_event(plasma.store.StoredCalendarEvent {
+                        room_id: room.room_id.clone(),
+                        event_id: key.clone(),
+                        creator: cdef.creator,
+                        created_ts: cdef.created_ts,
+                        start_ts: cdef.start_ts,
+                        end_ts: cdef.end_ts,
+                        content_json: ev.content_json.clone(),
+                        is_state: true,
+                    }) catch { err => fail Error.Store { err } }
+                } else {
+                    store.delete_calendar_event(room.room_id, key) catch { err => fail Error.Store { err } }
+                }
             }
         }
         "org.matrix.msc3401.call.member" => {
@@ -592,10 +639,16 @@ priv fn apply_state(mut store: plasma.store.PlasmaStore, mut room: plasma.model.
         }
         "m.space.child" => {
             let suggested = if n.get("suggested") is .Some(flag) { flag.as_bool() ?? false } else { false }
+            let via_json = "[]"
             let has_via = match n.get("via") {
                 .Some(v) => if v.is_array() {
                     let it = v.elems()
-                    it.next(v).is_some()
+                    if it.next(v).is_some() {
+                        via_json = v.encode()
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
@@ -603,13 +656,24 @@ priv fn apply_state(mut store: plasma.store.PlasmaStore, mut room: plasma.model.
             }
             if has_via {
                 store.upsert_space_child(plasma.store.SpaceChildRow {
-                    space_id: room.room_id.clone(), child_id: key.clone(), sort_order: value(n, "order"), suggested
+                    space_id: room.room_id.clone(),
+                    child_id: key.clone(),
+                    sort_order: value(n, "order"),
+                    suggested,
+                    via_json,
+                    origin_server_ts: ev.origin_server_ts,
                 }) catch { err => fail Error.Store { err } }
             } else {
                 store.delete_space_child(room.room_id, key) catch { err => fail Error.Store { err } }
             }
         }
-        "m.space.parent" => { if n.get("via").is_some() { room.parent_space_id = .Some(key.clone()) } }
+        "m.space.parent" => {
+            if n.get("via").is_some() {
+                room.parent_space_id = .Some(key.clone())
+            } else if room.parent_space_id == .Some(key.clone()) {
+                room.parent_space_id = .None
+            }
+        }
         "m.bridge" | "uk.half-shot.bridge" => {
             let (bname, bproto, bbot) = parse_bridge_metadata(ev.content_json, ev.sender)
             meta.bridge_name = bname.clone()
@@ -623,10 +687,242 @@ priv fn apply_state(mut store: plasma.store.PlasmaStore, mut room: plasma.model.
     }
 }
 
+priv fn merge_outer_relates_to(raw_json: str, decrypted_json: str) -> str {
+    let .Ok(raw_doc) = try document(raw_json) else { return decrypted_json.clone() }
+    let outer_rel: Option<std.json.DocNode> = match raw_doc.root().get("content") {
+        .Some(rc) => rc.get("m.relates_to")
+        .None => .None
+    }
+    let .Ok(dec_doc) = try document(decrypted_json) else { return decrypted_json.clone() }
+    let dec_root = dec_doc.root()
+    let .Some(dec_content) = dec_root.get("content") else { return decrypted_json.clone() }
+    if !dec_content.is_object() { return decrypted_json.clone() }
+    // Per Matrix relationship rules, outer cleartext m.relates_to strictly takes precedence:
+    // strip any inner m.relates_to and inject ONLY outer_rel when present.
+    let entries: Vec<str> = []
+    let it = dec_content.fields()
+    while it.next(dec_content) is .Some(f) {
+        let k = f.key_str()
+        if k == "m.relates_to" { continue }
+        entries.push("${q(k)}:${f.value.encode()}")
+    }
+    if outer_rel is .Some(orel) {
+        entries.push("\"m.relates_to\":${orel.encode()}")
+    }
+    let merged_content = "{${std.text.join(entries, ",")}}"
+    let kind = value(dec_root, "type")
+    let rid = value(dec_root, "room_id")
+    "{\"room_id\":${q(rid)},\"type\":${q(kind)},\"content\":$merged_content}"
+}
+
+priv fn is_ascii_word_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn contains_bounded_mention(haystack_lower: str, needle_lower: str) -> bool {
+    if needle_lower.is_empty() || haystack_lower.len() < needle_lower.len() { return false }
+    let n = haystack_lower.len()
+    let m = needle_lower.len()
+    let i: u64 = 0
+    while i + m <= n {
+        let ok = true
+        for j in 0..m {
+            if haystack_lower.byte(i + j) != needle_lower.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            let left_ok = i == 0 || !is_ascii_word_char(haystack_lower.byte(i - 1))
+            let right_ok = i + m == n || !is_ascii_word_char(haystack_lower.byte(i + m))
+            if left_ok && right_ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ingest_relations_and_mentions(
+    mut store: plasma.store.PlasmaStore,
+    room: str,
+    event_id: str,
+    sender: str,
+    ts: i64,
+    effective_json: str,
+    me: str,
+) needs { std.sys.Fs } fails { Error } {
+    ingest_relations_and_mentions_ex(mut store, room, event_id, sender, ts, effective_json, me, false)?
+}
+
+priv fn own_room_read_ts(mut store: plasma.store.PlasmaStore, room: str, me: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    if me.is_empty() { return 0 }
+    let receipts = store.load_read_receipts(room) catch { err => fail Error.Store { err } }
+    for r in receipts {
+        if r.user_id == me {
+            return r.ts
+        }
+    }
+    0
+}
+
+priv fn ingest_relations_and_mentions_ex(
+    mut store: plasma.store.PlasmaStore,
+    room: str,
+    event_id: str,
+    sender: str,
+    ts: i64,
+    effective_json: str,
+    me: str,
+    is_historical: bool,
+) needs { std.sys.Fs } fails { Error } {
+    if event_id.is_empty() { return }
+    // Never index an event that already has a persisted redaction tombstone in this room.
+    let red_tombstones = store.load_event_relations(room, event_id, "m.redaction") catch { err => fail Error.Store { err } }
+    if !red_tombstones.is_empty() { return }
+
+    let .Ok(doc) = try document(effective_json) else { return }
+    let root = doc.root()
+    let kind = value(root, "type")
+    let .Some(content) = root.get("content") else { return }
+    let content_str = content.encode()
+
+    if content.get("m.relates_to") is .Some(rel) {
+        let rel_type = value(rel, "rel_type")
+        let target = value(rel, "event_id")
+        if rel_type == "m.reference" && !target.is_empty() {
+            store.upsert_event_relation(plasma.store.StoredEventRelation {
+                room_id: room.clone(),
+                root_event_id: target,
+                event_id: event_id.clone(),
+                relation_type: "m.reference",
+                event_type: kind.clone(),
+                sender: sender.clone(),
+                origin_server_ts: ts,
+                content_json: content_str.clone(),
+            }) catch { err => fail Error.Store { err } }
+        }
+    }
+
+    if kind == plasma.model.EVENT_CALENDAR {
+        if plasma.model.decode_calendar_event(event_id, room, sender, ts, content_str) is .Some(cdef) {
+            store.upsert_calendar_event(plasma.store.StoredCalendarEvent {
+                room_id: room.clone(),
+                event_id: event_id.clone(),
+                creator: cdef.creator.clone(),
+                created_ts: cdef.created_ts,
+                start_ts: cdef.start_ts,
+                end_ts: cdef.end_ts,
+                content_json: content_str.clone(),
+                is_state: false,
+            }) catch { err => fail Error.Store { err } }
+            store.index_event_text(plasma.store.SearchIndexRow {
+                event_id: event_id.clone(),
+                room_id: room.clone(),
+                sender: sender.clone(),
+                body: cdef.title,
+                ts,
+            }) catch { err => fail Error.Store { err } }
+        }
+        return
+    }
+
+    if plasma.model.is_poll_start_type(kind) {
+        store.ensure_poll_backfill_pending(room, event_id) catch { err => fail Error.Store { err } }
+        if plasma.model.decode_poll_start(event_id, room, sender, ts, content_str) is .Some(pdef) {
+            store.index_event_text(plasma.store.SearchIndexRow {
+                event_id: event_id.clone(),
+                room_id: room.clone(),
+                sender: sender.clone(),
+                body: pdef.question,
+                ts,
+            }) catch { err => fail Error.Store { err } }
+        }
+        return
+    }
+
+    if kind == "m.room.message" && !me.is_empty() && sender != me {
+        // Skip edit wrapper events from duplicating mentions.
+        if content.get("m.relates_to") is .Some(rel) && value(rel, "rel_type") == "m.replace" {
+            return
+        }
+        let body = value(content, "body")
+        if body.is_empty() { return }
+        let localpart = match try plasma.model.UserId.parse(me) {
+            .Ok(u) => u.localpart()
+            .Err(_) => ""
+        }
+        let can_room_ping = match store.load_room(room) catch { err => fail Error.Store { err } } {
+            .Some(rm) => rm.power_levels.can_notify_room(sender)
+            .None => false
+        }
+        let mention_kind: Option<plasma.model.MentionKind> = .None
+        if content.get("m.mentions") is .Some(mnode) {
+            // Honor explicit m.mentions metadata per Matrix spec (do not fall through to legacy substring matching).
+            if mnode.get("user_ids") is .Some(uids) && uids.is_array() {
+                let it = uids.elems()
+                while it.next(uids) is .Some(el) {
+                    if el.as_str() == .Some(me.clone()) {
+                        mention_kind = .Some(.Direct)
+                        break
+                    }
+                }
+            }
+            if mention_kind.is_none() && can_room_ping && mnode.get("room") is .Some(rm) && (rm.as_bool() ?? false) {
+                mention_kind = .Some(.Room)
+            }
+        } else {
+            let body_lo = std.text.lower(body)
+            let me_lo = std.text.lower(me)
+            let at_local = if localpart.is_empty() { "" } else { "@${std.text.lower(localpart)}" }
+            if contains_bounded_mention(body_lo, me_lo) || (!at_local.is_empty() && contains_bounded_mention(body_lo, at_local)) {
+                mention_kind = .Some(.Direct)
+            } else if can_room_ping && (contains_bounded_mention(body_lo, "@room") || contains_bounded_mention(body_lo, "@everyone")) {
+                mention_kind = .Some(.Room)
+            }
+        }
+        // Detect direct reply to one of our own messages via O(1) indexed point lookup.
+        if mention_kind.is_none() {
+            if content.get("m.relates_to") is .Some(rel) {
+                if rel.get("m.in_reply_to") is .Some(rep) {
+                    let rep_id = value(rep, "event_id")
+                    if !rep_id.is_empty() {
+                        if (store.load_event_sender(room, rep_id) catch { err => fail Error.Store { err } }) == .Some(me.clone()) {
+                            mention_kind = .Some(.Reply)
+                        }
+                    }
+                }
+            }
+        }
+        if mention_kind is .Some(mk) {
+            let already_read = if is_historical {
+                let read_ts = own_room_read_ts(mut store, room, me)?
+                read_ts > 0 && ts <= read_ts
+            } else {
+                false
+            }
+            store.upsert_mention(plasma.store.StoredMentionRow {
+                room_id: room.clone(),
+                event_id: event_id.clone(),
+                sender: sender.clone(),
+                body,
+                origin_server_ts: ts,
+                kind: mk,
+                is_read: already_read,
+            }) catch { err => fail Error.Store { err } }
+        }
+    }
+}
+
 priv fn append_remote(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, room: str, ev: plasma.matrix.RawMatrixEvent) needs { std.sys.Fs } fails { Error } {
+    append_remote_ex(mgr, mut store, room, ev, false)?
+}
+
+priv fn append_remote_ex(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, room: str, ev: plasma.matrix.RawMatrixEvent, is_historical: bool) needs { std.sys.Fs } fails { Error } {
     if ev.event_id.is_empty() { return }
     let plain: Option<str> = .None
-    if ev.event_type == "m.room.encrypted" {
+    let is_redacted_wire = ev.raw_json.contains("\"redacted_because\"")
+    let has_local_echo = (store.get_meta("echo:${ev.event_id}") catch { err => fail Error.Store { err } }).is_some()
+    if ev.event_type == "m.room.encrypted" && !is_redacted_wire {
         if (try document(ev.content_json)) is .Ok(doc) {
             let sk = value(doc.root(), "sender_key")
             if !sk.is_empty() && !ev.sender.is_empty() && ev.origin_server_ts > 0 {
@@ -636,24 +932,67 @@ priv fn append_remote(mgr: E2eeManager, mut store: plasma.store.PlasmaStore, roo
                     store.set_meta(seen_k, "${ev.origin_server_ts}") catch { err => fail Error.Store { err } }
                 }
             }
-            plain = decrypt_content(mgr, mut store, room, ev.sender, ev.event_id, doc.root())?
+            if decrypt_content(mgr, mut store, room, ev.sender, ev.event_id, doc.root())? is .Some(dec) {
+                plain = .Some(merge_outer_relates_to(ev.raw_json, dec))
+            } else if has_local_echo && ev.sender == mgr.user_id {
+                if (store.load_event_decrypted(room, ev.event_id) catch { err => fail Error.Store { err } }) is .Some(existing_dec) {
+                    // Only reuse cached plaintext for verified own local-echo events, applying authoritative
+                    // server origin_server_ts and outer m.relates_to.
+                    plain = .Some(merge_outer_relates_to(ev.raw_json, existing_dec))
+                }
+            }
         }
     }
     store.append_event(room, ev.event_id, ev.sender, ev.event_type, ev.origin_server_ts, ev.raw_json, plain) catch { err => fail Error.Store { err } }
+    if is_redacted_wire {
+        store.delete_search_event(ev.event_id) catch { err => fail Error.Store { err } }
+        store.delete_mention(room, ev.event_id) catch { err => fail Error.Store { err } }
+        store.delete_calendar_event(room, ev.event_id) catch { err => fail Error.Store { err } }
+        if has_local_echo { store.delete_meta("echo:${ev.event_id}") catch { err => fail Error.Store { err } } }
+        return
+    }
     if plain is .Some(dec) {
         index_message_json(mut store, room, ev.event_id, ev.sender, ev.origin_server_ts, dec)?
-    } else if ev.event_type == "m.room.message" {
-        index_message_json(mut store, room, ev.event_id, ev.sender, ev.origin_server_ts, ev.raw_json)?
+        ingest_relations_and_mentions_ex(mut store, room, ev.event_id, ev.sender, ev.origin_server_ts, dec, mgr.user_id, is_historical)?
     } else if ev.event_type == "m.room.redaction" {
         let target = ev.redacts.clone() ?? ""
         if !target.is_empty() {
             store.delete_search_event(target) catch { err => fail Error.Store { err } }
+            store.delete_mention(room, target) catch { err => fail Error.Store { err } }
+            store.delete_calendar_event(room, target) catch { err => fail Error.Store { err } }
+            store.upsert_event_relation(plasma.store.StoredEventRelation {
+                room_id: room.clone(),
+                root_event_id: target.clone(),
+                event_id: ev.event_id.clone(),
+                relation_type: "m.redaction",
+                event_type: "m.room.redaction",
+                sender: ev.sender.clone(),
+                origin_server_ts: ev.origin_server_ts,
+                content_json: ev.content_json.clone(),
+            }) catch { err => fail Error.Store { err } }
         }
         let reason = if (try document(ev.content_json)) is .Ok(d) { value(d.root(), "reason") } else { "" }
         record_audit(mut store, room, ev, "redaction", target, reason)?
+    } else {
+        let room_encrypted = match store.load_room(room) catch { err => fail Error.Store { err } } {
+            .Some(rm) => rm.is_encrypted
+            .None => false
+        }
+        let is_plain_coord = ev.event_type == plasma.model.EVENT_CALENDAR_RSVP
+            || ev.event_type == plasma.model.EVENT_SCHEDULE_AVAIL
+            || ev.event_type == plasma.model.EVENT_TASK_UPDATE
+            || plasma.model.is_poll_response_type(ev.event_type)
+            || plasma.model.is_poll_end_type(ev.event_type)
+        if ev.event_type == "m.room.message" {
+            index_message_json(mut store, room, ev.event_id, ev.sender, ev.origin_server_ts, ev.raw_json)?
+        }
+        // In encrypted rooms, refuse plaintext coordination/poll updates so unencrypted events
+        // cannot silently mutate encrypted cards while inheriting the root card's verified badge.
+        if !(room_encrypted && is_plain_coord) {
+            ingest_relations_and_mentions_ex(mut store, room, ev.event_id, ev.sender, ev.origin_server_ts, ev.raw_json, mgr.user_id, is_historical)?
+        }
     }
-    let local = store.get_meta("echo:${ev.event_id}") catch { err => fail Error.Store { err } }
-    if local.is_some() { store.delete_meta("echo:${ev.event_id}") catch { err => fail Error.Store { err } } }
+    if has_local_echo { store.delete_meta("echo:${ev.event_id}") catch { err => fail Error.Store { err } } }
 }
 
 priv fn apply_join(
@@ -693,6 +1032,9 @@ priv fn apply_join(
                         event_id: r.event_id.clone(),
                         ts: r.ts,
                     }) catch { err => fail Error.Store { err } }
+                    if r.user_id == mgr.user_id && r.ts > 0 {
+                        e.store.mark_room_mentions_read_before(update.room_id, r.ts) catch { err => fail Error.Store { err } }
+                    }
                 }
             }
         }
@@ -728,6 +1070,7 @@ priv fn apply_join(
     }
     if update.timeline_limited {
         e.store.delete_meta("history_start:${update.room_id}") catch { err => fail Error.Store { err } }
+        e.store.reset_room_poll_backfills(update.room_id) catch { err => fail Error.Store { err } }
     }
     if room.prev_batch_token.is_none() || update.timeline_limited { room.prev_batch_token = update.prev_batch.clone() }
     e.store.upsert_room(room) catch { err => fail Error.Store { err } }
@@ -744,13 +1087,23 @@ priv fn forget_room(mut e: PlasmaEngine, id: str) needs { std.sys.Fs } fails { E
 }
 
 priv fn fetch_sync_response(mut e: PlasmaEngine, timeout_ms: u64) -> (plasma.matrix.SyncResponse, bool)
-    needs { http.Client } fails { Error } {
+    needs { http.Client, std.sys.Fs } fails { Error } {
     if e.sliding_sync_enabled && e.sync_mode == "sliding" {
+        let space_subs: Vec<str> = []
+        if (try e.store.load_rooms()) is .Ok(all_r) {
+            for rm in all_r {
+                if rm.kind is .Space {
+                    space_subs.push(rm.room_id.clone())
+                    if space_subs.len() >= 40 { break }
+                }
+            }
+        }
         let params = plasma.matrix.SlidingSyncParams {
             pos: e.sliding_pos.clone(),
             to_device_since: e.sliding_to_device_since.clone(),
             timeout_ms,
             timeline_limit: 50,
+            room_subscriptions: space_subs.clone(),
         }
         let sliding_res = try plasma.matrix.sliding_sync(mut e.mc, params)
         match sliding_res {
@@ -764,6 +1117,7 @@ priv fn fetch_sync_response(mut e: PlasmaEngine, timeout_ms: u64) -> (plasma.mat
                             to_device_since: e.sliding_to_device_since.clone(),
                             timeout_ms,
                             timeline_limit: 50,
+                            room_subscriptions: space_subs,
                         }) catch { err2 => fail Error.Matrix { err: err2 } }
                         return (retry, true)
                     }
@@ -822,6 +1176,17 @@ priv fn apply_sync_response_inner(
     for ad in response.account_data {
         if !ad.event_type.is_empty() {
             e.store.set_account_data("", ad.event_type, ad.content_json) catch { err => fail Error.Store { err } }
+        }
+    }
+    let rad_entries: Vec<(str, Vec<plasma.matrix.RawMatrixEvent>)> = []
+    response.room_account_data.for_each { rid, evs =>
+        rad_entries.push((rid.clone(), evs.clone()))
+    }
+    for (rid, evs) in rad_entries {
+        for ad in evs {
+            if !ad.event_type.is_empty() {
+                e.store.set_account_data(rid, ad.event_type, ad.content_json) catch { err => fail Error.Store { err } }
+            }
         }
     }
 
@@ -1005,7 +1370,7 @@ pub fn PlasmaEngine.load_older_messages_counted(mut e: PlasmaEngine, room_id: st
                     enc_changed = true
                 }
             } else {
-                append_remote(mgr, mut e.store, room_id, ev)?
+                append_remote_ex(mgr, mut e.store, room_id, ev, true)?
                 if ev.event_type == "m.room.message" || ev.event_type == "m.room.encrypted" {
                     visible_added += 1
                 }

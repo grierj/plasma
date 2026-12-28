@@ -189,7 +189,29 @@ test "v1 to v2 live migration preserves v1 data and initializes v2 tables" {
             let s = PlasmaStore.open(path)?
             defer PlasmaStore.close(move s)
             let versions = query<i64>(mut s, "PRAGMA user_version", [], { st => try read_version(st) })?
-            assert versions.len() == 1 && versions[0] == SCHEMA_VERSION && versions[0] == 4
+            assert versions.len() == 1 && versions[0] == SCHEMA_VERSION && versions[0] == 8
+            s.upsert_calendar_event(StoredCalendarEvent {
+                room_id: "!v1:x", event_id: r"$cal1", creator: "@a:x", created_ts: 1000,
+                start_ts: 2000, end_ts: 5600, content_json: r#"{"title":"Launch"}"#, is_state: false,
+            })?
+            assert s.load_all_calendar_events()?.len() == 1
+            s.upsert_group_definition(StoredGroupDef {
+                space_id: "!sp:x", group_id: "!g1:x", event_id: r"$gd1", content_json: r#"{"policy":"suggested","icon":"G"}"#
+            })?
+            assert s.load_all_group_definitions()?.len() == 1
+            s.upsert_event_relation(StoredEventRelation {
+                room_id: "!v1:x", root_event_id: r"$poll1", event_id: r"$vote1",
+                relation_type: "m.reference", event_type: plasma.model.EVENT_MSC3381_POLL_RESPONSE,
+                sender: "@a:x", origin_server_ts: 1005, content_json: "{}"
+            })?
+            assert s.load_event_relations("!v1:x", r"$poll1", "m.reference")?.len() == 1
+            s.upsert_mention(StoredMentionRow {
+                room_id: "!v1:x", event_id: r"$m1", sender: "@b:x", body: "hey @a",
+                origin_server_ts: 1006, kind: .Direct, is_read: false
+            })?
+            assert s.load_mentions(10)?.len() == 1
+            s.mark_mention_read("!v1:x", r"$m1")?
+            assert s.load_mentions(10)?[0].is_read
             assert s.get_sync_token()? == .Some("tok_v1")
             assert s.get_meta("v1_keep")? == .Some("still_here")
             let rooms = s.load_rooms()?
@@ -558,5 +580,42 @@ test "local echo reconciliation, media cache LRU pruning, and room/search deleti
         s.delete_room_data("!r:x")?
         assert s.load_room("!r:x")?.is_none()
         assert s.load_recent_events("!r:x", 5)?.is_empty()
+
+        // Schema v6 tables: room_views, space_homes, hierarchy_cache, poll_backfill_state, mentions before ts
+        s.upsert_room_view("!r2:x", r#"{"version":1,"view":"forum","tags":["RFC"]}"#)?
+        assert s.load_all_room_views()?.get_cloned("!r2:x").is_some()
+        s.upsert_space_home("!sp:x", r#"{"version":1,"headline":"Welcome"}"#)?
+        assert s.load_all_space_homes()?.get_cloned("!sp:x").is_some()
+        s.replace_space_hierarchy("!sp:x", [StoredHierarchyRow {
+            space_id: "!sp:x",
+            room_id: "!grp:x",
+            name: "Gaming",
+            topic: "Games",
+            is_space: true,
+            parent_id: "!sp:x",
+            sort_order: "01",
+            suggested: true,
+            via_json: r#"["example.org"]"#,
+        }])?
+        assert s.load_all_hierarchy_rows()?.len() == 1
+        s.ensure_poll_backfill_pending("!r2:x", r"$poll1")?
+        assert s.load_pending_poll_backfills(10)?.len() == 1
+        assert s.load_incomplete_poll_ids("!r2:x")?.contains(r"$poll1")
+        s.upsert_poll_backfill(StoredPollBackfill {
+            room_id: "!r2:x",
+            poll_event_id: r"$poll1",
+            next_batch: "",
+            complete: true,
+        })?
+        assert s.load_pending_poll_backfills(10)?.is_empty()
+        s.upsert_mention(StoredMentionRow {
+            room_id: "!r2:x", event_id: r"$m1", sender: "@b:x", body: "old", origin_server_ts: 100, kind: .Direct, is_read: false,
+        })?
+        s.upsert_mention(StoredMentionRow {
+            room_id: "!r2:x", event_id: r"$m2", sender: "@b:x", body: "new", origin_server_ts: 200, kind: .Direct, is_read: false,
+        })?
+        s.mark_room_mentions_read_before("!r2:x", 150)?
+        let ms = s.load_mentions(10)?
+        assert ms.len() == 2 && !ms[0].is_read && ms[1].is_read
     }
 }

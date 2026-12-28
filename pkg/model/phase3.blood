@@ -1,0 +1,1449 @@
+namespace plasma.model
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Phase 3: Community Coordination & Native Rich Media (Zero Extra Server)
+//   - Calendar & RSVP Events (`dev.plasmahq.event`, `dev.plasmahq.event.rsvp`) + RFC 5545 `.ics`
+//   - When2Meet Availability Grids (`dev.plasmahq.schedule`, `dev.plasmahq.schedule.avail`)
+//   - Lightweight Task Lists & Kanban (`dev.plasmahq.task`, `dev.plasmahq.task.update`)
+//   - Personal Cross-Community Collections (`dev.plasmahq.personal_groups`)
+//   - Voice Messages (MSC3245 waveforms & playback speed)
+//   - Custom Emojis & Stickers (MSC2545 `im.ponies.room_emotes` / `user_emotes` + `m.sticker`)
+//   - Multi-Account Switcher Registry (up to 5 isolated profiles)
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub const EVENT_CALENDAR: str = "dev.plasmahq.event"
+pub const EVENT_CALENDAR_RSVP: str = "dev.plasmahq.event.rsvp"
+pub const EVENT_SCHEDULE: str = "dev.plasmahq.schedule"
+pub const EVENT_SCHEDULE_AVAIL: str = "dev.plasmahq.schedule.avail"
+pub const EVENT_TASK: str = "dev.plasmahq.task"
+pub const EVENT_TASK_UPDATE: str = "dev.plasmahq.task.update"
+pub const ACCOUNT_DATA_PERSONAL_GROUPS: str = "dev.plasmahq.personal_groups"
+pub const EVENT_ROOM_EMOTES: str = "im.ponies.room_emotes"
+pub const ACCOUNT_DATA_USER_EMOTES: str = "im.ponies.user_emotes"
+pub const EVENT_STICKER: str = "m.sticker"
+pub const MAX_ACCOUNT_PROFILES: u64 = 5
+pub const EVENT_REMINDER_LEAD_MS: i64 = 10 * 60 * 1000
+
+// ── 1. Calendar Events & RSVPs ───────────────────────────────────────────────
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RsvpStatus {
+    Going
+    Maybe
+    NotGoing
+}
+
+pub fn rsvp_status_to_str(s: RsvpStatus) -> str {
+    match s {
+        .Going => "going"
+        .Maybe => "maybe"
+        .NotGoing => "not_going"
+    }
+}
+
+pub fn rsvp_status_from_str(raw: str) -> Option<RsvpStatus> {
+    match std.text.lower(raw.trim()) {
+        "going" | "yes" | "accepted" => .Some(.Going)
+        "maybe" | "tentative" => .Some(.Maybe)
+        "not_going" | "no" | "declined" => .Some(.NotGoing)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct CalendarEventDef {
+    pub event_id: str
+    pub room_id: str
+    pub creator: str
+    pub created_ts: i64
+    pub title: str
+    pub description: str = ""
+    pub location: str = ""
+    pub start_ts: i64
+    pub end_ts: i64
+    pub source_poll_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct CalendarRsvpEvent {
+    pub event_id: str
+    pub sender: str
+    pub origin_server_ts: i64
+    pub status: RsvpStatus
+    pub redacted: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CalendarEventView {
+    pub event_id: str
+    pub title: str
+    pub description: str = ""
+    pub location: str = ""
+    pub start_ts: i64 = 0
+    pub end_ts: i64 = 0
+    pub creator: str = ""
+    pub source_poll_id: Option<str> = .None
+    pub going_users: Vec<str> = []
+    pub maybe_users: Vec<str> = []
+    pub not_going_users: Vec<str> = []
+    pub my_rsvp: Option<RsvpStatus> = .None
+}
+
+pub fn encode_calendar_event(
+    title: str,
+    description: str,
+    location: str,
+    start_ts: i64,
+    end_ts: i64,
+    source_poll_id: Option<str>,
+) -> str {
+    let clean_title = title.trim()
+    let eff_end = if end_ts > start_ts { end_ts } else { start_ts + 3600000 }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("title", clean_title)
+    if !description.trim().is_empty() { w.field_str("description", description.trim()) }
+    if !location.trim().is_empty() { w.field_str("location", location.trim()) }
+    w.field_i64("start_ts", start_ts)
+    w.field_i64("end_ts", eff_end)
+    if source_poll_id is .Some(pid) && !pid.is_empty() {
+        w.field_str("source_poll_id", pid)
+    }
+    // Readable fallback body for minimal Matrix clients
+    let fallback = "Event: ${clean_title}"
+    if !location.trim().is_empty() { fallback.push(" (${location.trim()})") }
+    w.field_str("body", fallback)
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_calendar_event(
+    event_id: str,
+    room_id: str,
+    creator: str,
+    created_ts: i64,
+    content_json: str,
+) -> Option<CalendarEventDef> {
+    let doc = std.json.Doc.parse(content_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let title = match root.get("title") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    if title.is_empty() { return .None }
+    let description = match root.get("description") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    let location = match root.get("location") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    let start_ts = match root.get("start_ts") { .Some(v) => v.as_i64() ?? created_ts, .None => created_ts }
+    let raw_end = match root.get("end_ts") { .Some(v) => v.as_i64() ?? (start_ts + 3600000), .None => start_ts + 3600000 }
+    let end_ts = if raw_end > start_ts { raw_end } else { start_ts + 3600000 }
+    let source_poll_id: Option<str> = match root.get("source_poll_id") {
+        .Some(v) => {
+            let s = (v.as_str() ?? "").trim()
+            if s.is_empty() { .None } else { .Some(s) }
+        }
+        .None => .None
+    }
+    .Some(CalendarEventDef {
+        event_id: event_id.clone(),
+        room_id: room_id.clone(),
+        creator: creator.clone(),
+        created_ts,
+        title,
+        description,
+        location,
+        start_ts,
+        end_ts,
+        source_poll_id,
+    })
+}
+
+pub fn encode_calendar_rsvp(root_event_id: str, status: RsvpStatus) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("status", rsvp_status_to_str(status))
+    w.key("m.relates_to")
+    w.begin_object()
+    w.field_str("rel_type", "m.reference")
+    w.field_str("event_id", root_event_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_calendar_rsvp(
+    event_id: str,
+    sender: str,
+    origin_server_ts: i64,
+    content_json: str,
+    redacted: bool,
+) -> Option<(str, CalendarRsvpEvent)> {
+    let doc = std.json.Doc.parse(content_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(rel) = root.get("m.relates_to") else { return .None }
+    let rel_type = match rel.get("rel_type") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let target = match rel.get("event_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if rel_type != "m.reference" || target.is_empty() { return .None }
+    let raw_st = match root.get("status") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let .Some(status) = rsvp_status_from_str(raw_st) else { return .None }
+    .Some((target, CalendarRsvpEvent {
+        event_id: event_id.clone(),
+        sender: sender.clone(),
+        origin_server_ts,
+        status,
+        redacted,
+    }))
+}
+
+priv fn newer_event_key(ts_a: i64, id_a: str, ts_b: i64, id_b: str) -> bool {
+    ts_a > ts_b || (ts_a == ts_b && id_a > id_b)
+}
+
+priv fn sort_strings_asc(mut items: Vec<str>) {
+    let n = items.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = items[i].clone()
+        let j = i
+        while j > 0 && cur < items[j - 1] {
+            items[j] = items[j - 1].clone()
+            j -= 1
+        }
+        items[j] = cur
+        i += 1
+    }
+}
+
+/// Deterministic, order-independent, idempotent Calendar RSVP reducer with redaction rollback.
+pub fn reduce_calendar_event(
+    def: CalendarEventDef,
+    rsvps: [CalendarRsvpEvent],
+    me: str,
+) -> CalendarEventView {
+    let latest_by_user: Map<str, CalendarRsvpEvent> = Map.new()
+    for r in rsvps {
+        if r.redacted || r.sender.is_empty() { continue }
+        let replace = match latest_by_user.get_view(r.sender) {
+            .Some(prev) => newer_event_key(r.origin_server_ts, r.event_id, prev.origin_server_ts, prev.event_id)
+            .None => true
+        }
+        if replace {
+            latest_by_user.insert(r.sender.clone(), r.clone())
+        }
+    }
+    let going: Vec<str> = []
+    let maybe: Vec<str> = []
+    let not_going: Vec<str> = []
+    let my_rsvp: Option<RsvpStatus> = .None
+    latest_by_user.for_each { uid, ev =>
+        if uid == me { my_rsvp = .Some(ev.status) }
+        match ev.status {
+            .Going => going.push(uid.clone())
+            .Maybe => maybe.push(uid.clone())
+            .NotGoing => not_going.push(uid.clone())
+        }
+    }
+    sort_strings_asc(mut going)
+    sort_strings_asc(mut maybe)
+    sort_strings_asc(mut not_going)
+    CalendarEventView {
+        event_id: def.event_id.clone(),
+        title: def.title.clone(),
+        description: def.description.clone(),
+        location: def.location.clone(),
+        start_ts: def.start_ts,
+        end_ts: def.end_ts,
+        creator: def.creator.clone(),
+        source_poll_id: def.source_poll_id.clone(),
+        going_users: going,
+        maybe_users: maybe,
+        not_going_users: not_going,
+        my_rsvp,
+    }
+}
+
+priv fn escape_ics_text(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = raw
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == ';' {
+            out.push_str("\\;")
+        } else if b == ',' {
+            out.push_str("\\,")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            // Strip bare CR; LF is escaped as \n per RFC 5545
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_2digit(mut out: str, n: i64) {
+    let v = if n < 0 { 0 } else { n }
+    if v < 10 { out.push("0") }
+    std.text.push_u64(mut out, v.to_u64())
+}
+
+priv fn format_ics_utc(ts_ms: i64) -> str {
+    let secs = if ts_ms > 0 { ts_ms / 1000 } else { 0 }
+    let days = secs / 86400
+    let rem = secs % 86400
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    let ss = rem % 60
+    // Howard Hinnant civil-from-days algorithm (exact proleptic Gregorian UTC)
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let yr = y + (if m <= 2 { 1 } else { 0 })
+    let out = ""
+    std.text.push_u64(mut out, yr.to_u64())
+    push_2digit(mut out, m)
+    push_2digit(mut out, d)
+    out.push("T")
+    push_2digit(mut out, hh)
+    push_2digit(mut out, mm)
+    push_2digit(mut out, ss)
+    out.push("Z")
+    out
+}
+
+/// Formats a CalendarEventView into a valid RFC 5545 `.ics` VCALENDAR string with CRLF endings.
+pub fn format_event_ics(ev: CalendarEventView) -> str {
+    let eff_end = if ev.end_ts > ev.start_ts { ev.end_ts } else { ev.start_ts + 3600000 }
+    let out = "BEGIN:VCALENDAR\r\n"
+    out.push("VERSION:2.0\r\n")
+    out.push("PRODID:-//Plasma Matrix Client//dev.plasmahq//EN\r\n")
+    out.push("BEGIN:VEVENT\r\n")
+    out.push("UID:${escape_ics_text(ev.event_id)}@plasmahq.dev\r\n")
+    out.push("DTSTAMP:${format_ics_utc(ev.start_ts)}\r\n")
+    out.push("DTSTART:${format_ics_utc(ev.start_ts)}\r\n")
+    out.push("DTEND:${format_ics_utc(eff_end)}\r\n")
+    out.push("SUMMARY:${escape_ics_text(ev.title)}\r\n")
+    if !ev.description.is_empty() {
+        out.push("DESCRIPTION:${escape_ics_text(ev.description)}\r\n")
+    }
+    if !ev.location.is_empty() {
+        out.push("LOCATION:${escape_ics_text(ev.location)}\r\n")
+    }
+    out.push("END:VEVENT\r\n")
+    out.push("END:VCALENDAR\r\n")
+    out
+}
+
+/// A room/space-qualified Calendar Event entry indexed independently of timeline scrollback.
+@derive(Eq, Show)
+pub struct CalendarEventEntry {
+    pub room_id: str
+    pub room_name: str
+    pub space_id: Option<str> = .None
+    pub is_encrypted: bool = false
+    pub event: CalendarEventView
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EventsFilter {
+    Upcoming
+    Going
+    Past
+}
+
+/// Counts active upcoming/live events in `space_id` (or across all Spaces/DMs when `space_id == .None`).
+pub fn count_upcoming_events(entries: [CalendarEventEntry], space_id: Option<str>, now_ms: i64) -> u64 {
+    let count: u64 = 0
+    for e in entries {
+        if space_id is .Some(sid) {
+            if e.space_id != .Some(sid.clone()) { continue }
+        }
+        let eff_end = if e.event.end_ts > e.event.start_ts { e.event.end_ts } else { e.event.start_ts + 3600000 }
+        if eff_end > now_ms {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Filters and deterministically sorts CalendarEventEntry items for the Space or Home Events Hub.
+pub fn filter_and_sort_events(
+    entries: [CalendarEventEntry],
+    space_id: Option<str>,
+    filter: EventsFilter,
+    now_ms: i64,
+) -> Vec<CalendarEventEntry> {
+    let out: Vec<CalendarEventEntry> = []
+    for e in entries {
+        if space_id is .Some(sid) {
+            if e.space_id != .Some(sid.clone()) { continue }
+        }
+        let eff_end = if e.event.end_ts > e.event.start_ts { e.event.end_ts } else { e.event.start_ts + 3600000 }
+        let keep = match filter {
+            .Upcoming => eff_end > now_ms
+            .Going => eff_end > now_ms && is_rsvp_reminder_eligible(e.event.my_rsvp)
+            .Past => eff_end <= now_ms
+        }
+        if keep {
+            out.push(e.clone())
+        }
+    }
+    // Insertion sort: ascending start_ts for Upcoming/Going, descending for Past, tie-broken by event_id.
+    let n = out.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 {
+            let prev = out[j - 1]
+            let before = match filter {
+                .Past => cur.event.start_ts > prev.event.start_ts
+                    || (cur.event.start_ts == prev.event.start_ts && cur.event.event_id < prev.event.event_id)
+                _ => cur.event.start_ts < prev.event.start_ts
+                    || (cur.event.start_ts == prev.event.start_ts && cur.event.event_id < prev.event.event_id)
+            }
+            if !before { break }
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+    out
+}
+
+/// Formats a crisp human-readable countdown relative to `now_ms`.
+pub fn format_event_countdown(start_ts: i64, end_ts: i64, now_ms: i64) -> str {
+    let eff_end = if end_ts > start_ts { end_ts } else { start_ts + 3600000 }
+    if now_ms >= eff_end { return "Ended" }
+    if now_ms >= start_ts { return "Live now" }
+    let diff_ms = start_ts - now_ms
+    let mins = (diff_ms + 59999) / 60000
+    if mins <= 1 { return "In 1m" }
+    if mins < 60 { return "In ${mins}m" }
+    let hrs = mins / 60
+    if hrs < 48 { return "In ${hrs}h" }
+    let days = hrs / 24
+    "In ${days}d"
+}
+
+/// Stable deduplication key for a scheduled pre-start event reminder.
+pub fn event_reminder_key(room_id: str, event_id: str, start_ts: i64) -> str {
+    "${room_id}\x00${event_id}\x00${start_ts}"
+}
+
+/// True iff the user's RSVP qualifies for pre-start reminder notifications (`Going` or `Maybe`).
+pub fn is_rsvp_reminder_eligible(rsvp: Option<RsvpStatus>) -> bool {
+    match rsvp {
+        .Some(.Going) | .Some(.Maybe) => true
+        _ => false
+    }
+}
+
+/// True iff `now_ms` falls strictly inside the pre-start reminder window `[start_ts - lead_ms, start_ts)`.
+pub fn is_event_reminder_due(start_ts: i64, now_ms: i64, lead_ms: i64) -> bool {
+    lead_ms > 0 && now_ms > 0 && now_ms < start_ts && (start_ts - now_ms) <= lead_ms
+}
+
+/// A due pre-start reminder notification for an event the user RSVP'd `Going` or `Maybe` to.
+@derive(Eq, Show)
+pub struct EventReminderAlert {
+    pub key: str
+    pub room_id: str
+    pub room_name: str
+    pub event_id: str
+    pub title: str
+    pub location: str
+    pub start_ts: i64
+    pub minutes_until: u64
+    pub rsvp: RsvpStatus
+}
+
+/// Collects all unnotified, eligible events currently inside their pre-start reminder window
+/// `[start_ts - lead_ms, start_ts)` (default 10 minutes). Pure and deterministic.
+pub fn collect_due_event_reminders(
+    entries: [CalendarEventEntry],
+    now_ms: i64,
+    lead_ms: i64,
+    notified_keys: Set<str>,
+) -> Vec<EventReminderAlert> {
+    let out: Vec<EventReminderAlert> = []
+    if lead_ms <= 0 || now_ms <= 0 { return out }
+    for e in entries {
+        let .Some(rsvp) = e.event.my_rsvp else { continue }
+        if !is_rsvp_reminder_eligible(.Some(rsvp)) { continue }
+        if !is_event_reminder_due(e.event.start_ts, now_ms, lead_ms) { continue }
+        let key = event_reminder_key(e.room_id, e.event.event_id, e.event.start_ts)
+        if notified_keys.contains(key) { continue }
+        let diff_ms = e.event.start_ts - now_ms
+        let mins = std.num.max<i64>(1, (diff_ms + 59999) / 60000).to_u64()
+        out.push(EventReminderAlert {
+            key,
+            room_id: e.room_id.clone(),
+            room_name: e.room_name.clone(),
+            event_id: e.event.event_id.clone(),
+            title: e.event.title.clone(),
+            location: e.event.location.clone(),
+            start_ts: e.event.start_ts,
+            minutes_until: mins,
+            rsvp,
+        })
+    }
+    out
+}
+
+// ── 2. When2Meet-Style Availability Scheduling Grids ─────────────────────────
+
+@derive(Eq, Show)
+pub struct ScheduleDef {
+    pub event_id: str
+    pub room_id: str
+    pub creator: str
+    pub created_ts: i64
+    pub title: str
+    pub day_labels: Vec<str> = []
+    pub slot_labels: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct ScheduleAvailEvent {
+    pub event_id: str
+    pub sender: str
+    pub origin_server_ts: i64
+    pub bitmask: u64
+    pub redacted: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ScheduleView {
+    pub event_id: str
+    pub title: str
+    pub day_labels: Vec<str> = []
+    pub slot_labels: Vec<str> = []
+    pub slot_counts: Vec<u64> = []
+    pub max_count: u64 = 0
+    pub best_slot_indices: Vec<u64> = []
+    pub my_bitmask: u64 = 0
+    pub total_responders: u64 = 0
+}
+
+pub fn schedule_total_slots(days: u64, slots: u64) -> u64 {
+    let d = std.num.min<u64>(days, 7u64)
+    let s = std.num.min<u64>(slots, 8u64)
+    d * s
+}
+
+pub fn schedule_valid_mask(total_slots: u64) -> u64 {
+    if total_slots == 0u64 {
+        0u64
+    } else if total_slots >= 64u64 {
+        std.u64.MAX
+    } else {
+        (1u64 << total_slots) - 1u64
+    }
+}
+
+pub fn encode_schedule_def(title: str, day_labels: [str], slot_labels: [str]) -> str {
+    let clean_title = title.trim()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("title", clean_title)
+    w.key("days")
+    w.begin_array()
+    let dc: u64 = 0
+    for d in day_labels {
+        let dt = d.trim()
+        if !dt.is_empty() && dc < 7u64 {
+            w.str(dt)
+            dc += 1
+        }
+    }
+    w.end_array()
+    w.key("slots")
+    w.begin_array()
+    let sc: u64 = 0
+    for s in slot_labels {
+        let st = s.trim()
+        if !st.is_empty() && sc < 8u64 {
+            w.str(st)
+            sc += 1
+        }
+    }
+    w.end_array()
+    w.field_str("body", "Availability Grid: ${clean_title}")
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_schedule_def(
+    event_id: str,
+    room_id: str,
+    creator: str,
+    created_ts: i64,
+    content_json: str,
+) -> Option<ScheduleDef> {
+    let doc = std.json.Doc.parse(content_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let title = match root.get("title") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    if title.is_empty() { return .None }
+    let days: Vec<str> = []
+    if root.get("days") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            let s = (el.as_str() ?? "").trim()
+            if !s.is_empty() && days.len() < 7u64 { days.push(s) }
+        }
+    }
+    let slots: Vec<str> = []
+    if root.get("slots") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            let s = (el.as_str() ?? "").trim()
+            if !s.is_empty() && slots.len() < 8u64 { slots.push(s) }
+        }
+    }
+    if days.is_empty() || slots.is_empty() { return .None }
+    .Some(ScheduleDef {
+        event_id: event_id.clone(),
+        room_id: room_id.clone(),
+        creator: creator.clone(),
+        created_ts,
+        title,
+        day_labels: days,
+        slot_labels: slots,
+    })
+}
+
+priv fn encode_u64_hex(v: u64) -> str {
+    if v == 0u64 { return "0" }
+    let hex_digits: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let rev = std.bytes.Bytes.new()
+    let cur = v
+    while cur > 0u64 {
+        let nib = cur & 0xfu64
+        rev.push_byte(hex_digits[nib])
+        cur = cur >> 4u64
+    }
+    let out = std.bytes.Bytes.new()
+    let n = rev.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1
+        out.push_byte(rev.byte(i))
+    }
+    out.to_str() ?? "0"
+}
+
+priv fn decode_u64_hex(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 16u64 { return .None }
+    let bytes: [u8] = s
+    let acc: u64 = 0u64
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            10u64 + (b - 'a').to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            10u64 + (b - 'A').to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+pub fn encode_schedule_avail(root_event_id: str, bitmask: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    // Encode 64-bit mask as lowercase hex string so 7x8 (56-bit) grids strictly obey
+    // Matrix Canonical JSON's 53-bit integer limit!
+    w.field_str("bitmask_hex", encode_u64_hex(bitmask))
+    w.key("m.relates_to")
+    w.begin_object()
+    w.field_str("rel_type", "m.reference")
+    w.field_str("event_id", root_event_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_schedule_avail(
+    event_id: str,
+    sender: str,
+    origin_server_ts: i64,
+    content_json: str,
+    redacted: bool,
+) -> Option<(str, ScheduleAvailEvent)> {
+    let doc = std.json.Doc.parse(content_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(rel) = root.get("m.relates_to") else { return .None }
+    let rel_type = match rel.get("rel_type") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let target = match rel.get("event_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if rel_type != "m.reference" || target.is_empty() { return .None }
+    let bitmask_opt: Option<u64> = match root.get("bitmask_hex") {
+        .Some(v) => match v.as_str() {
+            .Some(hs) => decode_u64_hex(hs)
+            .None => .None
+        }
+        .None => match root.get("bitmask") {
+            .Some(v) => v.as_u64()
+            .None => .None
+        }
+    }
+    let .Some(bitmask) = bitmask_opt else { return .None }
+    .Some((target, ScheduleAvailEvent {
+        event_id: event_id.clone(),
+        sender: sender.clone(),
+        origin_server_ts,
+        bitmask,
+        redacted,
+    }))
+}
+
+/// Deterministic, order-independent availability heatmap reducer with valid-slot bitmasking & redaction rollback.
+pub fn reduce_schedule(
+    def: ScheduleDef,
+    avails: [ScheduleAvailEvent],
+    me: str,
+) -> ScheduleView {
+    let total = schedule_total_slots(def.day_labels.len(), def.slot_labels.len())
+    let valid_mask = schedule_valid_mask(total)
+
+    let latest_by_user: Map<str, ScheduleAvailEvent> = Map.new()
+    for av in avails {
+        if av.redacted || av.sender.is_empty() { continue }
+        let replace = match latest_by_user.get_view(av.sender) {
+            .Some(prev) => newer_event_key(av.origin_server_ts, av.event_id, prev.origin_server_ts, prev.event_id)
+            .None => true
+        }
+        if replace {
+            latest_by_user.insert(av.sender.clone(), av.clone())
+        }
+    }
+
+    let counts: Vec<u64> = []
+    for _ in 0..total { counts.push(0u64) }
+    let my_mask: u64 = 0u64
+    let responders: u64 = 0u64
+
+    latest_by_user.for_each { uid, ev =>
+        let masked = ev.bitmask & valid_mask
+        if uid == me { my_mask = masked }
+        if masked != 0u64 {
+            responders += 1
+            for bit in 0..total {
+                if ((masked >> bit) & 1u64) == 1u64 {
+                    counts[bit] += 1
+                }
+            }
+        }
+    }
+
+    let max_c: u64 = 0
+    for c in counts {
+        if c > max_c { max_c = c }
+    }
+    let best: Vec<u64> = []
+    if max_c > 0 {
+        for bit in 0..total {
+            if counts[bit] == max_c { best.push(bit) }
+        }
+    }
+
+    ScheduleView {
+        event_id: def.event_id.clone(),
+        title: def.title.clone(),
+        day_labels: def.day_labels.clone(),
+        slot_labels: def.slot_labels.clone(),
+        slot_counts: counts,
+        max_count: max_c,
+        best_slot_indices: best,
+        my_bitmask: my_mask,
+        total_responders: responders,
+    }
+}
+
+/// Formats a slot index inside a ScheduleView as e.g. `"Fri · 7:00 PM"`.
+pub fn format_schedule_slot_label(sv: ScheduleView, slot_idx: u64) -> str {
+    let sc = sv.slot_labels.len()
+    if sc == 0 || sv.day_labels.is_empty() { return "" }
+    let d_ix = slot_idx / sc
+    let s_ix = slot_idx % sc
+    if d_ix >= sv.day_labels.len() || s_ix >= sc { return "" }
+    "${sv.day_labels[d_ix]} · ${sv.slot_labels[s_ix]}"
+}
+
+// ── 3. Lightweight Task Lists & Kanban Boards ────────────────────────────────
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TaskColumn {
+    Todo
+    InProgress
+    Done
+}
+
+pub fn task_column_to_str(col: TaskColumn) -> str {
+    match col {
+        .Todo => "todo"
+        .InProgress => "in_progress"
+        .Done => "done"
+    }
+}
+
+pub fn task_column_from_str(raw: str) -> Option<TaskColumn> {
+    match std.text.lower(raw.trim()) {
+        "todo" | "to_do" | "open" => .Some(.Todo)
+        "in_progress" | "doing" | "active" => .Some(.InProgress)
+        "done" | "closed" | "complete" => .Some(.Done)
+        _ => .None
+    }
+}
+
+pub fn task_column_label(col: TaskColumn) -> str {
+    match col {
+        .Todo => "To Do"
+        .InProgress => "In Progress"
+        .Done => "Done"
+    }
+}
+
+pub fn next_task_column(col: TaskColumn) -> TaskColumn {
+    match col {
+        .Todo => .InProgress
+        .InProgress => .Done
+        .Done => .Todo
+    }
+}
+
+@derive(Eq, Show)
+pub struct TaskDef {
+    pub event_id: str
+    pub room_id: str
+    pub creator: str
+    pub created_ts: i64
+    pub title: str
+    pub description: str = ""
+    pub column: TaskColumn = .Todo
+    pub assignee: str = ""
+    pub tags: Vec<str> = []
+    pub source_event_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct TaskUpdateEvent {
+    pub event_id: str
+    pub sender: str
+    pub origin_server_ts: i64
+    pub column: Option<TaskColumn> = .None
+    pub assignee: Option<str> = .None
+    pub redacted: bool = false
+}
+
+@derive(Eq, Show)
+pub struct TaskView {
+    pub task_id: str
+    pub title: str
+    pub description: str = ""
+    pub column: TaskColumn = .Todo
+    pub assignee: str = ""
+    pub tags: Vec<str> = []
+    pub source_event_id: Option<str> = .None
+    pub updated_ts: i64 = 0
+    pub updated_by: str = ""
+}
+
+pub fn encode_task_def(
+    title: str,
+    description: str,
+    column: TaskColumn,
+    assignee: str,
+    tags: [str],
+    source_event_id: Option<str>,
+) -> str {
+    let clean_title = title.trim()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("title", clean_title)
+    if !description.trim().is_empty() { w.field_str("description", description.trim()) }
+    w.field_str("column", task_column_to_str(column))
+    if !assignee.trim().is_empty() { w.field_str("assignee", assignee.trim()) }
+    w.key("tags")
+    w.begin_array()
+    let seen: Set<str> = Set.new()
+    for tg in tags {
+        let t = tg.trim()
+        if !t.is_empty() && !seen.contains(t) && seen.len() < 8u64 {
+            let _ = seen.insert(t.clone())
+            w.str(t)
+        }
+    }
+    w.end_array()
+    if source_event_id is .Some(src) && !src.is_empty() {
+        w.field_str("source_event_id", src)
+    }
+    w.field_str("body", "[${task_column_label(column)}] ${clean_title}")
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_task_def(
+    event_id: str,
+    room_id: str,
+    creator: str,
+    created_ts: i64,
+    content_json: str,
+) -> Option<TaskDef> {
+    let doc = std.json.Doc.parse(content_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let title = match root.get("title") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    if title.is_empty() { return .None }
+    let description = match root.get("description") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    let col_raw = match root.get("column") { .Some(v) => v.as_str() ?? "todo", .None => "todo" }
+    let column = task_column_from_str(col_raw) ?? .Todo
+    let assignee = match root.get("assignee") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    let tags: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if root.get("tags") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            let t = (el.as_str() ?? "").trim()
+            if !t.is_empty() && !seen.contains(t) && tags.len() < 8u64 {
+                let _ = seen.insert(t.clone())
+                tags.push(t)
+            }
+        }
+    }
+    let source_event_id: Option<str> = match root.get("source_event_id") {
+        .Some(v) => {
+            let s = (v.as_str() ?? "").trim()
+            if s.is_empty() { .None } else { .Some(s) }
+        }
+        .None => .None
+    }
+    .Some(TaskDef {
+        event_id: event_id.clone(),
+        room_id: room_id.clone(),
+        creator: creator.clone(),
+        created_ts,
+        title,
+        description,
+        column,
+        assignee,
+        tags,
+        source_event_id,
+    })
+}
+
+pub fn encode_task_update(root_task_id: str, column: Option<TaskColumn>, assignee: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if column is .Some(c) { w.field_str("column", task_column_to_str(c)) }
+    if assignee is .Some(a) { w.field_str("assignee", a.trim()) }
+    w.key("m.relates_to")
+    w.begin_object()
+    w.field_str("rel_type", "m.reference")
+    w.field_str("event_id", root_task_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_task_update(
+    event_id: str,
+    sender: str,
+    origin_server_ts: i64,
+    content_json: str,
+    redacted: bool,
+) -> Option<(str, TaskUpdateEvent)> {
+    let doc = std.json.Doc.parse(content_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(rel) = root.get("m.relates_to") else { return .None }
+    let rel_type = match rel.get("rel_type") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let target = match rel.get("event_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if rel_type != "m.reference" || target.is_empty() { return .None }
+    let column: Option<TaskColumn> = match root.get("column") {
+        .Some(v) => task_column_from_str(v.as_str() ?? "")
+        .None => .None
+    }
+    let assignee: Option<str> = match root.get("assignee") {
+        .Some(v) => .Some((v.as_str() ?? "").trim())
+        .None => .None
+    }
+    if column.is_none() && assignee.is_none() { return .None }
+    .Some((target, TaskUpdateEvent {
+        event_id: event_id.clone(),
+        sender: sender.clone(),
+        origin_server_ts,
+        column,
+        assignee,
+        redacted,
+    }))
+}
+
+/// Deterministic, order-independent, idempotent LWW Task reducer with per-field timestamp tie-breaking
+/// and redaction rollback.
+pub fn reduce_task(def: TaskDef, updates: [TaskUpdateEvent]) -> TaskView {
+    let col = def.column
+    let col_ts = def.created_ts
+    let col_ev = def.event_id.clone()
+    let assignee = def.assignee.clone()
+    let asg_ts = def.created_ts
+    let asg_ev = def.event_id.clone()
+    let latest_ts = def.created_ts
+    let latest_ev = def.event_id.clone()
+    let updated_by = def.creator.clone()
+
+    for up in updates {
+        if up.redacted { continue }
+        let applied = false
+        if up.column is .Some(nc) {
+            if newer_event_key(up.origin_server_ts, up.event_id, col_ts, col_ev) {
+                col = nc
+                col_ts = up.origin_server_ts
+                col_ev = up.event_id.clone()
+                applied = true
+            }
+        }
+        if up.assignee is .Some(na) {
+            if newer_event_key(up.origin_server_ts, up.event_id, asg_ts, asg_ev) {
+                assignee = na.clone()
+                asg_ts = up.origin_server_ts
+                asg_ev = up.event_id.clone()
+                applied = true
+            }
+        }
+        if applied && newer_event_key(up.origin_server_ts, up.event_id, latest_ts, latest_ev) {
+            latest_ts = up.origin_server_ts
+            latest_ev = up.event_id.clone()
+            updated_by = up.sender.clone()
+        }
+    }
+
+    TaskView {
+        task_id: def.event_id.clone(),
+        title: def.title.clone(),
+        description: def.description.clone(),
+        column: col,
+        assignee,
+        tags: def.tags.clone(),
+        source_event_id: def.source_event_id.clone(),
+        updated_ts: latest_ts,
+        updated_by,
+    }
+}
+
+// ── 4. Personal Cross-Community Collections (`dev.plasmahq.personal_groups`) ──
+
+@derive(Eq, Show)
+pub struct PersonalGroup {
+    pub id: str
+    pub name: str
+    pub icon: str = ""
+    pub room_ids: Vec<str> = []
+}
+
+pub fn encode_personal_groups(groups: [PersonalGroup]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.key("groups")
+    w.begin_array()
+    let seen_g: Set<str> = Set.new()
+    for g in groups {
+        let gid = g.id.trim()
+        let nm = g.name.trim()
+        if gid.is_empty() || nm.is_empty() || seen_g.contains(gid) { continue }
+        let _ = seen_g.insert(gid.clone())
+        w.begin_object()
+        w.field_str("id", gid)
+        w.field_str("name", nm)
+        if !g.icon.trim().is_empty() { w.field_str("icon", g.icon.trim()) }
+        w.key("room_ids")
+        w.begin_array()
+        let seen_r: Set<str> = Set.new()
+        for rid in g.room_ids {
+            let rt = rid.trim()
+            if !rt.is_empty() && !seen_r.contains(rt) {
+                let _ = seen_r.insert(rt.clone())
+                w.str(rt)
+            }
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_personal_groups(raw_json: str) -> Vec<PersonalGroup> {
+    let out: Vec<PersonalGroup> = []
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    let seen_g: Set<str> = Set.new()
+    if root.get("groups") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            if !el.is_object() { continue }
+            let gid = match el.get("id") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            let nm = match el.get("name") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            if gid.is_empty() || nm.is_empty() || seen_g.contains(gid) { continue }
+            let _ = seen_g.insert(gid.clone())
+            let icon = match el.get("icon") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            let rids: Vec<str> = []
+            let seen_r: Set<str> = Set.new()
+            if el.get("room_ids") is .Some(rarr) && rarr.is_array() {
+                let rit = rarr.elems()
+                while rit.next(rarr) is .Some(rel) {
+                    let rt = (rel.as_str() ?? "").trim()
+                    if !rt.is_empty() && !seen_r.contains(rt) {
+                        let _ = seen_r.insert(rt.clone())
+                        rids.push(rt)
+                    }
+                }
+            }
+            out.push(PersonalGroup { id: gid, name: nm, icon, room_ids: rids })
+        }
+    }
+    out
+}
+
+pub fn toggle_room_in_personal_group(groups: [PersonalGroup], group_id: str, room_id: str) -> Vec<PersonalGroup> {
+    let out: Vec<PersonalGroup> = []
+    let rid = room_id.trim()
+    for g in groups {
+        let next = g.clone()
+        if next.id == group_id && !rid.is_empty() {
+            if next.room_ids.contains(rid) {
+                let kept: Vec<str> = []
+                for existing in next.room_ids {
+                    if existing != rid { kept.push(existing.clone()) }
+                }
+                next.room_ids = kept
+            } else {
+                next.room_ids.push(rid.clone())
+            }
+        }
+        out.push(next)
+    }
+    out
+}
+
+// ── 5. Voice Messages (MSC3245) & Custom Emojis/Stickers (MSC2545) ───────────
+
+/// Normalizes an MSC3245 voice message waveform into `0..=1024` samples (at most 40 bars).
+pub fn normalize_voice_waveform(raw: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if raw.is_empty() {
+        return [180u16, 420u16, 680u16, 510u16, 860u16, 940u16, 620u16, 390u16, 740u16, 580u16, 310u16, 490u16]
+    }
+    let max_bars: u64 = 40u64
+    if raw.len() <= max_bars {
+        for v in raw {
+            out.push(if v > 1024u16 { 1024u16 } else { v })
+        }
+        return out
+    }
+    for bi in 0..max_bars {
+        let src_i = (bi * raw.len()) / max_bars
+        let v = raw[src_i]
+        out.push(if v > 1024u16 { 1024u16 } else { v })
+    }
+    out
+}
+
+/// Cycles voice playback speed multiplier in tenths: `10 (1.0x) -> 15 (1.5x) -> 20 (2.0x) -> 10`.
+pub fn next_voice_speed_x10(cur: u8) -> u8 {
+    if cur == 10u8 { 15u8 } else if cur == 15u8 { 20u8 } else { 10u8 }
+}
+
+pub fn format_voice_speed_label(speed_x10: u8) -> str {
+    if speed_x10 == 15u8 { "1.5×" } else if speed_x10 == 20u8 { "2×" } else { "1×" }
+}
+
+pub fn format_duration_mmss(duration_ms: u64) -> str {
+    let total_secs = duration_ms / 1000u64
+    let mins = total_secs / 60u64
+    let secs = total_secs % 60u64
+    let out = ""
+    std.text.push_u64(mut out, mins)
+    out.push(":")
+    if secs < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, secs)
+    out
+}
+
+@derive(Eq, Show)
+pub struct CustomEmote {
+    pub shortcode: str
+    pub mxc_uri: str
+    pub body: str = ""
+    pub is_emoji: bool = true
+    pub is_sticker: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CustomEmotePack {
+    pub pack_id: str
+    pub name: str
+    pub room_id: Option<str> = .None
+    pub emotes: Vec<CustomEmote> = []
+}
+
+/// Encodes an MSC2545 `im.ponies.room_emotes` / `im.ponies.user_emotes` pack content JSON.
+pub fn encode_emote_pack(pack: CustomEmotePack) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("pack")
+    w.begin_object()
+    w.field_str("display_name", pack.name.trim())
+    w.end_object()
+    w.key("images")
+    w.begin_object()
+    let seen: Set<str> = Set.new()
+    for em in pack.emotes {
+        let sc = em.shortcode.trim()
+        let uri = em.mxc_uri.trim()
+        if sc.is_empty() || uri.is_empty() || seen.contains(sc) { continue }
+        let _ = seen.insert(sc.clone())
+        w.key(sc)
+        w.begin_object()
+        w.field_str("url", uri)
+        if !em.body.trim().is_empty() { w.field_str("body", em.body.trim()) }
+        w.key("usage")
+        w.begin_array()
+        if em.is_emoji { w.str("emoticon") }
+        if em.is_sticker { w.str("sticker") }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes an MSC2545 `im.ponies.room_emotes` / `im.ponies.user_emotes` pack content JSON.
+pub fn decode_emote_pack(pack_id: str, room_id: Option<str>, raw_json: str) -> Option<CustomEmotePack> {
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let pack_name = ""
+    let pack_def_emoji = true
+    let pack_def_sticker = false
+    if root.get("pack") is .Some(p) {
+        pack_name = match p.get("display_name") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+        if p.get("usage") is .Some(pu) && pu.is_array() {
+            pack_def_emoji = false
+            pack_def_sticker = false
+            let pit = pu.elems()
+            while pit.next(pu) is .Some(uel) {
+                let u = uel.as_str() ?? ""
+                if u == "emoticon" { pack_def_emoji = true }
+                if u == "sticker" { pack_def_sticker = true }
+            }
+        }
+    }
+    let emotes: Vec<CustomEmote> = []
+    if root.get("images") is .Some(imgs) && imgs.is_object() {
+        let it = imgs.fields()
+        while it.next(imgs) is .Some(f) {
+            let sc = f.key_str().trim()
+            if sc.is_empty() || !f.value.is_object() { continue }
+            let uri = match f.value.get("url") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            if !uri.starts_with("mxc://") || uri.len() <= 6u64 { continue }
+            let body = match f.value.get("body") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            let is_emoji = false
+            let is_sticker = false
+            let has_usage = false
+            if f.value.get("usage") is .Some(uarr) && uarr.is_array() {
+                has_usage = true
+                let uit = uarr.elems()
+                while uit.next(uarr) is .Some(uel) {
+                    let u = uel.as_str() ?? ""
+                    if u == "emoticon" { is_emoji = true }
+                    if u == "sticker" { is_sticker = true }
+                }
+            }
+            if !has_usage {
+                is_emoji = pack_def_emoji
+                is_sticker = pack_def_sticker
+            }
+            if !is_emoji && !is_sticker { continue }
+            emotes.push(CustomEmote { shortcode: sc, mxc_uri: uri, body, is_emoji, is_sticker })
+        }
+    }
+    if emotes.is_empty() { return .None }
+    .Some(CustomEmotePack {
+        pack_id: pack_id.clone(),
+        name: if pack_name.is_empty() { "Custom Emotes" } else { pack_name },
+        room_id: room_id.clone(),
+        emotes,
+    })
+}
+
+// ── 6. Multi-Account Switcher Registry (up to 5 isolated profiles) ───────────
+
+@derive(Eq, Show)
+pub struct AccountProfile {
+    pub profile_id: str
+    pub homeserver: str
+    pub user_id: str
+    pub display_name: str = ""
+    pub db_filename: str = "plasma.db"
+    pub unread_count: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct AccountRegistry {
+    pub profiles: Vec<AccountProfile> = []
+    pub active_profile_id: Option<str> = .None
+}
+
+/// Adds or updates an account profile while strictly enforcing:
+/// - Unique `(homeserver, user_id)` deduplication
+/// - Maximum `MAX_ACCOUNT_PROFILES` (5) accounts
+/// - `active_profile_id` always points to an existing profile
+pub fn AccountRegistry.add_or_update(reg: AccountRegistry, incoming: AccountProfile) -> (AccountRegistry, bool) {
+    let hs = incoming.homeserver.trim()
+    let uid = incoming.user_id.trim()
+    let pid = incoming.profile_id.trim()
+    if hs.is_empty() || uid.is_empty() || pid.is_empty() {
+        return (reg.clone(), false)
+    }
+    let next = reg.clone()
+    for i in 0..next.profiles.len() {
+        if next.profiles[i].homeserver == hs && next.profiles[i].user_id == uid {
+            // Preserve stable profile_id and isolated db_filename when refreshing an existing identity.
+            let kept_pid = next.profiles[i].profile_id.clone()
+            let kept_db = next.profiles[i].db_filename.clone()
+            let updated = incoming.clone()
+            updated.profile_id = kept_pid.clone()
+            updated.db_filename = kept_db
+            updated.homeserver = hs
+            updated.user_id = uid
+            next.profiles[i] = updated
+            next.active_profile_id = .Some(kept_pid)
+            return (next, true)
+        }
+    }
+    // Reject colliding profile_id for a different (homeserver, user_id) identity.
+    for p in next.profiles {
+        if p.profile_id == pid { return (reg.clone(), false) }
+    }
+    if next.profiles.len() >= MAX_ACCOUNT_PROFILES {
+        return (reg.clone(), false)
+    }
+    let clean = incoming.clone()
+    clean.profile_id = pid.clone()
+    clean.homeserver = hs
+    clean.user_id = uid
+    next.profiles.push(clean)
+    next.active_profile_id = .Some(pid)
+    (next, true)
+}
+
+/// Switches the active profile to `profile_id` if present.
+pub fn AccountRegistry.switch_to(reg: AccountRegistry, profile_id: str) -> (AccountRegistry, bool) {
+    let exists = for p in reg.profiles {
+        if p.profile_id == profile_id { break true }
+    } else {
+        false
+    }
+    if !exists { return (reg.clone(), false) }
+    let next = reg.clone()
+    next.active_profile_id = .Some(profile_id.clone())
+    (next, true)
+}
+
+/// Removes `profile_id` and guarantees `active_profile_id` falls back cleanly to the first
+/// remaining profile (or `.None` if no profiles remain).
+pub fn AccountRegistry.remove(reg: AccountRegistry, profile_id: str) -> AccountRegistry {
+    let kept: Vec<AccountProfile> = []
+    for p in reg.profiles {
+        if p.profile_id != profile_id { kept.push(p.clone()) }
+    }
+    let next_active: Option<str> = match reg.active_profile_id {
+        .Some(cur) if cur != profile_id => {
+            let still = for p in kept { if p.profile_id == cur { break true } } else { false }
+            if still { .Some(cur.clone()) } else if !kept.is_empty() { .Some(kept[0].profile_id.clone()) } else { .None }
+        }
+        _ => if !kept.is_empty() { .Some(kept[0].profile_id.clone()) } else { .None }
+    }
+    AccountRegistry { profiles: kept, active_profile_id: next_active }
+}
+
+pub fn encode_account_registry(reg: AccountRegistry) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    if reg.active_profile_id is .Some(aid) && !aid.is_empty() {
+        w.field_str("active_profile_id", aid)
+    }
+    w.key("profiles")
+    w.begin_array()
+    for i in 0..std.num.min(reg.profiles.len(), MAX_ACCOUNT_PROFILES) {
+        let p = reg.profiles[i]
+        w.begin_object()
+        w.field_str("profile_id", p.profile_id)
+        w.field_str("homeserver", p.homeserver)
+        w.field_str("user_id", p.user_id)
+        w.field_str("display_name", p.display_name)
+        w.field_str("db_filename", p.db_filename)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_account_registry(raw_json: str) -> AccountRegistry {
+    let out = AccountRegistry {}
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    if root.get("profiles") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            if !el.is_object() { continue }
+            let pid = match el.get("profile_id") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            let hs = match el.get("homeserver") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            let uid = match el.get("user_id") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            let dn = match el.get("display_name") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            let db = match el.get("db_filename") { .Some(v) => (v.as_str() ?? "").trim(), .None => "plasma.db" }
+            let (next, _) = out.add_or_update(AccountProfile {
+                profile_id: pid,
+                homeserver: hs,
+                user_id: uid,
+                display_name: dn,
+                db_filename: if db.is_empty() { "plasma.db" } else { db },
+            })
+            out = next
+        }
+    }
+    if root.get("active_profile_id") is .Some(v) {
+        let aid = (v.as_str() ?? "").trim()
+        if !aid.is_empty() {
+            let (switched, _) = out.switch_to(aid)
+            out = switched
+        }
+    }
+    out
+}

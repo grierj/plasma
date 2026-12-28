@@ -30,6 +30,22 @@ pub enum ModalKind {
     EmojiPicker { event_id: str }
     InviteToRoom { room_id: str }
     ImageLightbox { mxc_uri: str, filename: str, w: u32, h: u32, event_id: str }
+    BrowseGroups { space_id: str }
+    CreatePoll { room_id: str }
+    MentionsInbox
+    CreateGroup { space_id: str }
+    EditGroup { space_id: str, group_id: str }
+    MoveChannel { space_id: str, room_id: str }
+    EditSpaceHome { space_id: str }
+    CreateForumPost { room_id: str }
+    RoomViewSettings { room_id: str }
+    ManageFavoriteGroups
+    CreateEvent { room_id: str }
+    CreateSchedule { room_id: str }
+    CreateTask { room_id: str }
+    ManagePersonalGroups
+    AccountSwitcher
+    EventsHub { space_id: Option<str> }
 }
 
 /// Active floating right-click context menu for a room in the sidebar.
@@ -44,6 +60,31 @@ pub struct RoomContextMenu {
 @derive(Eq, Show)
 pub struct MessageContextMenu {
     pub event_id: str
+    pub x: f32
+    pub y: f32
+}
+
+/// Active floating right-click context menu for a Space icon on the left rail.
+@derive(Eq, Show)
+pub struct SpaceContextMenu {
+    pub space_id: str
+    pub x: f32
+    pub y: f32
+}
+
+/// Active floating right-click context menu for a Group tab in the Group Subs strip.
+@derive(Eq, Show)
+pub struct GroupContextMenu {
+    pub space_id: str
+    pub group_id: str
+    pub x: f32
+    pub y: f32
+}
+
+/// Active floating right-click context menu for a member row in the Members drawer.
+@derive(Eq, Show)
+pub struct MemberContextMenu {
+    pub user_id: str
     pub x: f32
     pub y: f32
 }
@@ -64,6 +105,7 @@ pub enum UpdateStatus {
 @derive(Copy, Eq, Hash, Show)
 pub enum WorkspaceView {
     Chat
+    SpaceHome
     Settings
     Search
     Explore
@@ -74,7 +116,17 @@ pub enum WorkspaceView {
 pub enum RightPanel {
     None
     RoomInfo
+    Polls
     Thread { root_id: str }
+}
+
+/// Navigation history entry for Alt+Left / Alt+Right traversal.
+@derive(Eq, Show)
+pub struct NavHistoryEntry {
+    pub space_id: Option<str> = .None
+    pub group_id: Option<str> = .None
+    pub room_id: Option<str> = .None
+    pub workspace_view: WorkspaceView = .Chat
 }
 
 /// Active section inside the full-canvas Settings view.
@@ -167,13 +219,14 @@ pub enum UiAction {
     UnpinEvent { room_id: str, event_id: str }
     SearchMessages { query: str, room_id: Option<str> }
     SendAttachment { room_id: str, file_path: str, local_id: u64 = 0 }
+    SendTextAttachment { room_id: str, filename: str, body_text: str, local_id: u64 = 0 }
     FetchDecryptedMedia { media: plasma.model.MediaInfo }
     FetchLightboxMedia { media: plasma.model.MediaInfo }
     BootstrapCrossSigning { password: Option<str> }
     BackupSessions
     RestoreRecoveryKey { recovery_key: str }
     SaveCustomRoles { room_id: str, roles: Vec<plasma.model.CustomRole> }
-    ApplyRoleTemplate { space_id: str, template: plasma.model.SpaceRoleTemplate }
+    ApplyRoleTemplate { space_id: str, template: plasma.model.SpaceRoleTemplate, include_nested_groups: bool = true, target_room_ids: Vec<str> = [] }
     SetPushLevel { room_id: str, level: plasma.model.PushLevel }
     ApplyPushLevelToScope { scope: plasma.model.NotificationScope, level: plasma.model.PushLevel }
     SearchDirectory { query: str }
@@ -204,6 +257,31 @@ pub enum UiAction {
     PickAttachmentFile { room_id: str }
     FetchLinkPreview { room_id: str, event_id: str, url: str }
     LoadEventContext { room_id: str, event_id: str }
+    CreatePoll { room_id: str, question: str, options: Vec<str>, max_selections: u64, disclosed: bool, reveal: plasma.model.PollReveal, include_text_fallback: bool, closes_at: Option<i64> = .None }
+    VotePoll { room_id: str, poll_event_id: str, answer_ids: Vec<str> }
+    EndPoll { room_id: str, poll_event_id: str }
+    FetchSpaceHierarchy { space_id: str }
+    FollowGroup { space_id: str, group_id: str, join_channel_ids: Vec<str> }
+    UnfollowGroup { space_id: str, group_id: str, also_mute: bool }
+    SaveFavoriteGroups { favorite_groups: Vec<plasma.model.FavoriteGroupRef> }
+    CreateGroup { root_space_id: str, name: str, icon: str, description: str, policy: plasma.model.GroupPolicy }
+    UpdateGroup { root_space_id: str, group_id: str, policy: plasma.model.GroupPolicy, icon: str, description: str, archived: bool, sort_order: str }
+    DeleteGroup { root_space_id: str, group_id: str }
+    MoveChannelToGroup { root_space_id: str, room_id: str, target_group_id: Option<str> }
+    SaveSpaceHome { space_id: str, config: plasma.model.SpaceHomeConfig }
+    SetRoomView { room_id: str, config: plasma.model.RoomViewConfig }
+    CreateForumPost { room_id: str, title: str, body: str, tags: Vec<str> }
+    CreateCalendarEvent { room_id: str, title: str, description: str, location: str, start_ts: i64, end_ts: i64, source_poll_id: Option<str> = .None }
+    RsvpCalendarEvent { room_id: str, event_id: str, status: plasma.model.RsvpStatus }
+    CreateScheduleGrid { room_id: str, title: str, day_labels: Vec<str>, slot_labels: Vec<str> }
+    SubmitScheduleAvail { room_id: str, schedule_event_id: str, bitmask: u64 }
+    CreateTask { room_id: str, title: str, description: str, column: plasma.model.TaskColumn, assignee: str, tags: Vec<str>, source_event_id: Option<str> = .None }
+    UpdateTask { room_id: str, task_event_id: str, column: Option<plasma.model.TaskColumn>, assignee: Option<str> }
+    SavePersonalGroups { groups: Vec<plasma.model.PersonalGroup> }
+    SendSticker { room_id: str, body: str, mxc_uri: str }
+    SwitchAccountProfile { profile_id: str }
+    MarkMentionRead { room_id: str, event_id: str }
+    MarkAllMentionsRead
 }
 
 /// Interactive UI messages handled by `plasma.ui.on`.
@@ -400,6 +478,142 @@ pub enum PlasmaMsg {
     ToggleVerifyConfirmReset
     ToggleAdvancedSecurity
     CopyRecoveryKey
+    SelectGroup { space_id: str, group_id: Option<str> }
+    OpenBrowseGroups
+    GroupSearchChanged(ui.FieldChange)
+    FollowGroup { space_id: str, group_id: str, join_suggested: bool }
+    UnfollowGroup { space_id: str, group_id: str, also_mute: bool }
+    OpenCreatePoll
+    ApplyPollTemplate { template_id: str }
+    PollQuestionChanged(ui.FieldChange)
+    PollOptionChanged { index: u64, change: ui.FieldChange }
+    AddPollOption
+    RemovePollOption { index: u64 }
+    TogglePollMultiSelect
+    CyclePollReveal
+    TogglePollTextFallback
+    SubmitCreatePoll
+    TogglePollChoice { poll_id: str, option_id: str }
+    SubmitPollVote { poll_id: str }
+    WithdrawPollVote { poll_id: str }
+    TogglePollVoters { poll_id: str }
+    EndPoll { poll_id: str }
+    OpenMentionsInbox
+    SetMentionsFilter { just_me: bool }
+    JumpToMention { room_id: str, event_id: str, space_id: Option<str>, group_id: Option<str> }
+    MarkAllMentionsRead
+    CyclePollDeadline
+    TogglePollsDrawer
+    SetPollsDrawerFilter { filter: u8 }
+    RefreshSpaceHierarchy { space_id: str }
+    ToggleShowArchivedGroups
+    OpenCreateGroup { space_id: str }
+    OpenEditGroup { space_id: str, group_id: str }
+    GroupNameChanged(ui.FieldChange)
+    GroupIconChanged(ui.FieldChange)
+    GroupDescChanged(ui.FieldChange)
+    CycleGroupPolicy
+    ToggleGroupArchived
+    SubmitCreateGroup
+    SubmitEditGroup
+    ReorderGroup { space_id: str, group_id: str, delta: i32 }
+    DeleteGroup { space_id: str, group_id: str }
+    OpenMoveChannel { room_id: str }
+    SubmitMoveChannel { room_id: str, target_group_id: Option<str> }
+    OpenSpaceHome
+    OpenEditSpaceHome { space_id: str }
+    SpaceHomeHeadlineChanged(ui.FieldChange)
+    SpaceHomeBodyChanged(ui.FieldChange)
+    ToggleFeaturedRoom { room_id: str }
+    SubmitEditSpaceHome
+    OpenRoomViewSettings { room_id: str }
+    SetRoomViewDraftMode { mode: plasma.model.RoomViewMode }
+    RoomViewTagsChanged(ui.FieldChange)
+    RoomViewDescChanged(ui.FieldChange)
+    SubmitRoomViewSettings
+    OpenCreateForumPost { room_id: str }
+    ForumPostTitleChanged(ui.FieldChange)
+    ForumPostBodyChanged(ui.FieldChange)
+    ToggleForumPostTag { tag: str }
+    SubmitCreateForumPost
+    SetForumTagFilter { tag: Option<str> }
+    ToggleForumSortReplies
+    ToggleSpaceRoleIncludeNested
+    ToggleExpandLongMessage { event_id: str }
+    KeepPastedTextInline
+    SendPastedAsFile
+    DismissPastedText
+    NavigateBack
+    NavigateForward
+    SettingsSearchChanged(ui.FieldChange)
+    ToggleShapedStatusDots
+    ToggleHoverOnlyGifs
+    SetDesaturation { amount: f32 }
+    ToggleDnd
+    ToggleDndExceptRoom { room_id: str }
+    SetTimedMute { room_id: str, duration_mins: u64 }
+    ClearTimedMute { room_id: str }
+    OpenSpaceContextMenu { space_id: str, x: f32, y: f32 }
+    OpenGroupContextMenu { space_id: str, group_id: str, x: f32, y: f32 }
+    OpenMemberContextMenu { user_id: str, x: f32, y: f32 }
+    MentionMemberInComposer { user_id: str }
+    ToggleRecoveryKeyReveal
+    SelectHomeFavoriteGroup { target: Option<plasma.model.FavoriteGroupRef> }
+    ToggleFavoriteGroup { space_id: str, group_id: str }
+    ReorderFavoriteGroup { space_id: str, group_id: str, delta: i32 }
+    CycleGroupView { delta: i32 }
+    JumpHomeGroupSlot { slot: u64 }
+    JumpNextUnreadGroup
+    OpenManageFavoriteGroups
+    SetGroupShortcutCycle { preset: str }
+    SetGroupShortcutUnread { preset: str }
+    ToggleGroupShortcutDigits
+    OpenCreateEvent { room_id: str }
+    OpenCreateEventFromPoll { room_id: str, poll_event_id: str }
+    OpenCreateEventFromSchedule { room_id: str, schedule_event_id: str }
+    EventTitleChanged(ui.FieldChange)
+    EventLocationChanged(ui.FieldChange)
+    EventDescChanged(ui.FieldChange)
+    SetEventOffsetHours { hours: i64 }
+    SubmitCreateEvent
+    RsvpCalendarEvent { event_id: str, status: plasma.model.RsvpStatus }
+    ExportCalendarIcs { event_id: str }
+    OpenCreateSchedule { room_id: str }
+    ScheduleTitleChanged(ui.FieldChange)
+    ScheduleDaysChanged(ui.FieldChange)
+    ScheduleSlotsChanged(ui.FieldChange)
+    SubmitCreateSchedule
+    ToggleScheduleSlot { event_id: str, slot_idx: u64 }
+    OpenCreateTask { room_id: str, source_event_id: Option<str> }
+    TaskTitleChanged(ui.FieldChange)
+    TaskDescChanged(ui.FieldChange)
+    TaskAssigneeChanged(ui.FieldChange)
+    TaskTagsChanged(ui.FieldChange)
+    SetTaskDraftColumn { column: plasma.model.TaskColumn }
+    SubmitCreateTask
+    AdvanceTaskColumn { task_id: str, next_column: plasma.model.TaskColumn }
+    ToggleVoicePlayback { event_id: str }
+    CycleVoiceSpeed
+    SendCustomSticker { room_id: str, body: str, mxc_uri: str }
+    OpenManagePersonalGroups
+    PersonalGroupNameChanged(ui.FieldChange)
+    PersonalGroupIconChanged(ui.FieldChange)
+    CreatePersonalGroup
+    SelectEditingPersonalGroup { group_id: str }
+    ToggleRoomInPersonalGroup { group_id: str, room_id: str }
+    DeletePersonalGroup { group_id: str }
+    SelectHomePersonalGroup { group_id: Option<str> }
+    OpenAccountSwitcher
+    AccountHsChanged(ui.FieldChange)
+    AccountUidChanged(ui.FieldChange)
+    AccountNameChanged(ui.FieldChange)
+    AddAccountProfile
+    SwitchAccountProfile { profile_id: str }
+    RemoveAccountProfile { profile_id: str }
+    OpenEventsHub { space_id: Option<str> }
+    SetEventsHubFilter { filter: plasma.model.EventsFilter }
+    RsvpEventInRoom { room_id: str, event_id: str, status: plasma.model.RsvpStatus }
+    ExportEventIcsInRoom { room_id: str, event_id: str }
 }
 
 /// Retained application UI state for Plasma.
@@ -470,11 +684,17 @@ pub struct PlasmaUiState {
     pub emoji_query: ui.TextField = ui.TextField {}
     pub room_context_menu: Option<RoomContextMenu> = .None
     pub message_context_menu: Option<MessageContextMenu> = .None
+    pub space_context_menu: Option<SpaceContextMenu> = .None
+    pub group_context_menu: Option<GroupContextMenu> = .None
+    pub member_context_menu: Option<MemberContextMenu> = .None
+    pub recovery_key_revealed: bool = false
+    pub active_home_favorite_group: Option<plasma.model.FavoriteGroupRef> = .None
+    pub last_room_by_home_view: Map<str, str> = Map.new()
     pub expanded_security_users: Set<str> = Set.new()
     pub switcher_selected_ix: u64 = 0
     pub autocomplete_selected_ix: u64 = 0
     pub update_status: UpdateStatus = .Idle
-    pub app_version: str = "0.4.2"
+    pub app_version: str = "0.5.0"
     pub workspace_view: WorkspaceView = .Chat
     pub right_panel: RightPanel = .None
     pub settings_section: SettingsSection = .Appearance
@@ -512,6 +732,69 @@ pub struct PlasmaUiState {
     pub active_tooltip: Option<str> = .None
     pub now_ms: i64 = 0
     pub show_advanced_security_studio: bool = false
+    pub selected_group_by_space: Map<str, str> = Map.new()
+    pub last_room_by_group: Map<str, str> = Map.new()
+    pub group_search_field: ui.TextField = ui.TextField {}
+    pub poll_question_field: ui.TextField = ui.TextField {}
+    pub poll_option_fields: Vec<ui.TextField> = []
+    pub poll_multi_select: bool = false
+    pub poll_max_selections: u64 = 1
+    pub poll_reveal: plasma.model.PollReveal = .AfterVote
+    pub poll_include_fallback: bool = false
+    pub poll_draft_choices: Map<str, Vec<str>> = Map.new()
+    pub poll_expanded_voters: Set<str> = Set.new()
+    pub mentions_just_me: bool = false
+    pub poll_deadline_hours: u64 = 0
+    pub polls_drawer_filter: u8 = 0
+    pub show_archived_groups: bool = false
+    pub group_name_field: ui.TextField = ui.TextField {}
+    pub group_icon_field: ui.TextField = ui.TextField {}
+    pub group_desc_field: ui.TextField = ui.TextField {}
+    pub group_policy_draft: plasma.model.GroupPolicy = .Optional
+    pub group_archived_draft: bool = false
+    pub space_home_headline_field: ui.TextField = ui.TextField {}
+    pub space_home_body_field: ui.TextField = ui.TextField {}
+    pub space_home_featured_draft: Vec<str> = []
+    pub room_view_mode_draft: plasma.model.RoomViewMode = .Chat
+    pub room_view_tags_field: ui.TextField = ui.TextField {}
+    pub room_view_desc_field: ui.TextField = ui.TextField {}
+    pub forum_post_title_field: ui.TextField = ui.TextField {}
+    pub forum_post_body_field: ui.TextField = ui.TextField {}
+    pub forum_post_tags_draft: Vec<str> = []
+    pub forum_tag_filter: Option<str> = .None
+    pub forum_sort_replies: bool = false
+    pub space_role_include_nested: bool = true
+    pub expanded_long_messages: Set<str> = Set.new()
+    pub pasted_large_text: Option<(str, str)> = .None
+    pub nav_history: Vec<NavHistoryEntry> = []
+    pub nav_history_index: u64 = 0
+    pub settings_search_field: ui.TextField = ui.TextField {}
+    pub active_home_personal_group_id: Option<str> = .None
+    pub voice_playing_event_id: Option<str> = .None
+    pub voice_speed_x10: u8 = 10u8
+    pub account_registry: plasma.model.AccountRegistry = plasma.model.AccountRegistry {}
+    pub event_title_field: ui.TextField = ui.TextField {}
+    pub event_location_field: ui.TextField = ui.TextField {}
+    pub event_desc_field: ui.TextField = ui.TextField {}
+    pub event_offset_hours: i64 = 24
+    pub event_duration_mins: i64 = 60
+    pub event_source_poll_id: Option<str> = .None
+    pub sched_title_field: ui.TextField = ui.TextField {}
+    pub sched_days_field: ui.TextField = ui.TextField {}
+    pub sched_slots_field: ui.TextField = ui.TextField {}
+    pub task_title_field: ui.TextField = ui.TextField {}
+    pub task_desc_field: ui.TextField = ui.TextField {}
+    pub task_assignee_field: ui.TextField = ui.TextField {}
+    pub task_tags_field: ui.TextField = ui.TextField {}
+    pub task_col_draft: plasma.model.TaskColumn = .Todo
+    pub task_source_event_id: Option<str> = .None
+    pub pg_name_field: ui.TextField = ui.TextField {}
+    pub pg_icon_field: ui.TextField = ui.TextField {}
+    pub pg_selected_id: Option<str> = .None
+    pub acct_hs_field: ui.TextField = ui.TextField {}
+    pub acct_uid_field: ui.TextField = ui.TextField {}
+    pub acct_name_field: ui.TextField = ui.TextField {}
+    pub events_hub_filter: plasma.model.EventsFilter = .Upcoming
 }
 
 /// Rebuilds the O(1) `hidden_image_set` cache from `s.prefs.hidden_image_events`.
@@ -747,6 +1030,27 @@ pub fn PlasmaUiState.new_demo(mode: ThemeMode) -> PlasmaUiState {
         theme_preset: if mode is .Light { "alabaster" } else { "obsidian" },
         sliding_sync_enabled: sliding,
     }
+    let demo_reg = plasma.model.AccountRegistry {
+        profiles: [
+            plasma.model.AccountProfile {
+                profile_id: "acct_demo_main",
+                homeserver: "https://plasma.chat",
+                user_id: "@alex:plasma.chat",
+                display_name: "Alex Rivera",
+                db_filename: "plasma.db",
+                unread_count: 0,
+            },
+            plasma.model.AccountProfile {
+                profile_id: "acct_demo_work",
+                homeserver: "https://work.plasmahq.dev",
+                user_id: "@alex:work.plasmahq.dev",
+                display_name: "Alex (Work)",
+                db_filename: "plasma_work.db",
+                unread_count: 3,
+            },
+        ],
+        active_profile_id: .Some("acct_demo_main"),
+    }
     PlasmaUiState {
         mode,
         logged_in: true,
@@ -763,6 +1067,7 @@ pub fn PlasmaUiState.new_demo(mode: ThemeMode) -> PlasmaUiState {
         scroll_req_mode: if active_div.is_some() { .UnreadOrBottom } else { .Bottom },
         active_unread_divider_id: move active_div,
         prefs: move demo_prefs,
+        account_registry: move demo_reg,
     }
 }
 
@@ -821,6 +1126,17 @@ pub fn PlasmaUiState.apply_snapshot(mut s: PlasmaUiState, move snap: plasma.mode
             .Some(sp.space_id.clone())
         } else {
             .None
+        }
+    }
+    if s.active_home_favorite_group is .Some(fg) {
+        let resolved_favs = plasma.model.resolve_favorite_groups(s.snapshot.favorite_groups.view_of(), s.snapshot.spaces.view_of())
+        let still_valid = for rf in resolved_favs {
+            if rf.space_id == fg.space_id && rf.group.group_id == fg.group_id { break true }
+        } else {
+            false
+        }
+        if !still_valid {
+            s.active_home_favorite_group = .None
         }
     }
     if s.search_scope_room_id is .Some(scope_rid) {
@@ -1073,6 +1389,22 @@ pub fn switch_active_room(mut s: PlasmaUiState, room_id: str, sync_space: bool) 
                         s.selected_space_id = .None
                     } else if r.parent_space_id is .Some(ps) {
                         s.selected_space_id = .Some(ps.clone())
+                        // Sync active group tab in the destination Space so the jumped-to room is visible.
+                        let matched_gid: Option<str> = .None
+                        for sp in s.snapshot.spaces {
+                            if sp.space_id != ps { continue }
+                            for g in sp.groups {
+                                if !g.archived && (g.followed || g.policy is .Default) && g.channel_ids.contains(nrid) {
+                                    matched_gid = .Some(g.group_id.clone())
+                                    break
+                                }
+                            }
+                            break
+                        }
+                        match matched_gid {
+                            .Some(gid) => s.selected_group_by_space.insert(ps.clone(), gid)
+                            .None => { let _ = s.selected_group_by_space.remove(ps) }
+                        }
                     } else {
                         s.selected_space_id = .None
                     }
@@ -1598,9 +1930,9 @@ priv fn last_token_of(raw: str) -> str {
     slice.to_owned()
 }
 
-priv const SLASH_COMMANDS: [str; 12] = [
+priv const SLASH_COMMANDS: [str; 13] = [
     "/me", "/shrug", "/topic", "/invite", "/kick", "/ban",
-    "/nick", "/join", "/leave", "/verify", "/pin", "/search",
+    "/nick", "/join", "/leave", "/verify", "/pin", "/search", "/poll",
 ]
 
 /// Computes slash-command, `@mention`, or `#channel` autocomplete suggestions for `composer_text`.
@@ -1620,7 +1952,7 @@ pub fn compute_autocomplete_items(s: PlasmaUiState, composer_text: str) -> Vec<s
         }
         if !has_space {
             let needle = ascii_lower(trimmed)
-            for idx in 0..12u64 {
+            for idx in 0..13u64 {
                 let cmd = SLASH_COMMANDS[idx]
                 if cmd.starts_with(needle) {
                     out.push(cmd.clone())

@@ -109,9 +109,28 @@ pub fn build_active_space_template(s: PlasmaUiState) -> Option<(str, plasma.mode
         roles,
         power_levels: pl,
     }
+    let home_ids: Vec<str> = []
+    for sp in s.snapshot.spaces {
+        if sp.space_id == sp_id {
+            home_ids = sp.home_room_ids.clone()
+            break
+        }
+    }
     let siblings: Vec<plasma.model.RoomSummary> = []
     for r in s.snapshot.rooms {
-        if r.kind is .Channel && r.parent_space_id is .Some(ps) && ps == sp_id {
+        if !(r.kind is .Channel) { continue }
+        let matches = if s.space_role_include_nested {
+            r.parent_space_id is .Some(ps) && ps == sp_id
+        } else if !home_ids.is_empty() {
+            home_ids.contains(r.room_id)
+        } else {
+            let dp = match r.direct_parent_space_id {
+                .Some(p) => p
+                .None => r.parent_space_id ?? ""
+            }
+            dp == sp_id
+        }
+        if matches {
             siblings.push(r.clone())
         }
     }
@@ -146,7 +165,7 @@ pub fn draw_permissions_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.Vie
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
         v.on_click(.Noop)
-        let sub = "Matrix m.room.power_levels & org.plasma.roles studio · #"
+        let sub = "Matrix m.room.power_levels & dev.plasmahq.roles studio · #"
         sub.push(ellipsize(room.name, 18))
         draw_modal_header("Roles & Permissions Studio", sub, p, mut v)
 
@@ -510,11 +529,28 @@ priv fn draw_roles_tab_space_sync(
             }
             .Some((_, tpl, siblings)) => {
                 let diffs = plasma.model.compute_space_role_diff(tpl, siblings)
-                v.col("tpl_summary", ui.Box { w: .Fill, gap: SPACE_4, style: box_st }) { mut v =>
-                    v.text("t", ellipsize(tpl.name, 42), title_st)
+                v.col("tpl_summary", ui.Box { w: .Fill, gap: SPACE_6, style: box_st }) { mut v =>
+                    v.row("tpl_top", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                        v.text("t", ellipsize(tpl.name, 34), title_st)
+                        v.space()
+                        let scope_st = v.style(pill_button_style(
+                            if s.space_role_include_nested { p.accent_tint } else { p.elevated_bg },
+                            p.hover_bg,
+                            if s.space_role_include_nested { p.accent } else { p.text_secondary },
+                            R_PILL, SPACE_8, SPACE_2, TYPE_MICRO, ui.FACE_BOLD,
+                        ))
+                        v.button_box(
+                            "nested_scope_btn",
+                            if s.space_role_include_nested { "Scope: All Groups" } else { "Scope: Home Only" },
+                            .Hug,
+                            .Fixed { pt: CTRL_SM },
+                            scope_st,
+                            .ToggleSpaceRoleIncludeNested,
+                        )
+                    }
                     let desc = "Comparing active room roles & power thresholds across "
                     std.text.push_u64(mut desc, siblings.len())
-                    desc.push(" channels in this Space.")
+                    desc.push(if s.space_role_include_nested { " channels (including nested groups)." } else { " direct Home channels." })
                     v.text_box("d", desc, .Fill, .Hug, sub_st)
                 }
 
@@ -1046,9 +1082,16 @@ pub fn draw_security_studio(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<P
             }
 
             if !cs.recovery_key_display.is_empty() {
-                let rk_line = "Recovery Key: "
-                rk_line.push(cs.recovery_key_display)
-                v.text_box("recovery_key_disp", rk_line, .Fill, .Hug, mono_key_st)
+                let display_rk = if s.recovery_key_revealed {
+                    cs.recovery_key_display.clone()
+                } else {
+                    masked_recovery_key(cs.recovery_key_display)
+                }
+                v.row("recovery_key_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                    v.text_box("recovery_key_disp", "Recovery Key: ${display_rk}", .Fill, .Hug, mono_key_st)
+                    v.button_box("sec_reveal_rk_btn", if s.recovery_key_revealed { "Hide" } else { "Reveal" }, .Hug, .Fixed { pt: CTRL_SM }, sub_btn_st, .ToggleRecoveryKeyReveal)
+                    v.button_box("sec_copy_rk_btn", "Copy", .Hug, .Fixed { pt: CTRL_SM }, sub_btn_st, .CopyRecoveryKey)
+                }
             }
 
             v.row("restore_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>

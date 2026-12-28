@@ -15,6 +15,41 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
             v.key(ui.KeyIn.Down, ui.Mods { cmd: true }, .SwitchAdjacentRoom { delta: 1 })
             v.key(ui.KeyIn.PageUp, ui.Mods {}, .PageUpTimeline)
             v.key(ui.KeyIn.PageDown, ui.Mods {}, .PageDownTimeline)
+
+            // Customizable Favorite Group & Space Group view-swapping shortcuts
+            let cyc_sc = s.prefs.shortcut_cycle_groups
+            if cyc_sc == "ctrl+tab" {
+                v.key(ui.KeyIn.Tab, ui.Mods { cmd: true }, .CycleGroupView { delta: 1 })
+                v.key(ui.KeyIn.Tab, ui.Mods { cmd: true, shift: true }, .CycleGroupView { delta: -1 })
+            } else if cyc_sc == "ctrl+bracket" {
+                v.key(ui.KeyIn.Char { ch: ']' }, ui.Mods { cmd: true }, .CycleGroupView { delta: 1 })
+                v.key(ui.KeyIn.Char { ch: '[' }, ui.Mods { cmd: true }, .CycleGroupView { delta: -1 })
+            } else if cyc_sc == "alt+bracket" {
+                v.key(ui.KeyIn.Char { ch: ']' }, ui.Mods { opt: true }, .CycleGroupView { delta: 1 })
+                v.key(ui.KeyIn.Char { ch: '[' }, ui.Mods { opt: true }, .CycleGroupView { delta: -1 })
+            }
+
+            let unr_sc = s.prefs.shortcut_next_unread_group
+            if unr_sc == "ctrl+shift+down" {
+                v.key(ui.KeyIn.Down, ui.Mods { cmd: true, shift: true }, .JumpNextUnreadGroup)
+            } else if unr_sc == "ctrl+j" {
+                v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods { cmd: true }, .JumpNextUnreadGroup)
+            } else if unr_sc == "ctrl+shift+n" {
+                v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .JumpNextUnreadGroup)
+                v.key(ui.KeyIn.Char { ch: 'N' }, ui.Mods { cmd: true, shift: true }, .JumpNextUnreadGroup)
+            }
+
+            if s.prefs.shortcut_direct_group_digits {
+                v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, .JumpHomeGroupSlot { slot: 0 })
+                v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, .JumpHomeGroupSlot { slot: 1 })
+                v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods { cmd: true }, .JumpHomeGroupSlot { slot: 2 })
+                v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods { cmd: true }, .JumpHomeGroupSlot { slot: 3 })
+                v.key(ui.KeyIn.Char { ch: '5' }, ui.Mods { cmd: true }, .JumpHomeGroupSlot { slot: 4 })
+                v.key(ui.KeyIn.Char { ch: '6' }, ui.Mods { cmd: true }, .JumpHomeGroupSlot { slot: 5 })
+                v.key(ui.KeyIn.Char { ch: '7' }, ui.Mods { cmd: true }, .JumpHomeGroupSlot { slot: 6 })
+                v.key(ui.KeyIn.Char { ch: '8' }, ui.Mods { cmd: true }, .JumpHomeGroupSlot { slot: 7 })
+                v.key(ui.KeyIn.Char { ch: '9' }, ui.Mods { cmd: true }, .JumpHomeGroupSlot { slot: 8 })
+            }
         }
     }
     v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true, shift: true }, .ToggleTheme)
@@ -32,6 +67,9 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
     let has_escape_target = s.modal is .None
         && (s.room_context_menu is .Some(_)
             || s.message_context_menu is .Some(_)
+            || s.space_context_menu is .Some(_)
+            || s.group_context_menu is .Some(_)
+            || s.member_context_menu is .Some(_)
             || s.confirm_delete is .Some(_)
             || s.quick_react_event_id is .Some(_)
             || s.show_autocomplete
@@ -55,7 +93,7 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
         } else {
             let vw = v.width()
             let thread_open = s.active_thread_root_id.is_some() || s.right_panel is .Thread { .. }
-            let right_open = thread_open || s.right_panel is .RoomInfo || s.show_members
+            let right_open = thread_open || s.right_panel is .RoomInfo || s.right_panel is .Polls || s.show_members
             let lay = compute_workspace_layout_ex(
                 vw,
                 s.workspace_view,
@@ -113,6 +151,9 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
                     .Explore => {
                         draw_explore_view(s, p, mut v)
                     }
+                    .SpaceHome => {
+                        draw_space_home_view(s, p, mut v)
+                    }
                     .Chat => {
                         if lay.show_timeline {
                             draw_timeline(s, p, mut v)
@@ -123,6 +164,11 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
                                     v.rect("div_thread", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
                                 }
                                 draw_thread_panel(s, p, mut v)
+                            } else if s.right_panel is .Polls {
+                                if lay.show_timeline {
+                                    v.rect("div_polls", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+                                }
+                                draw_polls_drawer(s, p, mut v)
                             } else {
                                 if lay.show_timeline {
                                     v.rect("div_members", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
@@ -140,6 +186,12 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
                 draw_room_context_menu(s, menu, p, mut v)
             } else if s.message_context_menu is .Some(mmenu) {
                 draw_message_context_menu(s, mmenu, p, mut v)
+            } else if s.space_context_menu is .Some(smenu) {
+                draw_space_context_menu(s, smenu, p, mut v)
+            } else if s.group_context_menu is .Some(gmenu) {
+                draw_group_context_menu(s, gmenu, p, mut v)
+            } else if s.member_context_menu is .Some(mem_menu) {
+                draw_member_context_menu(s, mem_menu, p, mut v)
             }
 
             if s.toast_text is .Some(toast) {
@@ -178,8 +230,8 @@ pub fn draw(s: PlasmaUiState, mut v: ui.View<PlasmaMsg>) {
 
 priv fn draw_room_context_menu(s: PlasmaUiState, menu: RoomContextMenu, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
     let vp = v.vp()
-    let menu_w: f32 = 212.0
-    let menu_h: f32 = 160.0
+    let menu_w: f32 = 216.0
+    let menu_h: f32 = 284.0
     let left = std.num.clamp<f32>(menu.x, SPACE_8, std.num.max<f32>(SPACE_8, vp.w - menu_w - SPACE_8))
     let top = std.num.clamp<f32>(menu.y, SPACE_8, std.num.max<f32>(SPACE_8, vp.h - menu_h - SPACE_8))
 
@@ -234,10 +286,14 @@ priv fn draw_room_context_menu(s: PlasmaUiState, menu: RoomContextMenu, p: Plasm
     })
 
     let room_label = ellipsize(menu.room_id, 22)
+    let is_channel = false
+    let in_space = false
     for r in s.snapshot.rooms {
         if r.room_id == menu.room_id {
             let prefix = if r.kind is .DirectMessage { "@" } else { "#" }
             room_label = ellipsize("${prefix}${r.name}", 24)
+            is_channel = r.kind is .Channel
+            in_space = r.parent_space_id.is_some()
             break
         }
     }
@@ -258,6 +314,38 @@ priv fn draw_room_context_menu(s: PlasmaUiState, menu: RoomContextMenu, p: Plasm
             v.row("ctx_invite", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
                 v.on_click(.ContextOpenInvite { room_id: menu.room_id.clone() })
                 v.text("lbl", "Invite to room", item_txt_st)
+            }
+            if is_channel && in_space {
+                v.row("ctx_move_grp", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.OpenMoveChannel { room_id: menu.room_id.clone() })
+                    v.text("lbl", "Move to group…", item_txt_st)
+                }
+            }
+            if is_channel {
+                v.row("ctx_room_view", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.OpenRoomViewSettings { room_id: menu.room_id.clone() })
+                    v.text("lbl", "Channel view…", item_txt_st)
+                }
+            }
+            let is_timed_muted = plasma.model.is_room_timed_muted(s.prefs.timed_mutes.view_of(), menu.room_id, s.now_ms)
+            if is_timed_muted {
+                v.row("ctx_unmute", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.ClearTimedMute { room_id: menu.room_id.clone() })
+                    v.text("lbl", "Unmute channel", item_txt_st)
+                }
+            } else {
+                v.row("ctx_mute_1h", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.SetTimedMute { room_id: menu.room_id.clone(), duration_mins: 60u64 })
+                    v.text("lbl", "Mute for 1 hour", item_txt_st)
+                }
+                v.row("ctx_mute_8h", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.SetTimedMute { room_id: menu.room_id.clone(), duration_mins: 480u64 })
+                    v.text("lbl", "Mute for 8 hours", item_txt_st)
+                }
+            }
+            v.row("ctx_copy_id", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.CopyText { text: menu.room_id.clone() })
+                v.text("lbl", "Copy room ID", item_txt_st)
             }
             v.rect("ctx_div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
             v.row("ctx_leave", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: danger_item_st }) { mut v =>
@@ -285,6 +373,7 @@ priv fn draw_message_context_menu(s: PlasmaUiState, menu: MessageContextMenu, p:
                 is_redacted = msgs[i].redacted || msgs[i].kind is .Redacted
                 is_pinned = msgs[i].pinned
                 is_own = msgs[i].sender == me_id && !is_redacted
+                    && !(msgs[i].kind is .Poll | .CalendarEvent | .ScheduleGrid | .TaskItem | .Sticker)
                 can_delete = (msgs[i].sender == me_id || room.power_levels.can_redact(me_id)) && !is_redacted
                 sender_lbl = if msgs[i].sender_name.is_empty() { msgs[i].sender.clone() } else { msgs[i].sender_name.clone() }
                 break
@@ -378,6 +467,12 @@ priv fn draw_message_context_menu(s: PlasmaUiState, menu: MessageContextMenu, p:
                 v.on_click(.TogglePinEvent { event_id: menu.event_id.clone() })
                 v.text("lbl", if is_pinned { "Unpin message" } else { "Pin message" }, item_txt_st)
             }
+            if s.selected_room_id is .Some(cur_rid) {
+                v.row("mctx_task", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.OpenCreateTask { room_id: cur_rid.clone(), source_event_id: .Some(menu.event_id.clone()) })
+                    v.text("lbl", "Add to task list", item_txt_st)
+                }
+            }
             if is_own {
                 v.row("mctx_edit", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
                     v.on_click(.StartEdit { event_id: menu.event_id.clone() })
@@ -395,6 +490,344 @@ priv fn draw_message_context_menu(s: PlasmaUiState, menu: MessageContextMenu, p:
     }
 }
 
+priv fn draw_space_context_menu(s: PlasmaUiState, menu: SpaceContextMenu, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let sp_name = ellipsize(menu.space_id, 24)
+    for sp in s.snapshot.spaces {
+        if sp.space_id == menu.space_id {
+            sp_name = ellipsize(sp.name, 24)
+            break
+        }
+    }
+    let is_admin = can_manage_space(s, menu.space_id)
+
+    let vp = v.vp()
+    let menu_w: f32 = 216.0
+    let menu_h: f32 = 264.0
+    let left = std.num.clamp<f32>(menu.x, SPACE_8, std.num.max<f32>(SPACE_8, vp.w - menu_w - SPACE_8))
+    let top = std.num.clamp<f32>(menu.y, SPACE_8, std.num.max<f32>(SPACE_8, vp.h - menu_h - SPACE_8))
+
+    let backdrop_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        pad: ui.Insets { top, right: SPACE_0, bottom: SPACE_0, left },
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_4),
+        shadow_blur: 16.0,
+        shadow_dy: 8.0,
+        shadow_alpha: 0.42,
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD),
+    })
+    let hdr_box_st = v.style(ui.Style { pad: ui.Insets.xy(SPACE_12, SPACE_4) })
+    let item_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_6),
+    })
+    let item_txt_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+    })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+
+    v.col("sp_ctx_layer", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, style: backdrop_st }) { mut v =>
+        v.on_click(.CloseContextMenu)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseContextMenu)
+        v.col("sp_ctx_card", ui.Box { w: .Fixed { pt: menu_w }, gap: SPACE_2, style: card_st }) { mut v =>
+            v.on_click(.Noop)
+            v.row("sctx_hdr", ui.Box { w: .Fill, align: .Center, style: hdr_box_st }) { mut v =>
+                v.text("sname", sp_name, hdr_st)
+            }
+            v.rect("sctx_div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            v.row("sctx_open", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.SelectSpace { space_id: menu.space_id.clone() })
+                v.text("lbl", "Switch to Space", item_txt_st)
+            }
+            v.row("sctx_home", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.OpenSpaceHome)
+                v.text("lbl", "Open Space Home", item_txt_st)
+            }
+            v.row("sctx_groups", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.OpenBrowseGroups)
+                v.text("lbl", "Browse Groups…", item_txt_st)
+            }
+            if is_admin {
+                v.row("sctx_new_grp", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.OpenCreateGroup { space_id: menu.space_id.clone() })
+                    v.text("lbl", "New Group…", item_txt_st)
+                }
+                v.row("sctx_new_ch", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.OpenCreateRoom)
+                    v.text("lbl", "New Channel…", item_txt_st)
+                }
+            }
+            v.row("sctx_refresh", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.RefreshSpaceHierarchy { space_id: menu.space_id.clone() })
+                v.text("lbl", "Refresh hierarchy", item_txt_st)
+            }
+            v.rect("sctx_div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            v.row("sctx_copy", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.CopyText { text: menu.space_id.clone() })
+                v.text("lbl", "Copy Space ID", item_txt_st)
+            }
+        }
+    }
+}
+
+priv fn draw_group_context_menu(s: PlasmaUiState, menu: GroupContextMenu, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let grp_name = ellipsize(menu.group_id, 24)
+    let is_followed = false
+    for sp in s.snapshot.spaces {
+        if sp.space_id == menu.space_id {
+            for g in sp.groups {
+                if g.group_id == menu.group_id {
+                    grp_name = ellipsize(g.name, 24)
+                    is_followed = g.followed
+                    break
+                }
+            }
+            break
+        }
+    }
+    let is_admin = can_manage_space(s, menu.space_id)
+
+    let vp = v.vp()
+    let menu_w: f32 = 216.0
+    let menu_h: f32 = 248.0
+    let left = std.num.clamp<f32>(menu.x, SPACE_8, std.num.max<f32>(SPACE_8, vp.w - menu_w - SPACE_8))
+    let top = std.num.clamp<f32>(menu.y, SPACE_8, std.num.max<f32>(SPACE_8, vp.h - menu_h - SPACE_8))
+
+    let backdrop_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        pad: ui.Insets { top, right: SPACE_0, bottom: SPACE_0, left },
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_4),
+        shadow_blur: 16.0,
+        shadow_dy: 8.0,
+        shadow_alpha: 0.42,
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD),
+    })
+    let hdr_box_st = v.style(ui.Style { pad: ui.Insets.xy(SPACE_12, SPACE_4) })
+    let item_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_6),
+    })
+    let danger_item_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.coral_tint),
+        pressed_bg: .Some(p.coral_tint),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_6),
+    })
+    let item_txt_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+    })
+    let danger_txt_st = v.style(ui.Style {
+        color: .Some(p.coral),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_BOLD),
+    })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+
+    v.col("grp_ctx_layer", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, style: backdrop_st }) { mut v =>
+        v.on_click(.CloseContextMenu)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseContextMenu)
+        v.col("grp_ctx_card", ui.Box { w: .Fixed { pt: menu_w }, gap: SPACE_2, style: card_st }) { mut v =>
+            v.on_click(.Noop)
+            v.row("gctx_hdr", ui.Box { w: .Fill, align: .Center, style: hdr_box_st }) { mut v =>
+                v.text("gname", grp_name, hdr_st)
+            }
+            v.rect("gctx_div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            v.row("gctx_open", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.SelectGroup { space_id: menu.space_id.clone(), group_id: .Some(menu.group_id.clone()) })
+                v.text("lbl", "Open group", item_txt_st)
+            }
+            let is_fav_g = plasma.model.is_favorite_group(s.snapshot.favorite_groups.view_of(), menu.space_id, menu.group_id)
+            v.row("gctx_fav", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.ToggleFavoriteGroup { space_id: menu.space_id.clone(), group_id: menu.group_id.clone() })
+                v.text("lbl", if is_fav_g { "★ Remove from Home" } else { "☆ Pin to Home Favorites" }, item_txt_st)
+            }
+            if is_followed {
+                v.row("gctx_unfollow", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.UnfollowGroup { space_id: menu.space_id.clone(), group_id: menu.group_id.clone(), also_mute: false })
+                    v.text("lbl", "Unfollow group", item_txt_st)
+                }
+                v.row("gctx_unfollow_mute", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.UnfollowGroup { space_id: menu.space_id.clone(), group_id: menu.group_id.clone(), also_mute: true })
+                    v.text("lbl", "Unfollow & mute", item_txt_st)
+                }
+            } else {
+                v.row("gctx_follow", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.FollowGroup { space_id: menu.space_id.clone(), group_id: menu.group_id.clone(), join_suggested: false })
+                    v.text("lbl", "Follow group", item_txt_st)
+                }
+            }
+            if is_admin {
+                v.row("gctx_edit", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.OpenEditGroup { space_id: menu.space_id.clone(), group_id: menu.group_id.clone() })
+                    v.text("lbl", "Edit group…", item_txt_st)
+                }
+            }
+            v.row("gctx_copy", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.CopyText { text: menu.group_id.clone() })
+                v.text("lbl", "Copy group ID", item_txt_st)
+            }
+            if is_admin {
+                v.rect("gctx_div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                v.row("gctx_del", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: danger_item_st }) { mut v =>
+                    v.on_click(.DeleteGroup { space_id: menu.space_id.clone(), group_id: menu.group_id.clone() })
+                    v.text("lbl", "Delete group", danger_txt_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_member_context_menu(s: PlasmaUiState, menu: MemberContextMenu, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let me_id = current_user_id(s)
+    let is_self = menu.user_id == me_id
+    let disp_name = ellipsize(menu.user_id, 24)
+    let can_kick = false
+    let can_ban = false
+    if active_room_index(s) is .Some(rix) {
+        let room = s.snapshot.rooms[rix]
+        can_kick = !is_self && room.power_levels.can_kick(me_id)
+        can_ban = !is_self && room.power_levels.can_ban(me_id)
+        if s.snapshot.members_by_room.get_view(room.room_id) is .Some(mems) {
+            for mi in 0..mems.len() {
+                let m = mems[mi]
+                if m.user_id == menu.user_id {
+                    let raw_disp = if m.display_name.is_empty() { m.user_id.clone() } else { m.display_name.clone() }
+                    disp_name = ellipsize(raw_disp, 24)
+                    break
+                }
+            }
+        }
+    }
+
+    let vp = v.vp()
+    let menu_w: f32 = 212.0
+    let menu_h: f32 = 248.0
+    let left = std.num.clamp<f32>(menu.x, SPACE_8, std.num.max<f32>(SPACE_8, vp.w - menu_w - SPACE_8))
+    let top = std.num.clamp<f32>(menu.y, SPACE_8, std.num.max<f32>(SPACE_8, vp.h - menu_h - SPACE_8))
+
+    let backdrop_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        pad: ui.Insets { top, right: SPACE_0, bottom: SPACE_0, left },
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_4),
+        shadow_blur: 16.0,
+        shadow_dy: 8.0,
+        shadow_alpha: 0.42,
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD),
+    })
+    let hdr_box_st = v.style(ui.Style { pad: ui.Insets.xy(SPACE_12, SPACE_4) })
+    let item_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_6),
+    })
+    let danger_item_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.coral_tint),
+        pressed_bg: .Some(p.coral_tint),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_6),
+    })
+    let item_txt_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+    })
+    let danger_txt_st = v.style(ui.Style {
+        color: .Some(p.coral),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_BOLD),
+    })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+
+    v.col("mem_ctx_layer", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, style: backdrop_st }) { mut v =>
+        v.on_click(.CloseContextMenu)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseContextMenu)
+        v.col("mem_ctx_card", ui.Box { w: .Fixed { pt: menu_w }, gap: SPACE_2, style: card_st }) { mut v =>
+            v.on_click(.Noop)
+            v.row("memctx_hdr", ui.Box { w: .Fill, align: .Center, style: hdr_box_st }) { mut v =>
+                v.text("mname", disp_name, hdr_st)
+            }
+            v.rect("memctx_div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            v.row("memctx_profile", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.OpenMemberCard { user_id: menu.user_id.clone() })
+                v.text("lbl", "View profile & devices", item_txt_st)
+            }
+            v.row("memctx_mention", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.MentionMemberInComposer { user_id: menu.user_id.clone() })
+                v.text("lbl", "Mention in composer", item_txt_st)
+            }
+            if !is_self {
+                v.row("memctx_dm", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    v.on_click(.StartDirectChat { user_id: menu.user_id.clone() })
+                    v.text("lbl", "Start direct chat", item_txt_st)
+                }
+            }
+            v.row("memctx_copy", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                v.on_click(.CopyText { text: menu.user_id.clone() })
+                v.text("lbl", "Copy user ID", item_txt_st)
+            }
+            if can_kick || can_ban {
+                v.rect("memctx_div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                if can_kick {
+                    v.row("memctx_kick", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: danger_item_st }) { mut v =>
+                        v.on_click(.KickMember { user_id: menu.user_id.clone() })
+                        v.text("lbl", "Kick from room", danger_txt_st)
+                    }
+                }
+                if can_ban {
+                    v.row("memctx_ban", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: danger_item_st }) { mut v =>
+                        v.on_click(.BanMember { user_id: menu.user_id.clone() })
+                        v.text("lbl", "Ban from room", danger_txt_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn clear_room_unreads(mut s: PlasmaUiState, room_id: str) {
     let parent_sp: Option<str> = .None
     for i in 0..s.snapshot.rooms.len() {
@@ -406,20 +839,65 @@ priv fn clear_room_unreads(mut s: PlasmaUiState, room_id: str) {
         }
     }
     if parent_sp is .Some(sid) {
-        let u_sum: u64 = 0
-        let h_sum: u64 = 0
+        let room_unreads: Map<str, (u64, u64)> = Map.new()
         for r in s.snapshot.rooms {
-            if r.parent_space_id is .Some(ps) && ps == sid {
-                u_sum += r.unread_count
-                h_sum += r.highlight_count
-            }
+            room_unreads.insert(r.room_id.clone(), (r.unread_count, r.highlight_count))
         }
         for j in 0..s.snapshot.spaces.len() {
-            if s.snapshot.spaces[j].space_id == sid {
+            if s.snapshot.spaces[j].space_id != sid { continue }
+            if s.snapshot.spaces[j].groups.is_empty() {
+                let u_sum: u64 = 0
+                let h_sum: u64 = 0
+                for r in s.snapshot.rooms {
+                    if r.parent_space_id is .Some(ps) && ps == sid {
+                        u_sum += r.unread_count
+                        h_sum += r.highlight_count
+                    }
+                }
                 s.snapshot.spaces[j].unread_count = u_sum
                 s.snapshot.spaces[j].highlight_count = h_sum
-                break
+            } else {
+                // Recompute each group's counts and deduplicated root Space totals over Home + active followed groups.
+                let counted: Set<str> = Set.new()
+                let u_sum: u64 = 0
+                let h_sum: u64 = 0
+                for hid in s.snapshot.spaces[j].home_room_ids {
+                    if !counted.contains(hid) {
+                        let _ = counted.insert(hid.clone())
+                        if room_unreads.get_cloned(hid) is .Some((u, h)) {
+                            u_sum += u
+                            h_sum += h
+                        }
+                    }
+                }
+                for g in mut s.snapshot.spaces[j].groups {
+                    let gu: u64 = 0
+                    let gh: u64 = 0
+                    let cids = g.channel_ids.clone()
+                    for cid in cids {
+                        if room_unreads.get_cloned(cid) is .Some((u, h)) {
+                            gu += u
+                            gh += h
+                        }
+                    }
+                    g.unread_count = gu
+                    g.highlight_count = gh
+                    if !g.archived && (g.followed || g.policy is .Default) && !g.muted {
+                        for cid in cids {
+                            if !counted.contains(cid) {
+                                let _ = counted.insert(cid.clone())
+                                if room_unreads.get_cloned(cid) is .Some((u, h)) {
+                                    u_sum += u
+                                    h_sum += h
+                                }
+                            }
+                        }
+                    }
+                }
+                s.snapshot.spaces[j].unread_count = u_sum
+                s.snapshot.spaces[j].highlight_count = h_sum
             }
+            break
         }
     }
 }
@@ -815,6 +1293,47 @@ priv fn pin_event_local(mut s: PlasmaUiState, room_id: str, event_id: str, pinne
 }
 
 priv fn handle_slash_command(mut s: PlasmaUiState, room_id: str, body: str, mut cmds: ui.Cmds<PlasmaMsg>) {
+    // Intercept `/poll` client-side so it opens the interactive Poll modal without auto-publishing a duplicate poll.
+    if plasma.model.parse_slash_command(body) is .Some(.Poll { question }) {
+        s.poll_question_field.set(question.trim())
+        s.poll_option_fields = [ui.TextField {}, ui.TextField {}, ui.TextField {}]
+        s.poll_multi_select = false
+        s.poll_max_selections = 1
+        s.poll_reveal = .AfterVote
+        s.modal = .CreatePoll { room_id: room_id.clone() }
+        return
+    }
+    let trimmed_slash = body.trim()
+    if trimmed_slash == "/event" || trimmed_slash.starts_with("/event ") {
+        let rest = if trimmed_slash.len() > 6 { trimmed_slash[6..trimmed_slash.len()].trim() } else { "" }
+        s.event_title_field.set(rest)
+        s.event_location_field.set("")
+        s.event_desc_field.set("")
+        s.event_offset_hours = 24
+        s.event_duration_mins = 60
+        s.event_source_poll_id = .None
+        s.modal = .CreateEvent { room_id: room_id.clone() }
+        return
+    }
+    if trimmed_slash == "/schedule" || trimmed_slash.starts_with("/schedule ") {
+        let rest = if trimmed_slash.len() > 9 { trimmed_slash[9..trimmed_slash.len()].trim() } else { "" }
+        s.sched_title_field.set(rest)
+        s.sched_days_field.set("Thu, Fri, Sat")
+        s.sched_slots_field.set("6:00 PM, 7:00 PM, 8:00 PM")
+        s.modal = .CreateSchedule { room_id: room_id.clone() }
+        return
+    }
+    if trimmed_slash == "/task" || trimmed_slash.starts_with("/task ") {
+        let rest = if trimmed_slash.len() > 5 { trimmed_slash[5..trimmed_slash.len()].trim() } else { "" }
+        s.task_title_field.set(rest)
+        s.task_desc_field.set("")
+        s.task_assignee_field.set("")
+        s.task_tags_field.set("")
+        s.task_col_draft = .Todo
+        s.task_source_event_id = .None
+        s.modal = .CreateTask { room_id: room_id.clone() }
+        return
+    }
     s.actions.push(.ExecuteSlash { room_id: room_id.clone(), command: body.clone() })
     match plasma.model.parse_slash_command(body) {
         .Some(.Me { text }) => {
@@ -850,6 +1369,7 @@ priv fn handle_slash_command(mut s: PlasmaUiState, room_id: str, body: str, mut 
             s.modal = .Search
             cmds.focus(search_query_id())
         }
+        .Some(.Poll { .. }) => {}
         .Some(.Pin { event_id }) => {
             pin_event_local(mut s, room_id, event_id.clone(), true)
             s.toast_text = .Some("Pinned ${event_id}")
@@ -966,11 +1486,20 @@ priv fn toggle_slop_mode(mut s: PlasmaUiState) {
     }
 }
 
+priv fn clear_all_context_menus(mut s: PlasmaUiState) {
+    s.room_context_menu = .None
+    s.message_context_menu = .None
+    s.space_context_menu = .None
+    s.group_context_menu = .None
+    s.member_context_menu = .None
+}
+
 priv fn clear_sensitive_verify_state(mut s: PlasmaUiState) {
     s.backup_pass_input.set("")
     s.recovery_key_input.set("")
     s.verify_confirm_reset = false
     s.verify_recovery_mode = false
+    s.recovery_key_revealed = false
 }
 
 /// Main state reducer for `ui.app.Runner` and `ui.app.run`.
@@ -1041,20 +1570,47 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
 
         .SelectHome => {
+            clear_all_context_menus(mut s)
             s.emblem_clicks += 1u8
             if s.emblem_clicks >= 7u8 {
                 s.emblem_clicks = 0u8
                 toggle_slop_mode(mut s)
             }
+            let already_home = s.selected_space_id.is_none()
             s.selected_space_id = .None
-            if default_room_for_space(s.snapshot, .None) is .Some(rid) {
-                activate_room(mut s, rid, false, mut cmds)
+            if already_home && s.active_home_favorite_group.is_some() {
+                select_home_favorite_group(mut s, .None, mut cmds)
+            } else {
+                let target = s.active_home_favorite_group.clone()
+                select_home_favorite_group(mut s, target, mut cmds)
             }
         }
         .SelectSpace { space_id } => {
+            clear_all_context_menus(mut s)
             s.emblem_clicks = 0u8
             s.selected_space_id = .Some(space_id.clone())
-            if default_room_for_space(s.snapshot, .Some(space_id)) is .Some(rid) {
+            let target_rid: Option<str> = .None
+            let gk = "${space_id}:${active_group_for_space(s, space_id) ?? ""}"
+            if s.last_room_by_group.get_cloned(gk) is .Some(saved) {
+                for r in s.snapshot.rooms {
+                    if r.room_id == saved && room_in_active_group_scope(s, space_id, r) {
+                        target_rid = .Some(saved)
+                        break
+                    }
+                }
+            }
+            if target_rid.is_none() {
+                for r in s.snapshot.rooms {
+                    if room_in_active_group_scope(s, space_id, r) {
+                        target_rid = .Some(r.room_id.clone())
+                        break
+                    }
+                }
+            }
+            if target_rid.is_none() {
+                target_rid = default_room_for_space(s.snapshot, .Some(space_id))
+            }
+            if target_rid is .Some(rid) {
                 activate_room(mut s, rid, false, mut cmds)
             } else {
                 let _ = switch_active_room(mut s, "", false)
@@ -1062,14 +1618,32 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
         .SelectRoom { room_id } => {
             s.emblem_clicks = 0u8
-            let sync_sp = for r in s.snapshot.rooms {
-                if r.room_id == room_id && r.parent_space_id is .Some(_) {
-                    break true
+            let in_active_personal_group = if s.selected_space_id.is_none() {
+                match s.active_home_personal_group_id {
+                    .Some(pg_id) => for pg in s.snapshot.personal_groups {
+                        if pg.id == pg_id && pg.room_ids.contains(room_id) { break true }
+                    } else {
+                        false
+                    }
+                    .None => false
                 }
             } else {
                 false
             }
+            let sync_sp = if in_active_personal_group {
+                false
+            } else {
+                for r in s.snapshot.rooms {
+                    if r.room_id == room_id && r.parent_space_id is .Some(_) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            record_nav_history(mut s)
             activate_room(mut s, room_id, sync_sp, mut cmds)
+            record_nav_history(mut s)
         }
         .ToggleCategory { category } => {
             if s.collapsed_categories.contains(category) {
@@ -1085,8 +1659,19 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
 
         .ComposerChanged(ch) => {
+            let prev_len = s.composer.value.len()
             let was_empty = s.composer.value.trim().is_empty()
             let act = s.composer.apply_change_multiline(ch)
+            // Power-user ergonomics: pasting >2,000 chars in one step offers sending as `message.txt`,
+            // strictly scoped to the active room so staged text can never leak across rooms.
+            let new_len = s.composer.value.len()
+            if new_len > 2000u64 && new_len >= prev_len + 1000u64 && s.editing_event_id.is_none() {
+                if s.selected_room_id.clone() is .Some(cur_rid) {
+                    s.pasted_large_text = .Some((cur_rid, s.composer.value.clone()))
+                    s.composer.set_multiline("")
+                    s.toast_text = .Some("Large paste staged as message.txt")
+                }
+            }
             let now_empty = s.composer.value.trim().is_empty()
             s.typing_active = !now_empty
             if act is .Changed && was_empty != now_empty {
@@ -1168,16 +1753,31 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                     }
                 }
                 .None => {
-                    for r in s.snapshot.rooms {
-                        if r.kind is .Channel && r.parent_space_id is .None {
-                            visible.push(r.room_id.clone())
+                    if s.active_home_favorite_group is .Some(fg) {
+                        for r in s.snapshot.rooms {
+                            if room_in_explicit_group(s, fg.space_id, fg.group_id, r) {
+                                visible.push(r.room_id.clone())
+                            }
+                        }
+                    } else {
+                        for r in s.snapshot.rooms {
+                            if r.kind is .Channel && r.parent_space_id is .None {
+                                visible.push(r.room_id.clone())
+                            }
+                        }
+                        for r in s.snapshot.rooms {
+                            if r.kind is .DirectMessage {
+                                visible.push(r.room_id.clone())
+                            }
                         }
                     }
                 }
             }
-            for r in s.snapshot.rooms {
-                if r.kind is .DirectMessage {
-                    visible.push(r.room_id.clone())
+            if s.selected_space_id.is_some() {
+                for r in s.snapshot.rooms {
+                    if r.kind is .DirectMessage {
+                        visible.push(r.room_id.clone())
+                    }
                 }
             }
             if visible.len() >= 2 {
@@ -1395,6 +1995,10 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             }
         }
         .OpenCreateRoom => {
+            if s.space_context_menu is .Some(sm) {
+                s.selected_space_id = .Some(sm.space_id.clone())
+            }
+            clear_all_context_menus(mut s)
             s.create_name.set("")
             s.create_topic.set("")
             s.create_encrypted = true
@@ -1416,6 +2020,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.modal = .Settings
         }
         .OpenMemberCard { user_id } => {
+            clear_all_context_menus(mut s)
             s.modal = .MemberCard { user_id }
         }
         .OpenSearch => {
@@ -1449,9 +2054,13 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 s.perm_draft = .None
                 s.show_advanced_security_studio = false
                 clear_sensitive_verify_state(mut s)
-            } else if s.room_context_menu is .Some(_) || s.message_context_menu is .Some(_) {
-                s.room_context_menu = .None
-                s.message_context_menu = .None
+            } else if s.room_context_menu is .Some(_)
+                || s.message_context_menu is .Some(_)
+                || s.space_context_menu is .Some(_)
+                || s.group_context_menu is .Some(_)
+                || s.member_context_menu is .Some(_)
+            {
+                clear_all_context_menus(mut s)
             } else if s.confirm_delete is .Some(_) || s.quick_react_event_id is .Some(_) {
                 s.confirm_delete = .None
                 s.quick_react_event_id = .None
@@ -1475,7 +2084,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 s.thread_composer.set("")
                 s.right_panel = if s.show_members { .RoomInfo } else { .None }
                 cmds.focus(composer_field_id())
-            } else if s.right_panel is .RoomInfo {
+            } else if s.right_panel is .RoomInfo || s.right_panel is .Polls {
                 s.right_panel = .None
                 s.show_members = false
                 cmds.focus(composer_field_id())
@@ -1643,14 +2252,20 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 }
                 s.snapshot.rooms[rix].custom_roles = roles.clone()
                 s.actions.push(.SaveCustomRoles { room_id: rid, roles })
-                s.toast_text = .Some("Saved custom roles to org.plasma.roles")
+                s.toast_text = .Some("Saved custom roles to dev.plasmahq.roles")
                 s.modal = .None
             }
         }
         .ApplySpaceRoleTemplate => {
-            if build_active_space_template(s) is .Some((sp_id, tpl, _)) {
+            if build_active_space_template(s) is .Some((sp_id, tpl, targets)) {
+                let target_ids_vec: Vec<str> = []
+                let target_ids: Set<str> = Set.new()
+                for t in targets {
+                    target_ids_vec.push(t.room_id.clone())
+                    let _ = target_ids.insert(t.room_id.clone())
+                }
                 for rix in 0..s.snapshot.rooms.len() {
-                    if s.snapshot.rooms[rix].kind is .Channel && s.snapshot.rooms[rix].parent_space_id is .Some(ps) && ps == sp_id {
+                    if target_ids.contains(s.snapshot.rooms[rix].room_id) {
                         let existing_users = s.snapshot.rooms[rix].power_levels.users.clone()
                         let merged_pl = tpl.power_levels.clone()
                         merged_pl.users = move existing_users
@@ -1658,7 +2273,12 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                         s.snapshot.rooms[rix].power_levels = move merged_pl
                     }
                 }
-                s.actions.push(.ApplyRoleTemplate { space_id: sp_id, template: move tpl })
+                s.actions.push(.ApplyRoleTemplate {
+                    space_id: sp_id,
+                    template: move tpl,
+                    include_nested_groups: s.space_role_include_nested,
+                    target_room_ids: move target_ids_vec,
+                })
                 s.toast_text = .Some("Propagated role template across Space")
                 s.modal = .None
             }
@@ -1949,6 +2569,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             }
         }
         .KickMember { user_id } => {
+            clear_all_context_menus(mut s)
             if s.selected_room_id is .Some(rid) {
                 if s.snapshot.members_by_room.get_cloned(rid) is .Some(list) {
                     for i in 0..list.len() {
@@ -1964,6 +2585,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.modal = .None
         }
         .BanMember { user_id } => {
+            clear_all_context_menus(mut s)
             if s.selected_room_id is .Some(rid) {
                 if s.snapshot.members_by_room.get_cloned(rid) is .Some(list) {
                     for i in 0..list.len() {
@@ -2209,6 +2831,16 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.toast_text = .None
         }
         .KonamiKey { key } => {
+            // Alt+Left / Alt+Right navigate workspace history when not mid-Konami sequence.
+            if s.konami_step == 0u8 && s.modal is .None {
+                if key is .Left {
+                    on(mut s, .NavigateBack, mut cmds)
+                    return
+                } else if key is .Right {
+                    on(mut s, .NavigateForward, mut cmds)
+                    return
+                }
+            }
             let (next_step, triggered) = konami_advance(s.konami_step, key)
             s.konami_step = next_step
             if triggered {
@@ -2402,16 +3034,59 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
         }
         .OpenRoomContextMenu { room_id, x, y } => {
-            s.message_context_menu = .None
+            clear_all_context_menus(mut s)
             s.room_context_menu = .Some(RoomContextMenu { room_id, x, y })
         }
         .OpenMessageContextMenu { event_id, x, y } => {
-            s.room_context_menu = .None
+            clear_all_context_menus(mut s)
             s.selected_event_id = .Some(event_id.clone())
             s.message_context_menu = .Some(MessageContextMenu { event_id, x, y })
         }
+        .OpenSpaceContextMenu { space_id, x, y } => {
+            clear_all_context_menus(mut s)
+            s.space_context_menu = .Some(SpaceContextMenu { space_id, x, y })
+        }
+        .OpenGroupContextMenu { space_id, group_id, x, y } => {
+            clear_all_context_menus(mut s)
+            s.group_context_menu = .Some(GroupContextMenu { space_id, group_id, x, y })
+        }
+        .OpenMemberContextMenu { user_id, x, y } => {
+            clear_all_context_menus(mut s)
+            s.member_context_menu = .Some(MemberContextMenu { user_id, x, y })
+        }
+        .MentionMemberInComposer { user_id } => {
+            clear_all_context_menus(mut s)
+            let handle = user_id.clone()
+            if active_room_index(s) is .Some(rix) {
+                let rid = s.snapshot.rooms[rix].room_id
+                if s.snapshot.members_by_room.get_view(rid) is .Some(mems) {
+                    for mi in 0..mems.len() {
+                        let m = mems[mi]
+                        if m.user_id == user_id && !m.display_name.is_empty() {
+                            handle = m.display_name.clone()
+                            break
+                        }
+                    }
+                }
+            }
+            let prefix = if handle.starts_with("@") { handle } else { "@${handle}" }
+            let cur = s.composer.value.clone()
+            let next_txt = if cur.is_empty() {
+                "${prefix} "
+            } else if cur.ends_with(" ") || cur.ends_with("\n") {
+                "${cur}${prefix} "
+            } else {
+                "${cur} ${prefix} "
+            }
+            s.composer.set_multiline(next_txt)
+            s.workspace_view = .Chat
+            cmds.focus(composer_field_id())
+        }
+        .ToggleRecoveryKeyReveal => {
+            s.recovery_key_revealed = !s.recovery_key_revealed
+        }
         .CopyMessageText { event_id } => {
-            s.message_context_menu = .None
+            clear_all_context_menus(mut s)
             if s.selected_room_id is .Some(rid) {
                 if s.snapshot.messages_by_room.get_view(rid) is .Some(msgs) {
                     for i in 0..msgs.len() {
@@ -2425,8 +3100,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             }
         }
         .CloseContextMenu => {
-            s.room_context_menu = .None
-            s.message_context_menu = .None
+            clear_all_context_menus(mut s)
         }
         .ContextMarkRoomRead { room_id } => {
             s.room_context_menu = .None
@@ -2589,8 +3263,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 clear_sensitive_verify_state(mut s)
             }
             s.modal = .None
-            s.room_context_menu = .None
-            s.message_context_menu = .None
+            clear_all_context_menus(mut s)
             s.workspace_view = view
             match view {
                 .Search => cmds.focus(search_view_input_id())
@@ -2601,7 +3274,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                     cmds.focus(explore_view_input_id())
                 }
                 .Chat => cmds.focus(composer_field_id())
-                .Settings => {}
+                .Settings | .SpaceHome => {}
             }
         }
         .SetRightPanel { panel } => {
@@ -2620,6 +3293,11 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                     s.right_panel = .RoomInfo
                     s.active_thread_root_id = .None
                     s.show_members = true
+                }
+                .Polls => {
+                    s.right_panel = .Polls
+                    s.active_thread_root_id = .None
+                    s.show_members = false
                 }
                 .Thread { root_id } => {
                     s.active_thread_root_id = .Some(root_id.clone())
@@ -3006,6 +3684,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             leave_room_local(mut s, room_id)
         }
         .StartDirectChat { user_id } => {
+            clear_all_context_menus(mut s)
             s.modal = .None
             let clean = user_id.trim()
             if !clean.is_empty() {
@@ -3064,6 +3743,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             }
         }
         .CopyText { text } => {
+            clear_all_context_menus(mut s)
             if !text.is_empty() {
                 s.actions.push(.CopyToClipboard { text })
                 s.toast_text = .Some("Copied to clipboard")
@@ -3187,6 +3867,2028 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 s.toast_text = .Some("Copied recovery key to clipboard")
             }
         }
+        .SelectGroup { space_id, group_id } => {
+            clear_all_context_menus(mut s)
+            // Remember current room for outgoing group scope.
+            if s.selected_room_id.clone() is .Some(cur_rid) {
+                let prev_gk = "${space_id}:${s.selected_group_by_space.get_cloned(space_id) ?? ""}"
+                s.last_room_by_group.insert(prev_gk, cur_rid)
+            }
+            s.selected_space_id = .Some(space_id.clone())
+            match group_id {
+                .Some(gid) if !gid.is_empty() => s.selected_group_by_space.insert(space_id.clone(), gid.clone())
+                _ => { let _ = s.selected_group_by_space.remove(space_id) }
+            }
+            if s.modal is .BrowseGroups { .. } {
+                s.modal = .None
+            }
+            let next_gk = "${space_id}:${group_id.clone() ?? ""}"
+            let target_rid: Option<str> = match s.last_room_by_group.get_cloned(next_gk) {
+                .Some(saved) => {
+                    let ok = for r in s.snapshot.rooms {
+                        if r.room_id == saved && room_in_active_group_scope(s, space_id, r) { break true }
+                    } else {
+                        false
+                    }
+                    if ok { .Some(saved) } else { .None }
+                }
+                .None => .None
+            }
+            if target_rid.is_none() {
+                for r in s.snapshot.rooms {
+                    if room_in_active_group_scope(s, space_id, r) {
+                        target_rid = .Some(r.room_id.clone())
+                        break
+                    }
+                }
+            }
+            if target_rid is .Some(rid) {
+                activate_room(mut s, rid, false, mut cmds)
+            } else {
+                let _ = switch_active_room(mut s, "", false)
+            }
+        }
+        .OpenBrowseGroups => {
+            let target_sid: Option<str> = match s.space_context_menu {
+                .Some(sm) => .Some(sm.space_id.clone())
+                .None => s.selected_space_id.clone()
+            }
+            clear_all_context_menus(mut s)
+            if target_sid is .Some(sid) {
+                s.selected_space_id = .Some(sid.clone())
+                s.group_search_field.set("")
+                s.modal = .BrowseGroups { space_id: sid }
+            }
+        }
+        .GroupSearchChanged(ch) => {
+            let _ = s.group_search_field.apply_change(ch)
+        }
+        .FollowGroup { space_id, group_id, join_suggested } => {
+            clear_all_context_menus(mut s)
+            let join_ids: Vec<str> = []
+            let joined_set: Set<str> = Set.new()
+            for r in s.snapshot.rooms { let _ = joined_set.insert(r.room_id.clone()) }
+            for sp in mut s.snapshot.spaces {
+                if sp.space_id != space_id { continue }
+                for g in mut sp.groups {
+                    if g.group_id == group_id {
+                        g.followed = true
+                        if join_suggested {
+                            let sug_copy = g.suggested_channel_ids.clone()
+                            for cid in sug_copy {
+                                if !joined_set.contains(cid) { join_ids.push(cid.clone()) }
+                            }
+                        }
+                        break
+                    }
+                }
+                break
+            }
+            s.selected_group_by_space.insert(space_id.clone(), group_id.clone())
+            let first_in_grp: Option<str> = .None
+            for r in s.snapshot.rooms {
+                if room_in_active_group_scope(s, space_id, r) {
+                    first_in_grp = .Some(r.room_id.clone())
+                    break
+                }
+            }
+            if first_in_grp is .Some(rid) {
+                activate_room(mut s, rid, false, mut cmds)
+            }
+            s.actions.push(.FollowGroup { space_id: space_id.clone(), group_id: group_id.clone(), join_channel_ids: join_ids })
+            s.toast_text = .Some("Followed group")
+        }
+        .UnfollowGroup { space_id, group_id, also_mute } => {
+            clear_all_context_menus(mut s)
+            for sp in mut s.snapshot.spaces {
+                if sp.space_id != space_id { continue }
+                for g in mut sp.groups {
+                    if g.group_id == group_id && !(g.policy is .Default) {
+                        g.followed = false
+                        if also_mute { g.muted = true }
+                        break
+                    }
+                }
+                break
+            }
+            if s.selected_group_by_space.get_cloned(space_id) == .Some(group_id.clone()) {
+                let _ = s.selected_group_by_space.remove(space_id)
+                let first_home: Option<str> = .None
+                for r in s.snapshot.rooms {
+                    if room_in_active_group_scope(s, space_id, r) {
+                        first_home = .Some(r.room_id.clone())
+                        break
+                    }
+                }
+                if first_home is .Some(rid) {
+                    activate_room(mut s, rid, false, mut cmds)
+                }
+            }
+            s.actions.push(.UnfollowGroup { space_id, group_id, also_mute })
+            s.toast_text = .Some("Unfollowed group (room memberships kept)")
+        }
+        .OpenCreatePoll => {
+            let .Some(rid) = s.selected_room_id.clone() else { return }
+            s.poll_question_field.set("")
+            s.poll_option_fields = [ui.TextField {}, ui.TextField {}, ui.TextField {}]
+            s.poll_multi_select = false
+            s.poll_max_selections = 1
+            s.poll_reveal = .AfterVote
+            s.modal = .CreatePoll { room_id: rid }
+        }
+        .ApplyPollTemplate { template_id } => {
+            let (q, opts, max_sel) = plasma.model.poll_template(template_id)
+            if !q.is_empty() { s.poll_question_field.set(q) }
+            let fields: Vec<ui.TextField> = []
+            for o in opts {
+                let f = ui.TextField {}
+                f.set(o)
+                fields.push(move f)
+            }
+            s.poll_option_fields = move fields
+            s.poll_multi_select = max_sel > 1
+            s.poll_max_selections = std.num.max(1u64, max_sel)
+        }
+        .PollQuestionChanged(ch) => {
+            let _ = s.poll_question_field.apply_change(ch)
+        }
+        .PollOptionChanged { index, change } => {
+            if index < s.poll_option_fields.len() {
+                let _ = s.poll_option_fields[index].apply_change(change)
+            }
+        }
+        .AddPollOption => {
+            if s.poll_option_fields.len() < plasma.model.POLL_MAX_OPTIONS {
+                s.poll_option_fields.push(ui.TextField {})
+            }
+        }
+        .RemovePollOption { index } => {
+            if s.poll_option_fields.len() > 2 && index < s.poll_option_fields.len() {
+                let kept: Vec<ui.TextField> = []
+                for i in 0..s.poll_option_fields.len() {
+                    if i != index { kept.push(s.poll_option_fields[i].clone()) }
+                }
+                s.poll_option_fields = move kept
+            }
+        }
+        .TogglePollMultiSelect => {
+            s.poll_multi_select = !s.poll_multi_select
+            s.poll_max_selections = if s.poll_multi_select {
+                std.num.max(2u64, s.poll_option_fields.len())
+            } else {
+                1u64
+            }
+        }
+        .CyclePollReveal => {
+            s.poll_reveal = match s.poll_reveal {
+                .AfterVote => .Always
+                .Always => .AfterClose
+                .AfterClose => .AfterVote
+            }
+        }
+        .TogglePollTextFallback => {
+            s.poll_include_fallback = !s.poll_include_fallback
+        }
+        .SubmitCreatePoll => {
+            let rid = match s.modal.clone() {
+                .CreatePoll { room_id } => room_id
+                _ => return
+            }
+            let room_exists = false
+            let is_enc = false
+            for r in s.snapshot.rooms {
+                if r.room_id == rid {
+                    room_exists = true
+                    is_enc = r.is_encrypted
+                    break
+                }
+            }
+            if !room_exists {
+                s.modal = .None
+                s.toast_text = .Some("Target room is no longer available")
+                return
+            }
+            let q = s.poll_question_field.value.trim()
+            let opts: Vec<str> = []
+            for f in s.poll_option_fields {
+                let t = f.value.trim()
+                if !t.is_empty() { opts.push(t) }
+            }
+            if q.is_empty() || opts.len() < 2 {
+                s.toast_text = .Some("Enter a question and at least 2 options")
+                return
+            }
+            let max_sel: u64 = if s.poll_multi_select {
+                std.num.min(std.num.max(2u64, s.poll_max_selections), opts.len())
+            } else {
+                1u64
+            }
+            let disclosed = !(s.poll_reveal is .AfterClose)
+            // Local optimistic Poll card so both live and --demo mode render immediately.
+            let me_id = current_user_id(s)
+            let poll_ev_id = r"$local_poll_"
+            std.text.push_u64(mut poll_ev_id, s.local_echo_seq)
+            s.local_echo_seq += 1
+            let tallies: Vec<plasma.model.PollOptionTally> = []
+            for oi in 0..opts.len() {
+                let aid = "opt_"
+                std.text.push_u64(mut aid, oi + 1)
+                tallies.push(plasma.model.PollOptionTally { id: aid, text: opts[oi].clone() })
+            }
+            let closes_at: Option<i64> = if s.poll_deadline_hours > 0 {
+                let base_now = if s.now_ms > 0 { s.now_ms } else { 1735082000000i64 }
+                .Some(base_now + (s.poll_deadline_hours.to_i64()) * 3600000i64)
+            } else {
+                .None
+            }
+            let pview = plasma.model.PollView {
+                poll_id: poll_ev_id.clone(),
+                question: q.clone(),
+                kind: if disclosed { .Disclosed } else { .Undisclosed },
+                reveal: s.poll_reveal,
+                max_selections: max_sel,
+                creator: me_id.clone(),
+                closes_at,
+                show_results: s.poll_reveal is .Always,
+                options: move tallies,
+            }
+            let existing = s.snapshot.messages_by_room.get_cloned(rid) ?? []
+            let next_ts: i64 = if !existing.is_empty() { existing[existing.len() - 1].origin_server_ts + 1000 } else { 1735082000000 }
+            existing.push(plasma.model.TimelineItem {
+                event_id: poll_ev_id,
+                room_id: rid.clone(),
+                sender: me_id,
+                sender_name: current_display_name(s),
+                origin_server_ts: next_ts,
+                kind: .Poll,
+                body: q.clone(),
+                encrypted: is_enc,
+                verified_sender: true,
+                sender_trust: .VerifiedCrossSigned,
+                pending_local_echo: !s.demo_mode,
+                poll: .Some(pview),
+            })
+            s.snapshot.messages_by_room.insert(rid.clone(), move existing)
+            s.actions.push(.CreatePoll {
+                room_id: rid,
+                question: q,
+                options: opts,
+                max_selections: max_sel,
+                disclosed,
+                reveal: s.poll_reveal,
+                include_text_fallback: s.poll_include_fallback,
+                closes_at,
+            })
+            s.poll_deadline_hours = 0
+            s.modal = .None
+            request_timeline_scroll(mut s, .Bottom)
+        }
+        .TogglePollChoice { poll_id, option_id } => {
+            let .Some(rid) = s.selected_room_id.clone() else { return }
+            let is_multi = false
+            let max_sel: u64 = 1
+            let cur_sel: Vec<str> = []
+            if s.snapshot.messages_by_room.get_view(rid) is .Some(msgs) {
+                for i in 0..msgs.len() {
+                    if msgs[i].event_id == poll_id {
+                        if msgs[i].pending_local_echo { return }
+                        if msgs[i].poll is .Some(pv) {
+                            let dl_passed = match pv.closes_at {
+                                .Some(dl) => dl > 0 && s.now_ms > 0 && s.now_ms >= dl
+                                .None => false
+                            }
+                            if pv.closed || dl_passed { return }
+                            is_multi = pv.max_selections > 1
+                            max_sel = pv.max_selections
+                            cur_sel = pv.my_selections.clone()
+                        }
+                        break
+                    }
+                }
+            }
+            if is_multi {
+                let draft = s.poll_draft_choices.get_cloned(poll_id) ?? cur_sel
+                if draft.contains(option_id) {
+                    let kept: Vec<str> = []
+                    for d in draft { if d != option_id { kept.push(d.clone()) } }
+                    s.poll_draft_choices.insert(poll_id, move kept)
+                } else if draft.len() < max_sel {
+                    draft.push(option_id)
+                    s.poll_draft_choices.insert(poll_id, move draft)
+                }
+            } else {
+                apply_local_poll_vote(mut s, rid.clone(), poll_id.clone(), [option_id.clone()])
+                s.actions.push(.VotePoll { room_id: rid, poll_event_id: poll_id, answer_ids: [option_id] })
+            }
+        }
+        .SubmitPollVote { poll_id } => {
+            let .Some(rid) = s.selected_room_id.clone() else { return }
+            let picks = s.poll_draft_choices.remove(poll_id) ?? []
+            apply_local_poll_vote(mut s, rid.clone(), poll_id.clone(), picks.clone())
+            s.actions.push(.VotePoll { room_id: rid, poll_event_id: poll_id, answer_ids: picks })
+        }
+        .WithdrawPollVote { poll_id } => {
+            let .Some(rid) = s.selected_room_id.clone() else { return }
+            let _ = s.poll_draft_choices.remove(poll_id)
+            apply_local_poll_vote(mut s, rid.clone(), poll_id.clone(), [])
+            s.actions.push(.VotePoll { room_id: rid, poll_event_id: poll_id, answer_ids: [] })
+        }
+        .TogglePollVoters { poll_id } => {
+            if s.poll_expanded_voters.contains(poll_id) {
+                let _ = s.poll_expanded_voters.remove(poll_id)
+            } else {
+                let _ = s.poll_expanded_voters.insert(poll_id)
+            }
+        }
+        .EndPoll { poll_id } => {
+            let .Some(rid) = s.selected_room_id.clone() else { return }
+            let is_pending = false
+            if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
+                for i in 0..msgs.len() {
+                    if msgs[i].event_id == poll_id {
+                        if msgs[i].pending_local_echo {
+                            is_pending = true
+                            break
+                        }
+                        if msgs[i].poll is .Some(pv0) {
+                            let pv = pv0.clone()
+                            pv.closed = true
+                            pv.show_results = true
+                            msgs[i].poll = .Some(pv)
+                        }
+                        break
+                    }
+                }
+                if !is_pending {
+                    s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
+                }
+            }
+            if !is_pending {
+                s.actions.push(.EndPoll { room_id: rid, poll_event_id: poll_id })
+            }
+        }
+        .OpenMentionsInbox => {
+            s.modal = .MentionsInbox
+        }
+        .SetMentionsFilter { just_me } => {
+            s.mentions_just_me = just_me
+        }
+        .JumpToMention { room_id, event_id, space_id, group_id } => {
+            for m in mut s.snapshot.mentions {
+                if m.room_id == room_id && m.event_id == event_id {
+                    m.is_read = true
+                    break
+                }
+            }
+            s.actions.push(.MarkMentionRead { room_id: room_id.clone(), event_id: event_id.clone() })
+            s.modal = .None
+            if space_id.clone() is .Some(sid) {
+                s.selected_space_id = .Some(sid.clone())
+                match group_id.clone() {
+                    .Some(gid) if !gid.is_empty() => s.selected_group_by_space.insert(sid, gid)
+                    _ => { let _ = s.selected_group_by_space.remove(sid) }
+                }
+            }
+            on(mut s, .JumpToEvent { room_id, event_id }, mut cmds)
+        }
+        .MarkAllMentionsRead => {
+            for m in mut s.snapshot.mentions { m.is_read = true }
+            s.actions.push(.MarkAllMentionsRead)
+        }
+        // ── Phase 2 Handlers ──
+        .CyclePollDeadline => {
+            s.poll_deadline_hours = match s.poll_deadline_hours {
+                0u64 => 1u64
+                1u64 => 24u64
+                24u64 => 72u64
+                72u64 => 168u64
+                _ => 0u64
+            }
+        }
+        .TogglePollsDrawer => {
+            if s.active_thread_root_id.is_some() {
+                save_thread_draft(mut s)
+            }
+            s.active_thread_root_id = .None
+            if s.right_panel is .Polls {
+                s.right_panel = .None
+                s.show_members = false
+            } else {
+                s.right_panel = .Polls
+                s.show_members = false
+            }
+        }
+        .SetPollsDrawerFilter { filter } => {
+            s.polls_drawer_filter = filter
+        }
+        .RefreshSpaceHierarchy { space_id } => {
+            clear_all_context_menus(mut s)
+            s.actions.push(.FetchSpaceHierarchy { space_id })
+            s.toast_text = .Some("Refreshing Space hierarchy…")
+        }
+        .ToggleShowArchivedGroups => {
+            s.show_archived_groups = !s.show_archived_groups
+        }
+        .OpenCreateGroup { space_id } => {
+            clear_all_context_menus(mut s)
+            s.group_name_field.set("")
+            s.group_icon_field.set("")
+            s.group_desc_field.set("")
+            s.group_policy_draft = .Optional
+            s.group_archived_draft = false
+            s.modal = .CreateGroup { space_id }
+        }
+        .OpenEditGroup { space_id, group_id } => {
+            clear_all_context_menus(mut s)
+            for sp in s.snapshot.spaces {
+                if sp.space_id != space_id { continue }
+                for g in sp.groups {
+                    if g.group_id == group_id {
+                        s.group_name_field.set(g.name.clone())
+                        s.group_icon_field.set(g.icon.clone())
+                        s.group_desc_field.set(g.description.clone())
+                        s.group_policy_draft = g.policy
+                        s.group_archived_draft = g.archived
+                        break
+                    }
+                }
+                break
+            }
+            s.modal = .EditGroup { space_id, group_id }
+        }
+        .GroupNameChanged(ch) => { let _ = s.group_name_field.apply_change(ch) }
+        .GroupIconChanged(ch) => { let _ = s.group_icon_field.apply_change(ch) }
+        .GroupDescChanged(ch) => { let _ = s.group_desc_field.apply_change(ch) }
+        .CycleGroupPolicy => {
+            s.group_policy_draft = match s.group_policy_draft {
+                .Optional => .Suggested
+                .Suggested => .Default
+                .Default => .Optional
+            }
+        }
+        .ToggleGroupArchived => {
+            s.group_archived_draft = !s.group_archived_draft
+        }
+        .SubmitCreateGroup => {
+            let .CreateGroup { space_id } = s.modal.clone() else { return }
+            let name = s.group_name_field.value.trim()
+            if name.is_empty() {
+                s.toast_text = .Some("Enter a group name")
+                return
+            }
+            let icon = s.group_icon_field.value.trim()
+            let desc = s.group_desc_field.value.trim()
+            let gid = "!local_grp_"
+            std.text.push_u64(mut gid, s.local_echo_seq)
+            s.local_echo_seq += 1
+            for sp in mut s.snapshot.spaces {
+                if sp.space_id == space_id {
+                    sp.groups.push(plasma.model.GroupSummary {
+                        group_id: gid.clone(),
+                        parent_space_id: space_id.clone(),
+                        name: name.clone(),
+                        icon: icon.clone(),
+                        description: desc.clone(),
+                        policy: s.group_policy_draft,
+                        followed: true,
+                    })
+                    break
+                }
+            }
+            s.actions.push(.CreateGroup {
+                root_space_id: space_id.clone(),
+                name,
+                icon,
+                description: desc,
+                policy: s.group_policy_draft,
+            })
+            s.modal = .BrowseGroups { space_id }
+            s.toast_text = .Some("Group created")
+        }
+        .SubmitEditGroup => {
+            let .EditGroup { space_id, group_id } = s.modal.clone() else { return }
+            let icon = s.group_icon_field.value.trim()
+            let desc = s.group_desc_field.value.trim()
+            let ord = ""
+            for sp in mut s.snapshot.spaces {
+                if sp.space_id != space_id { continue }
+                for g in mut sp.groups {
+                    if g.group_id == group_id {
+                        g.icon = icon.clone()
+                        g.description = desc.clone()
+                        g.policy = s.group_policy_draft
+                        g.archived = s.group_archived_draft
+                        ord = g.sort_order.clone()
+                        break
+                    }
+                }
+                break
+            }
+            s.actions.push(.UpdateGroup {
+                root_space_id: space_id.clone(),
+                group_id,
+                policy: s.group_policy_draft,
+                icon,
+                description: desc,
+                archived: s.group_archived_draft,
+                sort_order: ord,
+            })
+            s.modal = .BrowseGroups { space_id }
+            s.toast_text = .Some("Group updated")
+        }
+        .ReorderGroup { space_id, group_id, delta } => {
+            let new_ord = ""
+            let g_copy: Option<plasma.model.GroupSummary> = .None
+            for sp in mut s.snapshot.spaces {
+                if sp.space_id != space_id { continue }
+                let idx: Option<u64> = .None
+                for i in 0..sp.groups.len() {
+                    if sp.groups[i].group_id == group_id { idx = .Some(i); break }
+                }
+                if idx is .Some(i) {
+                    let target: Option<u64> = if delta < 0 && i > 0 {
+                        .Some(i - 1)
+                    } else if delta > 0 && i + 1 < sp.groups.len() {
+                        .Some(i + 1)
+                    } else {
+                        .None
+                    }
+                    if target is .Some(ti) {
+                        let tmp = sp.groups[i].clone()
+                        sp.groups[i] = sp.groups[ti].clone()
+                        sp.groups[ti] = tmp
+                        let ord_s = if ti < 10 { "0${ti}" } else { "${ti}" }
+                        sp.groups[ti].sort_order = ord_s.clone()
+                        new_ord = ord_s
+                        g_copy = .Some(sp.groups[ti].clone())
+                    }
+                }
+                break
+            }
+            if g_copy is .Some(g) {
+                s.actions.push(.UpdateGroup {
+                    root_space_id: space_id,
+                    group_id,
+                    policy: g.policy,
+                    icon: g.icon,
+                    description: g.description,
+                    archived: g.archived,
+                    sort_order: new_ord,
+                })
+            }
+        }
+        .DeleteGroup { space_id, group_id } => {
+            clear_all_context_menus(mut s)
+            for sp in mut s.snapshot.spaces {
+                if sp.space_id != space_id { continue }
+                let old_groups = std.mem.replace(mut sp.groups, [])
+                let kept: Vec<plasma.model.GroupSummary> = []
+                for g in old_groups {
+                    if g.group_id == group_id {
+                        for cid in g.channel_ids {
+                            if !sp.home_room_ids.contains(cid) {
+                                sp.home_room_ids.push(cid.clone())
+                            }
+                        }
+                    } else {
+                        kept.push(g.clone())
+                    }
+                }
+                sp.groups = move kept
+                break
+            }
+            for r in mut s.snapshot.rooms {
+                if r.group_ids.contains(group_id) {
+                    let old_gids = std.mem.replace(mut r.group_ids, [])
+                    let next_g: Vec<str> = []
+                    for gid in old_gids { if gid != group_id { next_g.push(gid.clone()) } }
+                    r.group_ids = move next_g
+                    r.direct_parent_space_id = .Some(space_id.clone())
+                }
+            }
+            if s.selected_group_by_space.get_cloned(space_id) == .Some(group_id.clone()) {
+                let _ = s.selected_group_by_space.remove(space_id)
+            }
+            s.actions.push(.DeleteGroup { root_space_id: space_id.clone(), group_id })
+            s.modal = .BrowseGroups { space_id }
+            s.toast_text = .Some("Group deleted; channels moved to Home")
+        }
+        .OpenMoveChannel { room_id } => {
+            s.room_context_menu = .None
+            let sp_opt: Option<str> = .None
+            for r in s.snapshot.rooms {
+                if r.room_id == room_id { sp_opt = r.parent_space_id.clone(); break }
+            }
+            if sp_opt is .Some(sid) {
+                s.modal = .MoveChannel { space_id: sid, room_id }
+            }
+        }
+        .SubmitMoveChannel { room_id, target_group_id } => {
+            let .MoveChannel { space_id, .. } = s.modal.clone() else { return }
+            for sp in mut s.snapshot.spaces {
+                if sp.space_id != space_id { continue }
+                let old_home = std.mem.replace(mut sp.home_room_ids, [])
+                let next_home: Vec<str> = []
+                for hid in old_home { if hid != room_id { next_home.push(hid.clone()) } }
+                if target_group_id.is_none() { next_home.push(room_id.clone()) }
+                sp.home_room_ids = move next_home
+                for g in mut sp.groups {
+                    let old_ch = std.mem.replace(mut g.channel_ids, [])
+                    let next_ch: Vec<str> = []
+                    for cid in old_ch { if cid != room_id { next_ch.push(cid.clone()) } }
+                    if target_group_id == .Some(g.group_id.clone()) { next_ch.push(room_id.clone()) }
+                    g.channel_ids = move next_ch
+                }
+                break
+            }
+            for r in mut s.snapshot.rooms {
+                if r.room_id == room_id {
+                    r.group_ids = match target_group_id.clone() {
+                        .Some(gid) => [gid]
+                        .None => []
+                    }
+                    r.direct_parent_space_id = match target_group_id.clone() {
+                        .Some(gid) => .Some(gid)
+                        .None => .Some(space_id.clone())
+                    }
+                    break
+                }
+            }
+            s.actions.push(.MoveChannelToGroup { root_space_id: space_id, room_id, target_group_id })
+            s.modal = .None
+            s.toast_text = .Some("Channel moved")
+        }
+        .OpenSpaceHome => {
+            if s.space_context_menu is .Some(sm) {
+                s.selected_space_id = .Some(sm.space_id.clone())
+            }
+            clear_all_context_menus(mut s)
+            if s.selected_space_id.is_some() {
+                record_nav_history(mut s)
+                s.workspace_view = .SpaceHome
+                record_nav_history(mut s)
+            }
+        }
+        .OpenEditSpaceHome { space_id } => {
+            s.space_home_headline_field.set("")
+            s.space_home_body_field.set("")
+            s.space_home_featured_draft = []
+            for sp in s.snapshot.spaces {
+                if sp.space_id == space_id {
+                    if sp.home_config is .Some(hc) {
+                        s.space_home_headline_field.set(hc.headline.clone())
+                        s.space_home_body_field.set(hc.welcome_body.clone())
+                        s.space_home_featured_draft = hc.featured_room_ids.clone()
+                    } else {
+                        s.space_home_headline_field.set("Welcome to ${sp.name}")
+                        s.space_home_body_field.set(sp.topic.clone())
+                        s.space_home_featured_draft = sp.home_room_ids.clone()
+                    }
+                    break
+                }
+            }
+            s.modal = .EditSpaceHome { space_id }
+        }
+        .SpaceHomeHeadlineChanged(ch) => { let _ = s.space_home_headline_field.apply_change(ch) }
+        .SpaceHomeBodyChanged(ch) => { let _ = s.space_home_body_field.apply_change(ch) }
+        .ToggleFeaturedRoom { room_id } => {
+            if s.space_home_featured_draft.contains(room_id) {
+                let kept: Vec<str> = []
+                for rid in s.space_home_featured_draft { if rid != room_id { kept.push(rid.clone()) } }
+                s.space_home_featured_draft = move kept
+            } else {
+                s.space_home_featured_draft.push(room_id)
+            }
+        }
+        .SubmitEditSpaceHome => {
+            let .EditSpaceHome { space_id } = s.modal.clone() else { return }
+            let links: Vec<plasma.model.SpaceQuickLink> = []
+            for sp in s.snapshot.spaces {
+                if sp.space_id == space_id {
+                    if sp.home_config is .Some(hc) { links = hc.quick_links.clone() }
+                    break
+                }
+            }
+            let cfg = plasma.model.SpaceHomeConfig {
+                headline: s.space_home_headline_field.value.trim(),
+                welcome_body: s.space_home_body_field.value.trim(),
+                featured_room_ids: s.space_home_featured_draft.clone(),
+                quick_links: links,
+            }
+            for sp in mut s.snapshot.spaces {
+                if sp.space_id == space_id {
+                    sp.home_config = .Some(cfg.clone())
+                    break
+                }
+            }
+            s.actions.push(.SaveSpaceHome { space_id, config: cfg })
+            s.modal = .None
+            s.toast_text = .Some("Space Home saved")
+        }
+        .OpenRoomViewSettings { room_id } => {
+            s.room_context_menu = .None
+            s.room_view_mode_draft = .Chat
+            s.room_view_tags_field.set("")
+            s.room_view_desc_field.set("")
+            for r in s.snapshot.rooms {
+                if r.room_id == room_id {
+                    s.room_view_mode_draft = r.view_config.view
+                    s.room_view_tags_field.set(std.text.join(r.view_config.tags, ", "))
+                    s.room_view_desc_field.set(r.view_config.description.clone())
+                    break
+                }
+            }
+            s.modal = .RoomViewSettings { room_id }
+        }
+        .SetRoomViewDraftMode { mode } => { s.room_view_mode_draft = mode }
+        .RoomViewTagsChanged(ch) => { let _ = s.room_view_tags_field.apply_change(ch) }
+        .RoomViewDescChanged(ch) => { let _ = s.room_view_desc_field.apply_change(ch) }
+        .SubmitRoomViewSettings => {
+            let .RoomViewSettings { room_id } = s.modal.clone() else { return }
+            let tags: Vec<str> = []
+            for part in s.room_view_tags_field.value.split(",") {
+                let t = part.trim()
+                if !t.is_empty() && !tags.contains(t) { tags.push(t) }
+            }
+            let cfg = plasma.model.RoomViewConfig {
+                view: s.room_view_mode_draft,
+                tags,
+                description: s.room_view_desc_field.value.trim(),
+            }
+            for r in mut s.snapshot.rooms {
+                if r.room_id == room_id {
+                    r.view_config = cfg.clone()
+                    break
+                }
+            }
+            s.actions.push(.SetRoomView { room_id, config: cfg })
+            s.modal = .None
+            s.toast_text = .Some("Channel view updated")
+        }
+        .OpenCreateForumPost { room_id } => {
+            s.forum_post_title_field.set("")
+            s.forum_post_body_field.set_multiline("")
+            s.forum_post_tags_draft = []
+            s.modal = .CreateForumPost { room_id }
+        }
+        .ForumPostTitleChanged(ch) => { let _ = s.forum_post_title_field.apply_change(ch) }
+        .ForumPostBodyChanged(ch) => { let _ = s.forum_post_body_field.apply_change_multiline(ch) }
+        .ToggleForumPostTag { tag } => {
+            if s.forum_post_tags_draft.contains(tag) {
+                let kept: Vec<str> = []
+                for t in s.forum_post_tags_draft { if t != tag { kept.push(t.clone()) } }
+                s.forum_post_tags_draft = move kept
+            } else {
+                s.forum_post_tags_draft.push(tag)
+            }
+        }
+        .SubmitCreateForumPost => {
+            let .CreateForumPost { room_id } = s.modal.clone() else { return }
+            let title = s.forum_post_title_field.value.trim()
+            let body = s.forum_post_body_field.value.trim()
+            if title.is_empty() {
+                s.toast_text = .Some("Enter a post title")
+                return
+            }
+            let tags = s.forum_post_tags_draft.clone()
+            let me_id = current_user_id(s)
+            let ev_id = r"$local_post_"
+            std.text.push_u64(mut ev_id, s.local_echo_seq)
+            s.local_echo_seq += 1
+            let existing = s.snapshot.messages_by_room.get_cloned(room_id) ?? []
+            let next_ts: i64 = if !existing.is_empty() { existing[existing.len() - 1].origin_server_ts + 1000 } else { 1735082000000 }
+            let full_body = if body.is_empty() { "**${title}**" } else { "**${title}**\n\n${body}" }
+            existing.push(plasma.model.TimelineItem {
+                event_id: ev_id,
+                room_id: room_id.clone(),
+                sender: me_id,
+                sender_name: current_display_name(s),
+                origin_server_ts: next_ts,
+                kind: .Text,
+                body: full_body,
+                forum_post: .Some(plasma.model.ForumPostMeta { title: title.clone(), tags: tags.clone() }),
+                encrypted: true,
+                verified_sender: true,
+            })
+            s.snapshot.messages_by_room.insert(room_id.clone(), move existing)
+            s.actions.push(.CreateForumPost { room_id, title, body, tags })
+            s.modal = .None
+        }
+        .SetForumTagFilter { tag } => { s.forum_tag_filter = tag }
+        .ToggleForumSortReplies => { s.forum_sort_replies = !s.forum_sort_replies }
+        .ToggleSpaceRoleIncludeNested => { s.space_role_include_nested = !s.space_role_include_nested }
+        .ToggleExpandLongMessage { event_id } => {
+            if s.expanded_long_messages.contains(event_id) {
+                let _ = s.expanded_long_messages.remove(event_id)
+            } else {
+                let _ = s.expanded_long_messages.insert(event_id)
+            }
+        }
+        .KeepPastedTextInline => {
+            if s.pasted_large_text.take() is .Some((paste_rid, big)) {
+                if s.selected_room_id == .Some(paste_rid) {
+                    s.composer.set_multiline(big)
+                    cmds.focus(composer_field_id())
+                }
+            }
+        }
+        .SendPastedAsFile => {
+            if s.pasted_large_text.take() is .Some((paste_rid, big)) {
+                if s.selected_room_id == .Some(paste_rid.clone()) {
+                    let local_id = alloc_local_send_id(mut s)
+                    let media = plasma.model.MediaInfo {
+                        url: "mxc://plasma.chat/local_${s.local_echo_seq}",
+                        mime: "text/plain",
+                        size: big.len(),
+                        filename: "message.txt",
+                    }
+                    let _ = append_local_message(mut s, paste_rid.clone(), .File, "message.txt", .None, .None, .Some(move media), local_id)
+                    s.actions.push(.SendTextAttachment { room_id: paste_rid, filename: "message.txt", body_text: big, local_id })
+                    s.toast_text = .Some("Sent message.txt")
+                }
+            }
+        }
+        .DismissPastedText => { s.pasted_large_text = .None }
+        .NavigateBack => {
+            if s.nav_history_index > 0 && !s.nav_history.is_empty() {
+                s.nav_history_index -= 1
+                apply_nav_history_entry(mut s, s.nav_history[s.nav_history_index].clone(), mut cmds)
+            }
+        }
+        .NavigateForward => {
+            if s.nav_history_index + 1 < s.nav_history.len() {
+                s.nav_history_index += 1
+                apply_nav_history_entry(mut s, s.nav_history[s.nav_history_index].clone(), mut cmds)
+            }
+        }
+        .SettingsSearchChanged(ch) => {
+            let _ = s.settings_search_field.apply_change(ch)
+            let q = ascii_lower(s.settings_search_field.value.trim())
+            if !q.is_empty() {
+                if q.contains("theme") || q.contains("color") || q.contains("desat") || q.contains("gif") || q.contains("dot") || q.contains("access") || q.contains("dark") || q.contains("light") {
+                    s.settings_section = .Appearance
+                } else if q.contains("font") || q.contains("size") || q.contains("dens") || q.contains("link") || q.contains("preview") || q.contains("line") {
+                    s.settings_section = .Messages
+                } else if q.contains("dnd") || q.contains("disturb") || q.contains("mute") || q.contains("notif") || q.contains("push") || q.contains("mention") {
+                    s.settings_section = .Notifications
+                } else if q.contains("encrypt") || q.contains("verif") || q.contains("backup") || q.contains("key") || q.contains("e2ee") {
+                    s.settings_section = .Encryption
+                } else if q.contains("account") || q.contains("slid") || q.contains("sign") || q.contains("logout") {
+                    s.settings_section = .Account
+                } else if q.contains("about") || q.contains("update") || q.contains("version") {
+                    s.settings_section = .About
+                }
+            }
+        }
+        .ToggleShapedStatusDots => {
+            s.prefs.shaped_status_dots = !s.prefs.shaped_status_dots
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.normalized() })
+        }
+        .ToggleHoverOnlyGifs => {
+            s.prefs.hover_only_gifs = !s.prefs.hover_only_gifs
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.normalized() })
+        }
+        .SetDesaturation { amount } => {
+            s.prefs.desaturation = std.num.clamp<f32>(amount, 0.0, 1.0)
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.normalized() })
+        }
+        .ToggleDnd => {
+            s.prefs.dnd_enabled = !s.prefs.dnd_enabled
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.normalized() })
+            s.toast_text = .Some(if s.prefs.dnd_enabled { "Do Not Disturb enabled" } else { "Do Not Disturb disabled" })
+        }
+        .ToggleDndExceptRoom { room_id } => {
+            if s.prefs.dnd_except_rooms.contains(room_id) {
+                let kept: Vec<str> = []
+                for r in s.prefs.dnd_except_rooms { if r != room_id { kept.push(r.clone()) } }
+                s.prefs.dnd_except_rooms = move kept
+            } else {
+                s.prefs.dnd_except_rooms.push(room_id)
+            }
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.normalized() })
+        }
+        .SetTimedMute { room_id, duration_mins } => {
+            s.room_context_menu = .None
+            let base = if s.now_ms > 0 { s.now_ms } else { 1735082000000i64 }
+            let until_ts = if duration_mins == 0 { 0i64 } else { base + (duration_mins.to_i64()) * 60000i64 }
+            let next_mutes: Vec<plasma.model.TimedMute> = []
+            for m in s.prefs.timed_mutes {
+                if m.room_id != room_id { next_mutes.push(m.clone()) }
+            }
+            next_mutes.push(plasma.model.TimedMute { room_id, until_ts })
+            s.prefs.timed_mutes = move next_mutes
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.normalized() })
+            let hrs = duration_mins / 60u64
+            s.toast_text = .Some(if hrs >= 1 { "Muted channel for ${hrs}h" } else { "Muted channel for ${duration_mins}m" })
+        }
+        .ClearTimedMute { room_id } => {
+            clear_all_context_menus(mut s)
+            let next_mutes: Vec<plasma.model.TimedMute> = []
+            for m in s.prefs.timed_mutes {
+                if m.room_id != room_id { next_mutes.push(m.clone()) }
+            }
+            s.prefs.timed_mutes = move next_mutes
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.normalized() })
+            s.toast_text = .Some("Channel unmuted")
+        }
+        .SelectHomeFavoriteGroup { target } => {
+            clear_all_context_menus(mut s)
+            select_home_favorite_group(mut s, target, mut cmds)
+        }
+        .ToggleFavoriteGroup { space_id, group_id } => {
+            clear_all_context_menus(mut s)
+            let was_fav = plasma.model.is_favorite_group(s.snapshot.favorite_groups.view_of(), space_id, group_id)
+            s.snapshot.favorite_groups = plasma.model.toggle_favorite_group(
+                s.snapshot.favorite_groups.view_of(),
+                space_id.clone(),
+                group_id.clone(),
+            )
+            s.actions.push(.SaveFavoriteGroups { favorite_groups: s.snapshot.favorite_groups.clone() })
+            if was_fav {
+                if s.active_home_favorite_group is .Some(cur)
+                    && cur.space_id == space_id
+                    && cur.group_id == group_id
+                {
+                    select_home_favorite_group(mut s, .None, mut cmds)
+                }
+                s.toast_text = .Some("Removed group from Home Favorites")
+            } else {
+                s.toast_text = .Some("Pinned group to Home Favorites")
+            }
+        }
+        .ReorderFavoriteGroup { space_id, group_id, delta } => {
+            clear_all_context_menus(mut s)
+            s.snapshot.favorite_groups = plasma.model.reorder_favorite_group(
+                s.snapshot.favorite_groups.view_of(),
+                space_id,
+                group_id,
+                delta,
+            )
+            s.actions.push(.SaveFavoriteGroups { favorite_groups: s.snapshot.favorite_groups.clone() })
+        }
+        .CycleGroupView { delta } => {
+            clear_all_context_menus(mut s)
+            if s.selected_space_id is .None {
+                let resolved = plasma.model.resolve_favorite_groups(s.snapshot.favorite_groups.view_of(), s.snapshot.spaces.view_of())
+                let total = 1u64 + resolved.len()
+                if total <= 1u64 { return }
+                let cur: u64 = 0
+                if s.active_home_favorite_group is .Some(fg) {
+                    for i in 0..resolved.len() {
+                        if resolved[i].space_id == fg.space_id && resolved[i].group.group_id == fg.group_id {
+                            cur = i + 1
+                            break
+                        }
+                    }
+                }
+                let next_slot: u64 = if delta < 0 {
+                    if cur == 0 { total - 1 } else { cur - 1 }
+                } else {
+                    (cur + 1) % total
+                }
+                let next_target: Option<plasma.model.FavoriteGroupRef> = if next_slot == 0 {
+                    .None
+                } else {
+                    let rf = resolved[next_slot - 1]
+                    .Some(plasma.model.FavoriteGroupRef { space_id: rf.space_id.clone(), group_id: rf.group.group_id.clone() })
+                }
+                select_home_favorite_group(mut s, next_target, mut cmds)
+            } else if s.selected_space_id.clone() is .Some(sid) {
+                let tabs: Vec<Option<str>> = [.None]
+                for sp in s.snapshot.spaces {
+                    if sp.space_id == sid {
+                        for g in sp.groups {
+                            if !g.archived && (g.followed || g.policy is .Default) {
+                                tabs.push(.Some(g.group_id.clone()))
+                            }
+                        }
+                        break
+                    }
+                }
+                if tabs.len() <= 1u64 { return }
+                let cur_gid = active_group_for_space(s, sid)
+                let cur: u64 = 0
+                for i in 0..tabs.len() {
+                    if tabs[i] == cur_gid { cur = i; break }
+                }
+                let next_ix: u64 = if delta < 0 {
+                    if cur == 0 { tabs.len() - 1 } else { cur - 1 }
+                } else {
+                    (cur + 1) % tabs.len()
+                }
+                on(mut s, .SelectGroup { space_id: sid, group_id: tabs[next_ix].clone() }, mut cmds)
+            }
+        }
+        .JumpHomeGroupSlot { slot } => {
+            clear_all_context_menus(mut s)
+            if slot == 0u64 {
+                select_home_favorite_group(mut s, .None, mut cmds)
+            } else {
+                let resolved = plasma.model.resolve_favorite_groups(s.snapshot.favorite_groups.view_of(), s.snapshot.spaces.view_of())
+                if slot - 1 < resolved.len() {
+                    let rf = resolved[slot - 1]
+                    select_home_favorite_group(
+                        mut s,
+                        .Some(plasma.model.FavoriteGroupRef { space_id: rf.space_id.clone(), group_id: rf.group.group_id.clone() }),
+                        mut cmds,
+                    )
+                }
+            }
+        }
+        .JumpNextUnreadGroup => {
+            clear_all_context_menus(mut s)
+            let resolved = plasma.model.resolve_favorite_groups(s.snapshot.favorite_groups.view_of(), s.snapshot.spaces.view_of())
+            let (dm_unreads, dm_highlights) = total_dm_unreads(s.snapshot)
+            let home_unread = dm_unreads + s.snapshot.invites.len()
+            let total = 1u64 + resolved.len()
+            let cur_slot: u64 = if s.selected_space_id.is_none() {
+                let idx: u64 = 0
+                if s.active_home_favorite_group is .Some(fg) {
+                    for i in 0..resolved.len() {
+                        if resolved[i].space_id == fg.space_id && resolved[i].group.group_id == fg.group_id {
+                            idx = i + 1
+                            break
+                        }
+                    }
+                }
+                idx
+            } else {
+                // Coming from a Space: start scanning forward from Home (slot 0)
+                total - 1
+            }
+            let next_opt = plasma.model.next_unread_home_slot(cur_slot, home_unread, dm_highlights, resolved.view_of())
+            match next_opt {
+                .None => {
+                    s.toast_text = .Some("All Home & Favorite Groups are caught up")
+                }
+                .Some(0u64) => {
+                    select_home_favorite_group(mut s, .None, mut cmds)
+                    // Focus first highlighted or unread DM / top-level room
+                    let pick: Option<str> = .None
+                    for r in s.snapshot.rooms {
+                        let is_home_r = (r.kind is .DirectMessage) || (r.kind is .Channel && r.parent_space_id.is_none())
+                        if is_home_r && r.highlight_count > 0 { pick = .Some(r.room_id.clone()); break }
+                    }
+                    if pick.is_none() {
+                        for r in s.snapshot.rooms {
+                            let is_home_r = (r.kind is .DirectMessage) || (r.kind is .Channel && r.parent_space_id.is_none())
+                            if is_home_r && r.unread_count > 0 { pick = .Some(r.room_id.clone()); break }
+                        }
+                    }
+                    if pick is .Some(rid) {
+                        activate_room(mut s, rid, false, mut cmds)
+                    }
+                }
+                .Some(slot) => {
+                    if slot - 1 < resolved.len() {
+                        let rf = resolved[slot - 1]
+                        let fg = plasma.model.FavoriteGroupRef { space_id: rf.space_id.clone(), group_id: rf.group.group_id.clone() }
+                        select_home_favorite_group(mut s, .Some(fg.clone()), mut cmds)
+                        // Focus first highlighted or unread channel inside this Favorite Group
+                        let pick: Option<str> = .None
+                        for r in s.snapshot.rooms {
+                            if room_in_explicit_group(s, fg.space_id, fg.group_id, r) && r.highlight_count > 0 {
+                                pick = .Some(r.room_id.clone())
+                                break
+                            }
+                        }
+                        if pick.is_none() {
+                            for r in s.snapshot.rooms {
+                                if room_in_explicit_group(s, fg.space_id, fg.group_id, r) && r.unread_count > 0 {
+                                    pick = .Some(r.room_id.clone())
+                                    break
+                                }
+                            }
+                        }
+                        if pick is .Some(rid) {
+                            activate_room(mut s, rid, false, mut cmds)
+                        }
+                    }
+                }
+            }
+        }
+        .OpenManageFavoriteGroups => {
+            clear_all_context_menus(mut s)
+            s.modal = .ManageFavoriteGroups
+        }
+        .SetGroupShortcutCycle { preset } => {
+            let next = s.prefs.normalized()
+            next.shortcut_cycle_groups = plasma.model.normalize_cycle_groups_shortcut(preset)
+            s.apply_prefs(next)
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+            s.toast_text = .Some("Updated group-cycle shortcut")
+        }
+        .SetGroupShortcutUnread { preset } => {
+            let next = s.prefs.normalized()
+            next.shortcut_next_unread_group = plasma.model.normalize_next_unread_shortcut(preset)
+            s.apply_prefs(next)
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+            s.toast_text = .Some("Updated next-unread group shortcut")
+        }
+        .ToggleGroupShortcutDigits => {
+            let next = s.prefs.normalized()
+            next.shortcut_direct_group_digits = !next.shortcut_direct_group_digits
+            s.apply_prefs(next)
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+        }
+
+        // ── Phase 3: Calendar Events, Availability Grids, Tasks, Voice, Stickers, Collections & Multi-Account ──
+        .OpenCreateEvent { room_id } => {
+            clear_all_context_menus(mut s)
+            if room_id.is_empty() { return }
+            s.event_title_field.set("")
+            s.event_location_field.set("")
+            s.event_desc_field.set("")
+            s.event_offset_hours = 24
+            s.event_duration_mins = 60
+            s.event_source_poll_id = .None
+            s.modal = .CreateEvent { room_id }
+        }
+        .OpenCreateEventFromPoll { room_id, poll_event_id } => {
+            clear_all_context_menus(mut s)
+            let pre_title = ""
+            let pre_desc = ""
+            if s.snapshot.messages_by_room.get_view(room_id) is .Some(msgs) {
+                for mi in 0..msgs.len() {
+                    if msgs[mi].event_id == poll_event_id && msgs[mi].poll is .Some(poll) {
+                        pre_title = poll.question.clone()
+                        if poll.show_results {
+                            let best_txt = ""
+                            let best_cnt: u64 = 0
+                            for opt in poll.options {
+                                if opt.count > best_cnt {
+                                    best_cnt = opt.count
+                                    best_txt = opt.text.clone()
+                                }
+                            }
+                            if best_cnt > 0 && !best_txt.is_empty() {
+                                pre_desc = "Winning option: ${best_txt}"
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+            s.event_title_field.set(pre_title)
+            s.event_location_field.set("")
+            s.event_desc_field.set(pre_desc)
+            s.event_offset_hours = 24
+            s.event_duration_mins = 60
+            s.event_source_poll_id = .Some(poll_event_id)
+            s.modal = .CreateEvent { room_id }
+        }
+        .OpenCreateEventFromSchedule { room_id, schedule_event_id } => {
+            clear_all_context_menus(mut s)
+            let pre_title = ""
+            let pre_desc = ""
+            if s.snapshot.messages_by_room.get_view(room_id) is .Some(msgs) {
+                for mi in 0..msgs.len() {
+                    if msgs[mi].event_id == schedule_event_id && msgs[mi].schedule is .Some(sv) {
+                        pre_title = sv.title.clone()
+                        if !sv.best_slot_indices.is_empty() {
+                            let lbl = plasma.model.format_schedule_slot_label(sv, sv.best_slot_indices[0])
+                            pre_desc = "Best availability slot: ${lbl} (${sv.max_count} available)"
+                        }
+                        break
+                    }
+                }
+            }
+            s.event_title_field.set(pre_title)
+            s.event_location_field.set("")
+            s.event_desc_field.set(pre_desc)
+            s.event_offset_hours = 24
+            s.event_duration_mins = 60
+            s.event_source_poll_id = .None
+            s.modal = .CreateEvent { room_id }
+        }
+        .EventTitleChanged(ch) => { let _ = s.event_title_field.apply_change(ch) }
+        .EventLocationChanged(ch) => { let _ = s.event_location_field.apply_change(ch) }
+        .EventDescChanged(ch) => { let _ = s.event_desc_field.apply_change(ch) }
+        .SetEventOffsetHours { hours } => { s.event_offset_hours = if hours > 0 { hours } else { 1 } }
+        .SubmitCreateEvent => {
+            let .CreateEvent { room_id: target_rid } = s.modal.clone() else { return }
+            let room_exists = for r in s.snapshot.rooms { if r.room_id == target_rid { break true } } else { false }
+            if !room_exists {
+                s.toast_text = .Some("Destination room is no longer available")
+                s.modal = .None
+                return
+            }
+            let title = s.event_title_field.value.trim()
+            if title.is_empty() {
+                s.toast_text = .Some("Enter an event title")
+                return
+            }
+            let loc = s.event_location_field.value.trim()
+            let desc = s.event_desc_field.value.trim()
+            let base_ts = if s.now_ms > 0 { s.now_ms } else { 1735081900000 }
+            let start_ts = base_ts + s.event_offset_hours * 3600000
+            let end_ts = start_ts + s.event_duration_mins * 60000
+            let src_poll = s.event_source_poll_id.clone()
+            let me = current_user_id(s)
+            let local_ev_id = r"$local_event_"
+            std.text.push_u64(mut local_ev_id, s.local_echo_seq)
+            s.local_echo_seq += 1
+            let ev_view = plasma.model.CalendarEventView {
+                event_id: local_ev_id.clone(),
+                title: title.clone(),
+                description: desc.clone(),
+                location: loc.clone(),
+                start_ts,
+                end_ts,
+                creator: me,
+                source_poll_id: src_poll.clone(),
+                going_users: [],
+                my_rsvp: .None,
+            }
+            let item = plasma.model.TimelineItem {
+                room_id: target_rid.clone(),
+                event_id: local_ev_id,
+                sender: current_user_id(s),
+                sender_name: current_display_name(s),
+                origin_server_ts: base_ts,
+                kind: .CalendarEvent,
+                body: title.clone(),
+                calendar_event: .Some(ev_view.clone()),
+            }
+            let msgs = s.snapshot.messages_by_room.get_cloned(target_rid) ?? []
+            msgs.push(item)
+            s.snapshot.messages_by_room.insert(target_rid.clone(), move msgs)
+            let dest_rname = target_rid.clone()
+            let dest_sp: Option<str> = .None
+            let dest_enc = false
+            for r in s.snapshot.rooms {
+                if r.room_id == target_rid {
+                    dest_rname = r.name.clone()
+                    dest_sp = r.parent_space_id.clone()
+                    dest_enc = r.is_encrypted
+                    break
+                }
+            }
+            s.snapshot.upcoming_events.push(plasma.model.CalendarEventEntry {
+                room_id: target_rid.clone(),
+                room_name: dest_rname,
+                space_id: dest_sp,
+                is_encrypted: dest_enc,
+                event: ev_view,
+            })
+            s.actions.push(.CreateCalendarEvent {
+                room_id: target_rid,
+                title,
+                description: desc,
+                location: loc,
+                start_ts,
+                end_ts,
+                source_poll_id: src_poll,
+            })
+            s.modal = .None
+            s.toast_text = .Some("Calendar event posted")
+            request_timeline_scroll(mut s, .Bottom)
+        }
+        .RsvpCalendarEvent { event_id, status } => {
+            let .Some(rid) = s.selected_room_id.clone() else { return }
+            apply_rsvp_in_room(mut s, rid, event_id, status)
+        }
+        .ExportCalendarIcs { event_id } => {
+            let .Some(rid) = s.selected_room_id.clone() else { return }
+            export_event_ics_in_room(mut s, rid, event_id)
+        }
+        .OpenCreateSchedule { room_id } => {
+            clear_all_context_menus(mut s)
+            if room_id.is_empty() { return }
+            s.sched_title_field.set("")
+            s.sched_days_field.set("Thu, Fri, Sat")
+            s.sched_slots_field.set("6:00 PM, 7:00 PM, 8:00 PM")
+            s.modal = .CreateSchedule { room_id }
+        }
+        .ScheduleTitleChanged(ch) => { let _ = s.sched_title_field.apply_change(ch) }
+        .ScheduleDaysChanged(ch) => { let _ = s.sched_days_field.apply_change(ch) }
+        .ScheduleSlotsChanged(ch) => { let _ = s.sched_slots_field.apply_change(ch) }
+        .SubmitCreateSchedule => {
+            let .CreateSchedule { room_id: target_rid } = s.modal.clone() else { return }
+            let room_exists = for r in s.snapshot.rooms { if r.room_id == target_rid { break true } } else { false }
+            if !room_exists {
+                s.toast_text = .Some("Destination room is no longer available")
+                s.modal = .None
+                return
+            }
+            let title = s.sched_title_field.value.trim()
+            if title.is_empty() {
+                s.toast_text = .Some("Enter a schedule title")
+                return
+            }
+            let days: Vec<str> = []
+            for tok in s.sched_days_field.value.split(",") {
+                let t = tok.trim()
+                if !t.is_empty() && days.len() < 7u64 { days.push(t) }
+            }
+            let slots: Vec<str> = []
+            for tok in s.sched_slots_field.value.split(",") {
+                let t = tok.trim()
+                if !t.is_empty() && slots.len() < 8u64 { slots.push(t) }
+            }
+            if days.is_empty() || slots.is_empty() {
+                s.toast_text = .Some("Provide at least one day and one time slot")
+                return
+            }
+            let total = plasma.model.schedule_total_slots(days.len(), slots.len())
+            let counts: Vec<u64> = []
+            for _ in 0..total { counts.push(0u64) }
+            let local_id = r"$local_sched_"
+            std.text.push_u64(mut local_id, s.local_echo_seq)
+            s.local_echo_seq += 1
+            let item = plasma.model.TimelineItem {
+                room_id: target_rid.clone(),
+                event_id: local_id.clone(),
+                sender: current_user_id(s),
+                sender_name: current_display_name(s),
+                origin_server_ts: if s.now_ms > 0 { s.now_ms } else { 1735081900000 },
+                kind: .ScheduleGrid,
+                body: title.clone(),
+                schedule: .Some(plasma.model.ScheduleView {
+                    event_id: local_id,
+                    title: title.clone(),
+                    day_labels: days.clone(),
+                    slot_labels: slots.clone(),
+                    slot_counts: counts,
+                }),
+            }
+            let msgs = s.snapshot.messages_by_room.get_cloned(target_rid) ?? []
+            msgs.push(item)
+            s.snapshot.messages_by_room.insert(target_rid.clone(), move msgs)
+            s.actions.push(.CreateScheduleGrid {
+                room_id: target_rid,
+                title,
+                day_labels: days,
+                slot_labels: slots,
+            })
+            s.modal = .None
+            s.toast_text = .Some("Availability grid posted")
+            request_timeline_scroll(mut s, .Bottom)
+        }
+        .ToggleScheduleSlot { event_id, slot_idx } => {
+            if !s.demo_mode && event_id.starts_with(r"$local_") { return }
+            let .Some(rid) = s.selected_room_id.clone() else { return }
+            if slot_idx >= 64u64 { return }
+            let next_mask: Option<u64> = .None
+            if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
+                for i in 0..msgs.len() {
+                    if msgs[i].event_id == event_id && msgs[i].schedule is .Some(sv) {
+                        let next_sv = sv.clone()
+                        let total = plasma.model.schedule_total_slots(next_sv.day_labels.len(), next_sv.slot_labels.len())
+                        if slot_idx >= total { break }
+                        let bit = 1u64 << slot_idx
+                        let was_set = (next_sv.my_bitmask & bit) != 0u64
+                        let old_mask = next_sv.my_bitmask
+                        let new_mask = (next_sv.my_bitmask ^ bit) & plasma.model.schedule_valid_mask(total)
+                        next_sv.my_bitmask = new_mask
+                        if slot_idx < next_sv.slot_counts.len() {
+                            if was_set && next_sv.slot_counts[slot_idx] > 0 {
+                                next_sv.slot_counts[slot_idx] -= 1
+                            } else if !was_set {
+                                next_sv.slot_counts[slot_idx] += 1
+                            }
+                        }
+                        if old_mask == 0u64 && new_mask != 0u64 {
+                            next_sv.total_responders += 1
+                        } else if old_mask != 0u64 && new_mask == 0u64 && next_sv.total_responders > 0 {
+                            next_sv.total_responders -= 1
+                        }
+                        let mc: u64 = 0
+                        for c in next_sv.slot_counts { if c > mc { mc = c } }
+                        next_sv.max_count = mc
+                        let best: Vec<u64> = []
+                        if mc > 0 {
+                            for b in 0..next_sv.slot_counts.len() {
+                                if next_sv.slot_counts[b] == mc { best.push(b) }
+                            }
+                        }
+                        next_sv.best_slot_indices = best
+                        msgs[i].schedule = .Some(next_sv)
+                        next_mask = .Some(new_mask)
+                        break
+                    }
+                }
+                s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
+            }
+            if next_mask is .Some(bm) {
+                s.actions.push(.SubmitScheduleAvail { room_id: rid, schedule_event_id: event_id, bitmask: bm })
+            }
+        }
+        .OpenCreateTask { room_id, source_event_id } => {
+            clear_all_context_menus(mut s)
+            if room_id.is_empty() { return }
+            let pre_title = ""
+            let pre_desc = ""
+            if source_event_id is .Some(src_id) {
+                if s.snapshot.messages_by_room.get_view(room_id) is .Some(msgs) {
+                    for mi in 0..msgs.len() {
+                        if msgs[mi].event_id == src_id {
+                            let src_txt = if !msgs[mi].body.is_empty() {
+                                msgs[mi].body.clone()
+                            } else if msgs[mi].task is .Some(tv) {
+                                tv.title.clone()
+                            } else if msgs[mi].calendar_event is .Some(cev) {
+                                cev.title.clone()
+                            } else if msgs[mi].schedule is .Some(sv) {
+                                sv.title.clone()
+                            } else if msgs[mi].poll is .Some(pv) {
+                                pv.question.clone()
+                            } else {
+                                "Follow-up task"
+                            }
+                            pre_title = ellipsize(src_txt, 64)
+                            pre_desc = "From ${msgs[mi].sender_name}: ${ellipsize(src_txt, 140)}"
+                            break
+                        }
+                    }
+                }
+            }
+            s.task_title_field.set(pre_title)
+            s.task_desc_field.set(pre_desc)
+            s.task_assignee_field.set(current_user_id(s))
+            s.task_tags_field.set("")
+            s.task_col_draft = .Todo
+            s.task_source_event_id = source_event_id
+            s.modal = .CreateTask { room_id }
+        }
+        .TaskTitleChanged(ch) => { let _ = s.task_title_field.apply_change(ch) }
+        .TaskDescChanged(ch) => { let _ = s.task_desc_field.apply_change(ch) }
+        .TaskAssigneeChanged(ch) => { let _ = s.task_assignee_field.apply_change(ch) }
+        .TaskTagsChanged(ch) => { let _ = s.task_tags_field.apply_change(ch) }
+        .SetTaskDraftColumn { column } => { s.task_col_draft = column }
+        .SubmitCreateTask => {
+            let .CreateTask { room_id: target_rid } = s.modal.clone() else { return }
+            let room_exists = for r in s.snapshot.rooms { if r.room_id == target_rid { break true } } else { false }
+            if !room_exists {
+                s.toast_text = .Some("Destination room is no longer available")
+                s.modal = .None
+                return
+            }
+            let title = s.task_title_field.value.trim()
+            if title.is_empty() {
+                s.toast_text = .Some("Enter a task title")
+                return
+            }
+            let desc = s.task_desc_field.value.trim()
+            let asg = s.task_assignee_field.value.trim()
+            let tags: Vec<str> = []
+            for tok in s.task_tags_field.value.split(",") {
+                let t = tok.trim()
+                if !t.is_empty() && tags.len() < 8u64 { tags.push(t) }
+            }
+            let local_id = r"$local_task_"
+            std.text.push_u64(mut local_id, s.local_echo_seq)
+            s.local_echo_seq += 1
+            let now = if s.now_ms > 0 { s.now_ms } else { 1735081900000 }
+            let item = plasma.model.TimelineItem {
+                room_id: target_rid.clone(),
+                event_id: local_id.clone(),
+                sender: current_user_id(s),
+                sender_name: current_display_name(s),
+                origin_server_ts: now,
+                kind: .TaskItem,
+                body: title.clone(),
+                task: .Some(plasma.model.TaskView {
+                    task_id: local_id,
+                    title: title.clone(),
+                    description: desc.clone(),
+                    column: s.task_col_draft,
+                    assignee: asg.clone(),
+                    tags: tags.clone(),
+                    source_event_id: s.task_source_event_id.clone(),
+                    updated_ts: now,
+                    updated_by: current_user_id(s),
+                }),
+            }
+            let msgs = s.snapshot.messages_by_room.get_cloned(target_rid) ?? []
+            msgs.push(item)
+            s.snapshot.messages_by_room.insert(target_rid.clone(), move msgs)
+            s.actions.push(.CreateTask {
+                room_id: target_rid,
+                title,
+                description: desc,
+                column: s.task_col_draft,
+                assignee: asg,
+                tags,
+                source_event_id: s.task_source_event_id.clone(),
+            })
+            s.modal = .None
+            s.toast_text = .Some("Task added")
+        }
+        .AdvanceTaskColumn { task_id, next_column } => {
+            if !s.demo_mode && task_id.starts_with(r"$local_") { return }
+            let .Some(rid) = s.selected_room_id.clone() else { return }
+            let found_target = false
+            if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
+                for i in 0..msgs.len() {
+                    if msgs[i].event_id == task_id && msgs[i].task is .Some(tv) {
+                        let next_tv = tv.clone()
+                        next_tv.column = next_column
+                        next_tv.updated_by = current_user_id(s)
+                        msgs[i].task = .Some(next_tv)
+                        found_target = true
+                        break
+                    }
+                }
+                if found_target {
+                    s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
+                }
+            }
+            if found_target {
+                s.actions.push(.UpdateTask {
+                    room_id: rid,
+                    task_event_id: task_id,
+                    column: .Some(next_column),
+                    assignee: .None,
+                })
+            }
+        }
+        .ToggleVoicePlayback { event_id } => {
+            if s.voice_playing_event_id == .Some(event_id.clone()) {
+                s.voice_playing_event_id = .None
+            } else {
+                s.voice_playing_event_id = .Some(event_id)
+            }
+        }
+        .CycleVoiceSpeed => {
+            s.voice_speed_x10 = plasma.model.next_voice_speed_x10(s.voice_speed_x10)
+        }
+        .SendCustomSticker { room_id: target_rid, body, mxc_uri } => {
+            s.modal = .None
+            if target_rid.is_empty() || !mxc_uri.starts_with("mxc://") { return }
+            let room_exists = for r in s.snapshot.rooms { if r.room_id == target_rid { break true } } else { false }
+            if !room_exists { return }
+            let local_id = r"$local_stk_"
+            std.text.push_u64(mut local_id, s.local_echo_seq)
+            s.local_echo_seq += 1
+            let item = plasma.model.TimelineItem {
+                room_id: target_rid.clone(),
+                event_id: local_id,
+                sender: current_user_id(s),
+                sender_name: current_display_name(s),
+                origin_server_ts: if s.now_ms > 0 { s.now_ms } else { 1735081900000 },
+                kind: .Sticker,
+                body: body.clone(),
+                media: .Some(plasma.model.MediaInfo { url: mxc_uri.clone(), filename: body.clone(), mime: "image/png", w: 128, h: 128 }),
+            }
+            let msgs = s.snapshot.messages_by_room.get_cloned(target_rid) ?? []
+            msgs.push(item)
+            s.snapshot.messages_by_room.insert(target_rid.clone(), move msgs)
+            s.actions.push(.SendSticker { room_id: target_rid, body, mxc_uri })
+            request_timeline_scroll(mut s, .Bottom)
+        }
+        .OpenManagePersonalGroups => {
+            clear_all_context_menus(mut s)
+            s.pg_name_field.set("")
+            s.pg_icon_field.set("")
+            if s.pg_selected_id.is_none() && !s.snapshot.personal_groups.is_empty() {
+                s.pg_selected_id = .Some(s.snapshot.personal_groups[0].id.clone())
+            }
+            s.modal = .ManagePersonalGroups
+        }
+        .PersonalGroupNameChanged(ch) => { let _ = s.pg_name_field.apply_change(ch) }
+        .PersonalGroupIconChanged(ch) => { let _ = s.pg_icon_field.apply_change(ch) }
+        .CreatePersonalGroup => {
+            let nm = s.pg_name_field.value.trim()
+            if nm.is_empty() {
+                s.toast_text = .Some("Enter a collection name")
+                return
+            }
+            let ic = s.pg_icon_field.value.trim()
+            let ts_part: u64 = if s.now_ms > 0 { s.now_ms.to_u64() } else { 1735081900000u64 }
+            let gid = "pg_${ts_part}_${s.local_echo_seq}"
+            s.local_echo_seq += 1
+            let exists_id = for g in s.snapshot.personal_groups { if g.id == gid { break true } } else { false }
+            while exists_id {
+                gid = "pg_${ts_part}_${s.local_echo_seq}"
+                s.local_echo_seq += 1
+                exists_id = for g in s.snapshot.personal_groups { if g.id == gid { break true } } else { false }
+            }
+            s.snapshot.personal_groups.push(plasma.model.PersonalGroup {
+                id: gid.clone(),
+                name: nm,
+                icon: ic,
+                room_ids: [],
+            })
+            s.pg_selected_id = .Some(gid)
+            s.pg_name_field.set("")
+            s.pg_icon_field.set("")
+            s.actions.push(.SavePersonalGroups { groups: s.snapshot.personal_groups.clone() })
+        }
+        .SelectEditingPersonalGroup { group_id } => {
+            s.pg_selected_id = .Some(group_id)
+        }
+        .ToggleRoomInPersonalGroup { group_id, room_id } => {
+            s.snapshot.personal_groups = plasma.model.toggle_room_in_personal_group(s.snapshot.personal_groups.view_of(), group_id, room_id)
+            s.actions.push(.SavePersonalGroups { groups: s.snapshot.personal_groups.clone() })
+        }
+        .DeletePersonalGroup { group_id } => {
+            let kept: Vec<plasma.model.PersonalGroup> = []
+            for g in s.snapshot.personal_groups {
+                if g.id != group_id { kept.push(g.clone()) }
+            }
+            s.snapshot.personal_groups = move kept
+            if s.active_home_personal_group_id == .Some(group_id.clone()) {
+                s.active_home_personal_group_id = .None
+            }
+            if s.pg_selected_id == .Some(group_id) {
+                s.pg_selected_id = if !s.snapshot.personal_groups.is_empty() { .Some(s.snapshot.personal_groups[0].id.clone()) } else { .None }
+            }
+            s.actions.push(.SavePersonalGroups { groups: s.snapshot.personal_groups.clone() })
+        }
+        .SelectHomePersonalGroup { group_id } => {
+            s.selected_space_id = .None
+            s.workspace_view = .Chat
+            s.active_home_favorite_group = .None
+            s.active_home_personal_group_id = group_id.clone()
+            if group_id is .Some(gid) {
+                for pg in s.snapshot.personal_groups {
+                    if pg.id == gid && !pg.room_ids.is_empty() {
+                        activate_room(mut s, pg.room_ids[0].clone(), false, mut cmds)
+                        break
+                    }
+                }
+            }
+        }
+        .OpenAccountSwitcher => {
+            clear_all_context_menus(mut s)
+            s.acct_hs_field.set("")
+            s.acct_uid_field.set("")
+            s.acct_name_field.set("")
+            s.modal = .AccountSwitcher
+        }
+        .AccountHsChanged(ch) => { let _ = s.acct_hs_field.apply_change(ch) }
+        .AccountUidChanged(ch) => { let _ = s.acct_uid_field.apply_change(ch) }
+        .AccountNameChanged(ch) => { let _ = s.acct_name_field.apply_change(ch) }
+        .AddAccountProfile => {
+            if !s.demo_mode {
+                s.toast_text = .Some("Live multi-account switching requires isolated worker relaunch (coming soon)")
+                return
+            }
+            let hs = s.acct_hs_field.value.trim()
+            let uid = s.acct_uid_field.value.trim()
+            let dn = s.acct_name_field.value.trim()
+            if hs.is_empty() || uid.is_empty() {
+                s.toast_text = .Some("Homeserver and User ID are required")
+                return
+            }
+            let pid = "acct_"
+            std.text.push_u64(mut pid, s.local_echo_seq)
+            s.local_echo_seq += 1
+            let db_f = "plasma_${pid}.db"
+            let (next_reg, ok) = s.account_registry.add_or_update(plasma.model.AccountProfile {
+                profile_id: pid.clone(),
+                homeserver: hs.clone(),
+                user_id: uid.clone(),
+                display_name: if dn.is_empty() { uid.clone() } else { dn },
+                db_filename: db_f,
+            })
+            if !ok {
+                s.toast_text = .Some("Maximum of ${plasma.model.MAX_ACCOUNT_PROFILES} accounts reached")
+                return
+            }
+            s.account_registry = next_reg
+            s.acct_hs_field.set("")
+            s.acct_uid_field.set("")
+            s.acct_name_field.set("")
+            reset_sensitive_state_for_account_switch(mut s)
+            s.actions.push(.SwitchAccountProfile { profile_id: s.account_registry.active_profile_id.clone() ?? pid })
+            s.modal = .None
+            s.toast_text = .Some("Switched to ${uid}")
+        }
+        .SwitchAccountProfile { profile_id } => {
+            if !s.demo_mode {
+                s.toast_text = .Some("Live multi-account switching requires isolated worker relaunch (coming soon)")
+                return
+            }
+            let (next_reg, ok) = s.account_registry.switch_to(profile_id)
+            if !ok { return }
+            s.account_registry = next_reg
+            reset_sensitive_state_for_account_switch(mut s)
+            if s.snapshot.session is .Some(sess) {
+                let next_sess = sess.clone()
+                for p in s.account_registry.profiles {
+                    if p.profile_id == profile_id {
+                        next_sess.user_id = p.user_id.clone()
+                        next_sess.homeserver = p.homeserver.clone()
+                        next_sess.display_name = if p.display_name.is_empty() { p.user_id.clone() } else { p.display_name.clone() }
+                        s.snapshot.session = .Some(next_sess)
+                        break
+                    }
+                }
+            }
+            s.actions.push(.SwitchAccountProfile { profile_id })
+            s.modal = .None
+            s.toast_text = .Some("Switched account profile")
+        }
+        .RemoveAccountProfile { profile_id } => {
+            if !s.demo_mode {
+                s.toast_text = .Some("Live multi-account switching requires isolated worker relaunch (coming soon)")
+                return
+            }
+            let was_active = s.account_registry.active_profile_id == .Some(profile_id.clone())
+            s.account_registry = s.account_registry.remove(profile_id)
+            if was_active {
+                reset_sensitive_state_for_account_switch(mut s)
+                if s.account_registry.active_profile_id.clone() is .Some(new_active) {
+                    s.actions.push(.SwitchAccountProfile { profile_id: new_active })
+                }
+            }
+        }
+        .OpenEventsHub { space_id } => {
+            clear_all_context_menus(mut s)
+            s.modal = .EventsHub { space_id }
+        }
+        .SetEventsHubFilter { filter } => {
+            s.events_hub_filter = filter
+        }
+        .RsvpEventInRoom { room_id, event_id, status } => {
+            apply_rsvp_in_room(mut s, room_id, event_id, status)
+        }
+        .ExportEventIcsInRoom { room_id, event_id } => {
+            export_event_ics_in_room(mut s, room_id, event_id)
+        }
+    }
+}
+
+priv fn apply_rsvp_in_room(
+    mut s: PlasmaUiState,
+    rid: str,
+    event_id: str,
+    status: plasma.model.RsvpStatus,
+) {
+    if !s.demo_mode && event_id.starts_with(r"$local_") { return }
+    let me = current_user_id(s)
+    let found_target = false
+    if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if msgs[i].event_id == event_id && msgs[i].calendar_event is .Some(ev) {
+                let next_ev = ev.clone()
+                next_ev.going_users = filter_out_user(next_ev.going_users.view_of(), me)
+                next_ev.maybe_users = filter_out_user(next_ev.maybe_users.view_of(), me)
+                next_ev.not_going_users = filter_out_user(next_ev.not_going_users.view_of(), me)
+                match status {
+                    .Going => next_ev.going_users.push(me.clone())
+                    .Maybe => next_ev.maybe_users.push(me.clone())
+                    .NotGoing => next_ev.not_going_users.push(me.clone())
+                }
+                next_ev.my_rsvp = .Some(status)
+                msgs[i].calendar_event = .Some(next_ev)
+                found_target = true
+                break
+            }
+        }
+        if found_target {
+            s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
+        }
+    }
+    for i in 0..s.snapshot.upcoming_events.len() {
+        if s.snapshot.upcoming_events[i].room_id == rid && s.snapshot.upcoming_events[i].event.event_id == event_id {
+            let next_ev = s.snapshot.upcoming_events[i].event.clone()
+            next_ev.going_users = filter_out_user(next_ev.going_users.view_of(), me)
+            next_ev.maybe_users = filter_out_user(next_ev.maybe_users.view_of(), me)
+            next_ev.not_going_users = filter_out_user(next_ev.not_going_users.view_of(), me)
+            match status {
+                .Going => next_ev.going_users.push(me.clone())
+                .Maybe => next_ev.maybe_users.push(me.clone())
+                .NotGoing => next_ev.not_going_users.push(me.clone())
+            }
+            next_ev.my_rsvp = .Some(status)
+            s.snapshot.upcoming_events[i].event = next_ev
+            found_target = true
+            break
+        }
+    }
+    if found_target {
+        s.actions.push(.RsvpCalendarEvent { room_id: rid.clone(), event_id: event_id.clone(), status })
+    }
+}
+
+priv fn export_event_ics_in_room(mut s: PlasmaUiState, rid: str, event_id: str) {
+    for entry in s.snapshot.upcoming_events {
+        if entry.room_id == rid && entry.event.event_id == event_id {
+            let ics = plasma.model.format_event_ics(entry.event.clone())
+            s.actions.push(.CopyToClipboard { text: ics })
+            s.toast_text = .Some("Copied RFC 5545 .ics invite to clipboard")
+            return
+        }
+    }
+    if s.snapshot.messages_by_room.get_view(rid) is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if msgs[i].event_id == event_id && msgs[i].calendar_event is .Some(ev) {
+                let ics = plasma.model.format_event_ics(ev.clone())
+                s.actions.push(.CopyToClipboard { text: ics })
+                s.toast_text = .Some("Copied RFC 5545 .ics invite to clipboard")
+                return
+            }
+        }
+    }
+}
+
+priv fn filter_out_user(list: [str], user_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in list {
+        if u != user_id { out.push(u.clone()) }
+    }
+    out
+}
+
+/// Clears ALL account-scoped sensitive UI state, drafts, staged files (including fallback),
+/// pending sends, recovery inputs, cached media/previews, and modals on account profile switch.
+pub fn reset_sensitive_state_for_account_switch(mut s: PlasmaUiState) {
+    s.recovery_key_revealed = false
+    s.recovery_key_input.set("")
+    s.backup_pass_input.set("")
+    s.login_password.set("")
+    s.search_query_field.set("")
+    s.composer.set_multiline("")
+    s.thread_composer.set_multiline("")
+    s.drafts_by_room.clear()
+    s.drafts_by_context.clear()
+    s.staged_attachment = .None
+    s.staged_attachments_by_room.clear()
+    s.pending_sends = []
+    s.cached_link_previews.clear()
+    s.image_ids.clear()
+    s.lightbox_image_id = .None
+    s.lightbox_image_mxc = .None
+    s.pasted_large_text = .None
+    s.reply_to = .None
+    s.editing_event_id = .None
+    s.pre_edit_draft = .None
+    s.active_thread_root_id = .None
+    s.voice_playing_event_id = .None
+    s.active_home_favorite_group = .None
+    s.active_home_personal_group_id = .None
+    clear_all_context_menus(mut s)
+}
+
+priv fn home_view_storage_key(target: Option<plasma.model.FavoriteGroupRef>) -> str {
+    match target {
+        .Some(fg) => "${fg.space_id}:${fg.group_id}"
+        .None => "HOME"
+    }
+}
+
+priv fn select_home_favorite_group(
+    mut s: PlasmaUiState,
+    target: Option<plasma.model.FavoriteGroupRef>,
+    mut cmds: ui.Cmds<PlasmaMsg>,
+) {
+    // Remember current room for outgoing Home view
+    if s.selected_space_id.is_none() {
+        if s.selected_room_id.clone() is .Some(cur_rid) && !cur_rid.is_empty() {
+            let prev_k = home_view_storage_key(s.active_home_favorite_group.clone())
+            s.last_room_by_home_view.insert(prev_k, cur_rid)
+        }
+    }
+    // Validate requested target against live Spaces (fallback cleanly to Home Tab 0 if missing/archived)
+    let resolved_target: Option<plasma.model.FavoriteGroupRef> = match target {
+        .Some(fg) => {
+            let resolved = plasma.model.resolve_favorite_groups(s.snapshot.favorite_groups.view_of(), s.snapshot.spaces.view_of())
+            let ok = for rf in resolved {
+                if rf.space_id == fg.space_id && rf.group.group_id == fg.group_id { break true }
+            } else {
+                false
+            }
+            if ok { .Some(fg.clone()) } else { .None }
+        }
+        .None => .None
+    }
+    s.selected_space_id = .None
+    s.workspace_view = .Chat
+    s.active_home_personal_group_id = .None
+    s.active_home_favorite_group = resolved_target.clone()
+
+    let next_k = home_view_storage_key(resolved_target.clone())
+    let target_rid: Option<str> = match s.last_room_by_home_view.get_cloned(next_k) {
+        .Some(saved) => {
+            let valid = match resolved_target {
+                .Some(fg) => for r in s.snapshot.rooms {
+                    if r.room_id == saved && room_in_explicit_group(s, fg.space_id, fg.group_id, r) { break true }
+                } else {
+                    false
+                }
+                .None => for r in s.snapshot.rooms {
+                    let is_home_r = (r.kind is .DirectMessage) || (r.kind is .Channel && r.parent_space_id.is_none()) || r.favourite
+                    if r.room_id == saved && is_home_r { break true }
+                } else {
+                    false
+                }
+            }
+            if valid { .Some(saved) } else { .None }
+        }
+        .None => .None
+    }
+
+    if target_rid.is_none() {
+        match resolved_target {
+            .Some(fg) => {
+                for r in s.snapshot.rooms {
+                    if room_in_explicit_group(s, fg.space_id, fg.group_id, r) {
+                        target_rid = .Some(r.room_id.clone())
+                        break
+                    }
+                }
+            }
+            .None => {
+                target_rid = default_room_for_space(s.snapshot, .None)
+            }
+        }
+    }
+
+    if target_rid is .Some(rid) {
+        activate_room(mut s, rid, false, mut cmds)
+    } else {
+        let _ = switch_active_room(mut s, "", false)
+    }
+}
+
+priv fn record_nav_history(mut s: PlasmaUiState) {
+    let cur_grp: Option<str> = match s.selected_space_id {
+        .Some(sid) => s.selected_group_by_space.get_cloned(sid)
+        .None => .None
+    }
+    let entry = NavHistoryEntry {
+        space_id: s.selected_space_id.clone(),
+        group_id: cur_grp,
+        room_id: s.selected_room_id.clone(),
+        workspace_view: s.workspace_view,
+    }
+    if !s.nav_history.is_empty() && s.nav_history_index < s.nav_history.len() {
+        if s.nav_history[s.nav_history_index] == entry { return }
+        // Truncate forward stack when navigating to a new destination.
+        while s.nav_history.len() > s.nav_history_index + 1 {
+            let _ = try s.nav_history.pop()
+        }
+    }
+    s.nav_history.push(entry)
+    if s.nav_history.len() > 40 {
+        let trimmed: Vec<NavHistoryEntry> = []
+        for i in 1..s.nav_history.len() { trimmed.push(s.nav_history[i].clone()) }
+        s.nav_history = move trimmed
+    }
+    s.nav_history_index = if s.nav_history.is_empty() { 0 } else { s.nav_history.len() - 1 }
+}
+
+priv fn apply_nav_history_entry(mut s: PlasmaUiState, entry: NavHistoryEntry, mut cmds: ui.Cmds<PlasmaMsg>) {
+    s.selected_space_id = entry.space_id.clone()
+    if entry.space_id is .Some(sid) {
+        match entry.group_id {
+            .Some(gid) => s.selected_group_by_space.insert(sid.clone(), gid.clone())
+            .None => { let _ = s.selected_group_by_space.remove(sid) }
+        }
+    }
+    if entry.room_id is .Some(rid) {
+        activate_room(mut s, rid, false, mut cmds)
+    }
+    s.workspace_view = entry.workspace_view
+}
+
+priv fn apply_local_poll_vote(mut s: PlasmaUiState, room_id: str, poll_id: str, picks: Vec<str>) {
+    let me_id = current_user_id(s)
+    let me_name = current_display_name(s)
+    if s.snapshot.messages_by_room.get_cloned(room_id) is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if msgs[i].event_id == poll_id {
+                if msgs[i].poll is .Some(pv0) {
+                    let pv = pv0.clone()
+                    let had_vote = !pv.my_selections.is_empty()
+                    let has_vote = !picks.is_empty()
+                    if !had_vote && has_vote {
+                        pv.total_voters += 1
+                    } else if had_vote && !has_vote && pv.total_voters > 0 {
+                        pv.total_voters -= 1
+                    }
+                    let total_v = pv.total_voters
+                    pv.my_selections = picks.clone()
+                    for opt in mut pv.options {
+                        let was_in = opt.voted_by_me
+                        let now_in = picks.contains(opt.id)
+                        opt.voted_by_me = now_in
+                        if !was_in && now_in {
+                            opt.count += 1
+                            opt.voters.push(plasma.model.PollVoter { user_id: me_id.clone(), display_name: me_name.clone() })
+                        } else if was_in && !now_in {
+                            if opt.count > 0 { opt.count -= 1 }
+                            let old_v = std.mem.replace(mut opt.voters, [])
+                            let kept_v: Vec<plasma.model.PollVoter> = []
+                            for vo in old_v {
+                                if vo.user_id != me_id { kept_v.push(vo.clone()) }
+                            }
+                            opt.voters = move kept_v
+                        }
+                        opt.pct = if total_v > 0 { (opt.count * 100u64 + total_v / 2u64) / total_v } else { 0u64 }
+                    }
+                    if !(pv.kind is .Undisclosed) && !(pv.reveal is .AfterClose) {
+                        pv.show_results = (pv.reveal is .Always) || !pv.my_selections.is_empty()
+                    }
+                    msgs[i].poll = .Some(pv)
+                }
+                break
+            }
+        }
+        s.snapshot.messages_by_room.insert(room_id.clone(), move msgs)
     }
 }
 

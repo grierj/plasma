@@ -1,6 +1,6 @@
 namespace plasma.ui
 
-priv fn total_dm_unreads(snap: plasma.model.UiSnapshot) -> (u64, u64) {
+pub fn total_dm_unreads(snap: plasma.model.UiSnapshot) -> (u64, u64) {
     let unreads: u64 = 0
     let highlights: u64 = 0
     for r in snap.rooms {
@@ -58,6 +58,32 @@ pub fn draw_rail(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) 
     let home_active = in_chat && (s.selected_space_id is .None)
     let (dm_unreads, dm_highlights) = total_dm_unreads(s.snapshot)
     let has_invites = !s.snapshot.invites.is_empty()
+    let fav_group_unreads: u64 = 0
+    let resolved_favs = plasma.model.resolve_favorite_groups(s.snapshot.favorite_groups.view_of(), s.snapshot.spaces.view_of())
+    for rf in resolved_favs {
+        if !rf.group.muted {
+            fav_group_unreads += rf.group.unread_count + rf.group.highlight_count
+        }
+    }
+    let unread_mentions: u64 = 0
+    for m in s.snapshot.mentions {
+        if !m.is_read { unread_mentions += 1 }
+    }
+    let mentions_active = s.modal is .MentionsInbox
+    let mentions_sq_st = v.style(ui.Style {
+        bg: .Some(if mentions_active { p.accent } else { p.elevated_bg }),
+        hover_bg: .Some(if mentions_active { p.accent_hover } else { p.hover_bg }),
+        pressed_bg: .Some(p.accent),
+        border_w: 1.0,
+        border: .Some(if mentions_active { p.accent } else { p.border }),
+        radius: R_SQUIRCLE,
+        squircle: true,
+    })
+    let mentions_txt_st = v.style(ui.Style {
+        color: .Some(if mentions_active { p.on_accent } else { p.text_primary }),
+        font: ui.Font.aligned(TYPE_HEADER, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
 
     let home_sq_st = v.style(ui.Style {
         bg: .Some(if home_active { p.accent } else { p.elevated_bg }),
@@ -145,7 +171,7 @@ pub fn draw_rail(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) 
             v.col("home_ind", ui.Box { w: .Fixed { pt: side_pad }, h: .Fill, align: .Start, justify: .Center }) { mut v =>
                 if home_active {
                     v.rect("pill", ui.Box { w: .Fixed { pt: SPACE_4 }, h: .Fixed { pt: SPACE_24 }, style: active_pill_st })
-                } else if dm_unreads > 0 || has_invites {
+                } else if dm_unreads > 0 || has_invites || fav_group_unreads > 0 {
                     v.rect("dot", ui.Box { w: .Fixed { pt: SPACE_4 }, h: .Fixed { pt: SPACE_8 }, style: unread_dot_st })
                 } else {
                     v.spacer("sp", .Fixed { pt: SPACE_4 }, .Fixed { pt: SPACE_4 })
@@ -204,6 +230,7 @@ pub fn draw_rail(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) 
                             v.spacer("sp", .Fixed { pt: SPACE_4 }, .Fixed { pt: SPACE_4 })
                         }
                     }
+                    let ctx_sp_id = sp.space_id.clone()
                     v.stack("sq_wrap", ui.Box { w: .Fixed { pt: btn_sz }, h: .Fixed { pt: btn_sz } }) { mut v =>
                         v.col("sq_btn", ui.Box { w: .Fixed { pt: btn_sz }, h: .Fixed { pt: btn_sz }, align: .Center, justify: .Center, style: sp_sq_st }) { mut v =>
                             v.on_click(.SelectSpace { space_id: sp.space_id.clone() })
@@ -226,6 +253,16 @@ pub fn draw_rail(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) 
                                     v.text("cnt", format_unread(sp.highlight_count), badge_txt_st)
                                 }
                             }
+                        }
+                    }
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { button: .Right, .. } => .Send(.OpenSpaceContextMenu {
+                                space_id: ctx_sp_id.clone(),
+                                x: ev.rect.x + ev.x,
+                                y: ev.rect.y + ev.y,
+                            })
+                            _ => .Pass
                         }
                     }
                     v.spacer("r_pad", .Fixed { pt: side_pad }, .Fixed { pt: SPACE_4 })
@@ -255,6 +292,33 @@ pub fn draw_rail(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) 
                     v.on_click(.SetWorkspaceView { view: .Explore })
                     v.canvas_static("compass_ico", ui.Size { w: SPACE_20, h: SPACE_20 }) { mut c =>
                         paint_compass_icon(explore_ink, SPACE_20, mut c)
+                    }
+                }
+                v.spacer("r_pad", .Fixed { pt: side_pad }, .Fixed { pt: SPACE_4 })
+            }
+
+            // Global Mentions Inbox (`@`) button -> ModalKind.MentionsInbox
+            v.row("mentions_nav_slot", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fixed { pt: btn_sz }, align: .Center }) { mut v =>
+                v.col("mentions_ind", ui.Box { w: .Fixed { pt: side_pad }, h: .Fill, align: .Start, justify: .Center }) { mut v =>
+                    if mentions_active {
+                        v.rect("pill", ui.Box { w: .Fixed { pt: SPACE_4 }, h: .Fixed { pt: SPACE_24 }, style: active_pill_st })
+                    } else if unread_mentions > 0 {
+                        v.rect("dot", ui.Box { w: .Fixed { pt: SPACE_4 }, h: .Fixed { pt: SPACE_8 }, style: unread_dot_st })
+                    } else {
+                        v.spacer("sp", .Fixed { pt: SPACE_4 }, .Fixed { pt: SPACE_4 })
+                    }
+                }
+                v.stack("mentions_wrap", ui.Box { w: .Fixed { pt: btn_sz }, h: .Fixed { pt: btn_sz } }) { mut v =>
+                    v.col("mentions_nav_btn", ui.Box { w: .Fixed { pt: btn_sz }, h: .Fixed { pt: btn_sz }, align: .Center, justify: .Center, style: mentions_sq_st }) { mut v =>
+                        v.on_click(.OpenMentionsInbox)
+                        v.text("at", "@", mentions_txt_st)
+                    }
+                    if unread_mentions > 0 {
+                        v.col("mentions_badge_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                            v.row("mentions_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: badge_pill_st }) { mut v =>
+                                v.text("cnt", format_unread(unread_mentions), badge_txt_st)
+                            }
+                        }
                     }
                 }
                 v.spacer("r_pad", .Fixed { pt: side_pad }, .Fixed { pt: SPACE_4 })

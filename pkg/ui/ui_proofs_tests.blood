@@ -1818,9 +1818,9 @@ test "formal proof (production): keyboard Quick Switcher intents, multiline edit
 }
 
 test "formal proof (production): latest_main_event_id_in_room ignores thread replies and synthetic local/pending events" {
-    // Demo room has thread replies $ev_hq_5 and $ev_hq_6 at the tail -> must return $ev_hq_4
+    // Demo room has thread replies $ev_hq_5/$ev_hq_6 and main-feed polls $ev_hq_poll_1/$ev_hq_poll_2 -> latest main event is $ev_hq_poll_2
     let demo = plasma.model.build_demo_workspace()
-    assert latest_main_event_id_in_room(demo, "!hq_general:plasma.chat") == .Some(r"$ev_hq_4")
+    assert latest_main_event_id_in_room(demo, "!hq_general:plasma.chat") == .Some(r"$ev_hq_poll_2")
     assert latest_main_event_id_in_room(demo, "!missing_room:plasma.chat").is_none()
 
     verify.property(.{ name: "prod_latest_main_event_id_filters_threads_and_synthetic", seed: 602705, trials: 120 }) { mut t =>
@@ -1937,4 +1937,1191 @@ test "formal proof (production): latest_main_event_id_in_room ignores thread rep
         }
         true
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 6. Recovery Key Secret-Exposure & Auto-Hide Safety (`verify.Model` + `explore` + `verify.breaks`)
+//
+// Proves exhaustively that the SSSS recovery key:
+//   - starts hidden (`revealed == false`)
+//   - is NEVER revealed outside Settings -> Encryption or Security modal
+//   - auto-hides on EVERY exit path (section switch, leaving Settings, closing modal, Escape, Logout)
+//   - Copy always emits the real secret without requiring or mutating reveal state
+//   - `masked_recovery_key` never leaks any alphanumeric character across arbitrary keys
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct RecoveryKeySafetyState {
+    in_settings_encryption: bool
+    security_modal_open: bool
+    revealed: bool
+    copied_real_while_hidden: bool
+    leaked_outside_surface: bool
+    copy_mutated_reveal: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum RecoveryKeySafetyAct {
+    OpenSettingsEncryption
+    SwitchSettingsSection
+    LeaveSettings
+    OpenSecurityModal
+    CloseSecurityModal
+    PressEscape
+    ToggleReveal
+    CopyRecoveryKey
+    Logout
+}
+
+@derive(Copy)
+priv struct RecoveryKeySafetyModel {
+    bug_default_revealed: bool = false
+    bug_keep_revealed_on_leave_settings: bool = false
+    bug_keep_revealed_on_close_modal: bool = false
+    bug_copy_reveals_secret: bool = false
+}
+
+impl verify.Named<RecoveryKeySafetyAct> for RecoveryKeySafetyModel {
+    fn action_name(_m: Self, a: RecoveryKeySafetyAct) -> str {
+        match a {
+            .OpenSettingsEncryption => "open_settings_encryption"
+            .SwitchSettingsSection => "switch_settings_section"
+            .LeaveSettings => "leave_settings"
+            .OpenSecurityModal => "open_security_modal"
+            .CloseSecurityModal => "close_security_modal"
+            .PressEscape => "press_escape"
+            .ToggleReveal => "toggle_reveal"
+            .CopyRecoveryKey => "copy_recovery_key"
+            .Logout => "logout"
+        }
+    }
+}
+
+impl verify.Model<RecoveryKeySafetyState, RecoveryKeySafetyAct> for RecoveryKeySafetyModel {
+    fn init(m: Self, mut out: Vec<RecoveryKeySafetyState>) {
+        out.push(RecoveryKeySafetyState {
+            in_settings_encryption: false,
+            security_modal_open: false,
+            revealed: m.bug_default_revealed,
+            copied_real_while_hidden: false,
+            leaked_outside_surface: m.bug_default_revealed,
+            copy_mutated_reveal: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: RecoveryKeySafetyState, mut out: Vec<RecoveryKeySafetyAct>) {
+        out.push(.OpenSettingsEncryption)
+        out.push(.SwitchSettingsSection)
+        out.push(.LeaveSettings)
+        out.push(.OpenSecurityModal)
+        out.push(.CloseSecurityModal)
+        out.push(.PressEscape)
+        out.push(.ToggleReveal)
+        out.push(.CopyRecoveryKey)
+        out.push(.Logout)
+    }
+
+    fn step(m: Self, s: RecoveryKeySafetyState, a: RecoveryKeySafetyAct) -> Option<RecoveryKeySafetyState> {
+        let next = s
+        match a {
+            .OpenSettingsEncryption => {
+                if s.in_settings_encryption || s.security_modal_open { return .None }
+                next.in_settings_encryption = true
+            }
+            .SwitchSettingsSection => {
+                if !s.in_settings_encryption { return .None }
+                next.in_settings_encryption = false
+                if !m.bug_keep_revealed_on_leave_settings {
+                    next.revealed = false
+                }
+            }
+            .LeaveSettings => {
+                if !s.in_settings_encryption { return .None }
+                next.in_settings_encryption = false
+                if !m.bug_keep_revealed_on_leave_settings {
+                    next.revealed = false
+                }
+            }
+            .OpenSecurityModal => {
+                if s.security_modal_open { return .None }
+                next.security_modal_open = true
+            }
+            .CloseSecurityModal => {
+                if !s.security_modal_open { return .None }
+                next.security_modal_open = false
+                if !m.bug_keep_revealed_on_close_modal {
+                    next.revealed = false
+                }
+            }
+            .PressEscape => {
+                if s.security_modal_open {
+                    next.security_modal_open = false
+                    if !m.bug_keep_revealed_on_close_modal {
+                        next.revealed = false
+                    }
+                } else if s.in_settings_encryption {
+                    next.in_settings_encryption = false
+                    if !m.bug_keep_revealed_on_leave_settings {
+                        next.revealed = false
+                    }
+                } else {
+                    return .None
+                }
+            }
+            .ToggleReveal => {
+                if !s.in_settings_encryption && !s.security_modal_open { return .None }
+                next.revealed = !s.revealed
+            }
+            .CopyRecoveryKey => {
+                if !s.in_settings_encryption && !s.security_modal_open { return .None }
+                if !s.revealed {
+                    next.copied_real_while_hidden = true
+                }
+                if m.bug_copy_reveals_secret {
+                    next.revealed = true
+                    if !s.revealed { next.copy_mutated_reveal = true }
+                }
+            }
+            .Logout => {
+                if !s.in_settings_encryption && !s.security_modal_open && !s.revealed { return .None }
+                next.in_settings_encryption = false
+                next.security_modal_open = false
+                next.revealed = false
+            }
+        }
+        let on_surface = next.in_settings_encryption || next.security_modal_open
+        if next.revealed && !on_surface {
+            next.leaked_outside_surface = true
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: RecoveryKeySafetyState, mut broken: Vec<verify.FailureId>) {
+        if s.leaked_outside_surface {
+            broken.push(verify.FailureId.invariant("secret_auto_hide", .Custom("recovery_key_revealed_outside_surface")))
+        }
+        if s.copy_mutated_reveal {
+            broken.push(verify.FailureId.invariant("copy_does_not_reveal", .Custom("copy_exposed_secret_on_screen")))
+        }
+    }
+}
+
+test "formal proof: recovery key defaults hidden, auto-hides on all exit paths, and masks all secret bytes" {
+    let sp = verify.spec<RecoveryKeySafetyModel, RecoveryKeySafetyState, RecoveryKeySafetyAct>(RecoveryKeySafetyModel {})
+    let space = sp.explore(.{ name: "recovery_key_auto_hide", deadlock: false })
+    assert space.is_exhausted() && space.states_len() > 0
+
+    let m_def = verify.spec<RecoveryKeySafetyModel, RecoveryKeySafetyState, RecoveryKeySafetyAct>(
+        RecoveryKeySafetyModel { bug_default_revealed: true }
+    ).try_explore(.{ name: "rk_mut_default_revealed" }).verdict
+    let m_set = verify.spec<RecoveryKeySafetyModel, RecoveryKeySafetyState, RecoveryKeySafetyAct>(
+        RecoveryKeySafetyModel { bug_keep_revealed_on_leave_settings: true }
+    ).try_explore(.{ name: "rk_mut_leave_settings" }).verdict
+    let m_mod = verify.spec<RecoveryKeySafetyModel, RecoveryKeySafetyState, RecoveryKeySafetyAct>(
+        RecoveryKeySafetyModel { bug_keep_revealed_on_close_modal: true }
+    ).try_explore(.{ name: "rk_mut_close_modal" }).verdict
+    let m_cpy = verify.spec<RecoveryKeySafetyModel, RecoveryKeySafetyState, RecoveryKeySafetyAct>(
+        RecoveryKeySafetyModel { bug_copy_reveals_secret: true }
+    ).try_explore(.{ name: "rk_mut_copy_reveals" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("default_revealed", m_def, op: .Some("secret_auto_hide"), kind: .Some(.Custom("recovery_key_revealed_outside_surface"))),
+        verify.breaks("keep_revealed_on_leave_settings", m_set, op: .Some("secret_auto_hide"), kind: .Some(.Custom("recovery_key_revealed_outside_surface"))),
+        verify.breaks("keep_revealed_on_close_modal", m_mod, op: .Some("secret_auto_hide"), kind: .Some(.Custom("recovery_key_revealed_outside_surface"))),
+        verify.breaks("copy_reveals_secret", m_cpy, op: .Some("copy_does_not_reveal"), kind: .Some(.Custom("copy_exposed_secret_on_screen"))),
+    ])
+
+    // Property proof over `masked_recovery_key`: zero alphanumeric leak, exact delimiter preservation
+    verify.property(.{ name: "masked_recovery_key_no_leak", seed: 602711, trials: 180 }) { mut t =>
+        let alphabet: [str; 12] = ["A", "E", "Z", "a", "k", "z", "0", "4", "9", " ", "-", "X"]
+        let len = t.uint_span(1u64, 48u64)
+        let raw = ""
+        for _ in 0..len { raw.push(alphabet[t.pick(12)]) }
+        let masked = masked_recovery_key(raw)
+        // Must never contain any ASCII letter or digit from the secret
+        for i in 0..masked.len() {
+            let b = masked.byte(i)
+            let is_alnum = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            if is_alnum { return false }
+        }
+        // Must preserve exact count of spaces and hyphens
+        let raw_sp: u64 = 0
+        let mask_sp: u64 = 0
+        let raw_hy: u64 = 0
+        let mask_hy: u64 = 0
+        for i in 0..raw.len() {
+            if raw.byte(i) == ' ' { raw_sp += 1 }
+            if raw.byte(i) == '-' { raw_hy += 1 }
+        }
+        for i in 0..masked.len() {
+            if masked.byte(i) == ' ' { mask_sp += 1 }
+            if masked.byte(i) == '-' { mask_hy += 1 }
+        }
+        if raw_sp != mask_sp || raw_hy != mask_hy { return false }
+        true
+    }
+
+    // Live production reducer cross-check
+    let s = PlasmaUiState.new_demo(.Dark)
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    assert !s.recovery_key_revealed
+    let real_rk = s.snapshot.cross_signing.recovery_key_display.clone()
+    assert !real_rk.is_empty()
+
+    // Copy while hidden emits real key and keeps hidden
+    let _ = s.drain_actions()
+    on(mut s, .CopyRecoveryKey, mut cmds)
+    let acts = s.drain_actions()
+    assert acts.len() == 1 && acts[0] is .CopyToClipboard { text } && text == real_rk
+    assert !s.recovery_key_revealed
+
+    // Reveal in Settings -> Encryption, then switch section -> auto-hides
+    on(mut s, .SetWorkspaceView { view: .Settings }, mut cmds)
+    on(mut s, .SetSettingsSection { section: .Encryption }, mut cmds)
+    on(mut s, .ToggleRecoveryKeyReveal, mut cmds)
+    assert s.recovery_key_revealed
+    on(mut s, .SetSettingsSection { section: .Appearance }, mut cmds)
+    assert !s.recovery_key_revealed
+
+    // Reveal in Settings -> Encryption, then leave Settings -> auto-hides
+    on(mut s, .SetSettingsSection { section: .Encryption }, mut cmds)
+    on(mut s, .ToggleRecoveryKeyReveal, mut cmds)
+    assert s.recovery_key_revealed
+    on(mut s, .SetWorkspaceView { view: .Chat }, mut cmds)
+    assert !s.recovery_key_revealed
+
+    // Reveal in Security modal, then CloseModal & Escape -> auto-hides
+    on(mut s, .OpenSecurity, mut cmds)
+    on(mut s, .ToggleRecoveryKeyReveal, mut cmds)
+    assert s.recovery_key_revealed
+    on(mut s, .CloseModal, mut cmds)
+    assert !s.recovery_key_revealed
+
+    on(mut s, .OpenSecurity, mut cmds)
+    on(mut s, .ToggleRecoveryKeyReveal, mut cmds)
+    assert s.recovery_key_revealed
+    on(mut s, .EscapePressed, mut cmds)
+    assert !s.recovery_key_revealed
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 7. Context-Menu Mutual Exclusion & Cross-Room Draft Destination Safety
+//    (`verify.Model` + `explore` + `verify.breaks` + live production check)
+//
+// Proves exhaustively that:
+//   - At most ONE context menu (Room, Message, Space, Group, Member) can EVER be active
+//   - A staged large paste from Room A can NEVER be sent to Room B across room switches
+//   - A CreatePoll draft opened in Room A can NEVER publish into Room B if Room A disappears
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct DraftAndMenuState {
+    active_room: u8          // 0 = RoomA (E2EE), 1 = RoomB (Plaintext), 2 = None
+    room_a_present: bool
+    paste_room: u8           // 0 = RoomA, 1 = RoomB, 2 = None
+    poll_modal_room: u8      // 0 = RoomA, 1 = RoomB, 2 = None
+    ctx_menu_count: u8
+    cross_room_paste_leak: bool
+    cross_room_poll_leak: bool
+    multi_menu_overlap: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum DraftAndMenuAct {
+    SwitchRoomA
+    SwitchRoomB
+    RemoveRoomA
+    StagePaste
+    SendPastedAsFile
+    OpenCreatePoll
+    SubmitCreatePoll
+    OpenRoomMenu
+    OpenSpaceMenu
+    OpenGroupMenu
+    OpenMemberMenu
+    CloseMenus
+}
+
+@derive(Copy)
+priv struct DraftAndMenuModel {
+    bug_global_paste_uses_active_room: bool = false
+    bug_poll_uses_active_room: bool = false
+    bug_allow_overlapping_menus: bool = false
+}
+
+impl verify.Named<DraftAndMenuAct> for DraftAndMenuModel {
+    fn action_name(_m: Self, a: DraftAndMenuAct) -> str {
+        match a {
+            .SwitchRoomA => "switch_room_a"
+            .SwitchRoomB => "switch_room_b"
+            .RemoveRoomA => "remove_room_a"
+            .StagePaste => "stage_paste"
+            .SendPastedAsFile => "send_pasted_as_file"
+            .OpenCreatePoll => "open_create_poll"
+            .SubmitCreatePoll => "submit_create_poll"
+            .OpenRoomMenu => "open_room_menu"
+            .OpenSpaceMenu => "open_space_menu"
+            .OpenGroupMenu => "open_group_menu"
+            .OpenMemberMenu => "open_member_menu"
+            .CloseMenus => "close_menus"
+        }
+    }
+}
+
+impl verify.Model<DraftAndMenuState, DraftAndMenuAct> for DraftAndMenuModel {
+    fn init(_m: Self, mut out: Vec<DraftAndMenuState>) {
+        out.push(DraftAndMenuState {
+            active_room: 0u8,
+            room_a_present: true,
+            paste_room: 2u8,
+            poll_modal_room: 2u8,
+            ctx_menu_count: 0u8,
+            cross_room_paste_leak: false,
+            cross_room_poll_leak: false,
+            multi_menu_overlap: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: DraftAndMenuState, mut out: Vec<DraftAndMenuAct>) {
+        out.push(.SwitchRoomA)
+        out.push(.SwitchRoomB)
+        out.push(.RemoveRoomA)
+        out.push(.StagePaste)
+        out.push(.SendPastedAsFile)
+        out.push(.OpenCreatePoll)
+        out.push(.SubmitCreatePoll)
+        out.push(.OpenRoomMenu)
+        out.push(.OpenSpaceMenu)
+        out.push(.OpenGroupMenu)
+        out.push(.OpenMemberMenu)
+        out.push(.CloseMenus)
+    }
+
+    fn step(m: Self, s: DraftAndMenuState, a: DraftAndMenuAct) -> Option<DraftAndMenuState> {
+        let next = s
+        match a {
+            .SwitchRoomA => {
+                if !s.room_a_present || s.active_room == 0u8 { return .None }
+                next.active_room = 0u8
+                next.ctx_menu_count = 0u8
+            }
+            .SwitchRoomB => {
+                if s.active_room == 1u8 { return .None }
+                next.active_room = 1u8
+                next.ctx_menu_count = 0u8
+            }
+            .RemoveRoomA => {
+                if !s.room_a_present { return .None }
+                next.room_a_present = false
+                if next.active_room == 0u8 { next.active_room = 1u8 }
+            }
+            .StagePaste => {
+                if s.paste_room != 2u8 || s.active_room == 2u8 { return .None }
+                next.paste_room = s.active_room
+            }
+            .SendPastedAsFile => {
+                if s.paste_room == 2u8 { return .None }
+                let dest = if m.bug_global_paste_uses_active_room { s.active_room } else { s.paste_room }
+                if dest != s.paste_room {
+                    next.cross_room_paste_leak = true
+                }
+                next.paste_room = 2u8
+            }
+            .OpenCreatePoll => {
+                if s.poll_modal_room != 2u8 || s.active_room == 2u8 { return .None }
+                next.poll_modal_room = s.active_room
+            }
+            .SubmitCreatePoll => {
+                if s.poll_modal_room == 2u8 { return .None }
+                if m.bug_poll_uses_active_room {
+                    if s.active_room != s.poll_modal_room {
+                        next.cross_room_poll_leak = true
+                    }
+                    next.poll_modal_room = 2u8
+                } else {
+                    // Production invariant: only publish to the captured room if it still exists
+                    let exists = if s.poll_modal_room == 0u8 { s.room_a_present } else { true }
+                    if exists {
+                        let dest = s.poll_modal_room
+                        if dest != s.poll_modal_room { next.cross_room_poll_leak = true }
+                    }
+                    next.poll_modal_room = 2u8
+                }
+            }
+            .OpenRoomMenu | .OpenSpaceMenu | .OpenGroupMenu | .OpenMemberMenu => {
+                if m.bug_allow_overlapping_menus {
+                    if next.ctx_menu_count < 2u8 { next.ctx_menu_count += 1u8 }
+                    if next.ctx_menu_count > 1u8 { next.multi_menu_overlap = true }
+                } else {
+                    next.ctx_menu_count = 1u8
+                }
+            }
+            .CloseMenus => {
+                if s.ctx_menu_count == 0u8 { return .None }
+                next.ctx_menu_count = 0u8
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: DraftAndMenuState, mut broken: Vec<verify.FailureId>) {
+        if s.cross_room_paste_leak {
+            broken.push(verify.FailureId.invariant("paste_room_isolation", .Custom("paste_sent_to_wrong_room")))
+        }
+        if s.cross_room_poll_leak {
+            broken.push(verify.FailureId.invariant("poll_room_isolation", .Custom("poll_published_to_wrong_room")))
+        }
+        if s.multi_menu_overlap {
+            broken.push(verify.FailureId.invariant("ctx_menu_mutex", .Custom("multiple_context_menus_active")))
+        }
+    }
+}
+
+test "formal proof: context menus are mutually exclusive and staged pastes/polls cannot leak across rooms" {
+    let sp = verify.spec<DraftAndMenuModel, DraftAndMenuState, DraftAndMenuAct>(DraftAndMenuModel {})
+    let space = sp.explore(.{ name: "draft_and_ctx_menu_safety", deadlock: false })
+    assert space.is_exhausted() && space.states_len() > 0
+
+    let m_paste = verify.spec<DraftAndMenuModel, DraftAndMenuState, DraftAndMenuAct>(
+        DraftAndMenuModel { bug_global_paste_uses_active_room: true }
+    ).try_explore(.{ name: "mut_global_paste" }).verdict
+    let m_poll = verify.spec<DraftAndMenuModel, DraftAndMenuState, DraftAndMenuAct>(
+        DraftAndMenuModel { bug_poll_uses_active_room: true }
+    ).try_explore(.{ name: "mut_poll_active_room" }).verdict
+    let m_menu = verify.spec<DraftAndMenuModel, DraftAndMenuState, DraftAndMenuAct>(
+        DraftAndMenuModel { bug_allow_overlapping_menus: true }
+    ).try_explore(.{ name: "mut_overlap_menus" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("global_paste_uses_active_room", m_paste, op: .Some("paste_room_isolation"), kind: .Some(.Custom("paste_sent_to_wrong_room"))),
+        verify.breaks("poll_uses_active_room", m_poll, op: .Some("poll_room_isolation"), kind: .Some(.Custom("poll_published_to_wrong_room"))),
+        verify.breaks("allow_overlapping_menus", m_menu, op: .Some("ctx_menu_mutex"), kind: .Some(.Custom("multiple_context_menus_active"))),
+    ])
+
+    // Live production reducer cross-check:
+    // 1. All 5 context menus stay strictly mutually exclusive
+    let s = PlasmaUiState.new_demo(.Dark)
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .OpenRoomContextMenu { room_id: "!hq_general:plasma.chat", x: 10.0, y: 10.0 }, mut cmds)
+    on(mut s, .OpenSpaceContextMenu { space_id: "!space_hq:plasma.chat", x: 20.0, y: 20.0 }, mut cmds)
+    assert s.room_context_menu.is_none() && s.space_context_menu.is_some()
+    on(mut s, .OpenGroupContextMenu { space_id: "!space_hq:plasma.chat", group_id: "!grp_eng:plasma.chat", x: 30.0, y: 30.0 }, mut cmds)
+    assert s.space_context_menu.is_none() && s.group_context_menu.is_some()
+    on(mut s, .OpenMemberContextMenu { user_id: "@aria:matrix.org", x: 40.0, y: 40.0 }, mut cmds)
+    assert s.group_context_menu.is_none() && s.member_context_menu.is_some()
+    on(mut s, .OpenMessageContextMenu { event_id: r"$ev_hq_1", x: 50.0, y: 50.0 }, mut cmds)
+    assert s.member_context_menu.is_none() && s.message_context_menu.is_some()
+    on(mut s, .EscapePressed, mut cmds)
+    assert s.message_context_menu.is_none()
+
+    // 2. Staged large paste in Room A stays isolated from Room B on switch
+    let room_a = "!hq_general:plasma.chat"
+    let room_b = "!hq_rfcs:plasma.chat"
+    on(mut s, .SelectRoom { room_id: room_a.clone() }, mut cmds)
+    s.pasted_large_text = .Some((room_a.clone(), "secret private snippet"))
+    on(mut s, .SelectRoom { room_id: room_b.clone() }, mut cmds)
+    let _ = s.drain_actions()
+    on(mut s, .SendPastedAsFile, mut cmds)
+    // Room B has no staged paste, so SendPastedAsFile MUST NOT leak Room A's paste into Room B!
+    assert s.drain_actions().is_empty()
+
+    // 3. CreatePoll modal captures Room A; if Room A disappears and active room switches to Room B, submit refuses to publish to Room B
+    on(mut s, .SelectRoom { room_id: room_a.clone() }, mut cmds)
+    on(mut s, .OpenCreatePoll, mut cmds)
+    assert s.modal == .CreatePoll { room_id: room_a.clone() }
+    s.poll_question_field.set("Secret room A poll?")
+    // Simulate sync removing Room A and switching active room to Room B
+    let kept_rooms: Vec<plasma.model.RoomSummary> = []
+    for r in s.snapshot.rooms {
+        if r.room_id != room_a { kept_rooms.push(r.clone()) }
+    }
+    s.snapshot.rooms = move kept_rooms
+    s.selected_room_id = .Some(room_b.clone())
+    let _ = s.drain_actions()
+    on(mut s, .SubmitCreatePoll, mut cmds)
+    let poll_acts = s.drain_actions()
+    for act in poll_acts {
+        assert !(act is .CreatePoll { .. })
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 8. Home Favorite Groups View-Swap, Composer Scope Isolation & Unread-Jump Fairness
+//    (`verify.Model` + `explore` + `verify.breaks` + live shortcut & lint check)
+//
+// Proves exhaustively that:
+//   - Switching/cycling Favorite Group views NEVER leaves composer targeting an out-of-scope room
+//   - Unfavoriting or archiving the active Favorite Group ALWAYS falls back cleanly to Home Tab 0
+//   - Jumping to next unread group ALWAYS lands on an unread view when one exists
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct HomeFavViewState {
+    active_slot: u8         // 0 = Home, 1 = FavGroup1 (has room), 2 = FavGroup2 (empty)
+    active_room_scope: u8   // 0 = Home room, 1 = Group1 room, 2 = None (empty)
+    fav1_pinned: bool
+    fav2_pinned: bool
+    home_unread: bool
+    fav1_unread: bool
+    composer_out_of_scope: bool
+    dangling_favorite: bool
+    unread_jump_missed: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum HomeFavViewAct {
+    CycleNext
+    CyclePrev
+    JumpHome
+    JumpFav1
+    JumpFav2
+    JumpNextUnread
+    UnpinFav1
+    UnpinFav2
+    ToggleUnreadHome
+    ToggleUnreadFav1
+}
+
+@derive(Copy)
+priv struct HomeFavViewModel {
+    bug_keep_old_room_on_empty_group: bool = false
+    bug_leave_dangling_unstarred_group: bool = false
+    bug_unread_jump_picks_read_view: bool = false
+}
+
+impl verify.Named<HomeFavViewAct> for HomeFavViewModel {
+    fn action_name(_m: Self, a: HomeFavViewAct) -> str {
+        match a {
+            .CycleNext => "cycle_next"
+            .CyclePrev => "cycle_prev"
+            .JumpHome => "jump_home"
+            .JumpFav1 => "jump_fav1"
+            .JumpFav2 => "jump_fav2"
+            .JumpNextUnread => "jump_next_unread"
+            .UnpinFav1 => "unpin_fav1"
+            .UnpinFav2 => "unpin_fav2"
+            .ToggleUnreadHome => "toggle_unread_home"
+            .ToggleUnreadFav1 => "toggle_unread_fav1"
+        }
+    }
+}
+
+priv fn apply_home_slot_select(m: HomeFavViewModel, st0: HomeFavViewState, target_slot: u8) -> HomeFavViewState {
+    let st = st0
+    let resolved = if target_slot == 1u8 && !st.fav1_pinned {
+        0u8
+    } else if target_slot == 2u8 && !st.fav2_pinned {
+        0u8
+    } else {
+        target_slot
+    }
+    st.active_slot = resolved
+    if resolved == 0u8 {
+        st.active_room_scope = 0u8
+    } else if resolved == 1u8 {
+        st.active_room_scope = 1u8
+    } else {
+        // Fav2 is an empty group: must clear composer room (2u8 = None) unless buggy!
+        if !m.bug_keep_old_room_on_empty_group {
+            st.active_room_scope = 2u8
+        }
+    }
+    st
+}
+
+impl verify.Model<HomeFavViewState, HomeFavViewAct> for HomeFavViewModel {
+    fn init(_m: Self, mut out: Vec<HomeFavViewState>) {
+        out.push(HomeFavViewState {
+            active_slot: 0u8,
+            active_room_scope: 0u8,
+            fav1_pinned: true,
+            fav2_pinned: true,
+            home_unread: true,
+            fav1_unread: true,
+            composer_out_of_scope: false,
+            dangling_favorite: false,
+            unread_jump_missed: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: HomeFavViewState, mut out: Vec<HomeFavViewAct>) {
+        out.push(.CycleNext)
+        out.push(.CyclePrev)
+        out.push(.JumpHome)
+        out.push(.JumpFav1)
+        out.push(.JumpFav2)
+        out.push(.JumpNextUnread)
+        out.push(.UnpinFav1)
+        out.push(.UnpinFav2)
+        out.push(.ToggleUnreadHome)
+        out.push(.ToggleUnreadFav1)
+    }
+
+    fn step(m: Self, s: HomeFavViewState, a: HomeFavViewAct) -> Option<HomeFavViewState> {
+        let next = s
+        match a {
+            .CycleNext => {
+                let slots: Vec<u8> = [0u8]
+                if s.fav1_pinned { slots.push(1u8) }
+                if s.fav2_pinned { slots.push(2u8) }
+                if slots.len() <= 1u64 { return .None }
+                let ix: u64 = 0
+                for i in 0..slots.len() { if slots[i] == s.active_slot { ix = i; break } }
+                let nxt = slots[(ix + 1) % slots.len()]
+                next = apply_home_slot_select(m, next, nxt)
+            }
+            .CyclePrev => {
+                let slots: Vec<u8> = [0u8]
+                if s.fav1_pinned { slots.push(1u8) }
+                if s.fav2_pinned { slots.push(2u8) }
+                if slots.len() <= 1u64 { return .None }
+                let ix: u64 = 0
+                for i in 0..slots.len() { if slots[i] == s.active_slot { ix = i; break } }
+                let prev_ix = if ix == 0 { slots.len() - 1 } else { ix - 1 }
+                next = apply_home_slot_select(m, next, slots[prev_ix])
+            }
+            .JumpHome => {
+                if s.active_slot == 0u8 { return .None }
+                next = apply_home_slot_select(m, next, 0u8)
+            }
+            .JumpFav1 => {
+                if !s.fav1_pinned || s.active_slot == 1u8 { return .None }
+                next = apply_home_slot_select(m, next, 1u8)
+            }
+            .JumpFav2 => {
+                if !s.fav2_pinned || s.active_slot == 2u8 { return .None }
+                next = apply_home_slot_select(m, next, 2u8)
+            }
+            .JumpNextUnread => {
+                let any_un = s.home_unread || (s.fav1_pinned && s.fav1_unread)
+                if !any_un { return .None }
+                if m.bug_unread_jump_picks_read_view && s.fav2_pinned {
+                    next = apply_home_slot_select(m, next, 2u8)
+                    next.unread_jump_missed = true
+                } else {
+                    let target = if s.active_slot == 0u8 {
+                        if s.fav1_pinned && s.fav1_unread { 1u8 } else { 0u8 }
+                    } else if s.active_slot == 1u8 {
+                        if s.home_unread { 0u8 } else { 1u8 }
+                    } else {
+                        if s.home_unread { 0u8 } else { 1u8 }
+                    }
+                    next = apply_home_slot_select(m, next, target)
+                    let landed_unread = (next.active_slot == 0u8 && next.home_unread)
+                        || (next.active_slot == 1u8 && next.fav1_pinned && next.fav1_unread)
+                    if !landed_unread { next.unread_jump_missed = true }
+                }
+            }
+            .UnpinFav1 => {
+                if !s.fav1_pinned { return .None }
+                next.fav1_pinned = false
+                if next.active_slot == 1u8 && !m.bug_leave_dangling_unstarred_group {
+                    next = apply_home_slot_select(m, next, 0u8)
+                }
+            }
+            .UnpinFav2 => {
+                if !s.fav2_pinned { return .None }
+                next.fav2_pinned = false
+                if next.active_slot == 2u8 && !m.bug_leave_dangling_unstarred_group {
+                    next = apply_home_slot_select(m, next, 0u8)
+                }
+            }
+            .ToggleUnreadHome => { next.home_unread = !s.home_unread }
+            .ToggleUnreadFav1 => { next.fav1_unread = !s.fav1_unread }
+        }
+        // Check invariants
+        if (next.active_slot == 1u8 && !next.fav1_pinned) || (next.active_slot == 2u8 && !next.fav2_pinned) {
+            next.dangling_favorite = true
+        }
+        if next.active_slot != next.active_room_scope {
+            next.composer_out_of_scope = true
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: HomeFavViewState, mut broken: Vec<verify.FailureId>) {
+        if s.composer_out_of_scope {
+            broken.push(verify.FailureId.invariant("home_fav_scope", .Custom("composer_targets_hidden_room")))
+        }
+        if s.dangling_favorite {
+            broken.push(verify.FailureId.invariant("home_fav_valid", .Custom("active_slot_unstarred")))
+        }
+        if s.unread_jump_missed {
+            broken.push(verify.FailureId.invariant("unread_jump_sound", .Custom("landed_on_read_view")))
+        }
+    }
+}
+
+test "formal proof: Home Favorite Groups view swap keeps composer in scope, falls back on unpin, and jumps cleanly to unreads" {
+    let sp = verify.spec<HomeFavViewModel, HomeFavViewState, HomeFavViewAct>(HomeFavViewModel {})
+    let space = sp.explore(.{ name: "home_favorite_groups_view_swap", deadlock: false })
+    assert space.is_exhausted() && space.states_len() > 0
+
+    let m_scope = verify.spec<HomeFavViewModel, HomeFavViewState, HomeFavViewAct>(
+        HomeFavViewModel { bug_keep_old_room_on_empty_group: true }
+    ).try_explore(.{ name: "fav_mut_empty_group_scope" }).verdict
+    let m_dang = verify.spec<HomeFavViewModel, HomeFavViewState, HomeFavViewAct>(
+        HomeFavViewModel { bug_leave_dangling_unstarred_group: true }
+    ).try_explore(.{ name: "fav_mut_dangling_unpin" }).verdict
+    let m_unr = verify.spec<HomeFavViewModel, HomeFavViewState, HomeFavViewAct>(
+        HomeFavViewModel { bug_unread_jump_picks_read_view: true }
+    ).try_explore(.{ name: "fav_mut_unread_jump" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("keep_old_room_on_empty_group", m_scope, op: .Some("home_fav_scope"), kind: .Some(.Custom("composer_targets_hidden_room"))),
+        verify.breaks("leave_dangling_unstarred_group", m_dang, op: .Some("home_fav_valid"), kind: .Some(.Custom("active_slot_unstarred"))),
+        verify.breaks("unread_jump_picks_read_view", m_unr, op: .Some("unread_jump_sound"), kind: .Some(.Custom("landed_on_read_view"))),
+    ])
+
+    // Live production reducer + keyboard shortcuts + layout lint cross-check
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let cfg = ui.LayoutLintConfig {
+        theme: kit_theme_of(s.mode),
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW,
+    }
+
+    // 1. Switch to Home (Ctrl+1) -> Tab 0 (DMs & Favourites) with Favorite Groups strip rendered
+    on(mut s, .JumpHomeGroupSlot { slot: 0 }, mut cmds)
+    assert s.selected_space_id.is_none() && s.active_home_favorite_group.is_none()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg).is_empty()
+
+    // 2. Cycle forward (Ctrl+Tab) -> Favorite Group 1 (Engineering in Plasma HQ)
+    on(mut s, .CycleGroupView { delta: 1 }, mut cmds)
+    assert s.selected_space_id.is_none()
+    assert s.active_home_favorite_group == .Some(plasma.model.FavoriteGroupRef { space_id: "!space_hq:plasma.chat", group_id: "!grp_eng:plasma.chat" })
+    assert s.selected_room_id is .Some(r1) && (r1 == "!hq_e2ee:plasma.chat" || r1 == "!hq_ui:plasma.chat" || r1 == "!hq_rfcs:plasma.chat")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg).is_empty()
+
+    // 3. Direct jump (Ctrl+3) -> Favorite Group 2 (Compiler in Blood Lang — cross-Space!)
+    on(mut s, .JumpHomeGroupSlot { slot: 2 }, mut cmds)
+    assert s.selected_space_id.is_none()
+    assert s.active_home_favorite_group == .Some(plasma.model.FavoriteGroupRef { space_id: "!space_blood:matrix.org", group_id: "!grp_bl_compiler:matrix.org" })
+    assert s.selected_room_id == .Some("!bl_compiler:matrix.org")
+
+    // 4. JumpNextUnreadGroup prioritizes highlighted Engineering group first
+    on(mut s, .JumpNextUnreadGroup, mut cmds)
+    assert s.active_home_favorite_group == .Some(plasma.model.FavoriteGroupRef { space_id: "!space_hq:plasma.chat", group_id: "!grp_eng:plasma.chat" })
+
+    // 5. Unpinning active Favorite Group falls back cleanly to Home Tab 0 and emits SaveFavoriteGroups
+    let _ = s.drain_actions()
+    on(mut s, .ToggleFavoriteGroup { space_id: "!space_hq:plasma.chat", group_id: "!grp_eng:plasma.chat" }, mut cmds)
+    assert s.active_home_favorite_group.is_none()
+    let fav_acts = s.drain_actions()
+    let saw_save_fav = for a in fav_acts {
+        if a is .SaveFavoriteGroups { .. } { break true }
+    } else {
+        false
+    }
+    assert saw_save_fav
+
+    // 6. Manage Favorite Groups modal & Settings Keyboard Shortcuts card lint cleanly
+    on(mut s, .OpenManageFavoriteGroups, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg).is_empty()
+    on(mut s, .CloseModal, mut cmds)
+    on(mut s, .SetWorkspaceView { view: .Settings }, mut cmds)
+    on(mut s, .SetGroupShortcutCycle { preset: "ctrl+bracket" }, mut cmds)
+    on(mut s, .SetGroupShortcutUnread { preset: "ctrl+j" }, mut cmds)
+    assert s.prefs.shortcut_cycle_groups == "ctrl+bracket" && s.prefs.shortcut_next_unread_group == "ctrl+j"
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg).is_empty()
+}
+
+// ── Phase 3 Exhaustive Multi-Account Switcher State-Machine Proof ────────────
+
+@derive(Copy, Eq, Hash, Show)
+priv struct AccountSwState {
+    pub present_mask: u8
+    pub active_idx: i8
+    pub rk_revealed: bool
+    pub has_draft: bool
+    pub has_staged: bool
+    pub leaked_on_switch: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum AccountSwAction {
+    Add { idx: u8 }
+    Switch { idx: u8 }
+    Remove { idx: u8 }
+    RevealRk
+    TypeDraft
+    StageFile
+}
+
+@derive(Copy)
+priv struct AccountSwModel {
+    pub drop_cap_bug: bool = false
+    pub skip_reset_bug: bool = false
+    pub stale_active_bug: bool = false
+}
+
+priv fn acct_popcount(mask: u8) -> u64 {
+    let c: u64 = 0
+    for i in 0..6u8 {
+        if ((mask >> i) & 1u8) == 1u8 { c += 1 }
+    }
+    c
+}
+
+priv fn acct_first_set(mask: u8) -> i8 {
+    for i in 0..6u8 {
+        if ((mask >> i) & 1u8) == 1u8 { return i.to_i8() }
+    }
+    -1i8
+}
+
+impl verify.Model<AccountSwState, AccountSwAction> for AccountSwModel {
+    fn init(_m: Self, mut out: Vec<AccountSwState>) {
+        out.push(AccountSwState {
+            present_mask: 1u8,
+            active_idx: 0i8,
+            rk_revealed: false,
+            has_draft: false,
+            has_staged: false,
+            leaked_on_switch: false,
+        })
+    }
+
+    fn actions(_m: Self, s: AccountSwState, mut out: Vec<AccountSwAction>) {
+        for i in 0..6u8 {
+            let bit = 1u8 << i
+            if (s.present_mask & bit) == 0u8 {
+                out.push(.Add { idx: i })
+            } else {
+                if s.active_idx != i.to_i8() { out.push(.Switch { idx: i }) }
+                out.push(.Remove { idx: i })
+            }
+        }
+        if !s.rk_revealed && s.active_idx >= 0i8 { out.push(.RevealRk) }
+        if !s.has_draft && s.active_idx >= 0i8 { out.push(.TypeDraft) }
+        if !s.has_staged && s.active_idx >= 0i8 { out.push(.StageFile) }
+    }
+
+    fn step(m: Self, s: AccountSwState, a: AccountSwAction) -> Option<AccountSwState> {
+        let next = s
+        match a {
+            .Add { idx } => {
+                let bit = 1u8 << idx
+                let exists = (next.present_mask & bit) != 0u8
+                if !exists {
+                    if !m.drop_cap_bug && acct_popcount(next.present_mask) >= plasma.model.MAX_ACCOUNT_PROFILES {
+                        return .Some(next)
+                    }
+                    next.present_mask = next.present_mask | bit
+                }
+                let switched = next.active_idx != idx.to_i8()
+                next.active_idx = idx.to_i8()
+                if switched && !m.skip_reset_bug {
+                    next.rk_revealed = false
+                    next.has_draft = false
+                    next.has_staged = false
+                }
+                if switched && (next.rk_revealed || next.has_draft || next.has_staged) {
+                    next.leaked_on_switch = true
+                }
+                .Some(next)
+            }
+            .Switch { idx } => {
+                let bit = 1u8 << idx
+                if (next.present_mask & bit) == 0u8 { return .Some(next) }
+                if next.active_idx != idx.to_i8() {
+                    next.active_idx = idx.to_i8()
+                    if !m.skip_reset_bug {
+                        next.rk_revealed = false
+                        next.has_draft = false
+                        next.has_staged = false
+                    }
+                    if next.rk_revealed || next.has_draft || next.has_staged {
+                        next.leaked_on_switch = true
+                    }
+                }
+                .Some(next)
+            }
+            .Remove { idx } => {
+                let bit = 1u8 << idx
+                if (next.present_mask & bit) == 0u8 { return .Some(next) }
+                next.present_mask = next.present_mask & ~bit
+                if next.active_idx == idx.to_i8() {
+                    if !m.stale_active_bug {
+                        next.active_idx = acct_first_set(next.present_mask)
+                    }
+                    if !m.skip_reset_bug {
+                        next.rk_revealed = false
+                        next.has_draft = false
+                        next.has_staged = false
+                    }
+                    if next.rk_revealed || next.has_draft || next.has_staged {
+                        next.leaked_on_switch = true
+                    }
+                }
+                .Some(next)
+            }
+            .RevealRk => {
+                if next.active_idx >= 0i8 { next.rk_revealed = true }
+                .Some(next)
+            }
+            .TypeDraft => {
+                if next.active_idx >= 0i8 { next.has_draft = true }
+                .Some(next)
+            }
+            .StageFile => {
+                if next.active_idx >= 0i8 { next.has_staged = true }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: AccountSwState, mut broken: Vec<verify.FailureId>) {
+        if acct_popcount(s.present_mask) > plasma.model.MAX_ACCOUNT_PROFILES {
+            broken.push(verify.FailureId.invariant("account_cap", .Custom("exceeded_max_5_accounts")))
+        }
+        if s.present_mask == 0u8 {
+            if s.active_idx != -1i8 {
+                broken.push(verify.FailureId.invariant("active_pointer", .Custom("dangling_active_profile")))
+            }
+        } else {
+            if s.active_idx < 0i8 || s.active_idx >= 6i8 {
+                broken.push(verify.FailureId.invariant("active_pointer", .Custom("dangling_active_profile")))
+            } else {
+                let bit = 1u8 << s.active_idx.to_u8()
+                if (s.present_mask & bit) == 0u8 {
+                    broken.push(verify.FailureId.invariant("active_pointer", .Custom("dangling_active_profile")))
+                }
+            }
+        }
+        if s.leaked_on_switch {
+            broken.push(verify.FailureId.invariant("sensitive_isolation", .Custom("leaked_sensitive_state_across_accounts")))
+        }
+    }
+}
+
+test "formal proof: Multi-Account Switcher enforces max-5 cap, active pointer integrity, and sensitive state isolation" {
+    let sp = verify.spec<AccountSwModel, AccountSwState, AccountSwAction>(AccountSwModel {})
+    let space = sp.explore(.{ name: "account_switcher_invariants", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 100
+
+    // Mutation gates: prove every safety invariant actually catches its bug!
+    let m_cap = verify.spec<AccountSwModel, AccountSwState, AccountSwAction>(
+        AccountSwModel { drop_cap_bug: true }
+    ).try_explore(.{ name: "acct_mut_drop_cap" }).verdict
+    let m_reset = verify.spec<AccountSwModel, AccountSwState, AccountSwAction>(
+        AccountSwModel { skip_reset_bug: true }
+    ).try_explore(.{ name: "acct_mut_skip_reset" }).verdict
+    let m_active = verify.spec<AccountSwModel, AccountSwState, AccountSwAction>(
+        AccountSwModel { stale_active_bug: true }
+    ).try_explore(.{ name: "acct_mut_stale_active" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("drop_max_5_cap", m_cap, op: .Some("account_cap"), kind: .Some(.Custom("exceeded_max_5_accounts"))),
+        verify.breaks("skip_sensitive_reset", m_reset, op: .Some("sensitive_isolation"), kind: .Some(.Custom("leaked_sensitive_state_across_accounts"))),
+        verify.breaks("stale_active_pointer", m_active, op: .Some("active_pointer"), kind: .Some(.Custom("dangling_active_profile"))),
+    ])
+
+    // Real production AccountRegistry & PlasmaUiState enforcement check (including fallback staged_attachment,
+    // recovery inputs, pending_sends, cached previews, and live-mode safety guard).
+    let s = PlasmaUiState.new_demo(.Dark)
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    s.recovery_key_revealed = true
+    s.recovery_key_input.set("EsTx secret recovery key")
+    s.backup_pass_input.set("hunter2")
+    s.composer.set_multiline("Private draft on account 1")
+    let priv_att = StagedAttachment {
+        room_id: "!hq_general:plasma.chat",
+        file_path: "/tmp/secret.txt",
+        filename: "secret.txt",
+        mime: "text/plain",
+    }
+    s.staged_attachment = .Some(priv_att.clone())
+    s.staged_attachments_by_room.insert("!hq_general:plasma.chat", priv_att)
+    s.pending_sends.push(PendingSend { local_id: 1u64, room_id: "!hq_general:plasma.chat", body: "secret" })
+    s.cached_link_previews.insert(r"!hq_general:plasma.chat:$ev1", plasma.model.LinkPreview { url: "https://plasmahq.dev", title: "Secret" })
+    on(mut s, .SwitchAccountProfile { profile_id: "acct_demo_work" }, mut cmds)
+    assert s.account_registry.active_profile_id == .Some("acct_demo_work")
+    assert !s.recovery_key_revealed
+    assert s.recovery_key_input.value.is_empty()
+    assert s.backup_pass_input.value.is_empty()
+    assert s.composer.value.is_empty()
+    assert s.staged_attachment.is_none()
+    assert s.staged_attachments_by_room.is_empty()
+    assert s.pending_sends.is_empty()
+    assert s.cached_link_previews.is_empty()
+
+    // Live-mode safety guard: switching MUST refuse to spoof identity when !demo_mode
+    s.demo_mode = false
+    let prev_uid = current_user_id(s)
+    on(mut s, .SwitchAccountProfile { profile_id: "acct_demo_main" }, mut cmds)
+    assert s.account_registry.active_profile_id == .Some("acct_demo_work")
+    assert current_user_id(s) == prev_uid
+    s.demo_mode = true
+    // Add profiles up to MAX_ACCOUNT_PROFILES (5) and verify 6th is rejected
+    for i in 3u64..8u64 {
+        let hs = "https://hs"
+        std.text.push_u64(mut hs, i)
+        hs.push(".example")
+        let uid = "@u"
+        std.text.push_u64(mut uid, i)
+        uid.push(":example")
+        s.acct_hs_field.set(hs)
+        s.acct_uid_field.set(uid)
+        s.acct_name_field.set("User")
+        on(mut s, .AddAccountProfile, mut cmds)
+    }
+    assert s.account_registry.profiles.len() == plasma.model.MAX_ACCOUNT_PROFILES
+}
+
+test "phase 3 UI: Calendar Events, Availability Grids, Kanban Task Board, Voice Player, Custom Emotes, Collections & Account Switcher audit cleanly" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    s.now_ms = 1735081900000
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    let cfg_dark = ui.LayoutLintConfig {
+        theme: .Dark,
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW,
+    }
+    let cfg_light = ui.LayoutLintConfig {
+        theme: .Light,
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW,
+    }
+
+    // 1. #general renders Voice Message, Calendar Event, Availability Grid & Polls cleanly
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
+
+    // 2. Voice playback toggle + 1x -> 1.5x -> 2x -> 1x speed cycle
+    on(mut s, .ToggleVoicePlayback { event_id: r"$ev_hq_voice_1" }, mut cmds)
+    assert s.voice_playing_event_id == .Some(r"$ev_hq_voice_1")
+    on(mut s, .CycleVoiceSpeed, mut cmds)
+    assert s.voice_speed_x10 == 15u8
+    on(mut s, .CycleVoiceSpeed, mut cmds)
+    assert s.voice_speed_x10 == 20u8
+    on(mut s, .CycleVoiceSpeed, mut cmds)
+    assert s.voice_speed_x10 == 10u8
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
+
+    // 3. Calendar Event RSVP + RFC 5545 .ics export + Poll -> Event modal
+    let _ = s.drain_actions()
+    on(mut s, .RsvpCalendarEvent { event_id: r"$ev_hq_cal_1", status: .Maybe }, mut cmds)
+    on(mut s, .ExportCalendarIcs { event_id: r"$ev_hq_cal_1" }, mut cmds)
+    let cal_acts = s.drain_actions()
+    let saw_ics = for a in cal_acts {
+        if a is .CopyToClipboard { text } && text.contains("BEGIN:VCALENDAR") && text.contains("BEGIN:VEVENT") { break true }
+    } else {
+        false
+    }
+    assert saw_ics
+    on(mut s, .OpenCreateEventFromPoll { room_id: "!hq_general:plasma.chat", poll_event_id: r"$ev_hq_poll_1" }, mut cmds)
+    assert s.modal == .CreateEvent { room_id: "!hq_general:plasma.chat" }
+    assert !s.event_title_field.value.is_empty()
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
+    on(mut s, .SubmitCreateEvent, mut cmds)
+    assert s.modal == .None
+
+    // 4. When2Meet Schedule toggle + Best Slot -> Create Event modal + Create Schedule modal
+    on(mut s, .ToggleScheduleSlot { event_id: r"$ev_hq_sched_1", slot_idx: 1u64 }, mut cmds)
+    on(mut s, .OpenCreateSchedule { room_id: "!hq_general:plasma.chat" }, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
+    on(mut s, .CloseModal, mut cmds)
+
+    // 5. Kanban Task Board (#roadmap, RoomViewMode.List) at Wide (1440x900) and Narrow (520x760) + Light theme
+    on(mut s, .SelectRoom { room_id: "!hq_roadmap:plasma.chat" }, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
+    on(mut s, .AdvanceTaskColumn { task_id: r"$ev_task_1", next_column: .InProgress }, mut cmds)
+    on(mut s, .OpenCreateTask { room_id: "!hq_roadmap:plasma.chat", source_event_id: .Some(r"$ev_task_1") }, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
+    on(mut s, .SubmitCreateTask, mut cmds)
+    assert s.modal == .None
+
+    let w_nar = ui.Scene.open<PlasmaMsg>(1024, 520.0, 760.0)
+    let sh_nar = ui.FakeShell {}
+    s.mode = .Light
+    let _ = w_nar.step_with(s, mut sh_nar, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w_nar, cfg_light).is_empty()
+    s.mode = .Dark
+
+    // 6. Custom Emotes & Stickers in Emoji Picker + Sticker send
+    on(mut s, .OpenEmojiPicker { event_id: r"$ev_task_1" }, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
+    on(mut s, .SendCustomSticker { room_id: "!hq_roadmap:plasma.chat", body: "Ship It", mxc_uri: "mxc://plasmahq.dev/sticker_ship" }, mut cmds)
+    assert s.modal == .None
+
+    // 7. Personal Collections modal + Home Personal Collection view swap
+    on(mut s, .OpenManagePersonalGroups, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
+    on(mut s, .CloseModal, mut cmds)
+    on(mut s, .SelectHomePersonalGroup { group_id: .Some("pg_daily_focus") }, mut cmds)
+    assert s.selected_space_id.is_none() && s.active_home_personal_group_id == .Some("pg_daily_focus")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
+
+    // 8. Multi-Account Switcher modal
+    on(mut s, .OpenAccountSwitcher, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
+    on(mut s, .CloseModal, mut cmds)
+
+    // 9. Discord-style Events Hub (Space-scoped & Home cross-Space), Space Home Upcoming Events, & direct RSVP + .ics
+    on(mut s, .OpenEventsHub { space_id: .Some("!space_hq:plasma.chat") }, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
+    on(mut s, .SetEventsHubFilter { filter: .Going }, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
+    on(mut s, .RsvpEventInRoom { room_id: "!hq_e2ee:plasma.chat", event_id: r"$ev_e2ee_cal_2", status: .Going }, mut cmds)
+    let _ = s.drain_actions()
+    on(mut s, .ExportEventIcsInRoom { room_id: "!hq_e2ee:plasma.chat", event_id: r"$ev_e2ee_cal_2" }, mut cmds)
+    let hub_acts = s.drain_actions()
+    let saw_hub_ics = for a in hub_acts {
+        if a is .CopyToClipboard { text } && text.contains("DTSTAMP:") && text.contains("Megolm Session Hygiene") { break true }
+    } else {
+        false
+    }
+    assert saw_hub_ics
+    on(mut s, .OpenEventsHub { space_id: .None }, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
+    on(mut s, .CloseModal, mut cmds)
+
+    // Space Home displays Upcoming Events cleanly
+    on(mut s, .SelectSpace { space_id: "!space_hq:plasma.chat" }, mut cmds)
+    on(mut s, .OpenSpaceHome, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg_dark).is_empty()
 }

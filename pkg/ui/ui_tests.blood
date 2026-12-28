@@ -243,12 +243,26 @@ test "selecting channel, typing in composer, and sending appends optimistic loca
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
-    // Select #e2ee-dev (room index 2 in ENGINEERING category index 2)
+    // Switch to Engineering group tab, then select #e2ee-dev (room index 2 in ENGINEERING category index 0)
+    let eng_tab = ui.key("plasma_root")
+        .child("workspace")
+        .child("sidebar")
+        .child("group_strip_wrap")
+        .child("group_tabs_row")
+        .child("grp_tab").index(0)
+        .child("btn")
+    w.input_with(mut s, .Activate { id: eng_tab }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let _ = s.drain_actions()
+    // Re-click #e2ee-dev row directly from the Engineering group sidebar
+    on(mut s, .SelectRoom { room_id: "!hq_ui:plasma.chat" }, mut ui.Cmds.new<PlasmaMsg>())
+    let _ = s.drain_actions()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     let e2ee_row = ui.key("plasma_root")
         .child("workspace")
         .child("sidebar")
         .child("channels_scroll")
-        .child("cat_block").index(2)
+        .child("cat_block").index(0)
         .child("chan_row").index(2)
     w.input_with(mut s, .Activate { id: e2ee_row }, draw, on_scene)
     assert s.selected_room_id == .Some("!hq_e2ee:plasma.chat")
@@ -306,6 +320,8 @@ test "reply, edit, toggle reaction, and redact message flows" {
     // Room opens at the bottom; page up so message 0's header and actions are visible.
     w.input_with(mut s, .Key { key: .PageUp, mods: ui.Mods {} }, draw, on_scene)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .PageUp, mods: ui.Mods {} }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
     // 1. Toggle existing reaction 🔥 on message 0 ($ev_hq_1)
@@ -338,6 +354,7 @@ test "reply, edit, toggle reaction, and redact message flows" {
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
 
+    let main_before_reply = main_timeline_items(s, "!hq_general:plasma.chat").len()
     let comp_id = composer_field_id()
     w.input_with(mut s, .Focus { id: comp_id }, draw, on_scene)
     assert w.edit_field_with(mut s, comp_id, type_change(0, "Confirmed on Linux Vulkan!"), draw, on_scene)
@@ -350,12 +367,13 @@ test "reply, edit, toggle reaction, and redact message flows" {
     assert s.reply_to is .None
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
-    // 3. Select our newly sent main-timeline message (main_timeline_items index 4), click Edit, save updated body
+    // 3. Select our newly sent main-timeline message (tail of main_timeline_items), click Edit, save updated body
     let main_after_reply = main_timeline_items(s, "!hq_general:plasma.chat")
-    assert main_after_reply.len() == 5
-    let own_ev_id = main_after_reply[4].event_id.clone()
+    assert main_after_reply.len() == main_before_reply + 1
+    let own_ix = main_after_reply.len() - 1
+    let own_ev_id = main_after_reply[own_ix].event_id.clone()
     let own_msg_card = messages_scroll_id()
-        .child("msg_group").index(4)
+        .child("msg_group").index(own_ix)
     w.input_with(mut s, .Activate { id: own_msg_card }, draw, on_scene)
     assert s.selected_event_id == .Some(own_ev_id.clone())
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
@@ -972,6 +990,10 @@ test "Thread Side Panel open, reply, close, and layout audit at 1440x900 and 128
     let w = ui.Scene.open<PlasmaMsg>(512, 1280.0, 800.0)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Page up so message 3 ($ev_hq_4) and its "2 replies" pill are scrolled into view.
+    w.input_with(mut s, .Key { key: .PageUp, mods: ui.Mods {} }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
     // Click "2 replies" pill on message 3 ($ev_hq_4)
     let th_pill = messages_scroll_id()
@@ -1099,17 +1121,18 @@ test "Light Alabaster and Dark Obsidian full audits at 1440x900 and 1280x800 wit
     let _ = w_l1.step_with(s_light, mut sh_l1, ui.OutlineText {}, draw)
     assert_clean_layout(w_l1, s_light.mode)
 
-    // Switch to #e2ee-dev to render the NEW MESSAGES unread divider in Light mode at 1280x800
+    // Switch to Engineering group -> #e2ee-dev to render the NEW MESSAGES unread divider in Light mode at 1280x800
     let w_l2 = ui.Scene.open<PlasmaMsg>(512, 1280.0, 800.0)
     let sh_l2 = ui.FakeShell {}
     let _ = w_l2.step_with(s_light, mut sh_l2, ui.OutlineText {}, draw)
-    let e2ee_row = ui.key("plasma_root")
+    let eng_tab = ui.key("plasma_root")
         .child("workspace")
         .child("sidebar")
-        .child("channels_scroll")
-        .child("cat_block").index(2)
-        .child("chan_row").index(2)
-    w_l2.input_with(mut s_light, .Activate { id: e2ee_row }, draw, on_scene)
+        .child("group_strip_wrap")
+        .child("group_tabs_row")
+        .child("grp_tab").index(0)
+        .child("btn")
+    w_l2.input_with(mut s_light, .Activate { id: eng_tab }, draw, on_scene)
     let _ = w_l2.step_with(s_light, mut sh_l2, ui.OutlineText {}, draw)
     assert w_l2.rect_of(unread_divider_id()) is .Some(_)
     assert_clean_layout(w_l2, s_light.mode)
@@ -2414,8 +2437,10 @@ test "Settings Notifications manages separate room & DM defaults and one-shot Ap
 test "Highlighting or selecting head and continuation messages causes 0.0pt layout shift" {
     let s = PlasmaUiState.new_demo(.Dark)
     s.snapshot.sas = .None
+    request_timeline_scroll(mut s, .ToEvent { event_id: r"$ev_hq_2" })
     let w = ui.Scene.open<PlasmaMsg>(1024, 1440.0, 900.0)
     let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert_clean_layout(w, s.mode)
 

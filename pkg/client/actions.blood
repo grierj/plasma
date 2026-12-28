@@ -24,9 +24,14 @@ priv fn confirmed(mut store: plasma.store.PlasmaStore, mgr: E2eeManager, room: s
     store.set_meta("echo:$id", "$ts") catch { err => fail Error.Store { err } }
     store.append_event(room, id, mgr.user_id, kind, ts, raw, plain) catch { err => fail Error.Store { err } }
     if plain is .Some(dec) {
-        index_message_json(mut store, room, id, mgr.user_id, ts, dec)?
-    } else if kind == "m.room.message" {
-        index_message_json(mut store, room, id, mgr.user_id, ts, raw)?
+        let merged = merge_outer_relates_to(raw, dec)
+        index_message_json(mut store, room, id, mgr.user_id, ts, merged)?
+        ingest_relations_and_mentions(mut store, room, id, mgr.user_id, ts, merged, mgr.user_id)?
+    } else {
+        if kind == "m.room.message" {
+            index_message_json(mut store, room, id, mgr.user_id, ts, raw)?
+        }
+        ingest_relations_and_mentions(mut store, room, id, mgr.user_id, ts, raw, mgr.user_id)?
     }
 }
 
@@ -165,6 +170,11 @@ pub fn PlasmaEngine.redact_message(mut e: PlasmaEngine, room_id: str, event_id: 
     let ts = now_ms()
     let content = "{\"redacts\":${q(event_id)},\"reason\":${q(reason)}}"
     e.store.delete_search_event(event_id) catch { err => fail Error.Store { err } }
+    let was_state_cal = (try e.store.is_state_calendar_event(room_id, event_id)).ok() ?? false
+    e.store.delete_calendar_event(room_id, event_id) catch { err => fail Error.Store { err } }
+    if was_state_cal {
+        let _ = try plasma.matrix.send_state_event(mut e.mc, room_id, plasma.model.EVENT_CALENDAR, event_id, "{}")
+    }
     confirmed(mut e.store, mgr, room_id, id, ts, "m.room.redaction", content, .None)?
     e.store.append_audit_entry(plasma.model.AuditLogEntry {
         event_id: id,
@@ -228,8 +238,12 @@ pub fn PlasmaEngine.create_space(mut e: PlasmaEngine, name: str, topic: str) -> 
 }
 
 pub fn PlasmaEngine.join_room(mut e: PlasmaEngine, room_id_or_alias: str) -> str needs { http.Client, std.sys.Fs } fails { Error } {
+    e.join_room_with_via(room_id_or_alias, [])?
+}
+
+pub fn PlasmaEngine.join_room_with_via(mut e: PlasmaEngine, room_id_or_alias: str, via: [str]) -> str needs { http.Client, std.sys.Fs } fails { Error } {
     if e.e2ee.is_none() { fail .NotLoggedIn }
-    let id = plasma.matrix.join_room(mut e.mc, room_id_or_alias) catch { err => fail Error.Matrix { err } }
+    let id = plasma.matrix.join_room_with_via(mut e.mc, room_id_or_alias, via) catch { err => fail Error.Matrix { err } }
     let state = plasma.matrix.get_room_state(mut e.mc, id) catch { err => fail Error.Matrix { err } }
     let had_meta = has_room_meta(mut e.store, id)?
     let was_direct_inv = stored_invite_is_direct(mut e.store, id)?

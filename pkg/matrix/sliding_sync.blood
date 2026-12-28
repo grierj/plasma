@@ -5,6 +5,7 @@ pub struct SlidingSyncParams {
     pub to_device_since: Option<str> = .None
     pub timeout_ms: u64 = 1000
     pub timeline_limit: u64 = 20
+    pub room_subscriptions: Vec<str> = []
 }
 
 priv fn write_required_state_pair(mut w: std.json.Writer, kind: str, state_key: str) {
@@ -37,10 +38,46 @@ priv fn sliding_sync_body(params: SlidingSyncParams) -> str {
     write_required_state_pair(mut w, "m.room.encryption", "")
     write_required_state_pair(mut w, "m.room.create", "")
     write_required_state_pair(mut w, "m.room.power_levels", "")
+    write_required_state_pair(mut w, "m.room.join_rules", "")
+    write_required_state_pair(mut w, plasma.model.EVENT_CUSTOM_ROLES, "")
+    write_required_state_pair(mut w, "m.space.child", "*")
+    write_required_state_pair(mut w, "m.space.parent", "*")
+    write_required_state_pair(mut w, plasma.model.EVENT_SPACE_GROUPS, "*")
+    write_required_state_pair(mut w, plasma.model.EVENT_ROOM_VIEW, "")
+    write_required_state_pair(mut w, plasma.model.EVENT_SPACE_HOME, "")
+    write_required_state_pair(mut w, plasma.model.EVENT_ROOM_EMOTES, "")
+    write_required_state_pair(mut w, plasma.model.EVENT_CALENDAR, "*")
     write_required_state_pair(mut w, "m.room.member", r"$ME")
     w.end_array()
     w.end_object()
     w.end_object()
+    if !params.room_subscriptions.is_empty() {
+        w.key("room_subscriptions")
+        w.begin_object()
+        for rid in params.room_subscriptions {
+            if rid.is_empty() { continue }
+            w.key(rid)
+            w.begin_object()
+            w.field_u64("timeline_limit", params.timeline_limit)
+            w.key("required_state")
+            w.begin_array()
+            write_required_state_pair(mut w, "m.room.name", "")
+            write_required_state_pair(mut w, "m.room.topic", "")
+            write_required_state_pair(mut w, "m.room.create", "")
+            write_required_state_pair(mut w, "m.room.encryption", "")
+            write_required_state_pair(mut w, plasma.model.EVENT_CUSTOM_ROLES, "")
+            write_required_state_pair(mut w, "m.space.child", "*")
+            write_required_state_pair(mut w, "m.space.parent", "*")
+            write_required_state_pair(mut w, plasma.model.EVENT_SPACE_GROUPS, "*")
+            write_required_state_pair(mut w, plasma.model.EVENT_ROOM_VIEW, "")
+            write_required_state_pair(mut w, plasma.model.EVENT_SPACE_HOME, "")
+            write_required_state_pair(mut w, plasma.model.EVENT_ROOM_EMOTES, "")
+            write_required_state_pair(mut w, plasma.model.EVENT_CALENDAR, "*")
+            w.end_array()
+            w.end_object()
+        }
+        w.end_object()
+    }
     w.key("extensions")
     w.begin_object()
     w.key("to_device")
@@ -50,7 +87,18 @@ priv fn sliding_sync_body(params: SlidingSyncParams) -> str {
         w.field_str("since", td_since)
     }
     w.end_object()
-    for ext in ["e2ee", "account_data", "typing", "receipts"] {
+    w.key("account_data")
+    w.begin_object()
+    w.field_bool("enabled", true)
+    w.key("lists")
+    w.begin_array()
+    w.str("all")
+    w.end_array()
+    if !params.room_subscriptions.is_empty() {
+        w.field("rooms", params.room_subscriptions)
+    }
+    w.end_object()
+    for ext in ["e2ee", "typing", "receipts"] {
         w.key(ext)
         w.begin_object()
         w.field_bool("enabled", true)
@@ -86,6 +134,7 @@ pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error 
         otks_count: Map.new()
     }
     let ephemerals: Map<str, Vec<RawMatrixEvent>> = Map.new()
+    let room_account_data: Map<str, Vec<RawMatrixEvent>> = Map.new()
     if n.get("extensions") is .Some(ext) {
         if ext.get("to_device") is .Some(td) {
             if td.get("events") is .Some(evs) { out.to_device = event_array(evs)? }
@@ -103,6 +152,16 @@ pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error 
         }
         if ext.get("account_data") is .Some(ad) {
             if ad.get("global") is .Some(global) { out.account_data = event_array(global)? }
+            if ad.get("rooms") is .Some(ad_rooms) && ad_rooms.is_object() {
+                let it = ad_rooms.fields()
+                while it.next(ad_rooms) is .Some(f) {
+                    let rid = f.key_str()
+                    let evs = event_array(f.value)?
+                    let list = room_account_data.remove(rid) ?? []
+                    for ev in move evs { list.push(move ev) }
+                    room_account_data.insert(rid, list)
+                }
+            }
         }
         collect_room_ephemerals(ext, "typing", mut ephemerals)?
         collect_room_ephemerals(ext, "receipts", mut ephemerals)?
@@ -133,6 +192,7 @@ pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error 
             }
             let limited = if r.get("limited") is .Some(v) { v.as_bool() ?? false } else { false }
             let room_eph = ephemerals.remove(rid) ?? []
+            let room_ad = room_account_data.remove(rid) ?? []
             let has_unreads = r.get("notification_count").is_some() || r.get("highlight_count").is_some()
             out.joined.push(JoinedRoomSync {
                 room_id: rid,
@@ -144,10 +204,12 @@ pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error 
                 notification_count: number_field(r, "notification_count"),
                 highlight_count: number_field(r, "highlight_count"),
                 has_unread_counts: has_unreads,
+                account_data_events: room_ad,
             })
         }
     }
     ephemerals.for_each { rid, evs =>
+        let room_ad = room_account_data.remove(rid) ?? []
         out.joined.push(JoinedRoomSync {
             room_id: rid.clone(),
             state_events: [],
@@ -158,7 +220,13 @@ pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error 
             notification_count: 0,
             highlight_count: 0,
             has_unread_counts: false,
+            account_data_events: room_ad,
         })
+    }
+    // Keep remaining room-scoped account data separate from joined rooms so account-data-only
+    // updates NEVER synthesize phantom joined rooms with defaulted `is_encrypted: false` or clobber invites.
+    room_account_data.for_each { rid, ad_evs =>
+        out.room_account_data.insert(rid.clone(), ad_evs.clone())
     }
     out
 }

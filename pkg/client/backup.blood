@@ -46,6 +46,14 @@ pub fn PlasmaEngine.backup_inbound_sessions(mut e: PlasmaEngine) -> u64
         return 0
     }
     let devices = e.store.load_all_device_keys() catch { err => fail Error.Store { err } }
+    // Pre-index devices by curve25519_key so backup runs in O(S + D) instead of O(S * D).
+    let dev_by_curve: Map<str, (str, str, bool)> = Map.new()
+    for dev in devices {
+        let is_ver = (dev.verified || dev.trust == .VerifiedCrossSigned) && !dev.blacklisted
+        dev_by_curve.insert(dev.curve25519_key.clone(), (dev.ed25519_key.clone(), dev.user_id.clone(), is_ver))
+    }
+    let own_curve = mgr.account.identity_curve25519_b64()
+    let own_ed = mgr.account.identity_ed25519_b64()
 
     let by_room: Map<str, Vec<str>> = Map.new()
     let total: u64 = 0
@@ -53,7 +61,14 @@ pub fn PlasmaEngine.backup_inbound_sessions(mut e: PlasmaEngine) -> u64
         let .Ok(igs) = try plasma.crypto.InboundGroupSession.unpickle(mgr.pickle_key, row.pickle) else { continue }
         let first_idx = igs.first_known_index()
         let exported = igs.export_at(first_idx) catch { err => fail crypto_error(err) }
-        let (ed_key, resolved_owner) = lookup_ed25519_for_curve(mgr, devices, row.sender_key)
+        let (ed_key, resolved_owner, curve_verified): (str, str, bool) = if row.sender_key == own_curve {
+            (own_ed.clone(), mgr.user_id.clone(), true)
+        } else {
+            match dev_by_curve.get_view(row.sender_key) {
+                .Some(d) => (d.0.clone(), d.1.clone(), d.2)
+                .None => ("", "", false)
+            }
+        }
         let owner_meta = e.store.get_meta("owner:${row.sender_key}:${row.session_id}") catch { err => fail Error.Store { err } }
         let owner_uid = owner_meta ?? resolved_owner
 
@@ -75,15 +90,7 @@ pub fn PlasmaEngine.backup_inbound_sessions(mut e: PlasmaEngine) -> u64
         let eph = secret()?
         let enc = plasma.crypto.encrypt_backup_session(backup_pub, eph, inner_w.finish()) catch { err => fail crypto_error(err) }
 
-        let sender_is_verified = row.sender_key == mgr.account.identity_curve25519_b64()
-        if !sender_is_verified {
-            for dev in devices {
-                if dev.curve25519_key == row.sender_key && (dev.verified || dev.trust == .VerifiedCrossSigned) && !dev.blacklisted {
-                    sender_is_verified = true
-                    break
-                }
-            }
-        }
+        let sender_is_verified = curve_verified
 
         let sess_w = std.json.Writer.new()
         sess_w.begin_object()

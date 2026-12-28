@@ -33,6 +33,7 @@ pub enum EngineCmd {
     SearchMessages { query: str, room_id: Option<str> }
     SendAttachment { local_id: u64 = 0, req: AttachmentUpload }
     SendAttachmentPath { local_id: u64 = 0, room_id: str, file_path: str }
+    SendTextAttachment { local_id: u64 = 0, room_id: str, filename: str, body_text: str }
     FetchDecryptedMedia { media: plasma.model.MediaInfo }
     FetchLightboxMedia { media: plasma.model.MediaInfo }
     DownloadMedia { media: plasma.model.MediaInfo, dest_dir: str }
@@ -40,7 +41,7 @@ pub enum EngineCmd {
     BackupSessions
     RestoreRecoveryKey { recovery_key: str }
     SaveCustomRoles { room_id: str, roles: Vec<plasma.model.CustomRole> }
-    ApplyRoleTemplate { space_id: str, template: plasma.model.SpaceRoleTemplate }
+    ApplyRoleTemplate { space_id: str, template: plasma.model.SpaceRoleTemplate, include_nested_groups: bool = true, target_room_ids: Vec<str> = [] }
     SetPushLevel { room_id: str, level: plasma.model.PushLevel }
     ApplyPushLevelToScope { scope: plasma.model.NotificationScope, level: plasma.model.PushLevel }
     SearchDirectory { query: str }
@@ -62,6 +63,31 @@ pub enum EngineCmd {
     StartDirectChat { user_id: str }
     FetchLinkPreview { room_id: str, event_id: str, url: str }
     LoadEventContext { room_id: str, event_id: str }
+    CreatePoll { room_id: str, question: str, options: Vec<str>, max_selections: u64, disclosed: bool, reveal: plasma.model.PollReveal, include_text_fallback: bool, closes_at: Option<i64> = .None }
+    VotePoll { room_id: str, poll_event_id: str, answer_ids: Vec<str> }
+    EndPoll { room_id: str, poll_event_id: str }
+    BackfillPollRelations { room_id: str, poll_event_id: str }
+    FetchSpaceHierarchy { space_id: str }
+    FollowGroup { space_id: str, group_id: str, join_channel_ids: Vec<str> }
+    UnfollowGroup { space_id: str, group_id: str, also_mute: bool }
+    SaveFavoriteGroups { favorite_groups: Vec<plasma.model.FavoriteGroupRef> }
+    CreateGroup { root_space_id: str, name: str, icon: str, description: str, policy: plasma.model.GroupPolicy }
+    UpdateGroup { root_space_id: str, group_id: str, policy: plasma.model.GroupPolicy, icon: str, description: str, archived: bool, sort_order: str }
+    DeleteGroup { root_space_id: str, group_id: str }
+    MoveChannelToGroup { root_space_id: str, room_id: str, target_group_id: Option<str> }
+    SaveSpaceHome { space_id: str, config: plasma.model.SpaceHomeConfig }
+    SetRoomView { room_id: str, config: plasma.model.RoomViewConfig }
+    CreateForumPost { room_id: str, title: str, body: str, tags: Vec<str> }
+    CreateCalendarEvent { room_id: str, title: str, description: str, location: str, start_ts: i64, end_ts: i64, source_poll_id: Option<str> = .None }
+    RsvpCalendarEvent { room_id: str, event_id: str, status: plasma.model.RsvpStatus }
+    CreateScheduleGrid { room_id: str, title: str, day_labels: Vec<str>, slot_labels: Vec<str> }
+    SubmitScheduleAvail { room_id: str, schedule_event_id: str, bitmask: u64 }
+    CreateTask { room_id: str, title: str, description: str, column: plasma.model.TaskColumn, assignee: str, tags: Vec<str>, source_event_id: Option<str> = .None }
+    UpdateTask { room_id: str, task_event_id: str, column: Option<plasma.model.TaskColumn>, assignee: Option<str> }
+    SavePersonalGroups { groups: Vec<plasma.model.PersonalGroup> }
+    SendSticker { room_id: str, body: str, mxc_uri: str }
+    MarkMentionRead { room_id: str, event_id: str }
+    MarkAllMentionsRead
     Shutdown
 }
 
@@ -184,9 +210,13 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
             return [.LoggedOut]
         }
         .SyncNow => {
-            if !e.sync_once_counted(timeout)? {
+            let sync_changed = e.sync_once_counted(timeout)?
+            let hydrated = (try e.backfill_pending_polls(1)).ok() ?? 0u64
+            if !sync_changed && hydrated == 0 {
                 return []
             }
+            let now = now_ms()
+            let _ = try e.store.set_meta("last_clock_ms", "$now")
         }
         .SendMessage { local_id, room_id, body, reply_to } => {
             let ev_id = e.send_message(room_id, body, reply_to)?
@@ -255,6 +285,20 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
             sent_ok = .Some((local_id, room_id.clone(), ev_id.clone()))
             extra_events.push(.SendResult { local_id, room_id: room_id.clone(), event_id: .Some(ev_id), error: .None })
         }
+        .SendTextAttachment { local_id, room_id, filename, body_text } => {
+            let req = AttachmentUpload {
+                room_id: room_id.clone(),
+                data: std.bytes.of_str(body_text),
+                filename: if filename.trim().is_empty() { "message.txt" } else { filename.trim() },
+                mime: "text/plain",
+                msgtype: "m.file",
+                width: 0u32,
+                height: 0u32,
+            }
+            let ev_id = e.send_attachment(req)?
+            sent_ok = .Some((local_id, room_id.clone(), ev_id.clone()))
+            extra_events.push(.SendResult { local_id, room_id: room_id.clone(), event_id: .Some(ev_id), error: .None })
+        }
         .FetchDecryptedMedia { media } => return [.MediaReady { mxc_uri: media.url.clone(), data: e.fetch_decrypted_media(media)? }]
         .FetchLightboxMedia { media } => return [.LightboxMediaReady { mxc_uri: media.url.clone(), data: e.fetch_decrypted_media(media)? }]
         .DownloadMedia { media, dest_dir } => {
@@ -274,7 +318,9 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
             notice = .Some("Restored $count encrypted room key sessions")
         }
         .SaveCustomRoles { room_id, roles } => e.save_custom_roles(room_id, roles)?
-        .ApplyRoleTemplate { space_id, template } => { let _ = e.apply_role_template_to_space(space_id, template)? }
+        .ApplyRoleTemplate { space_id, template, include_nested_groups, target_room_ids } => {
+            let _ = e.apply_role_template_to_space(space_id, template, include_nested_groups, target_room_ids)?
+        }
         .SetPushLevel { room_id, level } => e.set_room_push_level(room_id, level)?
         .ApplyPushLevelToScope { scope, level } => {
             let count = e.apply_push_level_to_scope(scope, level)?
@@ -343,6 +389,94 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
                 message: msg,
             })
         }
+        .CreatePoll { room_id, question, options, max_selections, disclosed, reveal, include_text_fallback, closes_at } => {
+            let _ = e.create_poll(room_id, question, options, max_selections, disclosed, reveal, include_text_fallback, closes_at)?
+        }
+        .VotePoll { room_id, poll_event_id, answer_ids } => {
+            let _ = e.vote_poll(room_id, poll_event_id, answer_ids)?
+        }
+        .EndPoll { room_id, poll_event_id } => {
+            let _ = e.end_poll(room_id, poll_event_id)?
+        }
+        .BackfillPollRelations { room_id, poll_event_id } => {
+            let _ = e.backfill_poll_relations(room_id, poll_event_id)?
+        }
+        .FetchSpaceHierarchy { space_id } => {
+            let _ = e.fetch_space_hierarchy(space_id)?
+        }
+        .FollowGroup { space_id, group_id, join_channel_ids } => {
+            let joined = e.follow_group(space_id, group_id, join_channel_ids)?
+            if joined > 0 {
+                notice = .Some("Followed group and joined $joined channel(s)")
+            }
+        }
+        .UnfollowGroup { space_id, group_id, also_mute } => {
+            e.unfollow_group(space_id, group_id, also_mute)?
+        }
+        .SaveFavoriteGroups { favorite_groups } => {
+            e.save_favorite_groups(favorite_groups)?
+        }
+        .CreateGroup { root_space_id, name, icon, description, policy } => {
+            let _ = e.create_group(root_space_id, name, icon, description, policy)?
+            notice = .Some("Group created")
+        }
+        .UpdateGroup { root_space_id, group_id, policy, icon, description, archived, sort_order } => {
+            e.update_group(root_space_id, group_id, policy, icon, description, archived, sort_order)?
+            notice = .Some("Group updated")
+        }
+        .DeleteGroup { root_space_id, group_id } => {
+            let moved = e.delete_group(root_space_id, group_id)?
+            notice = .Some(if moved > 0 { "Deleted group and moved $moved channel(s) to Home" } else { "Group deleted" })
+        }
+        .MoveChannelToGroup { root_space_id, room_id, target_group_id } => {
+            e.move_channel_to_group(root_space_id, room_id, target_group_id)?
+            notice = .Some("Moved channel")
+        }
+        .SaveSpaceHome { space_id, config } => {
+            e.save_space_home(space_id, config)?
+            notice = .Some("Space Home updated")
+        }
+        .SetRoomView { room_id, config } => {
+            e.set_room_view(room_id, config)?
+            notice = .Some("Channel view updated")
+        }
+        .CreateForumPost { room_id, title, body, tags } => {
+            let _ = e.create_forum_post(room_id, title, body, tags)?
+        }
+        .CreateCalendarEvent { room_id, title, description, location, start_ts, end_ts, source_poll_id } => {
+            let _ = e.create_calendar_event(room_id, title, description, location, start_ts, end_ts, source_poll_id)?
+            notice = .Some("Event scheduled")
+        }
+        .RsvpCalendarEvent { room_id, event_id, status } => {
+            let _ = e.rsvp_calendar_event(room_id, event_id, status)?
+        }
+        .CreateScheduleGrid { room_id, title, day_labels, slot_labels } => {
+            let _ = e.create_schedule_grid(room_id, title, day_labels, slot_labels)?
+            notice = .Some("Availability grid posted")
+        }
+        .SubmitScheduleAvail { room_id, schedule_event_id, bitmask } => {
+            let _ = e.submit_schedule_avail(room_id, schedule_event_id, bitmask)?
+        }
+        .CreateTask { room_id, title, description, column, assignee, tags, source_event_id } => {
+            let _ = e.create_task(room_id, title, description, column, assignee, tags, source_event_id)?
+            notice = .Some("Task created")
+        }
+        .UpdateTask { room_id, task_event_id, column, assignee } => {
+            let _ = e.update_task(room_id, task_event_id, column, assignee)?
+        }
+        .SavePersonalGroups { groups } => {
+            e.save_personal_groups(groups)?
+            notice = .Some("Personal collections updated")
+        }
+        .SendSticker { room_id, body, mxc_uri } => {
+            let _ = e.send_sticker(room_id, body, mxc_uri)?
+        }
+        .MarkMentionRead { room_id, event_id } => {
+            e.mark_mention_read(room_id, event_id)?
+        }
+        .MarkAllMentionsRead => {
+            e.mark_all_mentions_read()?
+        }
         .Shutdown => return [.Stopped]
     }
     let snap = e.snapshot() catch {
@@ -406,27 +540,25 @@ pub fn run_worker_with_key(
         let now = now_ms()
         let sync_due = e.e2ee.is_some() && last_sync_ms > 0 && now - last_sync_ms >= 2000
         let timeout: u64 = 0
-        let cmd: EngineCmd = if sync_due {
-            timeout = 1000
-            .SyncNow
-        } else {
-            match cmd_rx.recv_timeout(delay) {
-                .Err(.Closed) => return
-                .Err(.Timeout) => {
-                    if e.e2ee.is_none() { continue }
-                    timeout = 1000
-                    .SyncNow
-                }
-                .Ok(command) => command
+        // Always check for queued user commands first so slow sync/backfill never starves UI actions.
+        let wait_ns: u64 = if sync_due { 1000000u64 } else { delay }
+        let cmd: EngineCmd = match cmd_rx.recv_timeout(wait_ns) {
+            .Err(.Closed) => return
+            .Err(.Timeout) => {
+                if e.e2ee.is_none() { continue }
+                timeout = 1000
+                .SyncNow
             }
+            .Ok(command) => command
         }
         if cmd is .Shutdown { return }
-        if cmd is .SyncNow { last_sync_ms = now_ms() }
+        let is_sync_cmd = cmd is .SyncNow
         let send_meta: Option<(u64, str)> = match cmd {
             .SendMessage { local_id, room_id, .. } => .Some((local_id, room_id.clone()))
             .SendThreadReply { local_id, room_id, .. } => .Some((local_id, room_id.clone()))
             .SendAttachment { local_id, req } => .Some((local_id, req.room_id.clone()))
             .SendAttachmentPath { local_id, room_id, .. } => .Some((local_id, room_id.clone()))
+            .SendTextAttachment { local_id, room_id, .. } => .Some((local_id, room_id.clone()))
             _ => .None
         }
         let events = dispatch(mut e, cmd, timeout) catch {
@@ -467,7 +599,8 @@ pub fn run_worker_with_key(
             if event is .Error { .. } { had_err = true }
             if evt_tx.send(event).is_err() { return }
         }
-        if cmd is .SyncNow {
+        if is_sync_cmd {
+            last_sync_ms = now_ms()
             delay = if had_err { std.num.min(delay * 2, 8000000000) } else { 250000000 }
         }
     }

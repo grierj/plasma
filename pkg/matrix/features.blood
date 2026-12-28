@@ -165,6 +165,76 @@ pub fn get_space_hierarchy(mut c: MatrixClient, space_id: str, limit: u64) -> st
     get_json(c, path, query)?
 }
 
+/// Parses a Matrix `/hierarchy` JSON payload into normalized `DiscoveredRoom` entries,
+/// extracting child Spaces, rooms, names, topics, `via` servers, sort orders, and `suggested` flags.
+pub fn parse_space_hierarchy(root_space_id: str, raw_json: str) -> Vec<plasma.model.DiscoveredRoom> fails { Error } {
+    let doc = document(raw_json)?
+    let out: Vec<plasma.model.DiscoveredRoom> = []
+    let .Some(rooms) = doc.root().get("rooms") else { return out }
+    if !rooms.is_array() { return out }
+
+    let meta_by_room: Map<str, (str, str, bool)> = Map.new()
+    let it = rooms.elems()
+    while it.next(rooms) is .Some(r) {
+        let rid = string_field(r, "room_id") ?? ""
+        if rid.is_empty() { continue }
+        let name = string_field(r, "name") ?? ""
+        let topic = string_field(r, "topic") ?? ""
+        let rtype = string_field(r, "room_type") ?? ""
+        meta_by_room.insert(rid.clone(), (name, topic, rtype == "m.space"))
+    }
+
+    let it2 = rooms.elems()
+    while it2.next(rooms) is .Some(r) {
+        let parent_id = string_field(r, "room_id") ?? ""
+        if parent_id.is_empty() { continue }
+        let .Some(children) = r.get("children_state") else { continue }
+        if !children.is_array() { continue }
+        let cit = children.elems()
+        while cit.next(children) is .Some(ce) {
+            let etype = string_field(ce, "type") ?? ""
+            if etype != "m.space.child" { continue }
+            let child_id = string_field(ce, "state_key") ?? ""
+            if child_id.is_empty() || child_id == parent_id { continue }
+            let .Some(content) = ce.get("content") else { continue }
+            let via = strings(content, "via")
+            if via.is_empty() { continue }
+            let order = string_field(content, "order") ?? ""
+            let suggested = bool_field(content, "suggested")
+            let (name, topic, is_space) = meta_by_room.get_cloned(child_id) ?? ("", "", false)
+            out.push(plasma.model.DiscoveredRoom {
+                space_id: root_space_id.clone(),
+                room_id: child_id,
+                name,
+                topic,
+                is_space,
+                parent_id: parent_id.clone(),
+                sort_order: order,
+                suggested,
+                via,
+            })
+        }
+    }
+    out
+}
+
+/// Checks `/_matrix/client/versions` for Matrix v1.20+ stable delayed-events support.
+pub fn supports_delayed_events(c: MatrixClient) -> bool needs { http.Client } {
+    let raw = (try get_json(c, "/_matrix/client/versions")).ok() ?? ""
+    if raw.is_empty() { return false }
+    let doc = std.json.Doc.parse(raw) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if root.get("versions") is .Some(vers) && vers.is_array() {
+        let it = vers.elems()
+        while it.next(vers) is .Some(v) {
+            if v.as_str() is .Some(vs) {
+                if vs == "v1.20" || vs == "v1.21" || vs == "v1.22" { return true }
+            }
+        }
+    }
+    false
+}
+
 pub fn set_room_alias(mut c: MatrixClient, alias: str, room_id: str) needs { http.Client } fails { Error } {
     let path = "/_matrix/client/v3/directory/room/${component(alias)}"
     let _ = request_json(mut c, .Put, path, "", .Some(string_object("room_id", room_id)))?

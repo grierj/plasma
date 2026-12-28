@@ -62,22 +62,33 @@ priv fn recipient_id(dev: plasma.model.DeviceInfo) -> str {
 }
 
 priv fn recipients(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClient, mut store: plasma.store.PlasmaStore,
-    members: [str], shared: Vec<str>) -> Vec<plasma.model.DeviceInfo> needs { http.Client, std.sys.Fs } fails { Error } {
+    members: [str], shared_set: Set<str>) -> Vec<plasma.model.DeviceInfo> needs { http.Client, std.sys.Fs } fails { Error } {
     let query: Vec<str> = []
+    let query_set: Set<str> = Set.new()
     for user in members {
-        let known = user == mgr.user_id && !shared.is_empty()
-        for dev in store.load_device_keys(user) catch { err => fail Error.Store { err } } {
-            if shared.contains(recipient_id(dev)) { known = true }
+        let known = user == mgr.user_id && !shared_set.is_empty()
+        if !known {
+            for dev in store.load_device_keys(user) catch { err => fail Error.Store { err } } {
+                if shared_set.contains(recipient_id(dev)) {
+                    known = true
+                    break
+                }
+            }
         }
-        if !known && !query.contains(user) { query.push(user.clone()) }
+        if !known && !query_set.contains(user) {
+            let _ = query_set.insert(user.clone())
+            query.push(user.clone())
+        }
     }
     query_and_store_devices(mut mgr, mut mc, mut store, query)?
     let out: Vec<plasma.model.DeviceInfo> = []
     for user in members {
         let raw = store.get_meta("active:$user") catch { err => fail Error.Store { err } }
         let ids = std.json.decode<Vec<str>>(raw ?? "[]") ?? []
+        let active_set: Set<str> = Set.new()
+        for aid in ids { let _ = active_set.insert(aid.clone()) }
         for dev in store.load_device_keys(user) catch { err => fail Error.Store { err } } {
-            if dev.blacklisted || !ids.contains(dev.device_id) { continue }
+            if dev.blacklisted || !active_set.contains(dev.device_id) { continue }
             if user == mgr.user_id && dev.device_id == mgr.device_id { continue }
             out.push(dev.clone())
         }
@@ -117,11 +128,16 @@ pub fn encrypt_room_event(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClie
             }
         }
     }
-    let devices = recipients(mut mgr, mut mc, mut store, member_user_ids, shared)?
-    let desired: Vec<str> = []
-    for dev in devices { desired.push(recipient_id(dev)) }
+    let shared_set: Set<str> = Set.new()
+    for id in shared { let _ = shared_set.insert(id.clone()) }
+    let devices = recipients(mut mgr, mut mc, mut store, member_user_ids, shared_set)?
+    let desired_set: Set<str> = Set.new()
+    for dev in devices { let _ = desired_set.insert(recipient_id(dev)) }
     for id in shared {
-        if !desired.contains(id) { previous = .None }
+        if !desired_set.contains(id) {
+            previous = .None
+            break
+        }
     }
     let sender = mgr.account.identity_curve25519_b64()
     let group = match previous {
@@ -129,6 +145,7 @@ pub fn encrypt_room_event(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClie
         .None => {
             created = now_ms
             shared.clear()
+            shared_set.clear()
             let fresh = new_group()?
             let inbound = plasma.crypto.InboundGroupSession.from_session_key(fresh.session_key()) catch { err => fail crypto_error(err) }
             store.set_meta("owner:$sender:${fresh.session_id()}", mgr.user_id) catch { err => fail Error.Store { err } }
@@ -139,10 +156,12 @@ pub fn encrypt_room_event(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClie
     // Share room key per missing device; isolate single-device failures (e.g., exhausted OTKs on an
     // abandoned device) so one broken device cannot break encrypted sending for healthy recipients.
     for dev in devices {
-        if shared.contains(recipient_id(dev)) { continue }
+        let rid_dev = recipient_id(dev)
+        if shared_set.contains(rid_dev) { continue }
         let share_res = try share_group(mgr, mut mc, mut store, dev, group, room_id, now_ms)
         if share_res is .Ok(_) {
-            shared.push(recipient_id(dev))
+            let _ = shared_set.insert(rid_dev.clone())
+            shared.push(rid_dev)
         }
     }
     let cipher = group.encrypt(room_payload(room_id, event_type, content_json)) catch { err => fail crypto_error(err) }

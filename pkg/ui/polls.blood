@@ -1,0 +1,992 @@
+namespace plasma.ui
+
+priv fn paint_bar_quad(x0: f32, y0: f32, x1: f32, y1: f32, ink: ui.Color, mut c: ui.canvas.Ctx) {
+    c.tri_solid(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x0, y1), ink, 0u32)
+    c.tri_solid(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), ink, 0u32)
+}
+
+/// Draws a crisp 3-bar poll chart vector icon inside `[0..size, 0..size]`.
+pub fn paint_poll_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let w = size * 0.19
+    let y_bot = size * 0.86
+    paint_bar_quad(size * 0.14, y_bot - size * 0.40, size * 0.14 + w, y_bot, ink, mut c)
+    paint_bar_quad(size * 0.41, y_bot - size * 0.72, size * 0.41 + w, y_bot, ink, mut c)
+    paint_bar_quad(size * 0.68, y_bot - size * 0.54, size * 0.68 + w, y_bot, ink, mut c)
+}
+
+/// Returns the active group ID for `space_id` (`None` means Home).
+pub fn active_group_for_space(s: PlasmaUiState, space_id: str) -> Option<str> {
+    let .Some(gid) = s.selected_group_by_space.get_cloned(space_id) else { return .None }
+    if gid.is_empty() { return .None }
+    // Verify the group still exists and is followed (or Default) in the active space.
+    for sp in s.snapshot.spaces {
+        if sp.space_id == space_id {
+            for g in sp.groups {
+                if g.group_id == gid && !g.archived && (g.followed || g.policy is .Default) {
+                    return .Some(gid)
+                }
+            }
+            break
+        }
+    }
+    .None
+}
+
+/// Returns the display label of a room's group inside its parent Space, if any.
+pub fn group_name_for_room(snap: plasma.model.UiSnapshot, room: plasma.model.RoomSummary) -> str {
+    let .Some(sid) = room.parent_space_id else { return "" }
+    for sp in snap.spaces {
+        if sp.space_id != sid { continue }
+        for g in sp.groups {
+            if g.channel_ids.contains(room.room_id) {
+                return g.name.clone()
+            }
+        }
+        if !sp.groups.is_empty() {
+            return "Home"
+        }
+    }
+    ""
+}
+
+/// Draws an inline MSC3381 / Plasma interactive Poll card inside the message timeline or thread panel.
+pub fn draw_poll_card(
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
+    item: plasma.model.TimelineItem,
+    poll: plasma.model.PollView,
+    avail_w: f32,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let card_w = std.num.min<f32>(std.num.max<f32>(200.0, avail_w), 520.0)
+    let me_id = current_user_id(s)
+    let is_pending = item.pending_local_echo
+    let deadline_passed = match poll.closes_at {
+        .Some(dl) => dl > 0 && s.now_ms > 0 && s.now_ms >= dl
+        .None => false
+    }
+    let eff_closed = poll.closed || deadline_passed
+    let can_interact = !eff_closed && !is_pending
+    let can_close = can_interact && (poll.creator == me_id || room.power_levels.can_redact(me_id))
+    let is_multi = poll.max_selections > 1
+    let draft_sel: Vec<str> = s.poll_draft_choices.get_cloned(poll.poll_id) ?? poll.my_selections.clone()
+    let expanded_voters = s.poll_expanded_voters.contains(poll.poll_id)
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(if poll.closed { p.border } else { p.accent_border }),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_12),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_HEADER, ui.FACE_BOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
+    let badge_closed_st = v.style(ui.Style {
+        bg: .Some(p.amber_tint),
+        border_w: 1.0,
+        border: .Some(p.amber),
+        corners: .Capsule,
+        radius: R_PILL,
+        pad: ui.Insets.xy(SPACE_8, SPACE_2),
+    })
+    let badge_closed_txt = v.style(ui.Style {
+        color: .Some(p.amber),
+        font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let opt_idle_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_8),
+    })
+    let opt_sel_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.accent),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_8),
+    })
+    let opt_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+    })
+    let opt_pct_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD),
+    })
+    let radio_off_st = v.style(ui.Style {
+        bg: .Some(p.input_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: if is_multi { R_XS } else { R_PILL },
+    })
+    let radio_on_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        border_w: 1.0,
+        border: .Some(p.accent),
+        radius: if is_multi { R_XS } else { R_PILL },
+    })
+    let check_txt_st = v.style(ui.Style {
+        color: .Some(p.on_accent),
+        font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let bar_track_st = v.style(ui.Style {
+        bg: .Some(p.code_bg),
+        corners: .Capsule,
+        radius: R_PILL,
+    })
+    let bar_fill_mine_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        corners: .Capsule,
+        radius: R_PILL,
+    })
+    let bar_fill_other_st = v.style(ui.Style {
+        bg: .Some(p.text_muted),
+        corners: .Capsule,
+        radius: R_PILL,
+    })
+    let foot_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD)
+    })
+    let vote_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD
+    ))
+    let voter_line_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_MICRO, ui.FACE_REGULAR),
+    })
+
+    let mode_lbl = if is_multi {
+        let m = "Choose up to "
+        std.text.push_u64(mut m, poll.max_selections)
+        m
+    } else {
+        "Choose one"
+    }
+    let reveal_lbl = if poll.closed {
+        "Final results"
+    } else if poll.kind is .Undisclosed || poll.reveal is .AfterClose {
+        "Results after poll ends"
+    } else if poll.reveal is .AfterVote {
+        if poll.show_results { "Results visible" } else { "Results after voting" }
+    } else {
+        "Live results"
+    }
+    let sub_line = if is_pending {
+        "Sending poll…"
+    } else {
+        "${mode_lbl} · ${reveal_lbl}"
+    }
+    let opt_cap: u64 = std.num.max<f32>(16.0, (card_w - 110.0) / 7.2).to_u64()
+    let bar_max_w = std.num.max<f32>(100.0, card_w - SPACE_48)
+
+    v.col("poll_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_8, style: card_st }) { mut v =>
+        v.row("poll_hdr", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            v.canvas_static("poll_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                paint_poll_icon(p.accent, 14.0, mut c)
+            }
+            v.text_box("poll_q", poll.question, .Fill, .Hug, title_st)
+            if poll.closed {
+                v.row("closed_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: badge_closed_st }) { mut v =>
+                    v.text("lbl", "Closed", badge_closed_txt)
+                }
+            }
+        }
+        v.text("poll_sub", sub_line, sub_st)
+
+        v.col("poll_opts", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+            for oi in 0..poll.options.len() {
+                let opt = poll.options[oi]
+                let is_picked = if is_multi && !poll.closed {
+                    draft_sel.contains(opt.id)
+                } else {
+                    opt.voted_by_me
+                }
+                let row_st = if is_picked { opt_sel_st } else { opt_idle_st }
+                v.col_at("poll_opt", oi, ui.Box { w: .Fill, gap: SPACE_4, style: row_st }) { mut v =>
+                    if can_interact {
+                        v.on_click(.TogglePollChoice { poll_id: poll.poll_id.clone(), option_id: opt.id.clone() })
+                    }
+                    v.row("opt_top", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                        v.col("mark", ui.Box { w: .Fixed { pt: SPACE_16 }, h: .Fixed { pt: SPACE_16 }, align: .Center, justify: .Center, style: if is_picked { radio_on_st } else { radio_off_st } }) { mut v =>
+                            if is_picked {
+                                v.text("chk", "✓", check_txt_st)
+                            }
+                        }
+                        v.text("lbl", ellipsize(opt.text, opt_cap), opt_lbl_st)
+                        v.space()
+                        if poll.show_results {
+                            let stat = ""
+                            std.text.push_u64(mut stat, opt.count)
+                            stat.push(" · ")
+                            std.text.push_u64(mut stat, opt.pct)
+                            stat.push("%")
+                            v.text("stat", stat, opt_pct_st)
+                        }
+                    }
+                    if poll.show_results {
+                        let frac = (opt.pct.to_f32()) / 100.0
+                        let fill_w = if opt.count == 0 {
+                            0.0
+                        } else {
+                            std.num.max<f32>(SPACE_8, bar_max_w * frac)
+                        }
+                        v.row("bar_track", ui.Box { w: .Fixed { pt: bar_max_w }, h: .Fixed { pt: SPACE_6 }, style: bar_track_st }) { mut v =>
+                            if fill_w > 0.0 {
+                                v.rect("bar_fill", ui.Box {
+                                    w: .Fixed { pt: std.num.min<f32>(fill_w, bar_max_w) },
+                                    h: .Fixed { pt: SPACE_6 },
+                                    style: if opt.voted_by_me { bar_fill_mine_st } else { bar_fill_other_st },
+                                })
+                            }
+                        }
+                        if expanded_voters && !opt.voters.is_empty() {
+                            let vnames: Vec<str> = []
+                            for vo in opt.voters {
+                                vnames.push(if vo.display_name.is_empty() { vo.user_id.clone() } else { vo.display_name.clone() })
+                            }
+                            v.text_box("voters", ellipsize(std.text.join(vnames, ", "), 72), .Fill, .Hug, voter_line_st)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Footer actions: voter count toggle, deadline/sync status, multi-select Submit Vote, Withdraw, End Poll
+        let voters_lbl = ""
+        std.text.push_u64(mut voters_lbl, poll.total_voters)
+        voters_lbl.push(if poll.total_voters == 1 { " voter" } else { " voters" })
+        let dl_lbl = plasma.model.poll_deadline_label(poll.closes_at, s.now_ms, poll.closed)
+        if !dl_lbl.is_empty() && !poll.closed {
+            voters_lbl.push(" · ")
+            voters_lbl.push(dl_lbl)
+        }
+        if poll.incomplete_results {
+            voters_lbl.push(" · Syncing votes…")
+        }
+
+        v.row("poll_foot", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+            if poll.show_results && poll.total_voters > 0 {
+                v.button_box("voters_btn", voters_lbl, .Hug, .Fixed { pt: CTRL_SM }, foot_btn_st, .TogglePollVoters { poll_id: poll.poll_id.clone() })
+            } else {
+                v.text("voters_lbl", voters_lbl, sub_st)
+            }
+            v.space()
+            if can_interact && is_multi {
+                let dirty = draft_sel != poll.my_selections
+                if dirty {
+                    v.button_box("vote_submit_btn", "Vote", .Hug, .Fixed { pt: CTRL_SM }, vote_btn_st, .SubmitPollVote { poll_id: poll.poll_id.clone() })
+                }
+            }
+            if can_interact && !poll.my_selections.is_empty() {
+                v.button_box("withdraw_btn", "Withdraw", .Hug, .Fixed { pt: CTRL_SM }, foot_btn_st, .WithdrawPollVote { poll_id: poll.poll_id.clone() })
+            }
+            if can_close {
+                v.button_box("end_poll_btn", "End", .Hug, .Fixed { pt: CTRL_SM }, foot_btn_st, .EndPoll { poll_id: poll.poll_id.clone() })
+            }
+            if !is_pending && poll.show_results && !poll.options.is_empty() && card_w >= 340.0 {
+                v.button_box("poll_to_ev_btn", "→ Event", .Hug, .Fixed { pt: CTRL_SM }, foot_btn_st, .OpenCreateEventFromPoll { room_id: room.room_id.clone(), poll_event_id: poll.poll_id.clone() })
+            }
+        }
+    }
+}
+
+priv fn on_poll_question_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .PollQuestionChanged(move ch)
+}
+
+priv fn on_group_search_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .GroupSearchChanged(move ch)
+}
+
+/// Modal for creating an MSC3381 + `dev.plasmahq.poll` poll with quick-start templates.
+pub fn draw_create_poll_modal(s: PlasmaUiState, room_id: str, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let target_name = room_id.clone()
+    let target_enc = false
+    for r in s.snapshot.rooms {
+        if r.room_id == room_id {
+            target_name = if r.kind is .DirectMessage { "@${r.name}" } else { "#${r.name}" }
+            target_enc = r.is_encrypted
+            break
+        }
+    }
+    let card_st = modal_card_style(p, mut v)
+    let input_st = modal_input_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_MD)
+    let q_spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: CTRL_MD },
+        font: .Some(ui.Font.sized(TYPE_BODY, ui.FACE_REGULAR)),
+        style: input_st,
+    }
+    let lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD),
+    })
+    let tpl_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_primary, R_PILL, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD)
+    })
+    let opt_rm_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.coral_tint, p.text_secondary, R_MD, SPACE_8, SPACE_4, TYPE_UI, ui.FACE_BOLD)
+    })
+    let opt_add_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.accent, R_MD, SPACE_12, SPACE_4, TYPE_UI, ui.FACE_SEMIBOLD)
+    })
+    let toggle_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_8),
+    })
+    let toggle_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+    })
+    let pill_on_st = v.style(pill_button_style(
+        p.accent_tint, p.hover_bg, p.accent, R_PILL, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD
+    ))
+    let pill_off_st = v.style(pill_button_style(
+        p.elevated_bg, p.hover_bg, p.text_muted, R_PILL, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD
+    ))
+    let primary_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_16, SPACE_6, TYPE_UI, ui.FACE_BOLD
+    ))
+    let cancel_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_16, SPACE_6, TYPE_UI, ui.FACE_SEMIBOLD)
+    })
+
+    let reveal_label = match s.poll_reveal {
+        .AfterVote => "After vote"
+        .Always => "Always"
+        .AfterClose => "After end"
+    }
+
+    let enc_tag = if target_enc { "Encrypted · MSC3381" } else { "MSC3381 compatible" }
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header("Create a Poll", "Posting in ${ellipsize(target_name, 22)} · ${enc_tag}", p, mut v)
+
+        v.row("poll_templates", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+            v.text("tlbl", "Quick start:", lbl_st)
+            v.button_box("tpl_yn", "Yes / No", .Hug, .Fixed { pt: CTRL_SM }, tpl_btn_st, .ApplyPollTemplate { template_id: "yes_no" })
+            v.button_box("tpl_day", "Pick a day", .Hug, .Fixed { pt: CTRL_SM }, tpl_btn_st, .ApplyPollTemplate { template_id: "pick_day" })
+            v.button_box("tpl_game", "Game night", .Hug, .Fixed { pt: CTRL_SM }, tpl_btn_st, .ApplyPollTemplate { template_id: "game_night" })
+        }
+
+        v.col("poll_q_group", ui.Box { w: .Fill, gap: SPACE_4 }) { mut v =>
+            v.text("qlbl", "QUESTION", lbl_st)
+            v.text_field("poll_q_input", "Ask your group a question…", s.poll_question_field, q_spec, on_poll_question_change)
+        }
+
+        v.col("poll_opts_group", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+            v.text("olbl", "OPTIONS (2–10)", lbl_st)
+            let opt_count = s.poll_option_fields.len()
+            let show_cap = std.num.min(opt_count, plasma.model.POLL_MAX_OPTIONS)
+            let list_h = std.num.min<f32>((show_cap.to_f32()) * (CTRL_MD + SPACE_6), 216.0)
+            v.scroll("poll_opts_scroll", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: SPACE_6 }) { mut v =>
+                for oi in 0..show_cap {
+                    let ph = "Option "
+                    std.text.push_u64(mut ph, oi + 1)
+                    let idx_copy = oi
+                    v.row_at("poll_opt_row", oi, ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                        v.text_field("opt_in", ph, s.poll_option_fields[oi], q_spec) { move ch =>
+                            .PollOptionChanged { index: idx_copy, change: move ch }
+                        }
+                        if opt_count > 2 {
+                            v.button_box("opt_rm", "×", .Fixed { pt: CTRL_MD }, .Fixed { pt: CTRL_MD }, opt_rm_st, .RemovePollOption { index: oi })
+                        }
+                    }
+                }
+            }
+            if opt_count < plasma.model.POLL_MAX_OPTIONS {
+                v.row("add_opt_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                    v.button_box("add_opt_btn", "+ Add option", .Hug, .Fixed { pt: CTRL_SM }, opt_add_st, .AddPollOption)
+                }
+            }
+        }
+
+        v.row("poll_settings_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            v.row("multi_box", ui.Box { w: .Fill, align: .Center, gap: SPACE_6, style: toggle_st }) { mut v =>
+                v.text("lbl", "Multi-select", toggle_lbl_st)
+                v.space()
+                v.button_box("multi_btn", if s.poll_multi_select { "On" } else { "Off" }, .Hug, .Fixed { pt: CTRL_SM }, if s.poll_multi_select { pill_on_st } else { pill_off_st }, .TogglePollMultiSelect)
+            }
+            v.row("rev_box", ui.Box { w: .Fill, align: .Center, gap: SPACE_6, style: toggle_st }) { mut v =>
+                v.text("lbl", "Results", toggle_lbl_st)
+                v.space()
+                v.button_box("rev_btn", reveal_label, .Hug, .Fixed { pt: CTRL_SM }, pill_on_st, .CyclePollReveal)
+            }
+        }
+
+        let dl_label = match s.poll_deadline_hours {
+            1u64 => "1 hour"
+            24u64 => "24 hours"
+            72u64 => "3 days"
+            168u64 => "7 days"
+            _ => "No deadline"
+        }
+        let dl_hint = if s.poll_deadline_hours > 0 && s.snapshot.delayed_events_supported && !target_enc {
+            "Deadline (server auto-close)"
+        } else {
+            "Deadline"
+        }
+        v.row("dl_box", ui.Box { w: .Fill, align: .Center, gap: SPACE_8, style: toggle_st }) { mut v =>
+            v.text("lbl", dl_hint, toggle_lbl_st)
+            v.space()
+            v.button_box("dl_btn", dl_label, .Hug, .Fixed { pt: CTRL_SM }, if s.poll_deadline_hours > 0 { pill_on_st } else { pill_off_st }, .CyclePollDeadline)
+        }
+
+        v.row("fb_box", ui.Box { w: .Fill, align: .Center, gap: SPACE_8, style: toggle_st }) { mut v =>
+            v.text("lbl", "Also post plain-text fallback for minimal clients", toggle_lbl_st)
+            v.space()
+            v.button_box("fb_btn", if s.poll_include_fallback { "On" } else { "Off" }, .Hug, .Fixed { pt: CTRL_SM }, if s.poll_include_fallback { pill_on_st } else { pill_off_st }, .TogglePollTextFallback)
+        }
+
+        v.row("poll_actions", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            v.space()
+            v.button_box("cancel_btn", "Cancel", .Hug, .Fixed { pt: CTRL_MD }, cancel_st, .CloseModal)
+            v.button_box("create_btn", "Create Poll", .Hug, .Fixed { pt: CTRL_MD }, primary_st, .SubmitCreatePoll)
+        }
+    }
+}
+
+/// Modal for browsing, following, and unfollowing Groups ("Group subs") inside a Matrix Space.
+pub fn draw_browse_groups_modal(s: PlasmaUiState, space_id: str, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let input_st = modal_input_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_MD)
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: CTRL_MD },
+        font: .Some(ui.Font.sized(TYPE_BODY, ui.FACE_REGULAR)),
+        style: input_st,
+    }
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_12),
+    })
+    let icon_box_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: R_MD,
+    })
+    let icon_txt_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.aligned(TYPE_UI, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_HEADER, ui.FACE_BOLD),
+    })
+    let desc_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_MICRO, ui.FACE_MEDIUM),
+    })
+    let follow_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_12, SPACE_4, TYPE_UI, ui.FACE_BOLD
+    ))
+    let following_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.coral_tint, p.text_secondary, R_MD, SPACE_12, SPACE_4, TYPE_UI, ui.FACE_SEMIBOLD)
+    })
+    let open_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        ..pill_button_style(p.accent_tint, p.hover_bg, p.accent, R_MD, SPACE_12, SPACE_4, TYPE_UI, ui.FACE_BOLD)
+    })
+
+    let space_name = "Community"
+    let groups: Vec<plasma.model.GroupSummary> = []
+    for sp in s.snapshot.spaces {
+        if sp.space_id == space_id {
+            space_name = sp.name.clone()
+            groups = sp.groups.clone()
+            break
+        }
+    }
+    let is_admin = can_manage_space(s, space_id)
+    let q = ascii_lower(s.group_search_field.value.trim())
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header(
+            "${space_name} · Groups",
+            "Follow groups to show their tabs above your channel list. Unfollowing never leaves rooms.",
+            p,
+            mut v,
+        )
+
+        v.row("group_toolbar", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+            v.text_field("group_search_in", "Filter groups…", s.group_search_field, spec, on_group_search_change)
+            v.button_box("grp_refresh", "Refresh", .Hug, .Fixed { pt: CTRL_MD }, following_btn_st, .RefreshSpaceHierarchy { space_id: space_id.clone() })
+            if is_admin {
+                v.button_box("grp_new_btn", "+ New", .Hug, .Fixed { pt: CTRL_MD }, follow_btn_st, .OpenCreateGroup { space_id: space_id.clone() })
+            }
+        }
+
+        v.scroll("groups_list", ui.Box { w: .Fill, h: .Hug, max_h: 360.0, gap: SPACE_8 }) { mut v =>
+            // Home shortcut row
+            v.row("home_group_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_12, style: row_st }) { mut v =>
+                v.col("ico", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: icon_box_st }) { mut v =>
+                    v.text("t", "H", icon_txt_st)
+                }
+                v.col("info", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                    v.text("nm", "Home", name_st)
+                    v.text("ds", "Main channels for ${space_name}", desc_st)
+                }
+                v.button_box("open_home", "View", .Hug, .Fixed { pt: CTRL_SM }, open_btn_st, .SelectGroup { space_id: space_id.clone(), group_id: .None })
+            }
+
+            let shown: u64 = 0
+            let archived_count: u64 = 0
+            for gi in 0..groups.len() {
+                let g = groups[gi]
+                if g.archived {
+                    archived_count += 1
+                    if !s.show_archived_groups { continue }
+                }
+                if !q.is_empty() && !ascii_lower(g.name).contains(q) && !ascii_lower(g.description).contains(q) {
+                    continue
+                }
+                let badge = if !g.icon.is_empty() { ellipsize(g.icon, 3) } else { initials_of(g.name) }
+                let total_ch = std.num.max(g.channel_ids.len(), g.discoverable_channel_ids.len())
+                let ch_cnt = ""
+                std.text.push_u64(mut ch_cnt, total_ch)
+                ch_cnt.push(if total_ch == 1 { " channel" } else { " channels" })
+                let unjoined_sug: u64 = 0
+                for sid in g.suggested_channel_ids {
+                    if !g.channel_ids.contains(sid) { unjoined_sug += 1 }
+                }
+                if unjoined_sug > 0 {
+                    ch_cnt.push(" · ")
+                    std.text.push_u64(mut ch_cnt, unjoined_sug)
+                    ch_cnt.push(" suggested to join")
+                }
+                if g.archived {
+                    ch_cnt.push(" · Archived")
+                } else if g.policy is .Default {
+                    ch_cnt.push(" · Default tab")
+                } else if g.is_private {
+                    ch_cnt.push(" · Private")
+                } else if g.policy is .Suggested {
+                    ch_cnt.push(" · Suggested")
+                }
+                if !g.is_joined {
+                    ch_cnt.push(" · Not joined")
+                }
+                let is_fol = g.followed || g.policy is .Default
+                v.row_at("grp_row", gi, ui.Box { w: .Fill, align: .Center, gap: SPACE_8, style: row_st }) { mut v =>
+                    v.col("ico", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: icon_box_st }) { mut v =>
+                        v.text("t", badge, icon_txt_st)
+                    }
+                    v.col("info", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                        v.text("nm", ellipsize(g.name, 20), name_st)
+                        if !g.description.is_empty() {
+                            v.text_box("ds", ellipsize(g.description, 48), .Fill, .Hug, desc_st)
+                        }
+                        v.text_box("mt", ch_cnt, .Fill, .Hug, meta_st)
+                    }
+                    let is_fav = plasma.model.is_favorite_group(s.snapshot.favorite_groups.view_of(), space_id, g.group_id)
+                    if !g.archived {
+                        v.button_box(
+                            "fav_g",
+                            if is_fav { "★" } else { "☆" },
+                            .Hug,
+                            .Fixed { pt: CTRL_SM },
+                            if is_fav { open_btn_st } else { following_btn_st },
+                            .ToggleFavoriteGroup { space_id: space_id.clone(), group_id: g.group_id.clone() },
+                        )
+                    }
+                    if is_admin {
+                        v.button_box("edit_g", "Edit", .Hug, .Fixed { pt: CTRL_SM }, following_btn_st, .OpenEditGroup { space_id: space_id.clone(), group_id: g.group_id.clone() })
+                    }
+                    if is_fol {
+                        v.button_box("open_g", "View", .Hug, .Fixed { pt: CTRL_SM }, open_btn_st, .SelectGroup { space_id: space_id.clone(), group_id: .Some(g.group_id.clone()) })
+                        if !(g.policy is .Default) {
+                            v.button_box("unfol_g", "Unfollow", .Hug, .Fixed { pt: CTRL_SM }, following_btn_st, .UnfollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), also_mute: false })
+                        }
+                    } else if unjoined_sug > 0 {
+                        v.button_box("fol_sug_g", "Follow + Join (${unjoined_sug})", .Hug, .Fixed { pt: CTRL_SM }, follow_btn_st, .FollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), join_suggested: true })
+                        v.button_box("fol_only_g", "Follow", .Hug, .Fixed { pt: CTRL_SM }, open_btn_st, .FollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), join_suggested: false })
+                    } else {
+                        v.button_box("fol_g", "Follow", .Hug, .Fixed { pt: CTRL_SM }, follow_btn_st, .FollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), join_suggested: false })
+                    }
+                }
+                shown += 1
+            }
+            if shown == 0 && !q.is_empty() {
+                v.text("no_grp", "No groups match your search.", desc_st)
+            }
+            if archived_count > 0 {
+                v.row("arch_toggle_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                    v.button_box("arch_tog", if s.show_archived_groups { "Hide archived groups" } else { "Show archived (${archived_count})" }, .Hug, .Fixed { pt: CTRL_SM }, following_btn_st, .ToggleShowArchivedGroups)
+                }
+            }
+        }
+    }
+}
+
+/// Modal for managing cross-Space Favorite Groups pinned to the Home & Messages view switcher.
+pub fn draw_manage_favorite_groups_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_MD)
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_12),
+    })
+    let sec_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_MICRO, ui.FACE_BOLD),
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_BOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
+    let star_on_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        ..pill_button_style(p.accent_tint, p.hover_bg, p.accent, R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD)
+    })
+    let star_off_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD)
+    })
+    let ord_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_primary, R_MD, SPACE_6, SPACE_2, TYPE_CAPTION, ui.FACE_BOLD)
+    })
+
+    let resolved = plasma.model.resolve_favorite_groups(s.snapshot.favorite_groups.view_of(), s.snapshot.spaces.view_of())
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header(
+            "Home Favorite Groups",
+            "Pin groups from any Space into Home & Messages for instant view swapping (Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+Down).",
+            p,
+            mut v,
+        )
+
+        v.scroll("fav_groups_scroll", ui.Box { w: .Fill, h: .Hug, max_h: 380.0, gap: SPACE_8 }) { mut v =>
+            if !resolved.is_empty() {
+                v.text("pinned_hdr", "PINNED IN HOME (ORDER)", sec_lbl_st)
+                for fi in 0..resolved.len() {
+                    let rf = resolved[fi]
+                    let slot_num = fi + 2
+                    v.row_at("fav_ord_row", fi, ui.Box { w: .Fill, align: .Center, gap: SPACE_8, style: row_st }) { mut v =>
+                        v.col("info", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                            v.text("nm", ellipsize("${rf.group.name} (${rf.space_name})", 32), name_st)
+                            v.text("kb", if slot_num <= 9 { "Tab ${slot_num} · Ctrl+${slot_num}" } else { "Tab ${slot_num}" }, sub_st)
+                        }
+                        if fi > 0 {
+                            v.button_box("mv_up", "▲", .Fixed { pt: CTRL_SM }, .Fixed { pt: CTRL_SM }, ord_btn_st, .ReorderFavoriteGroup { space_id: rf.space_id.clone(), group_id: rf.group.group_id.clone(), delta: -1 })
+                        }
+                        if fi + 1 < resolved.len() {
+                            v.button_box("mv_dn", "▼", .Fixed { pt: CTRL_SM }, .Fixed { pt: CTRL_SM }, ord_btn_st, .ReorderFavoriteGroup { space_id: rf.space_id.clone(), group_id: rf.group.group_id.clone(), delta: 1 })
+                        }
+                        v.button_box("unpin", "Pinned ★", .Hug, .Fixed { pt: CTRL_SM }, star_on_st, .ToggleFavoriteGroup { space_id: rf.space_id.clone(), group_id: rf.group.group_id.clone() })
+                    }
+                }
+            }
+
+            v.text("all_hdr", "ALL GROUPS ACROSS SPACES", sec_lbl_st)
+            let any_avail = false
+            for si in 0..s.snapshot.spaces.len() {
+                let sp = s.snapshot.spaces[si]
+                for gi in 0..sp.groups.len() {
+                    let g = sp.groups[gi]
+                    if g.archived { continue }
+                    any_avail = true
+                    let is_fav = plasma.model.is_favorite_group(s.snapshot.favorite_groups.view_of(), sp.space_id, g.group_id)
+                    let r_key = si * 100u64 + gi
+                    v.row_at("avail_grp_row", r_key, ui.Box { w: .Fill, align: .Center, gap: SPACE_8, style: row_st }) { mut v =>
+                        v.col("info", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                            v.text("nm", ellipsize(g.name, 26), name_st)
+                            v.text("sp", ellipsize(sp.name, 26), sub_st)
+                        }
+                        v.button_box(
+                            "tog_fav",
+                            if is_fav { "★ Pinned" } else { "☆ Pin to Home" },
+                            .Hug,
+                            .Fixed { pt: CTRL_SM },
+                            if is_fav { star_on_st } else { star_off_st },
+                            .ToggleFavoriteGroup { space_id: sp.space_id.clone(), group_id: g.group_id.clone() },
+                        )
+                    }
+                }
+            }
+            if !any_avail {
+                v.text("no_groups_avail", "Create or join a Space with Groups to pin them into Home.", sub_st)
+            }
+        }
+    }
+}
+
+/// Modal for the Global Mentions Inbox (aggregates mentions & replies across encrypted & unencrypted rooms).
+pub fn draw_mentions_inbox_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_MD)
+    let tab_on_st = v.style(pill_button_style(
+        p.accent_tint, p.hover_bg, p.accent, R_PILL, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD
+    ))
+    let tab_off_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_PILL, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD)
+    })
+    let row_unread_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_12),
+    })
+    let row_read_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_12),
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_BOLD),
+    })
+    let loc_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_SEMIBOLD),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_REGULAR),
+    })
+    let empty_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.aligned(TYPE_UI, ui.FACE_REGULAR, .Center),
+        text_align: .Some(.Center),
+    })
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header("Mentions Inbox", "Direct mentions and replies across all rooms and groups (including E2EE)", p, mut v)
+
+        v.row("mentions_bar", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            v.button_box("flt_all", "All", .Hug, .Fixed { pt: CTRL_SM }, if !s.mentions_just_me { tab_on_st } else { tab_off_st }, .SetMentionsFilter { just_me: false })
+            v.button_box("flt_me", "Just me", .Hug, .Fixed { pt: CTRL_SM }, if s.mentions_just_me { tab_on_st } else { tab_off_st }, .SetMentionsFilter { just_me: true })
+            v.space()
+            v.button_box("mark_all_btn", "Mark all read", .Hug, .Fixed { pt: CTRL_SM }, tab_off_st, .MarkAllMentionsRead)
+        }
+
+        let m_count: u64 = 0
+        for mi in 0..s.snapshot.mentions.len() {
+            if !(s.mentions_just_me && s.snapshot.mentions[mi].kind is .Room) { m_count += 1 }
+        }
+        let scroll_h = if m_count == 0 { 64.0 } else { std.num.min<f32>((m_count.to_f32()) * 72.0, 380.0) }
+        v.scroll("mentions_list", ui.Box { w: .Fill, h: .Fixed { pt: scroll_h }, gap: SPACE_8 }) { mut v =>
+            let shown: u64 = 0
+            for mi in 0..s.snapshot.mentions.len() {
+                let m = s.snapshot.mentions[mi]
+                if s.mentions_just_me && m.kind is .Room { continue }
+                if shown >= 50 { break }
+                let loc = "#${m.room_name}"
+                if !m.group_name.is_empty() {
+                    loc.push(" · ")
+                    loc.push(m.group_name)
+                }
+                let tag = match m.kind {
+                    .Direct => "@you"
+                    .Reply => "reply"
+                    .Room => "@room"
+                }
+                v.col_at("mention_row", mi, ui.Box { w: .Fill, gap: SPACE_4, style: if m.is_read { row_read_st } else { row_unread_st } }) { mut v =>
+                    v.on_click(.JumpToMention {
+                        room_id: m.room_id.clone(),
+                        event_id: m.event_id.clone(),
+                        space_id: m.space_id.clone(),
+                        group_id: m.group_id.clone(),
+                    })
+                    v.row("m_top", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                        v.text("who", ellipsize(m.sender_name, 22), hdr_st)
+                        v.text("loc", ellipsize(loc, 26), loc_st)
+                        v.space()
+                        v.text("tag", tag, loc_st)
+                    }
+                    v.text("body", ellipsize(m.body, 74), body_st)
+                }
+                shown += 1
+            }
+            if shown == 0 {
+                v.text_box("empty_mentions", "All caught up — no matching mentions.", .Fill, .Hug, empty_st)
+            }
+        }
+    }
+}
+
+test "Phase 1 Groups, Polls, and Mentions Inbox render with zero layout lint findings and interactive flows work" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let w = ui.Scene.open<PlasmaMsg>(2048, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let cfg = ui.LayoutLintConfig {
+        theme: .Dark,
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW | ui.LINT_CONCENTRIC_RADIUS,
+    }
+
+    // 1. Default workspace with Group strip + inline Polls in #general
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let f_main = ui.lint_layout(w, cfg)
+    if !f_main.is_empty() {
+        for fi in 0..f_main.len() {
+            let f0 = f_main[fi]
+            let _ = dbg("phase1 main finding [${f0.rule.slug()}] node=${f0.node}: ${f0.detail}")
+        }
+        assert false
+    }
+
+    // 2. Narrow sidebar (192pt) collapses group strip into labeled selector with zero overflow
+    s.prefs.sidebar_width = 192.0
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let f_narrow = ui.lint_layout(w, cfg)
+    if !f_narrow.is_empty() {
+        for fi in 0..f_narrow.len() {
+            let f0 = f_narrow[fi]
+            let _ = dbg("phase1 narrow finding [${f0.rule.slug()}] node=${f0.node}: ${f0.detail}")
+        }
+        assert false
+    }
+    s.prefs.sidebar_width = 256.0
+
+    // 3. Switch Group to Engineering -> switches active room to Engineering's first channel
+    let c0 = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .SelectGroup { space_id: "!space_hq:plasma.chat", group_id: .Some("!grp_eng:plasma.chat") }, mut c0)
+    assert s.selected_room_id == .Some("!hq_e2ee:plasma.chat")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg).is_empty()
+
+    // 4. Open Browse Groups modal, follow & unfollow Releases without leaving rooms
+    let rooms_before = s.snapshot.rooms.len()
+    on(mut s, .OpenBrowseGroups, mut c0)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let f_bg = ui.lint_layout(w, cfg)
+    if !f_bg.is_empty() {
+        for fi in 0..f_bg.len() {
+            let f0 = f_bg[fi]
+            let _ = dbg("browse groups finding [${f0.rule.slug()}] node=${f0.node}: ${f0.detail}")
+        }
+        assert false
+    }
+    on(mut s, .FollowGroup { space_id: "!space_hq:plasma.chat", group_id: "!grp_releases:plasma.chat", join_suggested: false }, mut c0)
+    on(mut s, .UnfollowGroup { space_id: "!space_hq:plasma.chat", group_id: "!grp_releases:plasma.chat", also_mute: false }, mut c0)
+    assert s.snapshot.rooms.len() == rooms_before
+    on(mut s, .CloseModal, mut c0)
+
+    // 5. Switch back to Home (#general), vote on reveal-after-vote poll, expand voters, create new poll
+    on(mut s, .SelectGroup { space_id: "!space_hq:plasma.chat", group_id: .None }, mut c0)
+    on(mut s, .SelectRoom { room_id: "!hq_general:plasma.chat" }, mut c0)
+    on(mut s, .TogglePollChoice { poll_id: r"$ev_hq_poll_1", option_id: "opt_2" }, mut c0)
+    on(mut s, .TogglePollVoters { poll_id: r"$ev_hq_poll_1" }, mut c0)
+    if s.snapshot.messages_by_room.get_view("!hq_general:plasma.chat") is .Some(msgs) {
+        let found_voted = false
+        for i in 0..msgs.len() {
+            if msgs[i].event_id == r"$ev_hq_poll_1" {
+                if msgs[i].poll is .Some(pv) {
+                    assert pv.show_results && pv.total_voters == 4
+                    found_voted = true
+                }
+            }
+        }
+        assert found_voted
+    }
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg).is_empty()
+
+    on(mut s, .OpenCreatePoll, mut c0)
+    on(mut s, .ApplyPollTemplate { template_id: "pick_day" }, mut c0)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let f_cp = ui.lint_layout(w, cfg)
+    if !f_cp.is_empty() {
+        for fi in 0..f_cp.len() {
+            let f0 = f_cp[fi]
+            let _ = dbg("create poll finding [${f0.rule.slug()}] node=${f0.node}: ${f0.detail}")
+        }
+        assert false
+    }
+    on(mut s, .SubmitCreatePoll, mut c0)
+    assert s.modal is .None
+
+    // 6. Mentions Inbox modal + JumpToMention switches Space/Group/Room cleanly
+    on(mut s, .OpenMentionsInbox, mut c0)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let f_mi = ui.lint_layout(w, cfg)
+    if !f_mi.is_empty() {
+        for fi in 0..f_mi.len() {
+            let f0 = f_mi[fi]
+            let _ = dbg("mentions inbox finding [${f0.rule.slug()}] node=${f0.node}: ${f0.detail}")
+        }
+        assert false
+    }
+    on(mut s, .JumpToMention {
+        room_id: "!hq_e2ee:plasma.chat",
+        event_id: r"$ev_e2_3",
+        space_id: .Some("!space_hq:plasma.chat"),
+        group_id: .Some("!grp_eng:plasma.chat"),
+    }, mut c0)
+    assert s.modal is .None
+    assert s.selected_room_id == .Some("!hq_e2ee:plasma.chat")
+    assert s.selected_group_by_space.get_cloned("!space_hq:plasma.chat") == .Some("!grp_eng:plasma.chat")
+}

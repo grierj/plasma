@@ -1,7 +1,7 @@
 namespace plasma
 
 priv const MAIN_WIN_ID: u8 = 0u8
-priv const APP_VERSION: str = "0.4.2"
+priv const APP_VERSION: str = "0.5.0"
 
 priv struct AppHost {
     ui: plasma.ui.PlasmaUiState
@@ -119,6 +119,9 @@ priv fn run_headless_render(args: CliArgs, out_path: str) -> u8 needs { std.sys.
     if !sh.is_open() {
         std.sys.Stdio.eprintln("plasma: failed to open headless Vulkan window (check wgpu-native and Vulkan drivers)")
         return 2u8
+    }
+    if state.demo_mode {
+        let _ = seed_demo_gallery_images(mut state, mut sh)
     }
     let w = ui.Scene.open<plasma.ui.PlasmaMsg>(1024, args.width, args.height)
     let f: u64 = 0
@@ -316,6 +319,7 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
         let r = ui.app.Runner.open<u8, plasma.ui.PlasmaMsg>()
         defer r.close()
         r.set_idle_wait_ms(50u64)
+        let last_event_reminder_check_ms: i64 = 0
         loop {
             let dirty = false
             let now_ms = std.sys.Clock.wall().ns / 1_000_000
@@ -339,6 +343,19 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                         }
                     }
                     .Err(_) => break
+                }
+            }
+
+            // Periodic 10-second check for 10-minute pre-start Calendar Event reminders (fires even in quiet rooms).
+            if app.ui.logged_in
+                && !app.ui.demo_mode
+                && !app.ui.snapshot.upcoming_events.is_empty()
+                && now_ms - last_event_reminder_check_ms >= 10000
+            {
+                last_event_reminder_check_ms = now_ms
+                if collect_event_reminder_notifications(mut notif_tracker, app.ui.snapshot, mut pending_notifs, app.ui.prefs, now_ms) is .Some(toast) {
+                    app.ui.toast_text = .Some(toast)
+                    dirty = true
                 }
             }
 
@@ -416,6 +433,7 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                             session_gen += 1
                             timeline_laid_out = false
                             last_presented_scroll_gen = 0u64
+                            notif_tracker.notified_event_reminders.clear()
                             let _ = r.with_window(MAIN_WIN_ID) { mut win =>
                                 release_all_gpu_images(mut app.ui, mut win, mut gpu_cache)
                             }
@@ -457,32 +475,48 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                 }
             }
             // Determine which active-room inline images are currently on-screen (with 240pt lookahead)
-            // so GPU eviction always evicts oldest off-screen images first and scrolling into older
-            // history smoothly edge-triggers loading of newly visible images without thrashing.
+            // without deep-cloning the timeline on every 50ms idle tick.
             let visible_inline_uris: Set<str> = Set.new()
             if app.ui.modal is .ImageLightbox { mxc_uri, .. } && !mxc_uri.is_empty() {
                 let _ = visible_inline_uris.insert(mxc_uri.clone())
             }
             if app.ui.logged_in && !app.ui.demo_mode && timeline_laid_out && app.ui.workspace_view is .Chat {
-                let scroll_id = plasma.ui.messages_scroll_id()
-                if r.rect_of(MAIN_WIN_ID, scroll_id) is .Some(vp) {
-                    if app.ui.selected_room_id is .Some(rid) {
-                        let items = plasma.ui.main_timeline_items(app.ui, rid)
-                        let pad: f32 = 240.0
-                        for i in 0..items.len() {
-                            let item = items[i]
-                            if item.redacted || item.kind is .Redacted { continue }
-                            if item.media is .Some(media) {
-                                let is_image = item.kind == .Image || media.mime.starts_with("image/")
-                                if !is_image || media.url.is_empty() { continue }
-                                let row_rect: Option<ui.Rect> = match r.rect_of(MAIN_WIN_ID, scroll_id.child("msg_group").index(i)) {
-                                    .Some(rr) => .Some(rr)
-                                    .None => r.rect_of(MAIN_WIN_ID, scroll_id.child("msg_cont").index(i))
-                                }
-                                if row_rect is .Some(rr) {
-                                    if rr.y + rr.h >= vp.y - pad && rr.y <= vp.y + vp.h + pad {
-                                        let _ = visible_inline_uris.insert(media.url.clone())
+                if app.ui.selected_room_id is .Some(rid) {
+                    if app.ui.snapshot.messages_by_room.get_view(rid) is .Some(raw_msgs) {
+                        let has_any_img = false
+                        for mi in 0..raw_msgs.len() {
+                            let it = raw_msgs[mi]
+                            if it.thread_root_id.is_some() || it.redacted || it.kind is .Redacted { continue }
+                            if it.media is .Some(media) && (it.kind == .Image || media.mime.starts_with("image/")) && !media.url.is_empty() {
+                                has_any_img = true
+                                break
+                            }
+                        }
+                        if has_any_img {
+                            let scroll_id = plasma.ui.messages_scroll_id()
+                            if r.rect_of(MAIN_WIN_ID, scroll_id) is .Some(vp) {
+                                let pad: f32 = 240.0
+                                let main_idx: u64 = 0
+                                for mi in 0..raw_msgs.len() {
+                                    let it = raw_msgs[mi]
+                                    if it.thread_root_id.is_some() { continue }
+                                    if !(it.redacted || it.kind is .Redacted) {
+                                        if it.media is .Some(media) {
+                                            let is_image = it.kind == .Image || media.mime.starts_with("image/")
+                                            if is_image && !media.url.is_empty() {
+                                                let row_rect: Option<ui.Rect> = match r.rect_of(MAIN_WIN_ID, scroll_id.child("msg_group").index(main_idx)) {
+                                                    .Some(rr) => .Some(rr)
+                                                    .None => r.rect_of(MAIN_WIN_ID, scroll_id.child("msg_cont").index(main_idx))
+                                                }
+                                                if row_rect is .Some(rr) {
+                                                    if rr.y + rr.h >= vp.y - pad && rr.y <= vp.y + vp.h + pad {
+                                                        let _ = visible_inline_uris.insert(media.url.clone())
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
+                                    main_idx += 1
                                 }
                             }
                         }
@@ -495,11 +529,17 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                     needs_media_scan = true
                 }
             }
-            prev_visible_inline_uris = visible_inline_uris.clone()
 
             if !(app.ui.modal is .ImageLightbox { .. }) && (app.ui.lightbox_image_id.is_some() || gpu_cache.lightbox_id.is_some()) {
                 let _ = r.with_window(MAIN_WIN_ID) { mut win =>
                     release_lightbox_image(mut app.ui, mut win, mut gpu_cache)
+                }
+            }
+            if app.ui.demo_mode && !app.ui.image_ids.contains("mxc://plasma.chat/obsidian_render_01") {
+                let _ = r.with_window(MAIN_WIN_ID) { mut win =>
+                    if seed_demo_gallery_images(mut app.ui, mut win) {
+                        dirty = true
+                    }
                 }
             }
             if !pending_media.is_empty() {
@@ -509,13 +549,13 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                     }
                 }
             }
+            let room_switched_media = false
             if app.ui.logged_in && !app.ui.demo_mode && (needs_media_scan || app.ui.selected_room_id != last_scan_room_id) {
-                let room_switched = app.ui.selected_room_id != last_scan_room_id
+                room_switched_media = app.ui.selected_room_id != last_scan_room_id
                 needs_media_scan = false
                 last_scan_room_id = app.ui.selected_room_id.clone()
-                if room_switched {
+                if room_switched_media {
                     prune_non_resident_requests(app.ui, mut requested_media)
-                    prev_visible_inline_uris.clear()
                 }
                 let media_cmds = collect_missing_room_media_prioritized(app.ui, visible_inline_uris, mut requested_media)
                 for mcmd in move media_cmds {
@@ -528,6 +568,11 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                 if should_auto_load_older(app.ui, mut auto_loaded_rooms) is .Some(rid) {
                     let _ = cmd_sink.try_send(.LoadOlder { room_id: rid })
                 }
+            }
+            if room_switched_media {
+                prev_visible_inline_uris.clear()
+            } else {
+                prev_visible_inline_uris = move visible_inline_uris
             }
             let cur_viewport_w = match r.window(MAIN_WIN_ID) {
                 .Some(info) if info.w > 0.0 => info.w
@@ -652,6 +697,69 @@ priv fn env_synergy_overdrive() -> bool needs { std.sys.Env } {
     false
 }
 
+priv fn run_demo(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+    let demo_state = plasma.ui.PlasmaUiState.new_demo(args.mode)
+    if plasma.platform.load_system_theme_colors() is .Some(sc) {
+        demo_state.system_theme_colors = .Some(to_system_palette_input(sc))
+    }
+    if args.preset is .Some(preset) {
+        apply_theme_preset(mut demo_state, preset)
+    }
+    if args.render_view is .Some(view_name) {
+        apply_render_view(mut demo_state, view_name)
+    }
+    if args.render_modal is .Some(modal_name) {
+        apply_render_modal(mut demo_state, modal_name)
+    }
+    demo_state.app_version = APP_VERSION
+    let app = AppHost { ui: move demo_state, width: args.width, height: args.height }
+    let last_toast_seen: Option<str> = .None
+    let toast_shown_ms: i64 = 0
+
+    let r = ui.app.Runner.open<u8, plasma.ui.PlasmaMsg>()
+    defer r.close()
+    r.set_idle_wait_ms(50u64)
+    loop {
+        let dirty = false
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000
+        app.ui.now_ms = now_ms
+        if app.ui.toast_text != last_toast_seen {
+            last_toast_seen = app.ui.toast_text.clone()
+            toast_shown_ms = now_ms
+        } else if app.ui.toast_text.is_some() && now_ms - toast_shown_ms >= 4500 {
+            app.ui.toast_text = .None
+            last_toast_seen = .None
+            dirty = true
+        }
+        if app.ui.demo_mode && !app.ui.image_ids.contains("mxc://plasma.chat/obsidian_render_01") {
+            let _ = r.with_window(MAIN_WIN_ID) { mut win =>
+                if seed_demo_gallery_images(mut app.ui, mut win) {
+                    dirty = true
+                }
+            }
+        }
+        if dirty { r.invalidate_all() }
+        if !r.next(mut app, live_shell, live_draw, live_update) {
+            break
+        }
+        let actions = app.ui.drain_actions()
+        for act in move actions {
+            match move act {
+                .CopyToClipboard { text } => {
+                    let _ = r.with_window(MAIN_WIN_ID) { mut win =>
+                        let _ = win.clipboard_write(text)
+                    }
+                }
+                .OpenExternalUrl { url } => {
+                    let _ = plasma.platform.open_external_url(url)
+                }
+                _ => {}
+            }
+        }
+    }
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks } {
         let raw_args = std.os.args()
@@ -683,20 +791,7 @@ pub fn main() -> u8 {
             return run_headless_render(args, out_path)
         }
         if args.demo {
-            let demo_state = plasma.ui.PlasmaUiState.new_demo(args.mode)
-            if plasma.platform.load_system_theme_colors() is .Some(sc) {
-                demo_state.system_theme_colors = .Some(to_system_palette_input(sc))
-            }
-            if args.preset is .Some(preset) {
-                apply_theme_preset(mut demo_state, preset)
-            }
-            if args.render_view is .Some(view_name) {
-                apply_render_view(mut demo_state, view_name)
-            }
-            if args.render_modal is .Some(modal_name) {
-                apply_render_modal(mut demo_state, modal_name)
-            }
-            return ui.app.run("Plasma — Demo", args.width, args.height, move demo_state, plasma.ui.draw, plasma.ui.on)
+            return run_demo(args)
         }
         provide {
             http.DnsLookup,

@@ -7,7 +7,7 @@ pub enum Error {
     Corrupt { message: str }
 }
 
-pub const SCHEMA_VERSION: i64 = 4
+pub const SCHEMA_VERSION: i64 = 8
 
 priv const MIGRATION_1: str = """
 BEGIN IMMEDIATE;
@@ -109,6 +109,107 @@ PRAGMA user_version = 4;
 COMMIT;
 """
 
+priv const MIGRATION_5: str = """
+BEGIN IMMEDIATE;
+DELETE FROM custom_roles;
+ALTER TABLE space_children ADD COLUMN via_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE space_children ADD COLUMN origin_server_ts INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS group_definitions(
+    space_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    content_json TEXT NOT NULL,
+    PRIMARY KEY (space_id, group_id)
+);
+CREATE TABLE IF NOT EXISTS event_relations(
+    room_id TEXT NOT NULL,
+    root_event_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    relation_type TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    origin_server_ts INTEGER NOT NULL,
+    content_json TEXT NOT NULL,
+    PRIMARY KEY (room_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_relations_root ON event_relations(room_id, root_event_id, relation_type, origin_server_ts);
+CREATE TABLE IF NOT EXISTS mentions_index(
+    room_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    body TEXT NOT NULL,
+    origin_server_ts INTEGER NOT NULL,
+    kind INTEGER NOT NULL,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (room_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mentions_ts ON mentions_index(origin_server_ts DESC);
+PRAGMA user_version = 5;
+COMMIT;
+"""
+
+priv const MIGRATION_6: str = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS room_views(
+    room_id TEXT PRIMARY KEY,
+    content_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS space_homes(
+    space_id TEXT PRIMARY KEY,
+    content_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hierarchy_cache(
+    space_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    is_space INTEGER NOT NULL,
+    parent_id TEXT NOT NULL,
+    sort_order TEXT NOT NULL,
+    suggested INTEGER NOT NULL,
+    via_json TEXT NOT NULL,
+    PRIMARY KEY (space_id, room_id, parent_id)
+);
+CREATE TABLE IF NOT EXISTS poll_backfill_state(
+    room_id TEXT NOT NULL,
+    poll_event_id TEXT NOT NULL,
+    next_batch TEXT NOT NULL,
+    complete INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (room_id, poll_event_id)
+);
+PRAGMA user_version = 6;
+COMMIT;
+"""
+
+priv const MIGRATION_7: str = """
+BEGIN IMMEDIATE;
+CREATE INDEX IF NOT EXISTS idx_poll_pending ON poll_backfill_state(room_id, poll_event_id) WHERE complete = 0;
+CREATE INDEX IF NOT EXISTS idx_relations_room_type_order ON event_relations(room_id, relation_type, origin_server_ts, event_id);
+CREATE INDEX IF NOT EXISTS idx_media_eviction ON media_cache(fetched_ts, mxc_uri);
+CREATE INDEX IF NOT EXISTS idx_space_children_child ON space_children(child_id, space_id);
+CREATE INDEX IF NOT EXISTS idx_mentions_unread_room_ts ON mentions_index(room_id, origin_server_ts) WHERE is_read = 0;
+PRAGMA user_version = 7;
+COMMIT;
+"""
+
+priv const MIGRATION_8: str = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS calendar_events(
+    room_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    creator TEXT NOT NULL,
+    created_ts INTEGER NOT NULL,
+    start_ts INTEGER NOT NULL,
+    end_ts INTEGER NOT NULL,
+    content_json TEXT NOT NULL,
+    is_state INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (room_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cal_events_window ON calendar_events(end_ts, start_ts);
+PRAGMA user_version = 8;
+COMMIT;
+"""
+
 priv fn exec_migration(mut s: PlasmaStore, sql: str) needs { std.sys.Fs } fails { Error } {
     let _ = s.db.exec(sql) catch {
         e => {
@@ -137,6 +238,18 @@ priv fn migrate(mut s: PlasmaStore) needs { std.sys.Fs } fails { Error } {
     }
     if versions[0] < 4 {
         exec_migration(mut s, MIGRATION_4)?
+    }
+    if versions[0] < 5 {
+        exec_migration(mut s, MIGRATION_5)?
+    }
+    if versions[0] < 6 {
+        exec_migration(mut s, MIGRATION_6)?
+    }
+    if versions[0] < 7 {
+        exec_migration(mut s, MIGRATION_7)?
+    }
+    if versions[0] < 8 {
+        exec_migration(mut s, MIGRATION_8)?
     }
 }
 

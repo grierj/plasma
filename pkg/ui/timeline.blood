@@ -216,7 +216,32 @@ priv fn parse_inline_lines(mut inlines: md.Inlines, bytes: [u8]) -> (Vec<Vec<Tex
 
 priv fn parse_markdown_blocks(body: str) -> Vec<MdBlockItem> {
     let blocks: Vec<MdBlockItem> = []
-    if body.trim().is_empty() {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return blocks
+    }
+    // Fast path for plain single-paragraph chat messages with no Markdown syntax or URLs:
+    // avoids full GFM block + inline parser allocation on every frame.
+    let bytes: [u8] = trimmed
+    let is_plain = !(bytes[0] >= '0' && bytes[0] <= '9')
+    if is_plain {
+        for bi in 0..bytes.len() {
+            let b = bytes[bi]
+            if b == '*' || b == '_' || b == '`' || b == '[' || b == '~' || b == '>'
+                || b == '#' || b == '-' || b == '+' || b == '\n' || b == '\r'
+                || b == '\\' || b == '<' || b == '|' || b == ':' || b == '&'
+            {
+                is_plain = false
+                break
+            }
+        }
+    }
+    if is_plain && !trimmed.contains("www.") {
+        blocks.push(.Paragraph {
+            text: trimmed.clone(),
+            lines: [[TextSeg { text: trimmed, url: .None }]],
+            strong_lead: false,
+        })
         return blocks
     }
 
@@ -1133,11 +1158,12 @@ priv fn draw_message_media_and_reactions(
     avail_w: f32,
     show_thread_chip: bool,
     show_read_receipts: bool,
+    skip_media: bool,
     p: PlasmaPalette,
     mut v: ui.View<PlasmaMsg>,
 ) {
     // Rich attachment cards (Image / File / Audio / Video)
-    if !item.redacted && item.media is .Some(media) {
+    if !skip_media && !item.redacted && item.media is .Some(media) {
         let media_card_st = v.style(ui.Style {
             bg: .Some(p.elevated_bg),
             border_w: 1.0,
@@ -1444,8 +1470,13 @@ priv fn draw_message_media_and_reactions(
             let opt_url: Option<str> = match resolved_lp {
                 .Some(lp) if is_valid_http_url(lp.url) => .Some(lp.url.clone())
                 _ => {
-                    let links = extract_message_links(item.body)
-                    if !links.is_empty() { .Some(links[0].url.clone()) } else { .None }
+                    // Fast-skip second GFM Markdown parse unless the message actually contains an HTTP(S) URL.
+                    if item.body.contains("http://") || item.body.contains("https://") || item.body.contains("HTTP://") || item.body.contains("HTTPS://") {
+                        let links = extract_message_links(item.body)
+                        if !links.is_empty() { .Some(links[0].url.clone()) } else { .None }
+                    } else {
+                        .None
+                    }
                 }
             }
             if opt_url is .Some(lp_url) {
@@ -1535,6 +1566,34 @@ priv fn draw_message_media_and_reactions(
 
     // Reactions grid (single flat row when fitting, wraps onto multiple rows when overflowing prose width)
     if !item.redacted && !item.reactions.is_empty() {
+        let rx_mine_pill_st = v.style(ui.Style {
+            bg: .Some(p.accent_tint),
+            hover_bg: .Some(p.hover_bg),
+            pressed_bg: .Some(p.active_bg),
+            border_w: 1.0,
+            border: .Some(p.accent),
+            corners: .Capsule,
+            radius: R_PILL,
+            pad: ui.Insets.xy(SPACE_8, SPACE_0),
+        })
+        let rx_idle_pill_st = v.style(ui.Style {
+            bg: .Some(p.elevated_bg),
+            hover_bg: .Some(p.hover_bg),
+            pressed_bg: .Some(p.active_bg),
+            border_w: 1.0,
+            border: .Some(p.border),
+            corners: .Capsule,
+            radius: R_PILL,
+            pad: ui.Insets.xy(SPACE_8, SPACE_0),
+        })
+        let rx_mine_txt_st = v.style(ui.Style {
+            color: .Some(p.accent),
+            font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+        })
+        let rx_idle_txt_st = v.style(ui.Style {
+            color: .Some(p.text_secondary),
+            font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+        })
         let rx_total = item.reactions.len()
         let est_per_row = std.num.max<u64>(3u64, (avail_w / 58.0).to_u64())
         let rx_rows = (rx_total + est_per_row - 1u64) / est_per_row
@@ -1545,20 +1604,8 @@ priv fn draw_message_media_and_reactions(
                 let end = std.num.min<u64>(start + est_per_row, rx_total)
                 for rx_i in start..end {
                     let rx = item.reactions[rx_i]
-                    let rx_pill_st = v.style(ui.Style {
-                        bg: .Some(if rx.reacted_by_me { p.accent_tint } else { p.elevated_bg }),
-                        hover_bg: .Some(p.hover_bg),
-                        pressed_bg: .Some(p.active_bg),
-                        border_w: 1.0,
-                        border: .Some(if rx.reacted_by_me { p.accent } else { p.border }),
-                        corners: .Capsule,
-                        radius: R_PILL,
-                        pad: ui.Insets.xy(SPACE_8, SPACE_0),
-                    })
-                    let rx_txt_st = v.style(ui.Style {
-                        color: .Some(if rx.reacted_by_me { p.accent } else { p.text_secondary }),
-                        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
-                    })
+                    let rx_pill_st = if rx.reacted_by_me { rx_mine_pill_st } else { rx_idle_pill_st }
+                    let rx_txt_st = if rx.reacted_by_me { rx_mine_txt_st } else { rx_idle_txt_st }
                     let cnt_s: str = ""
                     std.text.push_u64(mut cnt_s, rx.count)
                     let rx_key = rx.key.clone()
@@ -1619,10 +1666,29 @@ priv fn draw_message_media_and_reactions(
     }
 }
 
+priv fn fold_text_to_lines(text: str, max_lines: u64) -> (str, u64) {
+    let bytes: [u8] = text
+    let nl_count: u64 = 0
+    let cut_byte: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            nl_count += 1
+            if nl_count == max_lines {
+                cut_byte = i
+            }
+        }
+    }
+    let total_lines = nl_count + 1
+    if total_lines <= max_lines {
+        return ("", 0u64)
+    }
+    let head: view str = text[0..cut_byte]
+    (head.to_owned(), total_lines - max_lines)
+}
+
 /// Shared message body + extras renderer used by both the main timeline and the Thread Side Panel.
-/// Renders full Markdown, optional Slop annotations, recoverable delivery status (`Failed` +
-/// `Retry` / `Edit` / `Discard`), media attachments, on-demand E2EE link previews, thread root
-/// chip, reactions, and read receipts identically across surfaces.
+/// Renders full Markdown (with auto-fold >15 lines), optional Slop annotations, recoverable delivery status,
+/// media attachments, on-demand E2EE link previews, thread root chip, reactions, and read receipts.
 pub fn draw_message_body_and_extras(
     s: PlasmaUiState,
     room: plasma.model.RoomSummary,
@@ -1635,12 +1701,61 @@ pub fn draw_message_body_and_extras(
     mut v: ui.View<PlasmaMsg>,
 ) {
     let me_id = current_user_id(s)
-    draw_markdown_body(item, cm, s.prefs.clickable_urls, avail_w, p, mut v)
+    let is_voice_card = !item.redacted && item.kind is .Audio && (item.media is .Some(m) && (m.is_voice || !m.waveform.is_empty()))
+    let is_sticker_card = !item.redacted && item.kind is .Sticker
+    if !item.redacted && item.poll is .Some(poll) {
+        draw_poll_card(s, room, item, poll, avail_w, p, mut v)
+    } else if !item.redacted && item.calendar_event is .Some(cev) {
+        draw_calendar_event_card(s, room, item, cev, avail_w, p, mut v)
+    } else if !item.redacted && item.schedule is .Some(sv) {
+        draw_schedule_grid_card(s, room, item, sv, avail_w, p, mut v)
+    } else if !item.redacted && item.task is .Some(tv) {
+        draw_task_card(s, room, item, tv, avail_w, p, mut v)
+    } else if is_voice_card {
+        if item.media is .Some(vm) {
+            draw_voice_message_card(s, item, vm, avail_w, p, mut v)
+        }
+    } else if is_sticker_card {
+        draw_sticker_card(s, item, item.media, p, mut v)
+    } else if !item.redacted && (item.kind is .Text | .Notice | .Emote) {
+        let (folded_body, extra_lines) = fold_text_to_lines(item.body, 15u64)
+        let is_expanded = s.expanded_long_messages.contains(item.event_id)
+        if extra_lines > 0 && !is_expanded {
+            let short_item = item.clone()
+            short_item.body = folded_body
+            draw_markdown_body(short_item, cm, s.prefs.clickable_urls, avail_w, p, mut v)
+            let fold_btn_st = v.style(ui.Style {
+                border_w: 1.0,
+                border: .Some(p.accent_border),
+                ..pill_button_style(p.accent_tint, p.hover_bg, p.accent, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD)
+            })
+            let more_lbl = "Show more ("
+            std.text.push_u64(mut more_lbl, extra_lines)
+            more_lbl.push(" more lines)")
+            v.row("fold_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.button_box("fold_btn", more_lbl, .Hug, .Fixed { pt: CTRL_SM }, fold_btn_st, .ToggleExpandLongMessage { event_id: item.event_id.clone() })
+            }
+        } else {
+            draw_markdown_body(item, cm, s.prefs.clickable_urls, avail_w, p, mut v)
+            if extra_lines > 0 {
+                let fold_btn_st = v.style(ui.Style {
+                    border_w: 1.0,
+                    border: .Some(p.border),
+                    ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD)
+                })
+                v.row("fold_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                    v.button_box("fold_btn", "Show less", .Hug, .Fixed { pt: CTRL_SM }, fold_btn_st, .ToggleExpandLongMessage { event_id: item.event_id.clone() })
+                }
+            }
+        }
+    } else {
+        draw_markdown_body(item, cm, s.prefs.clickable_urls, avail_w, p, mut v)
+    }
     if s.mode is .Slop {
         draw_slop_message_annotations(item, me_id, p, mut v)
     }
     draw_delivery_status_strip(item, avail_w, p, mut v)
-    draw_message_media_and_reactions(s, room, item, avail_w, show_thread_chip, show_read_receipts, p, mut v)
+    draw_message_media_and_reactions(s, room, item, avail_w, show_thread_chip, show_read_receipts, is_voice_card || is_sticker_card, p, mut v)
 }
 
 /// Draws the main chat canvas: unified 56pt header, scrollable grouped timeline, and shared multiline Composer.
@@ -1674,7 +1789,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
     let me_id = current_user_id(s)
     let cm = chat_metrics(s.prefs)
     let thread_open = s.active_thread_root_id.is_some() || s.right_panel is .Thread { .. }
-    let right_open = thread_open || s.right_panel is .RoomInfo || s.show_members
+    let right_open = thread_open || s.right_panel is .RoomInfo || s.right_panel is .Polls || s.show_members
     let lay = compute_workspace_layout_ex(
         v.width(),
         s.workspace_view,
@@ -1764,16 +1879,28 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         radius: R_MD,
         pad: ui.Insets.xy(SPACE_8, SPACE_0),
     })
+    let hdr_polls_active_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_8, SPACE_0),
+    })
 
     let pin_count = room.pinned_event_ids.len()
+    let active_poll_count = count_active_polls_in_room(s, room.room_id)
+    let polls_active = s.right_panel is .Polls && s.active_thread_root_id.is_none()
+    let show_polls_hdr_btn = tl_w >= 500.0
     let info_active = s.right_panel is .RoomInfo && s.active_thread_root_id.is_none()
     let is_compact_tier = lay.tier is .Narrow | .Compact
     let extra_icons_w: f32 = (if room.is_encrypted { 18.0 } else { 0.0 })
         + (if room.favourite { 18.0 } else { 0.0 })
         + (if !room.bridge_name.is_empty() { 78.0 } else { 0.0 })
     let pins_w: f32 = if pin_count > 0 { 44.0 } else { CTRL_SM }
+    let polls_w: f32 = if show_polls_hdr_btn { (if active_poll_count > 0 { 44.0 } else { CTRL_SM }) + SPACE_8 } else { 0.0 }
     let lead_w: f32 = if is_compact_tier { 56.0 } else { CTRL_SM }
-    let hdr_avail = std.num.max<f32>(64.0, tl_w - SPACE_32 - lead_w - CTRL_MD - pins_w - CTRL_SM * 3.0 - 54.0 - SPACE_8 * 7.0)
+    let hdr_avail = std.num.max<f32>(64.0, tl_w - SPACE_32 - lead_w - CTRL_MD - pins_w - polls_w - CTRL_SM * 3.0 - 54.0 - SPACE_8 * 7.0)
     let name_avail = std.num.max<f32>(40.0, hdr_avail - extra_icons_w)
     let name_cap: u64 = std.num.clamp<f32>(name_avail / 8.8, 6.0, 28.0).to_u64()
     let topic_cap: u64 = std.num.clamp<f32>(hdr_avail / 6.5, 10.0, 58.0).to_u64()
@@ -1846,6 +1973,32 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             }
 
             // Quiet Right Controls (no redundant Ctrl+K button)
+            if show_polls_hdr_btn {
+                v.row("hdr_polls_btn", ui.Box {
+                    w: if active_poll_count > 0 { .Hug } else { .Fixed { pt: CTRL_SM } },
+                    h: .Fixed { pt: CTRL_SM },
+                    align: .Center,
+                    justify: .Center,
+                    gap: SPACE_4,
+                    style: if polls_active {
+                        if active_poll_count > 0 { hdr_polls_active_st } else { hdr_icon_active_st }
+                    } else if active_poll_count > 0 {
+                        hdr_pins_st
+                    } else {
+                        hdr_icon_st
+                    },
+                }) { mut v =>
+                    v.on_click(.TogglePollsDrawer)
+                    v.canvas_static("poll_ico", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
+                        paint_poll_icon(if polls_active || active_poll_count > 0 { p.accent } else { p.text_secondary }, SPACE_12, mut c)
+                    }
+                    if active_poll_count > 0 {
+                        let plc: str = ""
+                        std.text.push_u64(mut plc, active_poll_count)
+                        v.text("plcnt", plc, pins_cnt_st)
+                    }
+                }
+            }
             v.row("hdr_pins_btn", ui.Box {
                 w: if pin_count > 0 { .Hug } else { .Fixed { pt: CTRL_SM } },
                 h: .Fixed { pt: CTRL_SM },
@@ -2097,6 +2250,22 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             }
         }
 
+        // Plasma Room Views: Forum and Media Gallery render dedicated surfaces while keeping
+        // the unified room header and standard Matrix thread/lightbox workflows.
+        if room.view_config.view is .Forum {
+            draw_forum_view(s, room, p, mut v)
+            return
+        }
+        if room.view_config.view is .Media {
+            draw_media_gallery_view(s, room, tl_w, p, mut v)
+            draw_shared_composer(s, room, .None, p, mut v)
+            return
+        }
+        if room.view_config.view is .List {
+            draw_task_board_view(s, room, tl_w, p, mut v)
+            return
+        }
+
         // Scrollable Grouped Message Feed (main-feed items only + unreconciled pending sends)
         let messages = main_timeline_items(s, room.room_id)
 
@@ -2121,24 +2290,32 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_muted, R_MD, SPACE_12, SPACE_4, TYPE_UI, ui.FACE_SEMIBOLD)
         })
 
-        // Discord-style flat full-width hover/selection tints with identical padding and
-        // zero border_w delta across all states so highlighting NEVER shifts layout.
+        // Discord-style flat full-width hover/selection tints (or elevated Announcement cards)
+        // with identical padding and zero border_w delta across all states so highlighting NEVER shifts layout.
+        let is_announcement = room.view_config.view is .Announcement
         let msg_head_idle_st = v.style(ui.Style {
+            bg: if is_announcement { .Some(p.elevated_bg) } else { .None },
             hover_bg: .Some(p.hover_bg.with_alpha(0.45)),
-            radius: R_SM,
-            pad: ui.Insets.xy(SPACE_12, cm.head_pad_y),
+            border_w: if is_announcement { 1.0 } else { 0.0 },
+            border: if is_announcement { .Some(p.border) } else { .None },
+            radius: if is_announcement { R_LG } else { R_SM },
+            pad: if is_announcement { ui.Insets.all(SPACE_16) } else { ui.Insets.xy(SPACE_12, cm.head_pad_y) },
         })
         let msg_head_sel_st = v.style(ui.Style {
             bg: .Some(p.hover_bg.with_alpha(0.75)),
             hover_bg: .Some(p.hover_bg.with_alpha(0.85)),
-            radius: R_SM,
-            pad: ui.Insets.xy(SPACE_12, cm.head_pad_y),
+            border_w: if is_announcement { 1.0 } else { 0.0 },
+            border: if is_announcement { .Some(p.accent_border) } else { .None },
+            radius: if is_announcement { R_LG } else { R_SM },
+            pad: if is_announcement { ui.Insets.all(SPACE_16) } else { ui.Insets.xy(SPACE_12, cm.head_pad_y) },
         })
         let msg_head_flash_st = v.style(ui.Style {
             bg: .Some(p.accent_tint),
             hover_bg: .Some(p.accent_tint),
-            radius: R_SM,
-            pad: ui.Insets.xy(SPACE_12, cm.head_pad_y),
+            border_w: if is_announcement { 1.0 } else { 0.0 },
+            border: if is_announcement { .Some(p.accent) } else { .None },
+            radius: if is_announcement { R_LG } else { R_SM },
+            pad: if is_announcement { ui.Insets.all(SPACE_16) } else { ui.Insets.xy(SPACE_12, cm.head_pad_y) },
         })
         let msg_cont_idle_st = v.style(ui.Style {
             hover_bg: .Some(p.hover_bg.with_alpha(0.45)),
@@ -2289,6 +2466,40 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                     v.button_box("load_older_btn", "Load Older", .Hug, .Fixed { pt: CTRL_SM }, older_btn_st, .LoadOlder)
                 }
 
+                // Pre-index room member roles O(M) and hoist loop-invariant styles once per frame
+                // (eliminates O(N * M) linear scans and hundreds of duplicate v.style registrations).
+                let member_role_map: Map<str, plasma.model.RoleTier> = Map.new()
+                if s.snapshot.members_by_room.get_view(room.room_id) is .Some(mems) {
+                    for mi in 0..mems.len() {
+                        member_role_map.insert(mems[mi].user_id.clone(), plasma.model.RoleTier.from_level(mems[mi].power_level))
+                    }
+                }
+                let gutter_st = v.style(ui.Style {
+                    pad: ui.Insets { left: SPACE_0, top: SPACE_4, right: SPACE_0, bottom: SPACE_0, specified: true },
+                })
+                let role_tiers: [plasma.model.RoleTier; 6] = [.Owner, .Admin, .Moderator, .Trusted, .Member, .Muted]
+                let sender_name_sts: Vec<ui.StyleId> = []
+                let role_pill_sts: Vec<ui.StyleId> = []
+                let role_pill_txts: Vec<ui.StyleId> = []
+                for rt in role_tiers {
+                    let rc = role_color(p, rt)
+                    sender_name_sts.push(v.style(ui.Style {
+                        color: .Some(rc),
+                        font: ui.Font.sized(cm.sender_pt, ui.FACE_BOLD),
+                    }))
+                    role_pill_sts.push(v.style(ui.Style {
+                        bg: .Some(tint_bg(p, rc)),
+                        corners: .Capsule,
+                        radius: R_PILL,
+                        pad: ui.Insets.xy(SPACE_6, SPACE_2),
+                    }))
+                    role_pill_txts.push(v.style(ui.Style {
+                        color: .Some(rc),
+                        font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    }))
+                }
+
                 for i in 0..messages.len() {
                     let item = messages[i]
                     let cur_day = utc_day_number(item.origin_server_ts)
@@ -2340,26 +2551,26 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                         && !(item.kind is .Redacted)
                         && !is_failed
                     let can_edit = item.sender == me_id && !item.redacted && !is_failed
+                        && !(item.kind is .Poll | .CalendarEvent | .ScheduleGrid | .TaskItem | .Sticker)
                     let can_delete = (item.sender == me_id || room.power_levels.can_redact(me_id)) && !item.redacted && !is_failed
 
                     if !cont {
-                        let s_tier = sender_role_in_room(s, room, item.sender)
-                        let s_col = role_color(p, s_tier)
-                        let sender_name_st = v.style(ui.Style {
-                            color: .Some(s_col),
-                            font: ui.Font.sized(cm.sender_pt, ui.FACE_BOLD),
-                        })
-                        let role_pill_st = v.style(ui.Style {
-                            bg: .Some(tint_bg(p, s_col)),
-                            corners: .Capsule,
-                            radius: R_PILL,
-                            pad: ui.Insets.xy(SPACE_6, SPACE_2),
-                        })
-                        let role_pill_txt = v.style(ui.Style {
-                            color: .Some(s_col),
-                            font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
-                            text_align: .Some(.Center),
-                        })
+                        let s_tier: plasma.model.RoleTier = if room.power_levels.users.contains(item.sender) || room.power_levels.is_creator(item.sender) {
+                            room.power_levels.role_of(item.sender)
+                        } else {
+                            member_role_map.get_cloned(item.sender) ?? room.power_levels.role_of(item.sender)
+                        }
+                        let rt_ix: u64 = match s_tier {
+                            .Owner => 0u64
+                            .Admin => 1u64
+                            .Moderator => 2u64
+                            .Trusted => 3u64
+                            .Member => 4u64
+                            .Muted => 5u64
+                        }
+                        let sender_name_st = sender_name_sts[rt_ix]
+                        let role_pill_st = role_pill_sts[rt_ix]
+                        let role_pill_txt = role_pill_txts[rt_ix]
                         let disp = if item.sender_name.is_empty() { item.sender } else { item.sender_name }
                         let ctx_ev_id = item.event_id.clone()
                         let row_st = if is_flashed {
@@ -2372,16 +2583,6 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
 
                         v.stack_at("msg_group", i, ui.Box { w: .Fill, min_w: 0.0, style: row_st }) { mut v =>
                             v.on_click(.SelectMessage { event_id: item.event_id.clone() })
-                            v.on_input { move ev =>
-                                match ev.kind {
-                                    .Down { button: .Right, .. } => .Send(.OpenMessageContextMenu {
-                                        event_id: ctx_ev_id.clone(),
-                                        x: ev.rect.x + ev.x,
-                                        y: ev.rect.y + ev.y,
-                                    })
-                                    _ => .Pass
-                                }
-                            }
 
                             v.col("msg_body", ui.Box { w: .Fill, min_w: 0.0, gap: cm.group_gap }) { mut v =>
                                 // Clickable Quote / Reply Reference Bar (accent left stripe -> jumps to target)
@@ -2445,6 +2646,16 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                 }
                             }
                         }
+                        v.on_input { move ev =>
+                            match ev.kind {
+                                .Down { button: .Right, .. } => .Send(.OpenMessageContextMenu {
+                                    event_id: ctx_ev_id.clone(),
+                                    x: ev.rect.x + ev.x,
+                                    y: ev.rect.y + ev.y,
+                                })
+                                _ => .Pass
+                            }
+                        }
                     } else {
                         // Compact Continuation Row — Discord-style floating action bar and hover-only gutter timestamp,
                         // with min_h >= action pill height (24pt) so highlighting causes 0.0pt layout shift.
@@ -2456,21 +2667,8 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                         } else {
                             msg_cont_idle_st
                         }
-                        let gutter_st = v.style(ui.Style {
-                            pad: ui.Insets { left: SPACE_0, top: SPACE_4, right: SPACE_0, bottom: SPACE_0, specified: true },
-                        })
                         v.stack_at("msg_cont", i, ui.Box { w: .Fill, min_w: 0.0, style: cont_st }) { mut v =>
                             v.on_click(.SelectMessage { event_id: item.event_id.clone() })
-                            v.on_input { move ev =>
-                                match ev.kind {
-                                    .Down { button: .Right, .. } => .Send(.OpenMessageContextMenu {
-                                        event_id: ctx_ev_id.clone(),
-                                        x: ev.rect.x + ev.x,
-                                        y: ev.rect.y + ev.y,
-                                    })
-                                    _ => .Pass
-                                }
-                            }
 
                             v.row("cont_row", ui.Box { w: .Fill, min_w: 0.0, min_h: 24.0, align: .Start, gap: cm.avatar_gap }) { mut v =>
                                 v.col("gutter", ui.Box { w: .Fixed { pt: SPACE_40 }, align: .Center, justify: .Start, style: gutter_st }) { mut v =>
@@ -2507,11 +2705,47 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                 }
                             }
                         }
+                        v.on_input { move ev =>
+                            match ev.kind {
+                                .Down { button: .Right, .. } => .Send(.OpenMessageContextMenu {
+                                    event_id: ctx_ev_id.clone(),
+                                    x: ev.rect.x + ev.x,
+                                    y: ev.rect.y + ev.y,
+                                })
+                                _ => .Pass
+                            }
+                        }
                     }
                 }
             }
 
             if show_jump_latest {
+                // Floating Sticky Date Pill when scrolled up through history
+                if !messages.is_empty() {
+                    let sticky_lbl = format_date_header(messages[0].origin_server_ts)
+                    if !sticky_lbl.is_empty() {
+                        let sticky_pill_st = v.style(ui.Style {
+                            overlay: true,
+                            blocks_input: false,
+                            bg: .Some(p.elevated_bg),
+                            border_w: 1.0,
+                            border: .Some(p.border),
+                            corners: .Capsule,
+                            radius: R_PILL,
+                            pad: ui.Insets.xy(SPACE_12, SPACE_4),
+                            shadow_blur: 10.0,
+                            shadow_dy: 2.0,
+                            shadow_alpha: 0.24,
+                        })
+                        v.col("sticky_date_layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, style: v.style(ui.Style {
+                            pad: ui.Insets { left: SPACE_0, top: SPACE_8, right: SPACE_0, bottom: SPACE_0, specified: true },
+                        }) }) { mut v =>
+                            v.row("sticky_date_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: sticky_pill_st }) { mut v =>
+                                v.text("t", sticky_lbl, date_pill_txt)
+                            }
+                        }
+                    }
+                }
                 v.col("jump_latest_layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: v.style(ui.Style {
                     pad: ui.Insets { left: SPACE_16, top: SPACE_12, right: SPACE_20, bottom: SPACE_12, specified: true },
                 }) }) { mut v =>

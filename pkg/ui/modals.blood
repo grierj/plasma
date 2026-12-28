@@ -27,9 +27,14 @@ pub fn rank_switcher_rooms(s: PlasmaUiState, query: str) -> Vec<u64> {
             }
             .None => "Direct Messages"
         }
+        let grp_name = group_name_for_room(s.snapshot, r)
         let line = r.name.clone()
         line.push(" ")
         line.push(space_name)
+        if !grp_name.is_empty() {
+            line.push(" ")
+            line.push(grp_name)
+        }
         if r.canonical_alias is .Some(alias) {
             line.push(" ")
             line.push(alias)
@@ -205,6 +210,22 @@ pub fn draw_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>)
             .EmojiPicker { event_id } => draw_emoji_picker_modal(s, event_id, p, mut v)
             .InviteToRoom { room_id } => draw_invite_modal(s, room_id, p, mut v)
             .ImageLightbox { mxc_uri, filename, w, h, event_id } => draw_image_lightbox_modal(s, mxc_uri, filename, w, h, event_id, p, mut v)
+            .BrowseGroups { space_id } => draw_browse_groups_modal(s, space_id, p, mut v)
+            .CreatePoll { room_id } => draw_create_poll_modal(s, room_id, p, mut v)
+            .MentionsInbox => draw_mentions_inbox_modal(s, p, mut v)
+            .CreateGroup { space_id } => draw_group_editor_modal(s, space_id, .None, p, mut v)
+            .EditGroup { space_id, group_id } => draw_group_editor_modal(s, space_id, .Some(group_id.clone()), p, mut v)
+            .MoveChannel { space_id, room_id } => draw_move_channel_modal(s, space_id, room_id, p, mut v)
+            .EditSpaceHome { space_id } => draw_edit_space_home_modal(s, space_id, p, mut v)
+            .CreateForumPost { room_id } => draw_create_forum_post_modal(s, room_id, p, mut v)
+            .RoomViewSettings { room_id } => draw_room_view_settings_modal(s, room_id, p, mut v)
+            .ManageFavoriteGroups => draw_manage_favorite_groups_modal(s, p, mut v)
+            .CreateEvent { room_id } => draw_create_event_modal(s, room_id, p, mut v)
+            .CreateSchedule { room_id } => draw_create_schedule_modal(s, room_id, p, mut v)
+            .CreateTask { room_id } => draw_create_task_modal(s, room_id, p, mut v)
+            .ManagePersonalGroups => draw_manage_personal_groups_modal(s, p, mut v)
+            .AccountSwitcher => draw_account_switcher_modal(s, p, mut v)
+            .EventsHub { space_id } => draw_events_hub_modal(s, space_id, p, mut v)
         }
     }
 }
@@ -333,7 +354,12 @@ priv fn draw_quick_switcher_card(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.V
                                     for sp in s.snapshot.spaces {
                                         if sp.space_id == sid { n = sp.name.clone(); break }
                                     }
-                                    n
+                                    let gname = group_name_for_room(s.snapshot, r)
+                                    if !gname.is_empty() {
+                                        "${n} · ${gname}"
+                                    } else {
+                                        n
+                                    }
                                 }
                                 .None => if r.kind is .DirectMessage { "Direct Message" } else { "Room" }
                             }
@@ -986,6 +1012,48 @@ priv fn draw_emoji_picker_modal(s: PlasmaUiState, event_id: str, p: PlasmaPalett
 
         v.scroll("emoji_catalog_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 296.0 }, gap: SPACE_12 }) { mut v =>
             let any_hit = false
+            // MSC2545 Custom Emotes & Stickers section — scoped strictly to global user packs + current room's pack!
+            if !s.snapshot.custom_emote_packs.is_empty() {
+                let active_rid = s.selected_room_id.clone() ?? ""
+                for pi in 0..s.snapshot.custom_emote_packs.len() {
+                    let pack = s.snapshot.custom_emote_packs[pi]
+                    if pack.room_id is .Some(prid) && prid != active_rid { continue }
+                    let matching: Vec<plasma.model.CustomEmote> = []
+                    for em in pack.emotes {
+                        if q_lo.is_empty() || ascii_lower(em.shortcode).contains(q_lo) || ascii_lower(em.body).contains(q_lo) {
+                            matching.push(em.clone())
+                        }
+                    }
+                    if matching.is_empty() { continue }
+                    any_hit = true
+                    v.col_at("custom_pack", pi, ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                        v.text("pack_lbl", "CUSTOM · ${std.text.upper(ellipsize(pack.name, 22))}", sec_lbl_st)
+                        v.row("pack_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                            let cap = std.num.min(matching.len(), 4u64)
+                            for ei in 0..cap {
+                                let em = matching[ei]
+                                let sc_lbl = ":${ellipsize(em.shortcode, 10)}:"
+                                let click_msg: PlasmaMsg = if em.is_sticker && !em.is_emoji {
+                                    .SendCustomSticker {
+                                        room_id: active_rid.clone(),
+                                        body: if em.body.is_empty() { em.shortcode.clone() } else { em.body.clone() },
+                                        mxc_uri: em.mxc_uri.clone(),
+                                    }
+                                } else {
+                                    .PickEmojiReaction { event_id: event_id.clone(), emoji: ":${em.shortcode}:" }
+                                }
+                                v.col_at("cem", ei, ui.Box { w: .Fill, min_w: 0.0, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, gap: SPACE_2, style: cell_st }) { mut v =>
+                                    v.on_click(click_msg)
+                                    v.text_box("sc", sc_lbl, .Fill, .Hug, cell_lbl_st)
+                                    if em.is_sticker {
+                                        v.text("st_tag", "Sticker", sec_lbl_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for c_i in 0..4u64 {
                 let cat_name = cats[c_i]
                 let matched: Vec<EmojiEntry> = []
@@ -1106,7 +1174,11 @@ priv fn draw_image_lightbox_modal(
     v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, align: .Center, style: card_st }) { mut v =>
         v.on_click(.Noop)
         draw_modal_header(title, dim_sub, p, mut v)
-        if lookup_lightbox_image(s, mxc_uri.clone()) is .Some(img_id) {
+        let lb_img: Option<ui.ImageId> = match lookup_lightbox_image(s, mxc_uri.clone()) {
+            .Some(id) => .Some(id)
+            .None => s.image_ids.get_cloned(mxc_uri)
+        }
+        if lb_img is .Some(img_id) {
             v.col("lightbox_frame", ui.Box { w: .Fixed { pt: disp_w }, h: .Fixed { pt: disp_h }, align: .Center, justify: .Center, style: img_frame_st }) { mut v =>
                 v.image("lightbox_img", ui.Size { w: disp_w, h: disp_h }, img_id)
             }

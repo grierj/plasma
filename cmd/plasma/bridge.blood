@@ -16,6 +16,7 @@ pub struct NotificationTracker {
     pub initialized: bool = false
     pub unread_by_room: Map<str, u64> = Map.new()
     pub highlight_by_room: Map<str, u64> = Map.new()
+    pub notified_event_reminders: Set<str> = Set.new()
 }
 
 pub fn resolve_data_dir(override_dir: Option<str>) -> str needs { std.sys.Env } {
@@ -125,13 +126,16 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .SearchMessages { query, room_id } => .Some(.SearchMessages { query, room_id })
         .SendAttachment { local_id, room_id, file_path } =>
             .Some(.SendAttachmentPath { local_id, room_id, file_path })
+        .SendTextAttachment { room_id, filename, body_text, local_id } =>
+            .Some(.SendTextAttachment { local_id, room_id, filename, body_text })
         .FetchDecryptedMedia { media } => .Some(.FetchDecryptedMedia { media })
         .FetchLightboxMedia { media } => .Some(.FetchLightboxMedia { media })
         .BootstrapCrossSigning { password } => .Some(.BootstrapCrossSigning { password })
         .BackupSessions => .Some(.BackupSessions)
         .RestoreRecoveryKey { recovery_key } => .Some(.RestoreRecoveryKey { recovery_key })
         .SaveCustomRoles { room_id, roles } => .Some(.SaveCustomRoles { room_id, roles })
-        .ApplyRoleTemplate { space_id, template } => .Some(.ApplyRoleTemplate { space_id, template })
+        .ApplyRoleTemplate { space_id, template, include_nested_groups, target_room_ids } =>
+            .Some(.ApplyRoleTemplate { space_id, template, include_nested_groups, target_room_ids })
         .SetPushLevel { room_id, level } => .Some(.SetPushLevel { room_id, level })
         .ApplyPushLevelToScope { scope, level } => .Some(.ApplyPushLevelToScope { scope, level })
         .SearchDirectory { query } => .Some(.SearchDirectory { query })
@@ -162,6 +166,54 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .PickAttachmentFile { .. } => .None
         .FetchLinkPreview { room_id, event_id, url } => .Some(.FetchLinkPreview { room_id, event_id, url })
         .LoadEventContext { room_id, event_id } => .Some(.LoadEventContext { room_id, event_id })
+        .CreatePoll { room_id, question, options, max_selections, disclosed, reveal, include_text_fallback, closes_at } =>
+            .Some(.CreatePoll { room_id, question, options, max_selections, disclosed, reveal, include_text_fallback, closes_at })
+        .VotePoll { room_id, poll_event_id, answer_ids } =>
+            .Some(.VotePoll { room_id, poll_event_id, answer_ids })
+        .EndPoll { room_id, poll_event_id } =>
+            .Some(.EndPoll { room_id, poll_event_id })
+        .FetchSpaceHierarchy { space_id } =>
+            .Some(.FetchSpaceHierarchy { space_id })
+        .FollowGroup { space_id, group_id, join_channel_ids } =>
+            .Some(.FollowGroup { space_id, group_id, join_channel_ids })
+        .UnfollowGroup { space_id, group_id, also_mute } =>
+            .Some(.UnfollowGroup { space_id, group_id, also_mute })
+        .SaveFavoriteGroups { favorite_groups } =>
+            .Some(.SaveFavoriteGroups { favorite_groups })
+        .CreateGroup { root_space_id, name, icon, description, policy } =>
+            .Some(.CreateGroup { root_space_id, name, icon, description, policy })
+        .UpdateGroup { root_space_id, group_id, policy, icon, description, archived, sort_order } =>
+            .Some(.UpdateGroup { root_space_id, group_id, policy, icon, description, archived, sort_order })
+        .DeleteGroup { root_space_id, group_id } =>
+            .Some(.DeleteGroup { root_space_id, group_id })
+        .MoveChannelToGroup { root_space_id, room_id, target_group_id } =>
+            .Some(.MoveChannelToGroup { root_space_id, room_id, target_group_id })
+        .SaveSpaceHome { space_id, config } =>
+            .Some(.SaveSpaceHome { space_id, config })
+        .SetRoomView { room_id, config } =>
+            .Some(.SetRoomView { room_id, config })
+        .CreateForumPost { room_id, title, body, tags } =>
+            .Some(.CreateForumPost { room_id, title, body, tags })
+        .CreateCalendarEvent { room_id, title, description, location, start_ts, end_ts, source_poll_id } =>
+            .Some(.CreateCalendarEvent { room_id, title, description, location, start_ts, end_ts, source_poll_id })
+        .RsvpCalendarEvent { room_id, event_id, status } =>
+            .Some(.RsvpCalendarEvent { room_id, event_id, status })
+        .CreateScheduleGrid { room_id, title, day_labels, slot_labels } =>
+            .Some(.CreateScheduleGrid { room_id, title, day_labels, slot_labels })
+        .SubmitScheduleAvail { room_id, schedule_event_id, bitmask } =>
+            .Some(.SubmitScheduleAvail { room_id, schedule_event_id, bitmask })
+        .CreateTask { room_id, title, description, column, assignee, tags, source_event_id } =>
+            .Some(.CreateTask { room_id, title, description, column, assignee, tags, source_event_id })
+        .UpdateTask { room_id, task_event_id, column, assignee } =>
+            .Some(.UpdateTask { room_id, task_event_id, column, assignee })
+        .SavePersonalGroups { groups } =>
+            .Some(.SavePersonalGroups { groups })
+        .SendSticker { room_id, body, mxc_uri } =>
+            .Some(.SendSticker { room_id, body, mxc_uri })
+        .SwitchAccountProfile { .. } => .None
+        .MarkMentionRead { room_id, event_id } =>
+            .Some(.MarkMentionRead { room_id, event_id })
+        .MarkAllMentionsRead => .Some(.MarkAllMentionsRead)
     }
 }
 
@@ -169,7 +221,7 @@ priv fn latest_notification_message(
     snap: plasma.model.UiSnapshot,
     room: plasma.model.RoomSummary,
     own_user_id: str,
-) -> (str, str) {
+) -> (str, str, str) {
     if snap.messages_by_room.get_view(room.room_id) is .Some(msgs) && !msgs.is_empty() {
         let idx = msgs.len()
         while idx > 0 {
@@ -184,7 +236,7 @@ priv fn latest_notification_message(
             } else {
                 item.body.clone()
             }
-            return (sender, body)
+            return (item.sender.clone(), sender, body)
         }
         let last = msgs[msgs.len() - 1]
         let sender = if last.sender_name.is_empty() { last.sender.clone() } else { last.sender_name.clone() }
@@ -193,10 +245,30 @@ priv fn latest_notification_message(
         } else {
             last.body.clone()
         }
-        return (sender, body)
+        return (last.sender.clone(), sender, body)
     }
     let fallback = if room.last_message_preview.is_empty() { "New message" } else { room.last_message_preview.clone() }
-    ("", fallback)
+    ("", "", fallback)
+}
+
+priv fn room_suppressed_by_group_policy(snap: plasma.model.UiSnapshot, room: plasma.model.RoomSummary) -> bool {
+    let .Some(sid) = room.parent_space_id else { return false }
+    for sp in snap.spaces {
+        if sp.space_id != sid { continue }
+        if sp.groups.is_empty() { return false }
+        if sp.home_room_ids.contains(room.room_id) { return false }
+        let in_any_group = false
+        for g in sp.groups {
+            if g.channel_ids.contains(room.room_id) {
+                in_any_group = true
+                if !g.archived && (g.followed || g.policy is .Default) && !g.muted {
+                    return false
+                }
+            }
+        }
+        return in_any_group
+    }
+    false
 }
 
 pub fn collect_snapshot_notifications(
@@ -204,6 +276,8 @@ pub fn collect_snapshot_notifications(
     snap: plasma.model.UiSnapshot,
     mut out: Vec<plasma.platform.NotificationRequest>,
     active_room_id: Option<str> = .None,
+    prefs: plasma.model.UiPrefs = plasma.model.UiPrefs {},
+    now_ms: i64 = 0,
 ) {
     let next_unread: Map<str, u64> = Map.new()
     let next_highlight: Map<str, u64> = Map.new()
@@ -234,10 +308,16 @@ pub fn collect_snapshot_notifications(
             continue
         }
         let is_mention = gained_highlight
+        if !is_mention && room_suppressed_by_group_policy(snap, room) {
+            continue
+        }
         if !plasma.platform.should_notify(room.push_level, is_mention) {
             continue
         }
-        let (sender_name, body) = latest_notification_message(snap, room, own_user_id)
+        let (sender_mxid, sender_name, body) = latest_notification_message(snap, room, own_user_id)
+        if plasma.model.should_suppress_notification(prefs, room.room_id, sender_mxid, now_ms) {
+            continue
+        }
         out.push(plasma.platform.NotificationRequest {
             room_name: room.name.clone(),
             sender_name,
@@ -249,6 +329,50 @@ pub fn collect_snapshot_notifications(
 
     tracker.unread_by_room = move next_unread
     tracker.highlight_by_room = move next_highlight
+    let _ = collect_event_reminder_notifications(mut tracker, snap, mut out, prefs, now_ms)
+}
+
+/// Checks indexed upcoming calendar events and emits a desktop + in-app reminder ~10 minutes
+/// before any event the user marked `Going` or `Maybe` (strictly once per `(room_id, event_id, start_ts)`).
+pub fn collect_event_reminder_notifications(
+    mut tracker: NotificationTracker,
+    snap: plasma.model.UiSnapshot,
+    mut out: Vec<plasma.platform.NotificationRequest>,
+    prefs: plasma.model.UiPrefs = plasma.model.UiPrefs {},
+    now_ms: i64 = 0,
+) -> Option<str> {
+    if snap.upcoming_events.is_empty() || now_ms <= 0 { return .None }
+    let due = plasma.model.collect_due_event_reminders(
+        snap.upcoming_events.view_of(),
+        now_ms,
+        plasma.model.EVENT_REMINDER_LEAD_MS,
+        tracker.notified_event_reminders,
+    )
+    let first_toast: Option<str> = .None
+    for alert in due {
+        let _ = tracker.notified_event_reminders.insert(alert.key.clone())
+        if plasma.model.should_suppress_notification(prefs, alert.room_id, "", now_ms) {
+            continue
+        }
+        let loc_tail = if alert.location.is_empty() { "" } else { " · ${alert.location}" }
+        let rsvp_lbl = match alert.rsvp {
+            .Going => "Going"
+            .Maybe => "Maybe"
+            .NotGoing => ""
+        }
+        let body = "${alert.title} starts in ${alert.minutes_until}m (${rsvp_lbl})${loc_tail}"
+        out.push(plasma.platform.NotificationRequest {
+            room_name: "#${alert.room_name}",
+            sender_name: "Upcoming Event",
+            body: body.clone(),
+            push_level: .All,
+            is_mention: true,
+        })
+        if first_toast.is_none() {
+            first_toast = .Some("Reminder: ${alert.title} starts in ${alert.minutes_until}m")
+        }
+    }
+    first_toast
 }
 
 pub fn apply_engine_event(
@@ -261,7 +385,7 @@ pub fn apply_engine_event(
     match move ev {
         .Snapshot(snap) => {
             if s.demo_mode { return false }
-            collect_snapshot_notifications(mut notif_tracker, snap, mut pending_notifs, s.selected_room_id.clone())
+            collect_snapshot_notifications(mut notif_tracker, snap, mut pending_notifs, s.selected_room_id.clone(), s.prefs, s.now_ms)
             let has_session = snap.session.is_some()
             if has_session {
                 s.logged_in = true
@@ -429,7 +553,7 @@ pub fn collect_missing_room_media_prioritized(
                 continue
             }
             if item.media is .Some(media) {
-                let is_image = item.kind == .Image || media.mime.starts_with("image/")
+                let is_image = item.kind == .Image || item.kind == .Sticker || media.mime.starts_with("image/")
                 if is_image && !media.url.is_empty() && visible_inline_uris.contains(media.url)
                     && !s.image_ids.contains(media.url) && !requested_uris.contains(media.url)
                 {
@@ -762,6 +886,36 @@ pub fn apply_render_view(mut state: plasma.ui.PlasmaUiState, view_name: str) {
             state.workspace_view = .Chat
             state.modal = .None
             apply_render_modal(mut state, "thread")
+        }
+        "gallery" => {
+            state.workspace_view = .Chat
+            state.modal = .None
+            state.selected_space_id = .Some("!space_hq:plasma.chat")
+            state.selected_group_by_space.insert("!space_hq:plasma.chat", "!grp_community:plasma.chat")
+            state.selected_room_id = .Some("!hq_gallery:plasma.chat")
+        }
+        "shaped-dots" => {
+            state.workspace_view = .Settings
+            state.settings_section = .Appearance
+            state.prefs.shaped_status_dots = true
+            state.modal = .None
+        }
+        "home" => {
+            state.workspace_view = .Chat
+            state.modal = .None
+            state.selected_space_id = .None
+            state.active_home_favorite_group = .None
+            state.selected_room_id = .Some("!dm_aria:matrix.org")
+        }
+        "home-fav" => {
+            state.workspace_view = .Chat
+            state.modal = .None
+            state.selected_space_id = .None
+            state.active_home_favorite_group = .Some(plasma.model.FavoriteGroupRef {
+                space_id: "!space_blood:matrix.org",
+                group_id: "!grp_bl_compiler:matrix.org",
+            })
+            state.selected_room_id = .Some("!bl_compiler:matrix.org")
         }
         _ => {}
     }
@@ -1162,4 +1316,269 @@ pub fn upload_pending_media(
     let dummy_cache = GpuImageCache {}
     let dummy_req: Set<str> = Set.new()
     upload_pending_media_cached(mut s, mut sh, mut pending_media, mut dummy_cache, mut dummy_req)
+}
+
+priv fn fill_rgba_rect(
+    mut px: Vec<u8>,
+    img_w: u64,
+    img_h: u64,
+    x0: u64,
+    y0: u64,
+    rw: u64,
+    rh: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    let x1 = std.num.min<u64>(img_w, x0 + rw)
+    let y1 = std.num.min<u64>(img_h, y0 + rh)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let off = (y * img_w + x) * 4
+            px[off] = r
+            px[off + 1] = g
+            px[off + 2] = b
+            px[off + 3] = 255u8
+        }
+    }
+}
+
+priv fn fill_rgba_circle(
+    mut px: Vec<u8>,
+    img_w: u64,
+    img_h: u64,
+    cx: i64,
+    cy: i64,
+    rad: i64,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    let r2 = rad * rad
+    let y0 = std.num.max<i64>(0, cy - rad).to_u64()
+    let y1 = std.num.min<i64>(img_h.to_i64(), cy + rad + 1).to_u64()
+    let x0 = std.num.max<i64>(0, cx - rad).to_u64()
+    let x1 = std.num.min<i64>(img_w.to_i64(), cx + rad + 1).to_u64()
+    for y in y0..y1 {
+        let dy = y.to_i64() - cy
+        for x in x0..x1 {
+            let dx = x.to_i64() - cx
+            if dx * dx + dy * dy <= r2 {
+                let off = (y * img_w + x) * 4
+                px[off] = r
+                px[off + 1] = g
+                px[off + 2] = b
+                px[off + 3] = 255u8
+            }
+        }
+    }
+}
+
+priv fn generate_demo_obsidian_preview(w: u64, h: u64) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        let grad = (y * 14) / h
+        let br = (14 + grad / 2).to_u8()
+        let bg = (16 + grad / 2).to_u8()
+        let bb = (24 + grad).to_u8()
+        for _x in 0..w {
+            px.push(br)
+            px.push(bg)
+            px.push(bb)
+            px.push(255u8)
+        }
+    }
+    // Left Space rail + Space icons
+    fill_rgba_rect(mut px, w, h, 0, 0, 34, h, 10, 12, 18)
+    fill_rgba_rect(mut px, w, h, 34, 0, 1, h, 34, 40, 54)
+    fill_rgba_circle(mut px, w, h, 17, 26, 10, 124, 92, 255)
+    fill_rgba_circle(mut px, w, h, 17, 56, 10, 16, 185, 129)
+    fill_rgba_circle(mut px, w, h, 17, 86, 10, 59, 130, 246)
+    fill_rgba_circle(mut px, w, h, 17, 176, 8, 52, 58, 76)
+    // Sidebar + Group pills + active channel highlight
+    fill_rgba_rect(mut px, w, h, 35, 0, 78, h, 19, 22, 31)
+    fill_rgba_rect(mut px, w, h, 113, 0, 1, h, 34, 40, 54)
+    fill_rgba_rect(mut px, w, h, 42, 12, 56, 8, 200, 208, 226)
+    fill_rgba_rect(mut px, w, h, 42, 28, 28, 12, 124, 92, 255)
+    fill_rgba_rect(mut px, w, h, 74, 28, 32, 12, 34, 40, 56)
+    fill_rgba_rect(mut px, w, h, 40, 50, 68, 16, 40, 35, 74)
+    fill_rgba_rect(mut px, w, h, 40, 52, 3, 12, 124, 92, 255)
+    fill_rgba_rect(mut px, w, h, 48, 55, 44, 5, 232, 236, 248)
+    fill_rgba_rect(mut px, w, h, 48, 74, 52, 5, 128, 138, 160)
+    fill_rgba_rect(mut px, w, h, 48, 90, 42, 5, 128, 138, 160)
+    fill_rgba_rect(mut px, w, h, 48, 106, 48, 5, 128, 138, 160)
+    // Top header + Messages + Embedded Poll card + Composer
+    fill_rgba_rect(mut px, w, h, 114, 0, w - 114, 26, 21, 25, 35)
+    fill_rgba_rect(mut px, w, h, 114, 26, w - 114, 1, 34, 40, 54)
+    fill_rgba_rect(mut px, w, h, 126, 10, 74, 6, 226, 232, 245)
+    // Message 1
+    fill_rgba_circle(mut px, w, h, 134, 46, 9, 124, 92, 255)
+    fill_rgba_rect(mut px, w, h, 150, 38, 54, 5, 226, 232, 245)
+    fill_rgba_rect(mut px, w, h, 150, 48, 142, 5, 156, 166, 188)
+    // Poll card
+    fill_rgba_rect(mut px, w, h, 150, 62, 152, 86, 26, 30, 44)
+    fill_rgba_rect(mut px, w, h, 150, 62, 152, 2, 124, 92, 255)
+    fill_rgba_rect(mut px, w, h, 160, 72, 104, 6, 236, 240, 250)
+    fill_rgba_rect(mut px, w, h, 160, 86, 132, 14, 36, 42, 60)
+    fill_rgba_rect(mut px, w, h, 160, 86, 94, 14, 98, 72, 214)
+    fill_rgba_rect(mut px, w, h, 160, 106, 132, 14, 36, 42, 60)
+    fill_rgba_rect(mut px, w, h, 160, 106, 56, 14, 46, 148, 124)
+    fill_rgba_rect(mut px, w, h, 160, 126, 132, 14, 36, 42, 60)
+    fill_rgba_rect(mut px, w, h, 160, 126, 34, 14, 68, 92, 158)
+    // Composer
+    fill_rgba_rect(mut px, w, h, 126, 164, 180, 24, 24, 28, 40)
+    fill_rgba_rect(mut px, w, h, 136, 173, 86, 5, 114, 124, 146)
+    fill_rgba_rect(mut px, w, h, 276, 169, 24, 14, 124, 92, 255)
+    px
+}
+
+priv fn generate_demo_alabaster_preview(w: u64, h: u64) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        let grad = (y * 10) / h
+        let br = (250 - grad / 2).to_u8()
+        let bg = (248 - grad / 2).to_u8()
+        let bb = (244 - grad).to_u8()
+        for _x in 0..w {
+            px.push(br)
+            px.push(bg)
+            px.push(bb)
+            px.push(255u8)
+        }
+    }
+    // Left rail
+    fill_rgba_rect(mut px, w, h, 0, 0, 34, h, 234, 230, 220)
+    fill_rgba_rect(mut px, w, h, 34, 0, 1, h, 214, 208, 196)
+    fill_rgba_circle(mut px, w, h, 17, 26, 10, 91, 71, 224)
+    fill_rgba_circle(mut px, w, h, 17, 56, 10, 5, 150, 105)
+    fill_rgba_circle(mut px, w, h, 17, 86, 10, 217, 119, 6)
+    // Sidebar
+    fill_rgba_rect(mut px, w, h, 35, 0, 78, h, 242, 239, 232)
+    fill_rgba_rect(mut px, w, h, 113, 0, 1, h, 214, 208, 196)
+    fill_rgba_rect(mut px, w, h, 42, 12, 54, 7, 36, 40, 52)
+    fill_rgba_rect(mut px, w, h, 42, 28, 30, 12, 91, 71, 224)
+    fill_rgba_rect(mut px, w, h, 76, 28, 30, 12, 224, 219, 208)
+    fill_rgba_rect(mut px, w, h, 40, 50, 68, 16, 228, 224, 248)
+    fill_rgba_rect(mut px, w, h, 40, 52, 3, 12, 91, 71, 224)
+    fill_rgba_rect(mut px, w, h, 48, 55, 44, 5, 34, 38, 54)
+    fill_rgba_rect(mut px, w, h, 48, 74, 50, 5, 118, 122, 134)
+    fill_rgba_rect(mut px, w, h, 48, 90, 42, 5, 118, 122, 134)
+    // Header + Clean Editorial Chat Cards
+    fill_rgba_rect(mut px, w, h, 114, 0, w - 114, 26, 248, 246, 240)
+    fill_rgba_rect(mut px, w, h, 114, 26, w - 114, 1, 218, 213, 202)
+    fill_rgba_rect(mut px, w, h, 126, 10, 78, 6, 36, 40, 54)
+    // Cards
+    fill_rgba_circle(mut px, w, h, 134, 48, 9, 5, 150, 105)
+    fill_rgba_rect(mut px, w, h, 150, 40, 62, 5, 36, 40, 54)
+    fill_rgba_rect(mut px, w, h, 150, 50, 146, 5, 96, 102, 118)
+    fill_rgba_rect(mut px, w, h, 150, 60, 112, 5, 96, 102, 118)
+    fill_rgba_circle(mut px, w, h, 134, 92, 9, 91, 71, 224)
+    fill_rgba_rect(mut px, w, h, 150, 84, 54, 5, 36, 40, 54)
+    fill_rgba_rect(mut px, w, h, 150, 96, 148, 44, 238, 235, 228)
+    fill_rgba_rect(mut px, w, h, 158, 104, 118, 6, 62, 68, 86)
+    fill_rgba_rect(mut px, w, h, 158, 116, 86, 14, 91, 71, 224)
+    // Composer
+    fill_rgba_rect(mut px, w, h, 126, 164, 180, 24, 255, 255, 255)
+    fill_rgba_rect(mut px, w, h, 126, 164, 180, 1, 214, 208, 196)
+    fill_rgba_rect(mut px, w, h, 136, 173, 92, 5, 148, 152, 164)
+    fill_rgba_rect(mut px, w, h, 276, 169, 24, 14, 91, 71, 224)
+    px
+}
+
+priv fn generate_demo_megolm_diagram(w: u64, h: u64) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let is_grid = (x % 16 == 0) || (y % 16 == 0)
+            if is_grid {
+                px.push(20u8)
+                px.push(32u8)
+                px.push(40u8)
+                px.push(255u8)
+            } else {
+                px.push(12u8)
+                px.push(19u8)
+                px.push(25u8)
+                px.push(255u8)
+            }
+        }
+    }
+    // Top title bar accent
+    fill_rgba_rect(mut px, w, h, 20, 18, 116, 6, 16, 185, 129)
+    fill_rgba_rect(mut px, w, h, 20, 30, 178, 4, 112, 136, 152)
+    // Left Node: Device Identity (Ed25519 / Curve25519)
+    fill_rgba_rect(mut px, w, h, 20, 64, 76, 56, 18, 36, 42)
+    fill_rgba_rect(mut px, w, h, 20, 64, 76, 3, 16, 185, 129)
+    fill_rgba_circle(mut px, w, h, 36, 86, 8, 16, 185, 129)
+    fill_rgba_rect(mut px, w, h, 50, 82, 36, 5, 210, 232, 228)
+    fill_rgba_rect(mut px, w, h, 50, 92, 28, 4, 120, 156, 148)
+    // Connector 1 -> Center
+    fill_rgba_rect(mut px, w, h, 96, 91, 26, 3, 16, 185, 129)
+    // Center Node: Megolm Group Ratchet
+    fill_rgba_rect(mut px, w, h, 122, 52, 76, 78, 28, 26, 54)
+    fill_rgba_rect(mut px, w, h, 122, 52, 76, 3, 139, 92, 246)
+    fill_rgba_circle(mut px, w, h, 160, 84, 18, 139, 92, 246)
+    fill_rgba_circle(mut px, w, h, 160, 84, 10, 16, 185, 129)
+    fill_rgba_rect(mut px, w, h, 136, 112, 48, 5, 224, 218, 250)
+    // Connector Center -> Right
+    fill_rgba_rect(mut px, w, h, 198, 91, 26, 3, 56, 189, 248)
+    // Right Node: Encrypted Timeline
+    fill_rgba_rect(mut px, w, h, 224, 64, 76, 56, 18, 32, 48)
+    fill_rgba_rect(mut px, w, h, 224, 64, 76, 3, 56, 189, 248)
+    fill_rgba_rect(mut px, w, h, 234, 78, 56, 6, 196, 224, 248)
+    fill_rgba_rect(mut px, w, h, 234, 90, 44, 5, 108, 152, 186)
+    fill_rgba_rect(mut px, w, h, 234, 100, 50, 5, 108, 152, 186)
+    // Bottom Ratchet Epoch Strip (R0 -> R1 -> R2 -> R3)
+    fill_rgba_rect(mut px, w, h, 20, 152, 58, 24, 20, 44, 38)
+    fill_rgba_rect(mut px, w, h, 20, 152, 58, 2, 16, 185, 129)
+    fill_rgba_rect(mut px, w, h, 78, 163, 16, 2, 76, 104, 120)
+    fill_rgba_rect(mut px, w, h, 94, 152, 58, 24, 24, 38, 56)
+    fill_rgba_rect(mut px, w, h, 94, 152, 58, 2, 56, 189, 248)
+    fill_rgba_rect(mut px, w, h, 152, 163, 16, 2, 76, 104, 120)
+    fill_rgba_rect(mut px, w, h, 168, 152, 58, 24, 34, 28, 60)
+    fill_rgba_rect(mut px, w, h, 168, 152, 58, 2, 139, 92, 246)
+    fill_rgba_rect(mut px, w, h, 226, 163, 16, 2, 76, 104, 120)
+    fill_rgba_rect(mut px, w, h, 242, 152, 58, 24, 42, 34, 24)
+    fill_rgba_rect(mut px, w, h, 242, 152, 58, 2, 245, 158, 11)
+    px
+}
+
+/// Uploads crisp procedural RGBA preview textures for the demo `#screenshots` Media Gallery
+/// so Demo Mode renders real GPU images (both inline gallery cards and the Image Lightbox).
+pub fn seed_demo_gallery_images(
+    mut s: plasma.ui.PlasmaUiState,
+    mut sh: ui.Window,
+) -> bool needs { ui.WindowHost } {
+    if !s.demo_mode { return false }
+    let uploaded = false
+    let w: u64 = 320
+    let h: u64 = 200
+    let u1 = "mxc://plasma.chat/obsidian_render_01"
+    if !s.image_ids.contains(u1) {
+        let px = generate_demo_obsidian_preview(w, h)
+        let id = sh.upload_image(px.view_of(), w, h)
+        if !id.is_none() {
+            s.set_image(u1, id)
+            uploaded = true
+        }
+    }
+    let u2 = "mxc://plasma.chat/alabaster_render_02"
+    if !s.image_ids.contains(u2) {
+        let px = generate_demo_alabaster_preview(w, h)
+        let id = sh.upload_image(px.view_of(), w, h)
+        if !id.is_none() {
+            s.set_image(u2, id)
+            uploaded = true
+        }
+    }
+    let u3 = "mxc://plasma.chat/megolm_diagram_03"
+    if !s.image_ids.contains(u3) {
+        let px = generate_demo_megolm_diagram(w, h)
+        let id = sh.upload_image(px.view_of(), w, h)
+        if !id.is_none() {
+            s.set_image(u3, id)
+            uploaded = true
+        }
+    }
+    uploaded
 }

@@ -1,0 +1,872 @@
+namespace plasma.model
+
+/// Room/Space state event type for Plasma Group presentation & policy metadata.
+/// Uses the user-owned reverse-DNS namespace `dev.plasmahq.*` to guarantee zero Matrix federation collisions.
+pub const EVENT_SPACE_GROUPS: str = "dev.plasmahq.space.groups"
+
+/// Room-scoped account data event type stored on the root Space for personal group subscriptions.
+pub const ACCOUNT_DATA_GROUP_SUBS: str = "dev.plasmahq.group_subscriptions"
+
+/// Global Matrix account data event type storing the user's ordered cross-Space Favorite Groups
+/// pinned into the Home & Messages command center.
+pub const ACCOUNT_DATA_FAVORITE_GROUPS: str = "dev.plasmahq.favorite_groups"
+
+/// Reference to a favorited Group belonging to a specific root Space.
+@derive(Eq, Hash, Show)
+pub struct FavoriteGroupRef {
+    pub space_id: str
+    pub group_id: str
+}
+
+/// Resolved Favorite Group ready for Home view-swapping UI and unread jump logic.
+@derive(Eq, Show)
+pub struct ResolvedFavoriteGroup {
+    pub space_id: str
+    pub space_name: str
+    pub space_initials: str
+    pub space_accent_rgb: u32
+    pub group: GroupSummary
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GroupPolicy {
+    Optional
+    Suggested
+    Default
+}
+
+pub fn group_policy_to_str(policy: GroupPolicy) -> str {
+    match policy {
+        .Optional => "optional"
+        .Suggested => "suggested"
+        .Default => "default"
+    }
+}
+
+pub fn group_policy_from_str(raw: str) -> GroupPolicy {
+    let lo = std.text.lower(raw.trim())
+    match lo {
+        "default" => .Default
+        "suggested" => .Suggested
+        _ => .Optional
+    }
+}
+
+@derive(Eq, Show)
+pub struct SpaceEdge {
+    pub space_id: str
+    pub child_id: str
+    pub sort_order: str = ""
+    pub suggested: bool = false
+    pub via: Vec<str> = []
+    pub origin_server_ts: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct GroupDefinition {
+    pub space_id: str
+    pub group_id: str
+    pub policy: GroupPolicy = .Optional
+    pub archived: bool = false
+    pub icon: str = ""
+    pub description: str = ""
+}
+
+@derive(Eq, Show)
+pub struct GroupSubscription {
+    pub followed: Vec<str> = []
+    pub muted: Vec<str> = []
+    pub order: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct GroupSummary {
+    pub group_id: str
+    pub parent_space_id: str
+    pub name: str
+    pub icon: str = ""
+    pub description: str = ""
+    pub policy: GroupPolicy = .Optional
+    pub archived: bool = false
+    pub is_private: bool = false
+    pub is_joined: bool = true
+    pub followed: bool = false
+    pub muted: bool = false
+    pub channel_ids: Vec<str> = []
+    pub discoverable_channel_ids: Vec<str> = []
+    pub suggested_channel_ids: Vec<str> = []
+    pub unread_count: u64 = 0
+    pub highlight_count: u64 = 0
+    pub sort_order: str = ""
+}
+
+@derive(Eq, Show)
+pub struct GroupJoinPlan {
+    pub group_id: str
+    pub follow: bool = true
+    pub join_suggested: bool = true
+    pub join_all: bool = false
+    pub channel_ids_to_join: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct SpaceGroupProjection {
+    pub groups: Vec<GroupSummary> = []
+    pub home_room_ids: Vec<str> = []
+    pub total_unread: u64 = 0
+    pub total_highlight: u64 = 0
+}
+
+pub fn encode_group_definition(def: GroupDefinition) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("policy", group_policy_to_str(def.policy))
+    w.field_bool("archived", def.archived)
+    if !def.icon.is_empty() { w.field_str("icon", def.icon) }
+    if !def.description.is_empty() { w.field_str("description", def.description) }
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_group_definition(space_id: str, group_id: str, raw_json: str) -> Option<GroupDefinition> {
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let policy_raw: str = match root.get("policy") {
+        .Some(v) => v.as_str() ?? ""
+        .None => match root.get("visibility") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+    }
+    let archived = match root.get("archived") {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+    let icon = match root.get("icon") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let description = match root.get("description") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    .Some(GroupDefinition {
+        space_id: space_id.clone(),
+        group_id: group_id.clone(),
+        policy: group_policy_from_str(policy_raw),
+        archived,
+        icon,
+        description,
+    })
+}
+
+priv fn dedup_strings(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in items {
+        if !it.is_empty() && !out.contains(it) {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+pub fn encode_group_subscription(sub: GroupSubscription) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field("followed", dedup_strings(sub.followed.view_of()))
+    w.field("muted", dedup_strings(sub.muted.view_of()))
+    w.field("order", dedup_strings(sub.order.view_of()))
+    w.end_object()
+    w.finish()
+}
+
+priv fn decode_string_array(root: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(arr) = root.get(key) else { return out }
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(el) {
+        if el.as_str() is .Some(s) {
+            if !s.is_empty() && !out.contains(s) { out.push(s) }
+        }
+    }
+    out
+}
+
+pub fn decode_group_subscription(raw_json: str) -> GroupSubscription {
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return GroupSubscription {} }
+    let root = doc.root()
+    if !root.is_object() { return GroupSubscription {} }
+    GroupSubscription {
+        followed: decode_string_array(root, "followed"),
+        muted: decode_string_array(root, "muted"),
+        order: decode_string_array(root, "order"),
+    }
+}
+
+pub fn GroupSubscription.is_followed(sub: GroupSubscription, group_id: str, policy: GroupPolicy) -> bool {
+    if policy is .Default { return true }
+    sub.followed.contains(group_id)
+}
+
+pub fn GroupSubscription.is_muted(sub: GroupSubscription, group_id: str) -> bool {
+    sub.muted.contains(group_id)
+}
+
+pub fn GroupSubscription.with_follow(sub: GroupSubscription, group_id: str) -> GroupSubscription {
+    let next = sub.clone()
+    if !group_id.is_empty() {
+        if !next.followed.contains(group_id) { next.followed.push(group_id.clone()) }
+        if !next.order.contains(group_id) { next.order.push(group_id.clone()) }
+    }
+    next
+}
+
+pub fn GroupSubscription.with_unfollow(sub: GroupSubscription, group_id: str, also_mute: bool) -> GroupSubscription {
+    let kept_followed: Vec<str> = []
+    for gid in sub.followed {
+        if gid != group_id { kept_followed.push(gid.clone()) }
+    }
+    let kept_muted = dedup_strings(sub.muted.view_of())
+    if also_mute && !group_id.is_empty() && !kept_muted.contains(group_id) {
+        kept_muted.push(group_id.clone())
+    }
+    GroupSubscription {
+        followed: move kept_followed,
+        muted: move kept_muted,
+        order: dedup_strings(sub.order.view_of()),
+    }
+}
+
+priv fn cmp_edge_key(a_order: str, a_id: str, b_order: str, b_id: str) -> bool {
+    if a_order != b_order {
+        // Non-empty sort orders sort ahead of empty sort orders; otherwise lexicographical.
+        if a_order.is_empty() { return false }
+        if b_order.is_empty() { return true }
+        return a_order < b_order
+    }
+    a_id < b_id
+}
+
+priv fn sort_id_pairs(mut pairs: Vec<(str, str)>) {
+    let n = pairs.len()
+    let i: u64 = 1
+    while i < n {
+        let cur_ord = pairs[i].0.clone()
+        let cur_id = pairs[i].1.clone()
+        let j = i
+        while j > 0 && cmp_edge_key(cur_ord, cur_id, pairs[j - 1].0, pairs[j - 1].1) {
+            pairs[j] = pairs[j - 1].clone()
+            j -= 1
+        }
+        pairs[j] = (cur_ord, cur_id)
+        i += 1
+    }
+}
+
+/// Collects all non-Space channel IDs reachable under `start_space_id` with cycle protection
+/// in O(V + E) time using a prebuilt adjacency map.
+/// Returns `(joined_channel_ids, discoverable_channel_ids, suggested_channel_ids)`.
+pub fn collect_group_channels_cycle_safe_ex(
+    start_space_id: str,
+    edges: [SpaceEdge],
+    space_ids: Set<str>,
+    joined_channel_ids: Set<str>,
+    known_channel_ids: Set<str>,
+) -> (Vec<str>, Vec<str>, Vec<str>) {
+    // Build parent -> edge-index adjacency map once so BFS is O(V + E) instead of O(S * E).
+    let adj: Map<str, Vec<u64>> = Map.new()
+    for ei in 0..edges.len() {
+        let sid = edges[ei].space_id
+        let list = adj.remove(sid) ?? []
+        list.push(ei)
+        adj.insert(sid.clone(), list)
+    }
+
+    let visited_spaces: Set<str> = Set.new()
+    let seen_joined: Set<str> = Set.new()
+    let seen_disc: Set<str> = Set.new()
+    let seen_suggested: Set<str> = Set.new()
+    let queue: Vec<str> = [start_space_id.clone()]
+    let ordered_joined: Vec<(str, str)> = []
+    let ordered_disc: Vec<(str, str)> = []
+    let suggested: Vec<str> = []
+
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head].clone()
+        head += 1
+        if visited_spaces.contains(cur) { continue }
+        let _ = visited_spaces.insert(cur.clone())
+
+        let local_joined: Vec<(str, str)> = []
+        let local_disc: Vec<(str, str)> = []
+        let local_subspaces: Vec<(str, str)> = []
+        if adj.get_view(cur) is .Some(e_indices) {
+            for idx_i in 0..e_indices.len() {
+                let edge = edges[e_indices[idx_i]]
+                if space_ids.contains(edge.child_id) {
+                    if !visited_spaces.contains(edge.child_id) {
+                        local_subspaces.push((edge.sort_order.clone(), edge.child_id.clone()))
+                    }
+                } else if joined_channel_ids.contains(edge.child_id) {
+                    local_joined.push((edge.sort_order.clone(), edge.child_id.clone()))
+                    local_disc.push((edge.sort_order.clone(), edge.child_id.clone()))
+                    if edge.suggested && !seen_suggested.contains(edge.child_id) {
+                        let _ = seen_suggested.insert(edge.child_id.clone())
+                        suggested.push(edge.child_id.clone())
+                    }
+                } else if known_channel_ids.contains(edge.child_id) {
+                    local_disc.push((edge.sort_order.clone(), edge.child_id.clone()))
+                    if edge.suggested && !seen_suggested.contains(edge.child_id) {
+                        let _ = seen_suggested.insert(edge.child_id.clone())
+                        suggested.push(edge.child_id.clone())
+                    }
+                }
+            }
+        }
+        sort_id_pairs(mut local_joined)
+        sort_id_pairs(mut local_disc)
+        sort_id_pairs(mut local_subspaces)
+        for ch in local_joined {
+            if !seen_joined.contains(ch.1) {
+                let _ = seen_joined.insert(ch.1.clone())
+                ordered_joined.push(ch.clone())
+            }
+        }
+        for ch in local_disc {
+            if !seen_disc.contains(ch.1) {
+                let _ = seen_disc.insert(ch.1.clone())
+                ordered_disc.push(ch.clone())
+            }
+        }
+        for sub in local_subspaces {
+            queue.push(sub.1.clone())
+        }
+    }
+
+    let out_joined: Vec<str> = []
+    for pair in ordered_joined { out_joined.push(pair.1.clone()) }
+    let out_disc: Vec<str> = []
+    for pair in ordered_disc { out_disc.push(pair.1.clone()) }
+    (out_joined, out_disc, suggested)
+}
+
+/// Collects all non-Space channel IDs reachable under `start_space_id` with cycle protection.
+/// Returns `(ordered_channel_ids, suggested_channel_ids)`.
+pub fn collect_group_channels_cycle_safe(
+    start_space_id: str,
+    edges: [SpaceEdge],
+    space_ids: Set<str>,
+    valid_channel_ids: Set<str>,
+) -> (Vec<str>, Vec<str>) {
+    let (joined, _, suggested) = collect_group_channels_cycle_safe_ex(
+        start_space_id,
+        edges,
+        space_ids,
+        valid_channel_ids,
+        valid_channel_ids,
+    )
+    (joined, suggested)
+}
+
+/// Single authoritative Space role-template target collector shared between Permissions Studio
+/// preview and engine application. When `include_nested_groups` is false, targets only direct
+/// non-Space children of `root_space_id`; when true, traverses nested child Spaces cycle-safely.
+pub fn collect_space_role_target_ids(
+    root_space_id: str,
+    all_spaces: [RoomSummary],
+    all_channels: [RoomSummary],
+    edges: [SpaceEdge],
+    include_nested_groups: bool,
+) -> Vec<str> {
+    let space_ids: Set<str> = Set.new()
+    for sp in all_spaces { let _ = space_ids.insert(sp.room_id.clone()) }
+    let chan_ids: Set<str> = Set.new()
+    for ch in all_channels {
+        if ch.kind is .Channel { let _ = chan_ids.insert(ch.room_id.clone()) }
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+
+    if include_nested_groups {
+        let (ids, _) = collect_group_channels_cycle_safe(root_space_id, edges, space_ids, chan_ids)
+        for id in ids {
+            if !seen.contains(id) {
+                let _ = seen.insert(id.clone())
+                out.push(id.clone())
+            }
+        }
+        // Also include private child Spaces whose parent is `root_space_id`
+        for sp in all_spaces {
+            if sp.room_id == root_space_id { continue }
+            if sp.parent_space_id is .Some(ps) && ps == root_space_id {
+                let (sub_ids, _) = collect_group_channels_cycle_safe(sp.room_id, edges, space_ids, chan_ids)
+                for id in sub_ids {
+                    if !seen.contains(id) {
+                        let _ = seen.insert(id.clone())
+                        out.push(id.clone())
+                    }
+                }
+            }
+        }
+        // Plus rooms directly parented to root_space_id without an explicit edge
+        for ch in all_channels {
+            if ch.kind is .Channel {
+                let direct_p = match ch.direct_parent_space_id {
+                    .Some(dp) => dp
+                    .None => ch.parent_space_id ?? ""
+                }
+                if direct_p == root_space_id && !seen.contains(ch.room_id) {
+                    let _ = seen.insert(ch.room_id.clone())
+                    out.push(ch.room_id.clone())
+                }
+            }
+        }
+        return out
+    }
+
+    // Direct non-Space children only.
+    for edge in edges {
+        if edge.space_id == root_space_id && chan_ids.contains(edge.child_id) && !seen.contains(edge.child_id) {
+            let _ = seen.insert(edge.child_id.clone())
+            out.push(edge.child_id.clone())
+        }
+    }
+    for ch in all_channels {
+        if ch.kind is .Channel {
+            let direct_p = match ch.direct_parent_space_id {
+                .Some(dp) => dp
+                .None => ch.parent_space_id ?? ""
+            }
+            if direct_p == root_space_id && !seen.contains(ch.room_id) {
+                let _ = seen.insert(ch.room_id.clone())
+                out.push(ch.room_id.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Pure, cycle-safe Space-to-Groups projection (without unjoined `/hierarchy` cache).
+pub fn project_space_groups(
+    root_space_id: str,
+    all_spaces: [RoomSummary],
+    all_channels: [RoomSummary],
+    edges: [SpaceEdge],
+    defs: [GroupDefinition],
+    sub: GroupSubscription,
+) -> SpaceGroupProjection {
+    let empty_disc: Vec<DiscoveredRoom> = []
+    project_space_groups_with_hierarchy(
+        root_space_id,
+        all_spaces,
+        all_channels,
+        edges,
+        defs,
+        sub,
+        empty_disc.view_of(),
+    )
+}
+
+/// Pure, cycle-safe Space-to-Groups projection incorporating optional `/hierarchy` discovery cache.
+///
+/// Invariants:
+/// 1. Terminates for arbitrary cyclic `SpaceEdge` graphs.
+/// 2. Every channel ID appears at most once within any group's `channel_ids`.
+/// 3. `total_unread` and `total_highlight` count each room at most once (deduplicated by `room_id`),
+///    aggregating Home channels + followed (and Default) groups.
+/// 4. Private groups (associated via `m.space.parent` on a joined child Space without a public
+///    `m.space.child` on the root Space) are surfaced only for members who have joined them.
+/// 5. Unjoined child Spaces and unjoined suggested channels from `/hierarchy` are preserved in
+///    `discoverable_channel_ids` / `suggested_channel_ids` separately from joined `channel_ids`.
+pub fn project_space_groups_with_hierarchy(
+    root_space_id: str,
+    all_spaces: [RoomSummary],
+    all_channels: [RoomSummary],
+    edges: [SpaceEdge],
+    defs: [GroupDefinition],
+    sub: GroupSubscription,
+    discovered: [DiscoveredRoom],
+) -> SpaceGroupProjection {
+    let space_by_id: Map<str, RoomSummary> = Map.new()
+    let space_ids: Set<str> = Set.new()
+    let joined_space_ids: Set<str> = Set.new()
+    for sp in all_spaces {
+        space_by_id.insert(sp.room_id.clone(), sp.clone())
+        let _ = space_ids.insert(sp.room_id.clone())
+        let _ = joined_space_ids.insert(sp.room_id.clone())
+    }
+    let chan_unreads: Map<str, (u64, u64)> = Map.new()
+    let chan_ids: Set<str> = Set.new()
+    let known_chan_ids: Set<str> = Set.new()
+    for ch in all_channels {
+        if ch.kind is .Channel {
+            chan_unreads.insert(ch.room_id.clone(), (ch.unread_count, ch.highlight_count))
+            let _ = chan_ids.insert(ch.room_id.clone())
+            let _ = known_chan_ids.insert(ch.room_id.clone())
+        }
+    }
+    let merged_edges: Vec<SpaceEdge> = []
+    let seen_edges: Set<str> = Set.new()
+    for e in edges {
+        let _ = seen_edges.insert("${e.space_id}\n${e.child_id}")
+        merged_edges.push(e.clone())
+    }
+    for dr in discovered {
+        if dr.space_id != root_space_id { continue }
+        if dr.is_space {
+            let _ = space_ids.insert(dr.room_id.clone())
+            if !space_by_id.contains(dr.room_id) {
+                space_by_id.insert(dr.room_id.clone(), RoomSummary {
+                    room_id: dr.room_id.clone(),
+                    name: if dr.name.is_empty() { dr.room_id.clone() } else { dr.name.clone() },
+                    topic: dr.topic.clone(),
+                    kind: .Space,
+                })
+            }
+        } else {
+            let _ = known_chan_ids.insert(dr.room_id.clone())
+        }
+        if !dr.parent_id.is_empty() && dr.parent_id != dr.room_id {
+            let ek = "${dr.parent_id}\n${dr.room_id}"
+            if !seen_edges.contains(ek) {
+                let _ = seen_edges.insert(ek)
+                merged_edges.push(SpaceEdge {
+                    space_id: dr.parent_id.clone(),
+                    child_id: dr.room_id.clone(),
+                    sort_order: dr.sort_order.clone(),
+                    suggested: dr.suggested,
+                    via: dr.via.clone(),
+                    origin_server_ts: 0,
+                })
+            }
+        }
+    }
+    let def_by_group: Map<str, GroupDefinition> = Map.new()
+    for d in defs {
+        if d.space_id == root_space_id {
+            def_by_group.insert(d.group_id.clone(), d.clone())
+        }
+    }
+
+    // Direct Home channels and direct child Spaces from root `m.space.child` edges.
+    let home_pairs: Vec<(str, str)> = []
+    let seen_home: Set<str> = Set.new()
+    let group_pairs: Vec<(str, str)> = []
+    let seen_groups: Set<str> = Set.new()
+    let public_group_ids: Set<str> = Set.new()
+
+    for edge in merged_edges {
+        if edge.space_id != root_space_id { continue }
+        if edge.child_id == root_space_id { continue }
+        if space_ids.contains(edge.child_id) {
+            let _ = public_group_ids.insert(edge.child_id.clone())
+            if !seen_groups.contains(edge.child_id) {
+                let _ = seen_groups.insert(edge.child_id.clone())
+                group_pairs.push((edge.sort_order.clone(), edge.child_id.clone()))
+            }
+        } else if chan_ids.contains(edge.child_id) {
+            if !seen_home.contains(edge.child_id) {
+                let _ = seen_home.insert(edge.child_id.clone())
+                home_pairs.push((edge.sort_order.clone(), edge.child_id.clone()))
+            }
+        }
+    }
+
+    // Also include private child Spaces that link back to `root_space_id` via `m.space.parent`
+    // without being advertised in public `m.space.child` state.
+    for sp in all_spaces {
+        if sp.room_id == root_space_id { continue }
+        if sp.parent_space_id is .Some(ps) && ps == root_space_id {
+            if !seen_groups.contains(sp.room_id) {
+                let _ = seen_groups.insert(sp.room_id.clone())
+                group_pairs.push(("zz_private", sp.room_id.clone()))
+            }
+        }
+    }
+
+    // Also include direct channels whose direct parent is `root_space_id` if not already in edges.
+    for ch in all_channels {
+        if ch.kind is .Channel {
+            let dp = match ch.direct_parent_space_id {
+                .Some(p) => p
+                .None => ch.parent_space_id ?? ""
+            }
+            if dp == root_space_id && !seen_home.contains(ch.room_id) {
+                let _ = seen_home.insert(ch.room_id.clone())
+                home_pairs.push((ch.sort_order.clone(), ch.room_id.clone()))
+            }
+        }
+    }
+
+    sort_id_pairs(mut home_pairs)
+    sort_id_pairs(mut group_pairs)
+
+    let home_room_ids: Vec<str> = []
+    for hp in home_pairs { home_room_ids.push(hp.1.clone()) }
+
+    let groups: Vec<GroupSummary> = []
+    for gp in group_pairs {
+        let sort_ord = gp.0.clone()
+        let gid = gp.1.clone()
+        let .Some(gspace) = space_by_id.get_cloned(gid) else { continue }
+        let def_opt = def_by_group.get_cloned(gid)
+        let policy: GroupPolicy = match def_opt {
+            .Some(d) => d.policy
+            .None => .Optional
+        }
+        let archived = match def_opt {
+            .Some(d) => d.archived
+            .None => false
+        }
+        let icon = match def_opt {
+            .Some(d) => d.icon.clone()
+            .None => ""
+        }
+        let description = match def_opt {
+            .Some(d) => if !d.description.is_empty() { d.description.clone() } else { gspace.topic.clone() }
+            .None => gspace.topic.clone()
+        }
+        let is_private = !public_group_ids.contains(gid) || gspace.join_rule == "invite"
+        let is_joined = joined_space_ids.contains(gid)
+        let (ch_ids, disc_ids, sug_ids) = collect_group_channels_cycle_safe_ex(
+            gid,
+            merged_edges.view_of(),
+            space_ids,
+            chan_ids,
+            known_chan_ids,
+        )
+        let g_unread: u64 = 0
+        let g_highlight: u64 = 0
+        for cid in ch_ids {
+            if chan_unreads.get_view(cid) is .Some(uh) {
+                g_unread += uh.0
+                g_highlight += uh.1
+            }
+        }
+        let followed = sub.is_followed(gid, policy)
+        let muted = sub.is_muted(gid)
+        groups.push(GroupSummary {
+            group_id: gid,
+            parent_space_id: root_space_id.clone(),
+            name: if gspace.name.is_empty() { "Group" } else { gspace.name.clone() },
+            icon,
+            description,
+            policy,
+            archived,
+            is_private,
+            is_joined,
+            followed,
+            muted,
+            channel_ids: move ch_ids,
+            discoverable_channel_ids: move disc_ids,
+            suggested_channel_ids: move sug_ids,
+            unread_count: g_unread,
+            highlight_count: g_highlight,
+            sort_order: if sort_ord == "zz_private" { "" } else { sort_ord },
+        })
+    }
+
+    // Deduplicated unread/highlight count across Home + active followed (non-archived, non-muted) groups.
+    let counted_rooms: Set<str> = Set.new()
+    let total_unread: u64 = 0
+    let total_highlight: u64 = 0
+    for rid in home_room_ids {
+        if !counted_rooms.contains(rid) {
+            let _ = counted_rooms.insert(rid.clone())
+            if chan_unreads.get_view(rid) is .Some(uh) {
+                total_unread += uh.0
+                total_highlight += uh.1
+            }
+        }
+    }
+    for g in groups {
+        if g.archived || !g.followed || g.muted { continue }
+        for rid in g.channel_ids {
+            if !counted_rooms.contains(rid) {
+                let _ = counted_rooms.insert(rid.clone())
+                if chan_unreads.get_view(rid) is .Some(uh) {
+                    total_unread += uh.0
+                    total_highlight += uh.1
+                }
+            }
+        }
+    }
+
+    SpaceGroupProjection {
+        groups: move groups,
+        home_room_ids: move home_room_ids,
+        total_unread,
+        total_highlight,
+    }
+}
+
+/// Encodes ordered cross-Space Favorite Groups into `dev.plasmahq.favorite_groups` JSON,
+/// deduplicating pairs and dropping any entry with an empty space_id or group_id.
+pub fn encode_favorite_groups(favs: [FavoriteGroupRef]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.key("groups")
+    w.begin_array()
+    let seen: Set<str> = Set.new()
+    for f in favs {
+        let sid = f.space_id.trim()
+        let gid = f.group_id.trim()
+        if sid.is_empty() || gid.is_empty() { continue }
+        let k = "${sid}\n${gid}"
+        if seen.contains(k) { continue }
+        let _ = seen.insert(k)
+        w.begin_object()
+        w.field_str("space_id", sid)
+        w.field_str("group_id", gid)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes `dev.plasmahq.favorite_groups` JSON into an ordered, deduplicated list.
+pub fn decode_favorite_groups(raw_json: str) -> Vec<FavoriteGroupRef> {
+    let out: Vec<FavoriteGroupRef> = []
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    let seen: Set<str> = Set.new()
+    if root.get("groups") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            if !el.is_object() { continue }
+            let sid = match el.get("space_id") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            let gid = match el.get("group_id") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            if sid.is_empty() || gid.is_empty() { continue }
+            let k = "${sid}\n${gid}"
+            if seen.contains(k) { continue }
+            let _ = seen.insert(k)
+            out.push(FavoriteGroupRef { space_id: sid, group_id: gid })
+        }
+    }
+    out
+}
+
+/// Returns true if `(space_id, group_id)` is currently starred as a Favorite Group.
+pub fn is_favorite_group(favs: [FavoriteGroupRef], space_id: str, group_id: str) -> bool {
+    for f in favs {
+        if f.space_id == space_id && f.group_id == group_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Toggles `(space_id, group_id)` in the ordered Favorite Groups list without mutating other entries.
+pub fn toggle_favorite_group(favs: [FavoriteGroupRef], space_id: str, group_id: str) -> Vec<FavoriteGroupRef> {
+    let sid = space_id.trim()
+    let gid = group_id.trim()
+    let out: Vec<FavoriteGroupRef> = []
+    let existed = false
+    for f in favs {
+        if f.space_id == sid && f.group_id == gid {
+            existed = true
+        } else if !f.space_id.trim().is_empty() && !f.group_id.trim().is_empty() {
+            out.push(f.clone())
+        }
+    }
+    if !existed && !sid.is_empty() && !gid.is_empty() {
+        out.push(FavoriteGroupRef { space_id: sid, group_id: gid })
+    }
+    out
+}
+
+/// Moves `(space_id, group_id)` left (`delta < 0`) or right (`delta > 0`) by one slot in `favs`.
+pub fn reorder_favorite_group(favs: [FavoriteGroupRef], space_id: str, group_id: str, delta: i32) -> Vec<FavoriteGroupRef> {
+    let out: Vec<FavoriteGroupRef> = []
+    for f in favs { out.push(f.clone()) }
+    let idx_opt: Option<u64> = .None
+    for i in 0..out.len() {
+        if out[i].space_id == space_id && out[i].group_id == group_id {
+            idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = idx_opt else { return out }
+    if delta < 0 && idx > 0 {
+        let tmp = out[idx - 1].clone()
+        out[idx - 1] = out[idx].clone()
+        out[idx] = tmp
+    } else if delta > 0 && idx + 1 < out.len() {
+        let tmp = out[idx + 1].clone()
+        out[idx + 1] = out[idx].clone()
+        out[idx] = tmp
+    }
+    out
+}
+
+/// Resolves ordered Favorite Groups against live Spaces, automatically skipping deleted,
+/// archived, or unjoined Spaces/Groups while preserving user-defined order and deduplicating.
+pub fn resolve_favorite_groups(
+    favs: [FavoriteGroupRef],
+    spaces: [SpaceSummary],
+) -> Vec<ResolvedFavoriteGroup> {
+    let out: Vec<ResolvedFavoriteGroup> = []
+    let seen: Set<str> = Set.new()
+    for f in favs {
+        let k = "${f.space_id}\n${f.group_id}"
+        if seen.contains(k) { continue }
+        for sp in spaces {
+            if sp.space_id != f.space_id { continue }
+            for g in sp.groups {
+                if g.group_id == f.group_id && !g.archived {
+                    let _ = seen.insert(k.clone())
+                    out.push(ResolvedFavoriteGroup {
+                        space_id: sp.space_id.clone(),
+                        space_name: sp.name.clone(),
+                        space_initials: sp.initials.clone(),
+                        space_accent_rgb: sp.accent_rgb,
+                        group: g.clone(),
+                    })
+                    break
+                }
+            }
+            break
+        }
+    }
+    out
+}
+
+/// Computes the next unread view index across Home (`0`) and Favorite Groups (`1..=N`):
+/// - Prioritizes views with `highlight_count > 0` in cyclic forward order after `current_slot`
+/// - Falls back to views with `unread_count > 0` in cyclic forward order after `current_slot`
+/// - Never gets stuck in a 2-view ping-pong loop when 3+ views are unread
+/// - Returns `.None` when every view (Home + all Favorite Groups) has 0 unreads.
+pub fn next_unread_home_slot(
+    current_slot: u64,
+    home_unread: u64,
+    home_highlight: u64,
+    fav_groups: [ResolvedFavoriteGroup],
+) -> Option<u64> {
+    let total = 1u64 + fav_groups.len()
+    let cur = if current_slot < total { current_slot } else { 0u64 }
+
+    // Pass 1: cyclic forward scan for any OTHER view with highlights/mentions
+    for step in 1..total {
+        let slot = (cur + step) % total
+        let hl = if slot == 0u64 { home_highlight } else { fav_groups[slot - 1].group.highlight_count }
+        if hl > 0 { return .Some(slot) }
+    }
+    // Pass 2: cyclic forward scan for any OTHER view with unreads
+    for step in 1..total {
+        let slot = (cur + step) % total
+        let un = if slot == 0u64 { home_unread } else { fav_groups[slot - 1].group.unread_count }
+        if un > 0 { return .Some(slot) }
+    }
+    // Pass 3: if only the current view still has unreads, return it so the UI can jump to its first unread room
+    let cur_un = if cur == 0u64 { home_unread + home_highlight } else { fav_groups[cur - 1].group.unread_count + fav_groups[cur - 1].group.highlight_count }
+    if cur_un > 0 { return .Some(cur) }
+    .None
+}

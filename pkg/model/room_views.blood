@@ -1,0 +1,345 @@
+namespace plasma.model
+
+/// Room state event type controlling Plasma view mode (`chat`, `announcement`, `forum`, `media`).
+pub const EVENT_ROOM_VIEW: str = "dev.plasmahq.room.view"
+
+/// Space state event type storing community welcome banner, featured rooms, and quick links.
+pub const EVENT_SPACE_HOME: str = "dev.plasmahq.space.home"
+
+/// Extension key layered on `m.room.message` for Forum posts (`title`, `tags`).
+pub const POST_EXT_KEY: str = "dev.plasmahq.post"
+
+pub const ROOM_VIEW_MAX_TAGS: u64 = 20
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RoomViewMode {
+    Chat
+    Announcement
+    Forum
+    Media
+    List
+}
+
+pub fn room_view_mode_to_str(mode: RoomViewMode) -> str {
+    match mode {
+        .Chat => "chat"
+        .Announcement => "announcement"
+        .Forum => "forum"
+        .Media => "media"
+        .List => "list"
+    }
+}
+
+pub fn room_view_mode_from_str(raw: str) -> RoomViewMode {
+    match std.text.lower(raw.trim()) {
+        "announcement" | "announcements" => .Announcement
+        "forum" | "forums" => .Forum
+        "media" | "gallery" => .Media
+        "list" | "tasks" | "kanban" | "board" => .List
+        _ => .Chat
+    }
+}
+
+pub fn room_view_mode_label(mode: RoomViewMode) -> str {
+    match mode {
+        .Chat => "Chat"
+        .Announcement => "Announcements"
+        .Forum => "Forum"
+        .Media => "Media Gallery"
+        .List => "Task Board"
+    }
+}
+
+@derive(Eq, Show)
+pub struct RoomViewConfig {
+    pub view: RoomViewMode = .Chat
+    pub tags: Vec<str> = []
+    pub description: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SpaceQuickLink {
+    pub label: str
+    pub url: str
+}
+
+@derive(Eq, Show)
+pub struct SpaceHomeConfig {
+    pub headline: str = ""
+    pub welcome_body: str = ""
+    pub featured_room_ids: Vec<str> = []
+    pub quick_links: Vec<SpaceQuickLink> = []
+}
+
+@derive(Eq, Show)
+pub struct ForumPostMeta {
+    pub title: str
+    pub tags: Vec<str> = []
+}
+
+/// Cached entry from Matrix `/hierarchy` so Browse Groups can surface unjoined child Spaces
+/// and unjoined suggested channels before the user joins them.
+@derive(Eq, Show)
+pub struct DiscoveredRoom {
+    pub space_id: str
+    pub room_id: str
+    pub name: str = ""
+    pub topic: str = ""
+    pub is_space: bool = false
+    pub parent_id: str = ""
+    pub sort_order: str = ""
+    pub suggested: bool = false
+    pub via: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TimedMute {
+    pub room_id: str
+    pub until_ts: i64
+}
+
+priv fn clean_tags(tags: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tags {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() && !out.contains(trimmed) {
+            out.push(trimmed)
+            if out.len() >= ROOM_VIEW_MAX_TAGS { break }
+        }
+    }
+    out
+}
+
+pub fn encode_room_view_config(cfg: RoomViewConfig) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("view", room_view_mode_to_str(cfg.view))
+    let tags = clean_tags(cfg.tags.view_of())
+    if !tags.is_empty() {
+        w.field("tags", tags)
+    }
+    if !cfg.description.trim().is_empty() {
+        w.field_str("description", cfg.description.trim())
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_room_view_config(raw_json: str) -> RoomViewConfig {
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return RoomViewConfig {} }
+    let root = doc.root()
+    if !root.is_object() { return RoomViewConfig {} }
+    let mode_raw = match root.get("view") {
+        .Some(v) => v.as_str() ?? "chat"
+        .None => "chat"
+    }
+    let tags: Vec<str> = []
+    if root.get("tags") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            if el.as_str() is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() && !tags.contains(t) {
+                    tags.push(t)
+                    if tags.len() >= ROOM_VIEW_MAX_TAGS { break }
+                }
+            }
+        }
+    }
+    let desc = match root.get("description") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    RoomViewConfig {
+        view: room_view_mode_from_str(mode_raw),
+        tags: move tags,
+        description: desc,
+    }
+}
+
+pub fn encode_space_home_config(cfg: SpaceHomeConfig) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    if !cfg.headline.trim().is_empty() {
+        w.field_str("headline", cfg.headline.trim())
+    }
+    if !cfg.welcome_body.trim().is_empty() {
+        w.field_str("welcome_body", cfg.welcome_body.trim())
+    }
+    let featured: Vec<str> = []
+    for rid in cfg.featured_room_ids {
+        let t = rid.trim()
+        if !t.is_empty() && !featured.contains(t) {
+            featured.push(t)
+            if featured.len() >= 12 { break }
+        }
+    }
+    w.field("featured_room_ids", featured)
+    w.key("quick_links")
+    w.begin_array()
+    let count: u64 = 0
+    for ql in cfg.quick_links {
+        let lbl = ql.label.trim()
+        let u = ql.url.trim()
+        if lbl.is_empty() || u.is_empty() { continue }
+        w.begin_object()
+        w.field_str("label", lbl)
+        w.field_str("url", u)
+        w.end_object()
+        count += 1
+        if count >= 8 { break }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_space_home_config(raw_json: str) -> Option<SpaceHomeConfig> {
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let headline = match root.get("headline") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let welcome_body = match root.get("welcome_body") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let featured: Vec<str> = []
+    if root.get("featured_room_ids") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            if el.as_str() is .Some(s) && !s.is_empty() && !featured.contains(s) {
+                featured.push(s)
+                if featured.len() >= 12 { break }
+            }
+        }
+    }
+    let links: Vec<SpaceQuickLink> = []
+    if root.get("quick_links") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            let lbl = match el.get("label") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            let u = match el.get("url") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            if !lbl.is_empty() && !u.is_empty() {
+                links.push(SpaceQuickLink { label: lbl, url: u })
+                if links.len() >= 8 { break }
+            }
+        }
+    }
+    if headline.is_empty() && welcome_body.is_empty() && featured.is_empty() && links.is_empty() {
+        return .None
+    }
+    .Some(SpaceHomeConfig {
+        headline,
+        welcome_body,
+        featured_room_ids: move featured,
+        quick_links: move links,
+    })
+}
+
+/// Encodes a Forum post as a standard `m.room.message` (`m.text`) with a readable
+/// Markdown fallback for other Matrix clients plus `dev.plasmahq.post` metadata.
+pub fn encode_forum_post_content(title: str, body: str, tags: [str]) -> str {
+    let t = title.trim()
+    let b = body.trim()
+    let fallback = if b.is_empty() { "**$t**" } else { "**$t**\n\n$b" }
+    let cleaned = clean_tags(tags)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("msgtype", "m.text")
+    w.field_str("body", fallback)
+    w.key(POST_EXT_KEY)
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("title", t)
+    if !cleaned.is_empty() {
+        w.field("tags", cleaned)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Extracts `dev.plasmahq.post` metadata from an `m.room.message` content JSON object.
+pub fn decode_forum_post_meta(content_json: str) -> Option<ForumPostMeta> {
+    let doc = std.json.Doc.parse(content_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let .Some(post) = root.get(POST_EXT_KEY) else { return .None }
+    if !post.is_object() { return .None }
+    let title = match post.get("title") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let t = title.trim()
+    if t.is_empty() { return .None }
+    let tags: Vec<str> = []
+    if post.get("tags") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            if el.as_str() is .Some(s) {
+                let st = s.trim()
+                if !st.is_empty() && !tags.contains(st) {
+                    tags.push(st)
+                    if tags.len() >= ROOM_VIEW_MAX_TAGS { break }
+                }
+            }
+        }
+    }
+    .Some(ForumPostMeta { title: t, tags: move tags })
+}
+
+/// Returns true if `room_id` currently has an active timed mute (`until_ts > now_ms`, or `until_ts == 0` for indefinite).
+pub fn is_room_timed_muted(mutes: [TimedMute], room_id: str, now_ms: i64) -> bool {
+    for m in mutes {
+        if m.room_id == room_id {
+            if m.until_ts == 0 || m.until_ts > now_ms {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns a new list of timed mutes with expired entries removed.
+pub fn prune_expired_mutes(mutes: [TimedMute], now_ms: i64) -> Vec<TimedMute> {
+    let out: Vec<TimedMute> = []
+    for m in mutes {
+        if m.room_id.is_empty() { continue }
+        if m.until_ts == 0 || m.until_ts > now_ms {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+/// Evaluates Plasma's DND (with per-room/per-user exceptions) and timed-mute suppression rules.
+pub fn should_suppress_notification(
+    prefs: UiPrefs,
+    room_id: str,
+    sender_user_id: str,
+    now_ms: i64,
+) -> bool {
+    if is_room_timed_muted(prefs.timed_mutes.view_of(), room_id, now_ms) {
+        return true
+    }
+    if prefs.dnd_enabled {
+        if prefs.dnd_except_rooms.contains(room_id) {
+            return false
+        }
+        if !sender_user_id.is_empty() && prefs.dnd_except_users.contains(sender_user_id) {
+            return false
+        }
+        return true
+    }
+    false
+}

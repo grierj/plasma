@@ -1,5 +1,629 @@
 namespace plasma.ui
 
+priv fn space_has_groups(snap: plasma.model.UiSnapshot, space_id: str) -> bool {
+    for sp in snap.spaces {
+        if sp.space_id == space_id {
+            for g in sp.groups {
+                if !g.archived { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn room_in_active_group_scope(
+    s: PlasmaUiState,
+    space_id: str,
+    room: plasma.model.RoomSummary,
+) -> bool {
+    if !(room.kind is .Channel) { return false }
+    let .Some(ps) = room.parent_space_id else { return false }
+    if ps != space_id { return false }
+    if !space_has_groups(s.snapshot, space_id) { return true }
+    let active_gid = active_group_for_space(s, space_id)
+    for sp in s.snapshot.spaces {
+        if sp.space_id != space_id { continue }
+        match active_gid {
+            .Some(gid) => {
+                for g in sp.groups {
+                    if g.group_id == gid {
+                        return g.channel_ids.contains(room.room_id)
+                    }
+                }
+                return false
+            }
+            .None => {
+                if !sp.home_room_ids.is_empty() {
+                    return sp.home_room_ids.contains(room.room_id)
+                }
+                // Fallback for Spaces where groups exist but home_room_ids wasn't explicitly set:
+                // show rooms not assigned to any group.
+                return room.group_ids.is_empty()
+            }
+        }
+    }
+    true
+}
+
+pub fn room_in_explicit_group(
+    s: PlasmaUiState,
+    space_id: str,
+    group_id: str,
+    room: plasma.model.RoomSummary,
+) -> bool {
+    if !(room.kind is .Channel) { return false }
+    let .Some(ps) = room.parent_space_id else { return false }
+    if ps != space_id { return false }
+    for sp in s.snapshot.spaces {
+        if sp.space_id != space_id { continue }
+        for g in sp.groups {
+            if g.group_id == group_id && !g.archived {
+                return g.channel_ids.contains(room.room_id)
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_explicit_group_categories(s: PlasmaUiState, space_id: str, group_id: str) -> Vec<str> {
+    let cats: Vec<str> = []
+    for r in s.snapshot.rooms {
+        if room_in_explicit_group(s, space_id, group_id, r) {
+            let cat = if r.category_name.is_empty() { "CHANNELS" } else { r.category_name.clone() }
+            if !cats.contains(cat) {
+                cats.push(move cat)
+            }
+        }
+    }
+    cats
+}
+
+/// Single-pass O(R) category bucketing for either an explicit group (Home Favorite Group)
+/// or the active group scope of a Space. Avoids O(C * R * S * G * Ch) nested rescans per frame.
+priv fn bucket_scoped_rooms_by_category(
+    s: PlasmaUiState,
+    space_id: str,
+    explicit_group_id: Option<str>,
+) -> (Vec<str>, Map<str, Vec<u64>>) {
+    let cats: Vec<str> = []
+    let buckets: Map<str, Vec<u64>> = Map.new()
+
+    // Resolve allowed room IDs ONCE for this frame.
+    let mode: u8 = 0u8 // 0 = all channels in space, 1 = explicit Set<str> allowlist, 2 = channels with empty group_ids
+    let allowed: Set<str> = Set.new()
+    let target_gid: Option<str> = match explicit_group_id {
+        .Some(gid) => .Some(gid.clone())
+        .None => if space_has_groups(s.snapshot, space_id) { active_group_for_space(s, space_id) } else { .None }
+    }
+    let has_groups = explicit_group_id.is_some() || space_has_groups(s.snapshot, space_id)
+    if has_groups {
+        for sp in s.snapshot.spaces {
+            if sp.space_id != space_id { continue }
+            match target_gid {
+                .Some(gid) => {
+                    mode = 1u8
+                    for g in sp.groups {
+                        if g.group_id == gid && !g.archived {
+                            for cid in g.channel_ids { let _ = allowed.insert(cid.clone()) }
+                            break
+                        }
+                    }
+                }
+                .None => {
+                    if !sp.home_room_ids.is_empty() {
+                        mode = 1u8
+                        for hid in sp.home_room_ids { let _ = allowed.insert(hid.clone()) }
+                    } else {
+                        mode = 2u8
+                    }
+                }
+            }
+            break
+        }
+    }
+
+    for r_ix in 0..s.snapshot.rooms.len() {
+        let r = s.snapshot.rooms[r_ix]
+        if !(r.kind is .Channel) { continue }
+        let .Some(ps) = r.parent_space_id else { continue }
+        if ps != space_id { continue }
+        let in_scope = if mode == 0u8 {
+            true
+        } else if mode == 1u8 {
+            allowed.contains(r.room_id)
+        } else {
+            r.group_ids.is_empty()
+        }
+        if !in_scope { continue }
+        let cat = if r.category_name.is_empty() { "CHANNELS" } else { r.category_name.clone() }
+        if buckets.get_cloned(cat) is .Some(list) {
+            list.push(r_ix)
+            buckets.insert(cat, move list)
+        } else {
+            cats.push(cat.clone())
+            buckets.insert(cat, [r_ix])
+        }
+    }
+    (cats, buckets)
+}
+
+priv fn collect_space_categories_scoped(s: PlasmaUiState, space_id: str) -> Vec<str> {
+    let cats: Vec<str> = []
+    for r in s.snapshot.rooms {
+        if room_in_active_group_scope(s, space_id, r) {
+            let cat = if r.category_name.is_empty() { "CHANNELS" } else { r.category_name.clone() }
+            if !cats.contains(cat) {
+                cats.push(move cat)
+            }
+        }
+    }
+    cats
+}
+
+/// Draws KozaChat-style horizontal Group Subs tab strip at the top of the channel sidebar.
+/// Hidden when a Space has no groups; collapses cleanly into a labeled selector below 216pt.
+priv fn draw_group_strip(
+    s: PlasmaUiState,
+    space_id: str,
+    p: PlasmaPalette,
+    eff_sb_w: f32,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let groups: Vec<plasma.model.GroupSummary> = []
+    for sp in s.snapshot.spaces {
+        if sp.space_id == space_id {
+            groups = sp.groups.clone()
+            break
+        }
+    }
+    let has_any = false
+    let followed_groups: Vec<plasma.model.GroupSummary> = []
+    for g in groups {
+        if g.archived { continue }
+        has_any = true
+        if g.followed || g.policy is .Default {
+            followed_groups.push(g.clone())
+        }
+    }
+    if !has_any { return }
+
+    let active_gid = active_group_for_space(s, space_id)
+    let active_name = "Home"
+    if active_gid is .Some(ag) {
+        for g in followed_groups {
+            if g.group_id == ag {
+                active_name = g.name.clone()
+                break
+            }
+        }
+    }
+
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets { left: SPACE_12, top: SPACE_0, right: SPACE_12, bottom: SPACE_8, specified: true },
+    })
+    let tab_idle_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+    })
+    let tab_active_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        hover_bg: .Some(p.accent_hover),
+        pressed_bg: .Some(p.accent),
+        border_w: 1.0,
+        border: .Some(p.accent),
+        radius: R_MD,
+    })
+    let tab_txt_idle = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.aligned(TYPE_CAPTION, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let tab_txt_active = v.style(ui.Style {
+        color: .Some(p.on_accent),
+        font: ui.Font.aligned(TYPE_CAPTION, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let plus_txt_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.aligned(TYPE_HEADER, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let dot_unread_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        corners: .Circle,
+        radius: R_PILL,
+    })
+    let dot_hl_st = v.style(ui.Style {
+        bg: .Some(p.coral),
+        corners: .Circle,
+        radius: R_PILL,
+    })
+    let scope_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_SEMIBOLD),
+    })
+    let compact_sel_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_4),
+    })
+    let compact_txt_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+    })
+
+    v.col("group_strip_wrap", ui.Box { w: .Fill, gap: SPACE_4, style: wrap_st }) { mut v =>
+        if eff_sb_w < 216.0 {
+            v.row("group_compact_sel", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_SM }, align: .Center, gap: SPACE_6, style: compact_sel_st }) { mut v =>
+                v.on_click(.OpenBrowseGroups)
+                v.text("lbl", ellipsize("Group: ${active_name}", 20), compact_txt_st)
+                v.space()
+                v.text("chev", "▾", scope_lbl_st)
+            }
+        } else {
+            let max_tabs: u64 = if eff_sb_w >= 320.0 { 5u64 } else if eff_sb_w >= 264.0 { 4u64 } else { 3u64 }
+            let visible_count = std.num.min(followed_groups.len(), max_tabs)
+            let home_on = active_gid.is_none()
+
+            v.row("group_tabs_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                // Home tab (always first)
+                v.col("grp_tab_home", ui.Box {
+                    w: .Fixed { pt: CTRL_MD },
+                    h: .Fixed { pt: CTRL_SM },
+                    align: .Center,
+                    justify: .Center,
+                    style: if home_on { tab_active_st } else { tab_idle_st },
+                }) { mut v =>
+                    v.on_click(.SelectGroup { space_id: space_id.clone(), group_id: .None })
+                    v.text("lbl", "H", if home_on { tab_txt_active } else { tab_txt_idle })
+                }
+
+                for gi in 0..visible_count {
+                    let g = followed_groups[gi]
+                    let is_on = active_gid == .Some(g.group_id.clone())
+                    let badge = if !g.icon.is_empty() { ellipsize(g.icon, 3) } else { initials_of(g.name) }
+                    let ctx_sid = space_id.clone()
+                    let ctx_gid = g.group_id.clone()
+                    v.stack_at("grp_tab", gi, ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_SM } }) { mut v =>
+                        v.col("btn", ui.Box {
+                            w: .Fixed { pt: CTRL_MD },
+                            h: .Fixed { pt: CTRL_SM },
+                            align: .Center,
+                            justify: .Center,
+                            style: if is_on { tab_active_st } else { tab_idle_st },
+                        }) { mut v =>
+                            v.on_click(.SelectGroup { space_id: space_id.clone(), group_id: .Some(g.group_id.clone()) })
+                            v.text("lbl", badge, if is_on { tab_txt_active } else { tab_txt_idle })
+                        }
+                        if !is_on && (g.highlight_count > 0 || g.unread_count > 0) {
+                            v.col("dot_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets.all(SPACE_2) }) { mut v =>
+                                v.rect("dot", ui.Box {
+                                    w: .Fixed { pt: SPACE_6 },
+                                    h: .Fixed { pt: SPACE_6 },
+                                    style: if g.highlight_count > 0 { dot_hl_st } else { dot_unread_st },
+                                })
+                            }
+                        }
+                    }
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { button: .Right, .. } => .Send(.OpenGroupContextMenu {
+                                space_id: ctx_sid.clone(),
+                                group_id: ctx_gid.clone(),
+                                x: ev.rect.x + ev.x,
+                                y: ev.rect.y + ev.y,
+                            })
+                            _ => .Pass
+                        }
+                    }
+                }
+
+                // `+` Browse Groups button
+                v.col("grp_browse_btn", ui.Box {
+                    w: .Fixed { pt: CTRL_MD },
+                    h: .Fixed { pt: CTRL_SM },
+                    align: .Center,
+                    justify: .Center,
+                    style: tab_idle_st,
+                }) { mut v =>
+                    v.on_click(.OpenBrowseGroups)
+                    v.text("plus", "+", plus_txt_st)
+                }
+            }
+
+            v.row("group_scope_meta", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                v.text("active_grp", ellipsize(active_name, 22), scope_lbl_st)
+                v.space()
+                if followed_groups.len() > visible_count {
+                    v.text("more_grp", "More…", scope_lbl_st)
+                }
+            }
+        }
+    }
+}
+
+/// Draws the cross-Space Favorite Groups view-switcher strip at the top of the Home & Messages sidebar.
+/// Tab 0 (`H`) = Home (DMs, Invites, Favourites, Top-level Rooms); Tabs 1..N = pinned Favorite Groups
+/// from any Space, enabling one-click / one-keystroke view swapping inside Home.
+priv fn draw_home_favorite_groups_strip(
+    s: PlasmaUiState,
+    p: PlasmaPalette,
+    eff_sb_w: f32,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let resolved = plasma.model.resolve_favorite_groups(s.snapshot.favorite_groups.view_of(), s.snapshot.spaces.view_of())
+    let has_pg = !s.snapshot.personal_groups.is_empty()
+    if resolved.is_empty() && !has_pg { return }
+
+    let (dm_unreads, dm_highlights) = total_dm_unreads(s.snapshot)
+    let home_unreads = dm_unreads + s.snapshot.invites.len()
+    let home_on = s.active_home_favorite_group.is_none() && s.active_home_personal_group_id.is_none()
+    let active_subtitle = "Home & Direct Messages"
+    if s.active_home_personal_group_id is .Some(pg_id) {
+        for pg in s.snapshot.personal_groups {
+            if pg.id == pg_id {
+                active_subtitle = "Collection · ${pg.name}"
+                break
+            }
+        }
+    } else if s.active_home_favorite_group is .Some(fg) {
+        for rf in resolved {
+            if rf.space_id == fg.space_id && rf.group.group_id == fg.group_id {
+                active_subtitle = "${rf.space_name} · ${rf.group.name}"
+                break
+            }
+        }
+    }
+
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets { left: SPACE_12, top: SPACE_0, right: SPACE_12, bottom: SPACE_8, specified: true },
+    })
+    let tab_idle_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+    })
+    let tab_active_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        hover_bg: .Some(p.accent_hover),
+        pressed_bg: .Some(p.accent),
+        border_w: 1.0,
+        border: .Some(p.accent),
+        radius: R_MD,
+    })
+    let tab_txt_idle = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.aligned(TYPE_CAPTION, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let tab_txt_active = v.style(ui.Style {
+        color: .Some(p.on_accent),
+        font: ui.Font.aligned(TYPE_CAPTION, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let plus_txt_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.aligned(TYPE_HEADER, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let dot_unread_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        corners: .Circle,
+        radius: R_PILL,
+    })
+    let dot_hl_st = v.style(ui.Style {
+        bg: .Some(p.coral),
+        corners: .Circle,
+        radius: R_PILL,
+    })
+    let scope_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_SEMIBOLD),
+    })
+    let compact_sel_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_4),
+    })
+    let compact_txt_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+    })
+
+    v.col("home_fav_strip_wrap", ui.Box { w: .Fill, gap: SPACE_4, style: wrap_st }) { mut v =>
+        if eff_sb_w < 216.0 {
+            v.row("home_fav_compact_sel", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_SM }, align: .Center, gap: SPACE_6, style: compact_sel_st }) { mut v =>
+                v.on_click(.OpenManageFavoriteGroups)
+                v.text("lbl", ellipsize(active_subtitle, 16), compact_txt_st)
+                v.space()
+                v.text("chev", "▾", scope_lbl_st)
+            }
+        } else {
+            let max_tabs: u64 = if eff_sb_w >= 320.0 { 5u64 } else if eff_sb_w >= 264.0 { 4u64 } else { 3u64 }
+            let visible_count = std.num.min(resolved.len(), max_tabs)
+
+            v.row("home_fav_tabs_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                // Tab 0: Home (DMs, Invites, Favourites)
+                v.stack("home_fav_tab_home", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_SM } }) { mut v =>
+                    v.col("btn", ui.Box {
+                        w: .Fixed { pt: CTRL_MD },
+                        h: .Fixed { pt: CTRL_SM },
+                        align: .Center,
+                        justify: .Center,
+                        style: if home_on { tab_active_st } else { tab_idle_st },
+                    }) { mut v =>
+                        v.on_click(.SelectHomeFavoriteGroup { target: .None })
+                        v.text("lbl", "H", if home_on { tab_txt_active } else { tab_txt_idle })
+                    }
+                    if !home_on && (dm_highlights > 0 || home_unreads > 0) {
+                        v.col("dot_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets.all(SPACE_2) }) { mut v =>
+                            v.rect("dot", ui.Box {
+                                w: .Fixed { pt: SPACE_6 },
+                                h: .Fixed { pt: SPACE_6 },
+                                style: if dm_highlights > 0 { dot_hl_st } else { dot_unread_st },
+                            })
+                        }
+                    }
+                }
+
+                for fi in 0..visible_count {
+                    let rf = resolved[fi]
+                    let is_on = match s.active_home_favorite_group {
+                        .Some(fg) => fg.space_id == rf.space_id && fg.group_id == rf.group.group_id
+                        .None => false
+                    }
+                    let badge = if !rf.group.icon.is_empty() { ellipsize(rf.group.icon, 3) } else { initials_of(rf.group.name) }
+                    let sp_col = color_hex(rf.space_accent_rgb, 1.0)
+                    let fav_active_st = v.style(ui.Style {
+                        bg: .Some(sp_col),
+                        hover_bg: .Some(sp_col),
+                        pressed_bg: .Some(sp_col),
+                        border_w: 1.0,
+                        border: .Some(sp_col),
+                        radius: R_MD,
+                    })
+                    let fav_active_txt = v.style(ui.Style {
+                        color: .Some(contrast_ink_for(sp_col)),
+                        font: ui.Font.aligned(TYPE_CAPTION, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    let ctx_sid = rf.space_id.clone()
+                    let ctx_gid = rf.group.group_id.clone()
+                    v.stack_at("home_fav_tab", fi, ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_SM } }) { mut v =>
+                        v.col("btn", ui.Box {
+                            w: .Fixed { pt: CTRL_MD },
+                            h: .Fixed { pt: CTRL_SM },
+                            align: .Center,
+                            justify: .Center,
+                            style: if is_on { fav_active_st } else { tab_idle_st },
+                        }) { mut v =>
+                            v.on_click(.SelectHomeFavoriteGroup {
+                                target: .Some(plasma.model.FavoriteGroupRef {
+                                    space_id: rf.space_id.clone(),
+                                    group_id: rf.group.group_id.clone(),
+                                }),
+                            })
+                            v.text("lbl", badge, if is_on { fav_active_txt } else { tab_txt_idle })
+                        }
+                        if !is_on && !rf.group.muted && (rf.group.highlight_count > 0 || rf.group.unread_count > 0) {
+                            v.col("dot_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets.all(SPACE_2) }) { mut v =>
+                                v.rect("dot", ui.Box {
+                                    w: .Fixed { pt: SPACE_6 },
+                                    h: .Fixed { pt: SPACE_6 },
+                                    style: if rf.group.highlight_count > 0 { dot_hl_st } else { dot_unread_st },
+                                })
+                            }
+                        }
+                    }
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { button: .Right, .. } => .Send(.OpenGroupContextMenu {
+                                space_id: ctx_sid.clone(),
+                                group_id: ctx_gid.clone(),
+                                x: ev.rect.x + ev.x,
+                                y: ev.rect.y + ev.y,
+                            })
+                            _ => .Pass
+                        }
+                    }
+                }
+
+                // `+` Manage Favorite Groups button
+                v.col("home_fav_manage_btn", ui.Box {
+                    w: .Fixed { pt: CTRL_MD },
+                    h: .Fixed { pt: CTRL_SM },
+                    align: .Center,
+                    justify: .Center,
+                    style: tab_idle_st,
+                }) { mut v =>
+                    v.on_click(.OpenManageFavoriteGroups)
+                    v.text("plus", "+", plus_txt_st)
+                }
+            }
+
+            v.row("home_fav_scope_meta", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                v.text("active_fav", ellipsize(active_subtitle, 20), scope_lbl_st)
+                v.space()
+                if eff_sb_w >= 216.0 {
+                    let pg_btn_st = v.style(ui.Style {
+                        bg: .Some(p.elevated_bg),
+                        hover_bg: .Some(p.hover_bg),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        corners: .Capsule,
+                        radius: R_PILL,
+                        pad: ui.Insets.xy(SPACE_8, SPACE_2),
+                    })
+                    let pg_btn_txt = v.style(ui.Style {
+                        color: .Some(p.text_secondary),
+                        font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    v.row("home_pg_manage", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: pg_btn_st }) { mut v =>
+                        v.on_click(.OpenManagePersonalGroups)
+                        v.text("lbl", "Collections", pg_btn_txt)
+                    }
+                }
+            }
+            if has_pg && eff_sb_w >= 216.0 {
+                let pg_idle_st = v.style(ui.Style {
+                    bg: .Some(p.elevated_bg),
+                    hover_bg: .Some(p.hover_bg),
+                    border_w: 1.0,
+                    border: .Some(p.border),
+                    corners: .Capsule,
+                    radius: R_PILL,
+                    pad: ui.Insets.xy(SPACE_8, SPACE_2),
+                })
+                let pg_on_st = v.style(ui.Style {
+                    bg: .Some(p.accent_tint),
+                    hover_bg: .Some(p.hover_bg),
+                    border_w: 1.0,
+                    border: .Some(p.accent_border),
+                    corners: .Capsule,
+                    radius: R_PILL,
+                    pad: ui.Insets.xy(SPACE_8, SPACE_2),
+                })
+                let pg_idle_txt = v.style(ui.Style {
+                    color: .Some(p.text_secondary),
+                    font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+                    text_align: .Some(.Center),
+                })
+                let pg_on_txt = v.style(ui.Style {
+                    color: .Some(p.text_primary),
+                    font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+                    text_align: .Some(.Center),
+                })
+                let pg_cap = std.num.min(s.snapshot.personal_groups.len(), 3u64)
+                v.row("home_pg_chips_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_4 }) { mut v =>
+                    for pgi in 0..pg_cap {
+                        let pg = s.snapshot.personal_groups[pgi]
+                        let pg_on = s.active_home_personal_group_id == .Some(pg.id.clone())
+                        v.row_at("home_pg_chip", pgi, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: if pg_on { pg_on_st } else { pg_idle_st } }) { mut v =>
+                            v.on_click(.SelectHomePersonalGroup { group_id: if pg_on { .None } else { .Some(pg.id.clone()) } })
+                            v.text("lbl", ellipsize(pg.name, 10), if pg_on { pg_on_txt } else { pg_idle_txt })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn collect_space_categories(rooms: [plasma.model.RoomSummary], space_id: str) -> Vec<str> {
     let cats: Vec<str> = []
     for r in rooms {
@@ -54,6 +678,9 @@ priv fn connection_badge_text(status: plasma.model.ConnectionStatus, demo: bool)
 }
 
 priv fn room_draft_preview(s: PlasmaUiState, room_id: str) -> Option<str> {
+    if s.drafts_by_context.is_empty() && s.drafts_by_room.is_empty() {
+        return .None
+    }
     let raw: Option<str> = match s.drafts_by_context.get_cloned(draft_key(room_id, .None)) {
         .Some(v) => .Some(v)
         .None => s.drafts_by_room.get_cloned(room_id)
@@ -289,16 +916,6 @@ priv fn draw_compact_channel_row(
     let ctx_rid = r.room_id.clone()
     v.row_at(key, r_ix, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: SPACE_6, style: row_st }) { mut v =>
         v.on_click(.SelectRoom { room_id: r.room_id.clone() })
-        v.on_input { move ev =>
-            match ev.kind {
-                .Down { button: .Right, .. } => .Send(.OpenRoomContextMenu {
-                    room_id: ctx_rid.clone(),
-                    x: ev.rect.x + ev.x,
-                    y: ev.rect.y + ev.y,
-                })
-                _ => .Pass
-            }
-        }
         if selected {
             v.rect("active_bar", ui.Box { w: .Fixed { pt: SPACE_2 }, h: .Fixed { pt: SPACE_16 }, style: stripe_st })
         } else {
@@ -348,6 +965,16 @@ priv fn draw_compact_channel_row(
             v.row("un_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: unread_badge_st }) { mut v =>
                 v.text("n", format_unread(r.unread_count), unread_badge_txt)
             }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button: .Right, .. } => .Send(.OpenRoomContextMenu {
+                room_id: ctx_rid.clone(),
+                x: ev.rect.x + ev.x,
+                y: ev.rect.y + ev.y,
+            })
+            _ => .Pass
         }
     }
 }
@@ -437,10 +1064,15 @@ priv fn draw_rich_room_row(
     let dot_ring = if selected { p.active_bg } else { p.sidebar_bg }
 
     let has_bridge = !r.bridge_protocol.is_empty()
+    let peer_pres = if !has_bridge && (r.kind is .DirectMessage) {
+        dm_peer_presence(s, r.room_id)
+    } else {
+        plasma.model.Presence.Offline
+    }
     let corner_dot_color: Option<ui.Color> = if has_bridge {
         .Some(bridge_badge_color(p, r.bridge_protocol))
     } else if r.kind is .DirectMessage {
-        .Some(presence_color(p, dm_peer_presence(s, r.room_id)))
+        .Some(presence_color(p, peer_pres))
     } else {
         .None
     }
@@ -464,16 +1096,6 @@ priv fn draw_rich_room_row(
     let ctx_rid = r.room_id.clone()
     v.row_at(key, r_ix, ui.Box { w: .Fill, h: .Fixed { pt: SPACE_48 }, align: .Center, gap: SPACE_8, style: row_st }) { mut v =>
         v.on_click(.SelectRoom { room_id: r.room_id.clone() })
-        v.on_input { move ev =>
-            match ev.kind {
-                .Down { button: .Right, .. } => .Send(.OpenRoomContextMenu {
-                    room_id: ctx_rid.clone(),
-                    x: ev.rect.x + ev.x,
-                    y: ev.rect.y + ev.y,
-                })
-                _ => .Pass
-            }
-        }
         if selected {
             v.rect("active_bar", ui.Box { w: .Fixed { pt: SPACE_2 }, h: .Fixed { pt: SPACE_24 }, style: stripe_st })
         } else {
@@ -491,7 +1113,11 @@ priv fn draw_rich_room_row(
                     radius: 5.0,
                 })
                 v.col("dot_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
-                    v.rect(if has_bridge { "bridge_dot" } else { "pres_dot" }, ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: dot_st })
+                    if !has_bridge && s.prefs.shaped_status_dots {
+                        draw_status_dot("pres_dot", peer_pres, true, 12.0, p, mut v)
+                    } else {
+                        v.rect(if has_bridge { "bridge_dot" } else { "pres_dot" }, ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: dot_st })
+                    }
                 }
             }
         }
@@ -544,6 +1170,16 @@ priv fn draw_rich_room_row(
                     }
                 }
             }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button: .Right, .. } => .Send(.OpenRoomContextMenu {
+                room_id: ctx_rid.clone(),
+                x: ev.rect.x + ev.x,
+                y: ev.rect.y + ev.y,
+            })
+            _ => .Pass
         }
     }
 }
@@ -698,6 +1334,9 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
         } else {
             v.row("sb_header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: SPACE_6, style: header_st }) { mut v =>
                 v.col("sb_titles", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                    if s.selected_space_id.is_some() {
+                        v.on_click(.OpenSpaceHome)
+                    }
                     v.text("title", ellipsize(space_title, title_max), header_title_st)
                     if !space_topic.is_empty() {
                         v.text("topic", ellipsize(space_topic, topic_max), header_topic_st)
@@ -733,12 +1372,153 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
             }
         }
 
+        // Discord-style Upcoming Events entry (Space-scoped in Space, cross-Space rollup in Home)
+        let ev_now = if s.now_ms > 0 { s.now_ms } else { 1735081900000 }
+        let upcoming_cnt = plasma.model.count_upcoming_events(s.snapshot.upcoming_events.view_of(), s.selected_space_id.clone(), ev_now)
+        if upcoming_cnt > 0 || s.selected_space_id.is_some() {
+            let ev_wrap_st = v.style(ui.Style {
+                pad: ui.Insets { left: SPACE_12, top: SPACE_0, right: SPACE_12, bottom: SPACE_6, specified: true },
+            })
+            let ev_row_st = v.style(ui.Style {
+                bg: .Some(p.elevated_bg),
+                hover_bg: .Some(p.hover_bg),
+                pressed_bg: .Some(p.active_bg),
+                border_w: 1.0,
+                border: .Some(p.border),
+                radius: R_MD,
+                pad: ui.Insets.xy(SPACE_12, SPACE_4),
+            })
+            let ev_lbl_st = v.style(ui.Style {
+                color: .Some(p.text_primary),
+                font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+            })
+            let ev_cnt_pill_st = v.style(ui.Style {
+                bg: .Some(if upcoming_cnt > 0 { p.accent } else { p.sidebar_bg }),
+                corners: .Capsule,
+                radius: R_PILL,
+                pad: ui.Insets.xy(SPACE_8, SPACE_2),
+            })
+            let ev_cnt_txt_st = v.style(ui.Style {
+                color: .Some(if upcoming_cnt > 0 { p.on_accent } else { p.text_muted }),
+                font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+                text_align: .Some(.Center),
+            })
+            let ev_title = if eff_sb_w < 216.0 { "Events" } else if s.selected_space_id.is_some() { "Events" } else { "All Events" }
+            let ev_badge = if upcoming_cnt > 0 { "${upcoming_cnt}" } else { "0" }
+            v.col("sb_events_wrap", ui.Box { w: .Fill, style: ev_wrap_st }) { mut v =>
+                v.row("sb_events_btn", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_SM }, align: .Center, gap: SPACE_6, style: ev_row_st }) { mut v =>
+                    v.on_click(.OpenEventsHub { space_id: s.selected_space_id.clone() })
+                    v.canvas_static("ev_ico", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+                        paint_calendar_icon(p.accent, 13.0, mut c)
+                    }
+                    v.text("lbl", ev_title, ev_lbl_st)
+                    v.space()
+                    v.row("cnt", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: ev_cnt_pill_st }) { mut v =>
+                        v.text("n", ev_badge, ev_cnt_txt_st)
+                    }
+                }
+            }
+        }
+
+        // KozaChat-style Group Subs tab strip (in Space) OR cross-Space Favorite Groups strip (in Home)
+        if s.selected_space_id is .Some(sid) {
+            draw_group_strip(s, sid, p, eff_sb_w, mut v)
+        } else {
+            draw_home_favorite_groups_strip(s, p, eff_sb_w, mut v)
+        }
+
         if s.mode is .Slop {
             draw_slop_kpi_strip(p, mut v)
         }
 
-        // Scrollable Invitations, Favourites, Channels & DMs
+        // Determine if Home is currently view-swapped onto a Personal Collection or cross-Space Favorite Group
+        let active_home_pg: Option<plasma.model.PersonalGroup> = if s.selected_space_id is .None {
+            match s.active_home_personal_group_id {
+                .Some(pg_id) => {
+                    let found_pg: Option<plasma.model.PersonalGroup> = .None
+                    for pg in s.snapshot.personal_groups {
+                        if pg.id == pg_id {
+                            found_pg = .Some(pg.clone())
+                            break
+                        }
+                    }
+                    found_pg
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        let active_home_fav: Option<plasma.model.FavoriteGroupRef> = if s.selected_space_id is .None && active_home_pg.is_none() {
+            match s.active_home_favorite_group {
+                .Some(fg) => {
+                    let resolved = plasma.model.resolve_favorite_groups(s.snapshot.favorite_groups.view_of(), s.snapshot.spaces.view_of())
+                    let ok = for rf in resolved {
+                        if rf.space_id == fg.space_id && rf.group.group_id == fg.group_id { break true }
+                    } else {
+                        false
+                    }
+                    if ok { .Some(fg.clone()) } else { .None }
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+
+        // Scrollable Invitations, Favourites, Channels & DMs (or Pure View Swap for Collection / Favorite Group)
         v.scroll("channels_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(SPACE_8, SPACE_4), gap: SPACE_12 }) { mut v =>
+            if active_home_pg is .Some(pg) {
+                v.row("pg_hdr_row", ui.Box { w: .Fill, h: .Fixed { pt: SPACE_24 }, align: .Center, gap: SPACE_6, style: cat_row_st }) { mut v =>
+                    v.on_click(.OpenManagePersonalGroups)
+                    v.text("lbl", "COLLECTION · ${std.text.upper(ellipsize(pg.name, 14))}", cat_txt_st)
+                    v.space()
+                    v.text("ed", "Edit", cat_txt_st)
+                }
+                let pg_room_set: Set<str> = Set.new()
+                for pid in pg.room_ids { let _ = pg_room_set.insert(pid.clone()) }
+                let shown_any = false
+                for r_ix in 0..s.snapshot.rooms.len() {
+                    let r = s.snapshot.rooms[r_ix]
+                    if pg_room_set.contains(r.room_id) {
+                        shown_any = true
+                        draw_rich_room_row("pg_room_row", r_ix, r, s, p, eff_sb_w, mut v)
+                    }
+                }
+                if !shown_any {
+                    v.text("empty_pg", "No rooms in this collection yet.", header_topic_st)
+                }
+            } else if active_home_fav is .Some(fg) {
+                // Pure view swap: single-pass O(R) category bucketing for this Favorite Group
+                let (categories, cat_buckets) = bucket_scoped_rooms_by_category(s, fg.space_id, .Some(fg.group_id.clone()))
+                if categories.is_empty() {
+                    v.text("empty_fav_grp", "No joined channels in this group yet.", header_topic_st)
+                }
+                for c_ix in 0..categories.len() {
+                    let cat_name = categories[c_ix]
+                    let cat_key = "${fg.space_id}:${fg.group_id}:${cat_name}"
+                    let is_collapsed = s.collapsed_categories.contains(cat_key) || s.collapsed_categories.contains(cat_name)
+                    let cat_label = ellipsize(cat_name, cat_max)
+
+                    v.col_at("fav_cat_block", c_ix, ui.Box { w: .Fill, gap: SPACE_2 }) { mut v =>
+                        v.row("cat_hdr", ui.Box { w: .Fill, h: .Fixed { pt: SPACE_24 }, align: .Center, gap: SPACE_6, style: cat_row_st }) { mut v =>
+                            v.on_click(.ToggleCategory { category: cat_key })
+                            v.canvas_static("chev", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+                                paint_chevron_icon(p.text_muted, 10.0, is_collapsed, mut c)
+                            }
+                            v.text("cat_lbl", cat_label, cat_txt_st)
+                        }
+                        if !is_collapsed {
+                            if cat_buckets.get_view(cat_name) is .Some(r_indices) {
+                                for ri in 0..r_indices.len() {
+                                    let r_ix = r_indices[ri]
+                                    draw_compact_channel_row("fav_chan_row", r_ix, s.snapshot.rooms[r_ix], s, p, eff_sb_w, mut v)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
             // Inline Room Invitations
             draw_inline_invites(s, p, eff_sb_w, mut v)
 
@@ -776,7 +1556,7 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
             }
 
             if s.selected_space_id is .Some(sid) {
-                let categories = collect_space_categories(s.snapshot.rooms, sid)
+                let (categories, cat_buckets) = bucket_scoped_rooms_by_category(s, sid, .None)
                 for c_ix in 0..categories.len() {
                     let cat_name = categories[c_ix]
                     let cat_key = "${sid}:${cat_name}"
@@ -793,11 +1573,10 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                         }
 
                         if !is_collapsed {
-                            for r_ix in 0..s.snapshot.rooms.len() {
-                                let r = s.snapshot.rooms[r_ix]
-                                let r_cat = if r.category_name.is_empty() { "CHANNELS" } else { r.category_name }
-                                if r.kind is .Channel && r.parent_space_id is .Some(ps) && ps == sid && r_cat == cat_name {
-                                    draw_compact_channel_row("chan_row", r_ix, r, s, p, eff_sb_w, mut v)
+                            if cat_buckets.get_view(cat_name) is .Some(r_indices) {
+                                for ri in 0..r_indices.len() {
+                                    let r_ix = r_indices[ri]
+                                    draw_compact_channel_row("chan_row", r_ix, s.snapshot.rooms[r_ix], s, p, eff_sb_w, mut v)
                                 }
                             }
                         }
@@ -853,6 +1632,7 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                         }
                     }
                 }
+            }
             }
         }
 
@@ -1023,18 +1803,28 @@ priv fn draw_profile_bar(s: PlasmaUiState, p: PlasmaPalette, sb_w: f32, mut v: u
         .None
     }
 
-    v.row("profile_bar", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: SPACE_8, style: bar_st }) { mut v =>
-        v.stack("me_avatar_wrap", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 } }) { mut v =>
-            draw_clipped_avatar("me_avatar", 36.0, avatar_radius(36.0), false, user_color(p, me_id), p.on_accent, me_name, TYPE_UI, lookup_image(s, avatar_mxc), mut v)
-            v.col("dot_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
-                v.rect("online_dot", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: online_dot_st })
-            }
-        }
+    let profile_btn_st = v.style(ui.Style {
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_4, SPACE_2),
+    })
 
-        v.col("me_meta", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
-            v.text("me_name", ellipsize(me_name, me_name_max), name_st)
-            let conn_str = connection_badge_text(s.snapshot.connection, s.demo_mode)
-            v.text("me_sub", ellipsize(conn_str, me_sub_max), sub_st)
+    v.row("profile_bar", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: SPACE_6, style: bar_st }) { mut v =>
+        v.row("profile_acct_btn", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: SPACE_8, style: profile_btn_st }) { mut v =>
+            v.on_click(.OpenAccountSwitcher)
+            v.stack("me_avatar_wrap", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 } }) { mut v =>
+                draw_clipped_avatar("me_avatar", 36.0, avatar_radius(36.0), false, user_color(p, me_id), p.on_accent, me_name, TYPE_UI, lookup_image(s, avatar_mxc), mut v)
+                v.col("dot_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                    v.rect("online_dot", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: online_dot_st })
+                }
+            }
+
+            v.col("me_meta", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                v.text("me_name", ellipsize(me_name, me_name_max), name_st)
+                let conn_str = connection_badge_text(s.snapshot.connection, s.demo_mode)
+                v.text("me_sub", ellipsize(conn_str, me_sub_max), sub_st)
+            }
         }
 
         let icon_sq_st = v.style(ui.Style {

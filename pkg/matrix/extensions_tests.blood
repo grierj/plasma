@@ -369,3 +369,45 @@ test "RTC TURN server, foci discovery, and call member state join and leave" {
         assert left_ev.content_json == "{}"
     }
 }
+
+test "Sliding Sync parses room-scoped account data and join_room_with_via encodes server_name params" {
+    let raw = r#"{"pos":"p1","rooms":{"!sp:x":{"required_state":[],"timeline":[]}},"extensions":{"account_data":{"global":[{"type":"m.direct","content":{}}],"rooms":{"!sp:x":[{"type":"dev.plasmahq.group_subscriptions","content":{"version":1,"followed":["!g1:x"]}}],"!other:x":[{"type":"m.fully_read","content":{"event_id":"$e1"}}]}}}}"#
+    let resp = parse_sliding_sync_response(raw)?
+    assert resp.account_data.len() == 1
+    // Account-data-only room `!other:x` MUST NOT be synthesized as a joined room (E2EE safety).
+    assert resp.joined.len() == 1
+    assert resp.joined[0].room_id == "!sp:x"
+    assert resp.joined[0].account_data_events.len() == 1
+    assert resp.joined[0].account_data_events[0].event_type == plasma.model.ACCOUNT_DATA_GROUP_SUBS
+    let other_ad = resp.room_account_data.get_cloned("!other:x").get()?
+    assert other_ad.len() == 1 && other_ad[0].event_type == "m.fully_read"
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let c = MatrixClient.new("https://matrix.test")
+        c.access_token = .Some("tok")
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Post, .Prefix { prefix: "/_matrix/client/v3/join/" }, 200,
+            r#"{"room_id":"!v12opaqueid"}"#))
+        let rid = join_room_with_via(mut c, "!v12opaqueid", ["alpha.org", "beta.org"])?
+        assert rid == "!v12opaqueid"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].url.contains("server_name=alpha.org")
+        assert reqs[0].url.contains("server_name=beta.org")
+    }
+}
+
+test "parse_space_hierarchy extracts child Spaces, channels, suggested flags, and via servers" {
+    let raw = r#"{"rooms":[{"room_id":"!root:x","name":"HQ","room_type":"m.space","children_state":[{"type":"m.space.child","state_key":"!grp:x","content":{"via":["x"],"order":"01","suggested":false}}]},{"room_id":"!grp:x","name":"Gaming","topic":"Games","room_type":"m.space","children_state":[{"type":"m.space.child","state_key":"!mc:x","content":{"via":["x"],"order":"02","suggested":true}}]},{"room_id":"!mc:x","name":"minecraft","topic":"Blocks"}]}"#
+    let rows = parse_space_hierarchy("!root:x", raw)?
+    assert rows.len() == 2
+    assert rows[0].room_id == "!grp:x" && rows[0].is_space && rows[0].name == "Gaming"
+    assert rows[1].room_id == "!mc:x" && !rows[1].is_space && rows[1].suggested && rows[1].parent_id == "!grp:x"
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let c = MatrixClient.new("https://matrix.test")
+        c.access_token = .Some("tok")
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/_matrix/client/versions" }, 200,
+            r#"{"versions":["v1.11","v1.20"]}"#))
+        assert supports_delayed_events(c)
+    }
+}

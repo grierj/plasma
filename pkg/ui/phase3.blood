@@ -1,0 +1,1168 @@
+namespace plasma.ui
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Phase 3 UI: Community Coordination & Native Rich Media
+//   - Calendar Event & RSVP Cards + RFC 5545 `.ics` Export + Create Event Modal
+//   - When2Meet Availability Grid Heatmap + Create Schedule Modal
+//   - Task Cards + 3-Column Kanban Task Board (`RoomViewMode.List`) + Create Task Modal
+//   - Voice Message Player Card (MSC3245 Waveform + Play/Pause + Speed Toggle)
+//   - Custom Sticker Card (MSC2545)
+//   - Personal Cross-Community Collections Modal (`dev.plasmahq.personal_groups`)
+//   - Multi-Account Switcher Modal (up to 5 isolated profiles)
+// ═════════════════════════════════════════════════════════════════════════════
+
+priv fn on_event_title_change(move ch: ui.FieldChange) -> PlasmaMsg { .EventTitleChanged(move ch) }
+priv fn on_event_location_change(move ch: ui.FieldChange) -> PlasmaMsg { .EventLocationChanged(move ch) }
+priv fn on_event_desc_change(move ch: ui.FieldChange) -> PlasmaMsg { .EventDescChanged(move ch) }
+priv fn on_sched_title_change(move ch: ui.FieldChange) -> PlasmaMsg { .ScheduleTitleChanged(move ch) }
+priv fn on_sched_days_change(move ch: ui.FieldChange) -> PlasmaMsg { .ScheduleDaysChanged(move ch) }
+priv fn on_sched_slots_change(move ch: ui.FieldChange) -> PlasmaMsg { .ScheduleSlotsChanged(move ch) }
+priv fn on_task_title_change(move ch: ui.FieldChange) -> PlasmaMsg { .TaskTitleChanged(move ch) }
+priv fn on_task_desc_change(move ch: ui.FieldChange) -> PlasmaMsg { .TaskDescChanged(move ch) }
+priv fn on_task_assignee_change(move ch: ui.FieldChange) -> PlasmaMsg { .TaskAssigneeChanged(move ch) }
+priv fn on_task_tags_change(move ch: ui.FieldChange) -> PlasmaMsg { .TaskTagsChanged(move ch) }
+priv fn on_pg_name_change(move ch: ui.FieldChange) -> PlasmaMsg { .PersonalGroupNameChanged(move ch) }
+priv fn on_pg_icon_change(move ch: ui.FieldChange) -> PlasmaMsg { .PersonalGroupIconChanged(move ch) }
+priv fn on_acct_hs_change(move ch: ui.FieldChange) -> PlasmaMsg { .AccountHsChanged(move ch) }
+priv fn on_acct_uid_change(move ch: ui.FieldChange) -> PlasmaMsg { .AccountUidChanged(move ch) }
+priv fn on_acct_name_change(move ch: ui.FieldChange) -> PlasmaMsg { .AccountNameChanged(move ch) }
+
+priv fn paint_outline_box(x0: f32, y0: f32, x1: f32, y1: f32, st: ui.canvas.StrokeStyle, mut c: ui.canvas.Ctx) {
+    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), st)
+    c.line(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), st)
+    c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), st)
+    c.line(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), st)
+}
+
+priv fn paint_calendar_icon(col: ui.Color, sz: f32, mut c: ui.canvas.Ctx) {
+    let p = sz / 16.0
+    let st = ui.canvas.StrokeStyle { width: 1.5 * p, ink: col, caps: ui.CAP_ROUND }
+    paint_outline_box(2.0 * p, 3.5 * p, 14.0 * p, 14.0 * p, st, mut c)
+    c.line(ui.canvas.Pt.new(2.0 * p, 6.8 * p), ui.canvas.Pt.new(14.0 * p, 6.8 * p), st)
+    c.line(ui.canvas.Pt.new(5.5 * p, 1.8 * p), ui.canvas.Pt.new(5.5 * p, 4.5 * p), st)
+    c.line(ui.canvas.Pt.new(10.5 * p, 1.8 * p), ui.canvas.Pt.new(10.5 * p, 4.5 * p), st)
+}
+
+priv fn paint_grid_icon(col: ui.Color, sz: f32, mut c: ui.canvas.Ctx) {
+    let p = sz / 16.0
+    let st = ui.canvas.StrokeStyle { width: 1.3 * p, ink: col, caps: ui.CAP_ROUND }
+    paint_outline_box(2.0 * p, 2.0 * p, 14.0 * p, 14.0 * p, st, mut c)
+    c.line(ui.canvas.Pt.new(6.0 * p, 2.0 * p), ui.canvas.Pt.new(6.0 * p, 14.0 * p), st)
+    c.line(ui.canvas.Pt.new(10.0 * p, 2.0 * p), ui.canvas.Pt.new(10.0 * p, 14.0 * p), st)
+    c.line(ui.canvas.Pt.new(2.0 * p, 6.0 * p), ui.canvas.Pt.new(14.0 * p, 6.0 * p), st)
+    c.line(ui.canvas.Pt.new(2.0 * p, 10.0 * p), ui.canvas.Pt.new(14.0 * p, 10.0 * p), st)
+}
+
+priv fn paint_task_icon(col: ui.Color, sz: f32, mut c: ui.canvas.Ctx) {
+    let p = sz / 16.0
+    let st = ui.canvas.StrokeStyle { width: 1.5 * p, ink: col, caps: ui.CAP_ROUND }
+    paint_outline_box(2.0 * p, 2.0 * p, 14.0 * p, 14.0 * p, st, mut c)
+    c.line(ui.canvas.Pt.new(5.0 * p, 8.2 * p), ui.canvas.Pt.new(7.2 * p, 10.5 * p), st)
+    c.line(ui.canvas.Pt.new(7.2 * p, 10.5 * p), ui.canvas.Pt.new(11.2 * p, 5.5 * p), st)
+}
+
+priv fn paint_pause_icon(col: ui.Color, sz: f32, mut c: ui.canvas.Ctx) {
+    let p = sz / 16.0
+    let st = ui.canvas.StrokeStyle { width: 2.6 * p, ink: col, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(5.5 * p, 4.0 * p), ui.canvas.Pt.new(5.5 * p, 12.0 * p), st)
+    c.line(ui.canvas.Pt.new(10.5 * p, 4.0 * p), ui.canvas.Pt.new(10.5 * p, 12.0 * p), st)
+}
+
+priv fn format_calendar_range(start_ts: i64, end_ts: i64) -> str {
+    let d_hdr = format_date_header(start_ts)
+    let t_start = format_timestamp(start_ts)
+    let t_end = format_timestamp(if end_ts > start_ts { end_ts } else { start_ts + 3600000 })
+    if d_hdr.is_empty() {
+        "${t_start} – ${t_end} UTC"
+    } else {
+        "${d_hdr} · ${t_start} – ${t_end} UTC"
+    }
+}
+
+/// Renders an interactive Calendar & RSVP Event Card (`dev.plasmahq.event`).
+pub fn draw_calendar_event_card(
+    s: PlasmaUiState,
+    _room: plasma.model.RoomSummary,
+    item: plasma.model.TimelineItem,
+    ev: plasma.model.CalendarEventView,
+    avail_w: f32,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let card_w = std.num.clamp<f32>(avail_w, 220.0, 480.0)
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_12),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_HEADER, ui.FACE_BOLD),
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_SEMIBOLD),
+    })
+    let desc_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_REGULAR),
+    })
+    let tag_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        corners: .Capsule,
+        radius: R_PILL,
+        pad: ui.Insets.xy(SPACE_8, SPACE_2),
+    })
+    let tag_txt = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let going_on = v.style(pill_button_style(p.emerald, p.emerald, contrast_ink_for(p.emerald), R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let maybe_on = v.style(pill_button_style(p.amber, p.amber, contrast_ink_for(p.amber), R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let no_on = v.style(pill_button_style(p.coral, p.coral, contrast_ink_for(p.coral), R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let btn_idle = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD)
+    })
+
+    let is_pending = !s.demo_mode && item.event_id.starts_with(r"$local_")
+    let compact_rsvp = card_w < 340.0
+    let g_lbl = if compact_rsvp { "Yes (${ev.going_users.len()})" } else { "Going (${ev.going_users.len()})" }
+    let m_lbl = "Maybe (${ev.maybe_users.len()})"
+    let n_lbl = if compact_rsvp { "No (${ev.not_going_users.len()})" } else { "Can't (${ev.not_going_users.len()})" }
+    let is_going = ev.my_rsvp == .Some(.Going)
+    let is_maybe = ev.my_rsvp == .Some(.Maybe)
+    let is_no = ev.my_rsvp == .Some(.NotGoing)
+
+    v.col("cal_event_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_8, style: card_st }) { mut v =>
+        v.row("cal_hdr", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            v.canvas_static("cal_ico", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+                paint_calendar_icon(p.accent, 16.0, mut c)
+            }
+            v.text_box("cal_title", ev.title, .Fill, .Hug, title_st)
+            if is_pending {
+                v.row("pend_tag", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: tag_st }) { mut v =>
+                    v.text("lbl", "Sending…", tag_txt)
+                }
+            } else if ev.source_poll_id.is_some() {
+                v.row("from_poll", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: tag_st }) { mut v =>
+                    v.text("lbl", "From Poll", tag_txt)
+                }
+            }
+        }
+        v.text_box("cal_time", format_calendar_range(ev.start_ts, ev.end_ts), .Fill, .Hug, meta_st)
+        if !ev.location.is_empty() {
+            v.text_box("cal_loc", "Location: ${ev.location}", .Fill, .Hug, desc_st)
+        }
+        if !ev.description.is_empty() {
+            v.text_box("cal_desc", ev.description, .Fill, .Hug, desc_st)
+        }
+        v.row("cal_rsvp_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+            if !is_pending {
+                v.button_box("rsvp_going", g_lbl, .Hug, .Fixed { pt: CTRL_SM }, if is_going { going_on } else { btn_idle }, .RsvpCalendarEvent { event_id: item.event_id.clone(), status: .Going })
+                v.button_box("rsvp_maybe", m_lbl, .Hug, .Fixed { pt: CTRL_SM }, if is_maybe { maybe_on } else { btn_idle }, .RsvpCalendarEvent { event_id: item.event_id.clone(), status: .Maybe })
+                v.button_box("rsvp_no", n_lbl, .Hug, .Fixed { pt: CTRL_SM }, if is_no { no_on } else { btn_idle }, .RsvpCalendarEvent { event_id: item.event_id.clone(), status: .NotGoing })
+            }
+            if !compact_rsvp {
+                v.space()
+                v.button_box("export_ics", "Copy .ics", .Hug, .Fixed { pt: CTRL_SM }, btn_idle, .ExportCalendarIcs { event_id: item.event_id.clone() })
+            }
+        }
+        if compact_rsvp {
+            v.row("cal_rsvp_row2", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                v.button_box("export_ics", "Copy .ics", .Hug, .Fixed { pt: CTRL_SM }, btn_idle, .ExportCalendarIcs { event_id: item.event_id.clone() })
+            }
+        }
+    }
+}
+
+/// Renders an interactive When2Meet-style Availability Scheduling Grid (`dev.plasmahq.schedule`).
+pub fn draw_schedule_grid_card(
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
+    item: plasma.model.TimelineItem,
+    sv: plasma.model.ScheduleView,
+    avail_w: f32,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let card_w = std.num.clamp<f32>(avail_w, 240.0, 500.0)
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_12),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_HEADER, ui.FACE_BOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
+    let hdr_cell_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.aligned(TYPE_CAPTION, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let slot_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_SEMIBOLD),
+    })
+    let best_pill_st = v.style(ui.Style {
+        bg: .Some(p.emerald_tint),
+        border_w: 1.0,
+        border: .Some(p.emerald),
+        corners: .Capsule,
+        radius: R_PILL,
+        pad: ui.Insets.xy(SPACE_8, SPACE_2),
+    })
+    let best_txt_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let act_btn_st = v.style(pill_button_style(p.accent_tint, p.hover_bg, p.text_primary, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+
+    // Hoist WCAG AA compliant heatmap intensity styles (curated theme tints + contrast_ink_for on peak green)
+    let cell_st_0 = v.style(ui.Style { bg: .Some(p.sidebar_bg), hover_bg: .Some(p.hover_bg), border_w: 1.0, border: .Some(p.border), radius: R_SM })
+    let cell_st_low = v.style(ui.Style { bg: .Some(p.emerald_tint), hover_bg: .Some(p.hover_bg), border_w: 1.0, border: .Some(p.border), radius: R_SM })
+    let cell_st_mid = v.style(ui.Style { bg: .Some(p.accent_tint), hover_bg: .Some(p.hover_bg), border_w: 1.0, border: .Some(p.accent_border), radius: R_SM })
+    let cell_st_hi = v.style(ui.Style { bg: .Some(p.emerald), hover_bg: .Some(p.emerald), border_w: 1.0, border: .Some(p.emerald), radius: R_SM })
+    let cell_sel_0 = v.style(ui.Style { bg: .Some(p.accent_tint), hover_bg: .Some(p.hover_bg), border_w: 1.5, border: .Some(p.accent), radius: R_SM })
+    let cell_sel_low = v.style(ui.Style { bg: .Some(p.emerald_tint), hover_bg: .Some(p.hover_bg), border_w: 1.5, border: .Some(p.accent), radius: R_SM })
+    let cell_sel_mid = v.style(ui.Style { bg: .Some(p.accent_tint), hover_bg: .Some(p.hover_bg), border_w: 1.5, border: .Some(p.accent), radius: R_SM })
+    let cell_sel_hi = v.style(ui.Style { bg: .Some(p.emerald), hover_bg: .Some(p.emerald), border_w: 1.5, border: .Some(p.accent), radius: R_SM })
+    let cell_txt_dark = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.aligned(TYPE_CAPTION, ui.FACE_BOLD, .Center), text_align: .Some(.Center) })
+    let cell_txt_hi = v.style(ui.Style { color: .Some(contrast_ink_for(p.emerald)), font: ui.Font.aligned(TYPE_CAPTION, ui.FACE_BOLD, .Center), text_align: .Some(.Center) })
+    let cell_txt_muted = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.aligned(TYPE_CAPTION, ui.FACE_REGULAR, .Center), text_align: .Some(.Center) })
+
+    let is_pending = !s.demo_mode && item.event_id.starts_with(r"$local_")
+    let days_n = sv.day_labels.len()
+    let slots_n = sv.slot_labels.len()
+    let compact_grid = card_w < 340.0
+    let slot_col_w: f32 = if compact_grid { 60.0 } else { 68.0 }
+    let resp_lbl = if is_pending {
+        "Sending availability grid…"
+    } else {
+        "${sv.total_responders} responded · Click cells to toggle availability"
+    }
+    let best_lbl = if !sv.best_slot_indices.is_empty() {
+        let lbl = plasma.model.format_schedule_slot_label(sv, sv.best_slot_indices[0])
+        "Best: ${lbl} (${sv.max_count})"
+    } else {
+        ""
+    }
+
+    v.col("sched_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_8, style: card_st }) { mut v =>
+        v.row("sched_hdr", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            v.canvas_static("g_ico", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+                paint_grid_icon(p.emerald, 16.0, mut c)
+            }
+            v.text_box("s_title", sv.title, .Fill, .Hug, title_st)
+        }
+        v.text_box("s_sub", resp_lbl, .Fill, .Hug, sub_st)
+
+        // Header row of day columns
+        v.row("sched_days_hdr", ui.Box { w: .Fill, align: .Center, gap: SPACE_4 }) { mut v =>
+            v.row("corner", ui.Box { w: .Fixed { pt: slot_col_w }, h: .Fixed { pt: 20.0 } }) { _ => {} }
+            for di in 0..days_n {
+                v.row_at("day_h", di, ui.Box { w: .Fill, min_w: 0.0, align: .Center, justify: .Center }) { mut v =>
+                    v.text("lbl", ellipsize(sv.day_labels[di], if compact_grid { 4 } else { 8 }), hdr_cell_st)
+                }
+            }
+        }
+
+        // One row per time slot
+        for si in 0..slots_n {
+            v.row_at("sched_row", si, ui.Box { w: .Fill, align: .Center, gap: SPACE_4 }) { mut v =>
+                v.row("sl_lbl", ui.Box { w: .Fixed { pt: slot_col_w }, align: .Center }) { mut v =>
+                    v.text("t", ellipsize(sv.slot_labels[si], if compact_grid { 7 } else { 9 }), slot_lbl_st)
+                }
+                for di in 0..days_n {
+                    let bit_idx = di * slots_n + si
+                    let cnt: u64 = if bit_idx < sv.slot_counts.len() { sv.slot_counts[bit_idx] } else { 0u64 }
+                    let mine = bit_idx < 64u64 && (((sv.my_bitmask >> bit_idx) & 1u64) == 1u64)
+                    let is_hi = cnt > 0u64 && sv.max_count > 0 && cnt == sv.max_count
+                    let cell_st = if cnt == 0u64 {
+                        if mine { cell_sel_0 } else { cell_st_0 }
+                    } else if is_hi {
+                        if mine { cell_sel_hi } else { cell_st_hi }
+                    } else if sv.max_count > 1 && cnt * 2 >= sv.max_count {
+                        if mine { cell_sel_mid } else { cell_st_mid }
+                    } else {
+                        if mine { cell_sel_low } else { cell_st_low }
+                    }
+                    let txt = if mine { "✓ ${cnt}" } else if cnt > 0 { "${cnt}" } else { "·" }
+                    let txt_st = if is_hi { cell_txt_hi } else if cnt > 0 || mine { cell_txt_dark } else { cell_txt_muted }
+                    v.col_at("cell", di, ui.Box { w: .Fill, min_w: 0.0, h: .Fixed { pt: CTRL_SM }, align: .Center, justify: .Center, style: cell_st }) { mut v =>
+                        if !is_pending {
+                            v.on_click(.ToggleScheduleSlot { event_id: item.event_id.clone(), slot_idx: bit_idx })
+                        }
+                        v.text("n", txt, txt_st)
+                    }
+                }
+            }
+        }
+
+        if !best_lbl.is_empty() {
+            if compact_grid {
+                v.col("sched_foot_col", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                    v.row("best_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: best_pill_st }) { mut v =>
+                        v.text("lbl", ellipsize(best_lbl, 24), best_txt_st)
+                    }
+                    v.button_box("to_ev_btn", "Create Event", .Hug, .Fixed { pt: CTRL_SM }, act_btn_st, .OpenCreateEventFromSchedule { room_id: room.room_id.clone(), schedule_event_id: item.event_id.clone() })
+                }
+            } else {
+                v.row("sched_foot", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                    v.row("best_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: best_pill_st }) { mut v =>
+                        v.text("lbl", ellipsize(best_lbl, 28), best_txt_st)
+                    }
+                    v.space()
+                    v.button_box("to_ev_btn", "Create Event", .Hug, .Fixed { pt: CTRL_SM }, act_btn_st, .OpenCreateEventFromSchedule { room_id: room.room_id.clone(), schedule_event_id: item.event_id.clone() })
+                }
+            }
+        }
+    }
+}
+
+/// Renders an inline Task Card inside ordinary chat timelines (`dev.plasmahq.task`).
+pub fn draw_task_card(
+    s: PlasmaUiState,
+    _room: plasma.model.RoomSummary,
+    item: plasma.model.TimelineItem,
+    tv: plasma.model.TaskView,
+    avail_w: f32,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let card_w = std.num.clamp<f32>(avail_w, 220.0, 480.0)
+    let col_color = match tv.column {
+        .Todo => p.text_secondary
+        .InProgress => p.amber
+        .Done => p.emerald
+    }
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_12),
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(tint_bg(p, col_color)),
+        corners: .Capsule,
+        radius: R_PILL,
+        pad: ui.Insets.xy(SPACE_8, SPACE_2),
+    })
+    let pill_txt = v.style(ui.Style {
+        color: .Some(col_color),
+        font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_BOLD),
+    })
+    let desc_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
+    let btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD)
+    })
+
+    let is_pending = !s.demo_mode && item.event_id.starts_with(r"$local_")
+    let next_col = plasma.model.next_task_column(tv.column)
+    let adv_lbl = "Move → ${plasma.model.task_column_label(next_col)}"
+
+    v.col("task_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_6, style: card_st }) { mut v =>
+        v.row("tk_top", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            v.canvas_static("tk_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                paint_task_icon(col_color, 14.0, mut c)
+            }
+            v.text_box("tk_t", tv.title, .Fill, .Hug, title_st)
+            v.row("tk_col", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: pill_st }) { mut v =>
+                v.text("lbl", if is_pending { "Sending…" } else { plasma.model.task_column_label(tv.column) }, pill_txt)
+            }
+        }
+        if !tv.description.is_empty() {
+            v.text_box("tk_d", tv.description, .Fill, .Hug, desc_st)
+        }
+        v.row("tk_foot", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+            if !tv.assignee.is_empty() {
+                v.text("asg", ellipsize(tv.assignee, 22), desc_st)
+            }
+            v.space()
+            if !is_pending {
+                v.button_box("tk_adv", adv_lbl, .Hug, .Fixed { pt: CTRL_SM }, btn_st, .AdvanceTaskColumn { task_id: item.event_id.clone(), next_column: next_col })
+                v.button_box("tk_thr", "Thread", .Hug, .Fixed { pt: CTRL_SM }, btn_st, .OpenThread { root_event_id: item.event_id.clone() })
+            }
+        }
+    }
+}
+
+priv fn draw_kanban_column(
+    col_ix: u64,
+    col_hdr: str,
+    col_clr: ui.Color,
+    msgs: [plasma.model.TimelineItem],
+    indices: [u64],
+    col_st: ui.StyleId,
+    card_st: ui.StyleId,
+    title_st: ui.StyleId,
+    sub_st: ui.StyleId,
+    tag_st: ui.StyleId,
+    tag_txt: ui.StyleId,
+    act_st: ui.StyleId,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let ch_st = v.style(ui.Style { color: .Some(col_clr), font: ui.Font.sized(TYPE_UI, ui.FACE_BOLD) })
+    v.col_at("kanban_col", col_ix, ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_8, style: col_st }) { mut v =>
+        v.text("ch", col_hdr, ch_st)
+        if indices.is_empty() {
+            v.text("empty", "No tasks", sub_st)
+        }
+        for ti in 0..indices.len() {
+            let it = msgs[indices[ti]]
+            let .Some(tv) = it.task else { continue }
+            let next_c = plasma.model.next_task_column(tv.column)
+            let next_lbl = match tv.column {
+                .Todo => "Start →"
+                .InProgress => "Done ✓"
+                .Done => "Reopen"
+            }
+            let ctx_ev = it.event_id.clone()
+            v.col_at("k_card", ti, ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_6, style: card_st }) { mut v =>
+                v.text_box("t", tv.title, .Fill, .Hug, title_st)
+                if !tv.description.is_empty() {
+                    v.text_box("d", tv.description, .Fill, .Hug, sub_st)
+                }
+                if !tv.tags.is_empty() {
+                    v.row("tags", ui.Box { w: .Fill, align: .Center, gap: SPACE_4 }) { mut v =>
+                        let cap = std.num.min(tv.tags.len(), 3u64)
+                        for gi in 0..cap {
+                            v.row_at("tg", gi, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: tag_st }) { mut v =>
+                                v.text("l", ellipsize(tv.tags[gi], 14), tag_txt)
+                            }
+                        }
+                    }
+                }
+                let asg = if tv.assignee.is_empty() { "Unassigned" } else { ellipsize(tv.assignee, 22) }
+                v.text("asg", asg, sub_st)
+                v.row("meta", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                    v.button_box("adv", next_lbl, .Hug, .Fixed { pt: CTRL_SM }, act_st, .AdvanceTaskColumn { task_id: it.event_id.clone(), next_column: next_c })
+                    v.space()
+                    let thr_lbl = if it.thread_reply_count > 0 { "${it.thread_reply_count} 💬" } else { "Chat" }
+                    v.button_box("thr", thr_lbl, .Hug, .Fixed { pt: CTRL_SM }, act_st, .OpenThread { root_event_id: it.event_id.clone() })
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Down { button: .Right, .. } => .Send(.OpenMessageContextMenu {
+                        event_id: ctx_ev.clone(),
+                        x: ev.rect.x + ev.x,
+                        y: ev.rect.y + ev.y,
+                    })
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+/// Full 3-column Kanban Task Board rendered when `room.view_config.view is .List`.
+pub fn draw_task_board_view(
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
+    tl_w: f32,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let msgs = main_timeline_items(s, room.room_id)
+    let todo_ixs: Vec<u64> = []
+    let prog_ixs: Vec<u64> = []
+    let done_ixs: Vec<u64> = []
+    for mi in 0..msgs.len() {
+        let it = msgs[mi]
+        if it.redacted { continue }
+        if it.task is .Some(tv) {
+            match tv.column {
+                .Todo => todo_ixs.push(mi)
+                .InProgress => prog_ixs.push(mi)
+                .Done => done_ixs.push(mi)
+            }
+        }
+    }
+
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        pad: ui.Insets.xy(SPACE_16, SPACE_12),
+    })
+    let title_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(TYPE_HEADER, ui.FACE_BOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR) })
+    let primary_st = v.style(pill_button_style(p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_BOLD))
+    let col_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_12),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+        pad: ui.Insets.all(SPACE_12),
+    })
+    let tag_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        corners: .Capsule,
+        radius: R_PILL,
+        pad: ui.Insets.xy(SPACE_6, SPACE_2),
+    })
+    let tag_txt = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center), text_align: .Some(.Center) })
+    let act_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD)
+    })
+
+    let col_specs: [(str, ui.Color, plasma.model.TaskColumn); 3] = [
+        ("To Do (${todo_ixs.len()})", p.text_secondary, .Todo),
+        ("In Progress (${prog_ixs.len()})", p.amber, .InProgress),
+        ("Done (${done_ixs.len()})", p.emerald, .Done),
+    ]
+    let side_by_side = tl_w >= 680.0
+
+    v.scroll("task_board_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(SPACE_16), gap: SPACE_12 }) { mut v =>
+        v.row("board_hdr", ui.Box { w: .Fill, align: .Center, gap: SPACE_12, style: hdr_st }) { mut v =>
+            v.col("bh_txt", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                v.text("t", "#${room.name} · Task Board", title_st)
+                let desc = if !room.view_config.description.is_empty() {
+                    room.view_config.description
+                } else {
+                    "Tasks are Matrix events (dev.plasmahq.task) with per-task m.thread discussions."
+                }
+                v.text_box("s", desc, .Fill, .Hug, sub_st)
+            }
+            v.button_box("load_older_tasks", "Load Older", .Hug, .Fixed { pt: CTRL_MD }, act_st, .LoadOlder)
+            v.button_box("new_task_btn", "+ New Task", .Hug, .Fixed { pt: CTRL_MD }, primary_st, .OpenCreateTask { room_id: room.room_id.clone(), source_event_id: .None })
+        }
+
+        if side_by_side {
+            v.row("kanban_cols", ui.Box { w: .Fill, align: .Start, gap: SPACE_12 }) { mut v =>
+                draw_kanban_column(0u64, col_specs[0].0, col_specs[0].1, msgs.view_of(), todo_ixs.view_of(), col_st, card_st, title_st, sub_st, tag_st, tag_txt, act_st, mut v)
+                draw_kanban_column(1u64, col_specs[1].0, col_specs[1].1, msgs.view_of(), prog_ixs.view_of(), col_st, card_st, title_st, sub_st, tag_st, tag_txt, act_st, mut v)
+                draw_kanban_column(2u64, col_specs[2].0, col_specs[2].1, msgs.view_of(), done_ixs.view_of(), col_st, card_st, title_st, sub_st, tag_st, tag_txt, act_st, mut v)
+            }
+        } else {
+            v.col("kanban_cols_stack", ui.Box { w: .Fill, gap: SPACE_12 }) { mut v =>
+                draw_kanban_column(0u64, col_specs[0].0, col_specs[0].1, msgs.view_of(), todo_ixs.view_of(), col_st, card_st, title_st, sub_st, tag_st, tag_txt, act_st, mut v)
+                draw_kanban_column(1u64, col_specs[1].0, col_specs[1].1, msgs.view_of(), prog_ixs.view_of(), col_st, card_st, title_st, sub_st, tag_st, tag_txt, act_st, mut v)
+                draw_kanban_column(2u64, col_specs[2].0, col_specs[2].1, msgs.view_of(), done_ixs.view_of(), col_st, card_st, title_st, sub_st, tag_st, tag_txt, act_st, mut v)
+            }
+        }
+    }
+}
+
+/// Renders an MSC3245 Voice Message Player card with rounded waveform bars, Play/Pause, and speed toggle.
+pub fn draw_voice_message_card(
+    s: PlasmaUiState,
+    item: plasma.model.TimelineItem,
+    media: plasma.model.MediaInfo,
+    avail_w: f32,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let card_w = std.num.clamp<f32>(avail_w, 220.0, 380.0)
+    let playing = match s.voice_playing_event_id {
+        .Some(pid) => pid == item.event_id
+        .None => false
+    }
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(if playing { p.accent_border } else { p.border }),
+        radius: R_LG,
+        pad: ui.Insets.xy(SPACE_12, SPACE_8),
+    })
+    let play_btn_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        hover_bg: .Some(p.accent_hover),
+        corners: .Circle,
+        radius: R_PILL,
+    })
+    let speed_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_primary, R_PILL, SPACE_8, SPACE_2, TYPE_MICRO, ui.FACE_BOLD)
+    })
+    let dur_st = v.style(ui.Style {
+        color: .Some(if playing { p.accent } else { p.text_muted }),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_MONO),
+    })
+    let wf = if media.waveform.is_empty() {
+        plasma.model.normalize_voice_waveform([])
+    } else {
+        media.waveform.clone()
+    }
+    let wf_w = std.num.max<f32>(90.0, card_w - 146.0)
+    let wf_h: f32 = 28.0
+    let dur_lbl = if playing {
+        "Preview · ${plasma.model.format_duration_mmss(media.duration_ms)}"
+    } else {
+        plasma.model.format_duration_mmss(media.duration_ms)
+    }
+    let speed_lbl = plasma.model.format_voice_speed_label(s.voice_speed_x10)
+    let accent_col = p.accent
+    let muted_col = p.text_muted.with_alpha(0.45)
+
+    v.row("voice_msg_card", ui.Box { w: .Fixed { pt: card_w }, align: .Center, gap: SPACE_8, style: card_st }) { mut v =>
+        v.col("voice_play_btn", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: play_btn_st }) { mut v =>
+            v.on_click(.ToggleVoicePlayback { event_id: item.event_id.clone() })
+            v.canvas_static("vp_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                if playing {
+                    paint_pause_icon(p.on_accent, 14.0, mut c)
+                } else {
+                    paint_play_icon(p.on_accent, 14.0, mut c)
+                }
+            }
+        }
+        v.col("voice_mid", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+            v.canvas_static("waveform", ui.Size { w: wf_w, h: wf_h }) { mut c =>
+                let n = wf.len()
+                if n > 0 {
+                    let step = wf_w / n.to_f32()
+                    let bar_w = std.num.clamp<f32>(step * 0.62, 2.0, 5.0)
+                    let played_cut = if playing { n / 2u64 } else { 0u64 }
+                    for i in 0..n {
+                        let frac = (wf[i].to_f32()) / 1024.0
+                        let bh = std.num.max<f32>(4.0, frac * (wf_h - 6.0))
+                        let cx = i.to_f32() * step + step * 0.5
+                        let y0 = (wf_h - bh) * 0.5
+                        let y1 = y0 + bh
+                        let bcol = if i < played_cut { accent_col } else { muted_col }
+                        let bst = ui.canvas.StrokeStyle { width: bar_w, ink: bcol, caps: ui.CAP_ROUND }
+                        c.line(ui.canvas.Pt.new(cx, y0), ui.canvas.Pt.new(cx, y1), bst)
+                    }
+                }
+            }
+            v.row("dur_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                v.text("dur", dur_lbl, dur_st)
+                v.space()
+                if !media.url.is_empty() {
+                    v.button_box("voice_dl_btn", "Save", .Hug, .Fixed { pt: SPACE_20 }, speed_btn_st, .DownloadMedia { event_id: item.event_id.clone() })
+                }
+            }
+        }
+        v.button_box("voice_speed_btn", speed_lbl, .Hug, .Fixed { pt: SPACE_24 }, speed_btn_st, .CycleVoiceSpeed)
+    }
+}
+
+/// Renders an `m.sticker` card (MSC2545).
+pub fn draw_sticker_card(
+    s: PlasmaUiState,
+    item: plasma.model.TimelineItem,
+    media: Option<plasma.model.MediaInfo>,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_8),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.aligned(TYPE_CAPTION, ui.FACE_SEMIBOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        radius: R_MD,
+    })
+    let emoji_txt = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.aligned(TYPE_HEADER, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+
+    let uploaded: Option<ui.ImageId> = match media {
+        .Some(m) => s.image_ids.get_cloned(m.url)
+        .None => .None
+    }
+    let alt = if item.body.is_empty() { "Sticker" } else { ellipsize(item.body, 22) }
+
+    v.col("sticker_card", ui.Box { w: .Fixed { pt: 132.0 }, gap: SPACE_4, align: .Center, style: card_st }) { mut v =>
+        if uploaded is .Some(img_id) {
+            v.image("stk_img", ui.Size { w: 112.0, h: 112.0 }, img_id)
+        } else {
+            v.col("stk_art", ui.Box { w: .Fixed { pt: 112.0 }, h: .Fixed { pt: 88.0 }, align: .Center, justify: .Center, style: badge_st }) { mut v =>
+                v.text("st_t", ellipsize(alt, 12), emoji_txt)
+            }
+        }
+        v.text_box("stk_lbl", alt, .Fill, .Hug, lbl_st)
+    }
+}
+
+// ── Phase 3 Modals ───────────────────────────────────────────────────────────
+
+/// Modal for creating a Calendar Event (`ModalKind.CreateEvent`).
+pub fn draw_create_event_modal(s: PlasmaUiState, room_id: str, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let input_st = modal_input_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_MD)
+    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: CTRL_MD }, font: .Some(ui.Font.sized(TYPE_BODY, ui.FACE_REGULAR)), style: input_st }
+    let lbl_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD) })
+    let chip_on = v.style(pill_button_style(p.accent_tint, p.hover_bg, p.accent, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let chip_off = v.style(ui.Style { border_w: 1.0, border: .Some(p.border), ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD) })
+    let primary_st = v.style(pill_button_style(p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_16, SPACE_6, TYPE_UI, ui.FACE_BOLD))
+    let cancel_st = v.style(ui.Style { border_w: 1.0, border: .Some(p.border), ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_SEMIBOLD) })
+
+    let dest_name = room_id.clone()
+    for r in s.snapshot.rooms {
+        if r.room_id == room_id { dest_name = "#${r.name}"; break }
+    }
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header("Create Calendar Event", "Posting to ${ellipsize(dest_name, 26)} (dev.plasmahq.event)", p, mut v)
+        v.col("ev_t", ui.Box { w: .Fill, gap: SPACE_4 }) { mut v =>
+            v.text("l", "EVENT TITLE", lbl_st)
+            v.text_field("in", "e.g. Plasma v0.9 Release Party", s.event_title_field, spec, on_event_title_change)
+        }
+        v.col("ev_l", ui.Box { w: .Fill, gap: SPACE_4 }) { mut v =>
+            v.text("l", "LOCATION OR VOICE CHANNEL", lbl_st)
+            v.text_field("in", "e.g. #general Voice Stage", s.event_location_field, spec, on_event_location_change)
+        }
+        v.col("ev_d", ui.Box { w: .Fill, gap: SPACE_4 }) { mut v =>
+            v.text("l", "DESCRIPTION", lbl_st)
+            v.text_field("in", "Agenda, links, or notes…", s.event_desc_field, spec, on_event_desc_change)
+        }
+        v.col("ev_when", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+            v.text("l", "WHEN", lbl_st)
+            v.row("when_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                v.button_box("w_1h", "In 1 hour", .Hug, .Fixed { pt: CTRL_SM }, if s.event_offset_hours == 1 { chip_on } else { chip_off }, .SetEventOffsetHours { hours: 1 })
+                v.button_box("w_24h", "Tomorrow", .Hug, .Fixed { pt: CTRL_SM }, if s.event_offset_hours == 24 { chip_on } else { chip_off }, .SetEventOffsetHours { hours: 24 })
+                v.button_box("w_72h", "In 3 days", .Hug, .Fixed { pt: CTRL_SM }, if s.event_offset_hours == 72 { chip_on } else { chip_off }, .SetEventOffsetHours { hours: 72 })
+                v.button_box("w_168h", "Next week", .Hug, .Fixed { pt: CTRL_SM }, if s.event_offset_hours == 168 { chip_on } else { chip_off }, .SetEventOffsetHours { hours: 168 })
+            }
+        }
+        v.row("acts", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            v.space()
+            v.button_box("cancel", "Cancel", .Hug, .Fixed { pt: CTRL_MD }, cancel_st, .CloseModal)
+            v.button_box("submit", "Post Event", .Hug, .Fixed { pt: CTRL_MD }, primary_st, .SubmitCreateEvent)
+        }
+    }
+}
+
+/// Modal for creating a When2Meet Availability Grid (`ModalKind.CreateSchedule`).
+pub fn draw_create_schedule_modal(s: PlasmaUiState, room_id: str, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let input_st = modal_input_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_MD)
+    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: CTRL_MD }, font: .Some(ui.Font.sized(TYPE_BODY, ui.FACE_REGULAR)), style: input_st }
+    let lbl_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD) })
+    let primary_st = v.style(pill_button_style(p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_16, SPACE_6, TYPE_UI, ui.FACE_BOLD))
+    let cancel_st = v.style(ui.Style { border_w: 1.0, border: .Some(p.border), ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_SEMIBOLD) })
+
+    let dest_name = room_id.clone()
+    for r in s.snapshot.rooms {
+        if r.room_id == room_id { dest_name = "#${r.name}"; break }
+    }
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header("Create Availability Grid", "Posting to ${ellipsize(dest_name, 26)} (dev.plasmahq.schedule)", p, mut v)
+        v.col("sc_t", ui.Box { w: .Fill, gap: SPACE_4 }) { mut v =>
+            v.text("l", "TITLE", lbl_st)
+            v.text_field("in", "e.g. Weekly Design Sync", s.sched_title_field, spec, on_sched_title_change)
+        }
+        v.col("sc_d", ui.Box { w: .Fill, gap: SPACE_4 }) { mut v =>
+            v.text("l", "DAYS (COMMA-SEPARATED, UP TO 7)", lbl_st)
+            v.text_field("in", "Thu, Fri, Sat", s.sched_days_field, spec, on_sched_days_change)
+        }
+        v.col("sc_s", ui.Box { w: .Fill, gap: SPACE_4 }) { mut v =>
+            v.text("l", "TIME SLOTS (COMMA-SEPARATED, UP TO 8)", lbl_st)
+            v.text_field("in", "6:00 PM, 7:00 PM, 8:00 PM", s.sched_slots_field, spec, on_sched_slots_change)
+        }
+        v.row("acts", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            v.space()
+            v.button_box("cancel", "Cancel", .Hug, .Fixed { pt: CTRL_MD }, cancel_st, .CloseModal)
+            v.button_box("submit", "Post Grid", .Hug, .Fixed { pt: CTRL_MD }, primary_st, .SubmitCreateSchedule)
+        }
+    }
+}
+
+/// Modal for creating a Task Card (`ModalKind.CreateTask`).
+pub fn draw_create_task_modal(s: PlasmaUiState, room_id: str, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let input_st = modal_input_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_MD)
+    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: CTRL_MD }, font: .Some(ui.Font.sized(TYPE_BODY, ui.FACE_REGULAR)), style: input_st }
+    let lbl_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD) })
+    let chip_on = v.style(pill_button_style(p.accent_tint, p.hover_bg, p.accent, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let chip_off = v.style(ui.Style { border_w: 1.0, border: .Some(p.border), ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD) })
+    let primary_st = v.style(pill_button_style(p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_16, SPACE_6, TYPE_UI, ui.FACE_BOLD))
+    let cancel_st = v.style(ui.Style { border_w: 1.0, border: .Some(p.border), ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_SEMIBOLD) })
+
+    let dest_name = room_id.clone()
+    for r in s.snapshot.rooms {
+        if r.room_id == room_id { dest_name = "#${r.name}"; break }
+    }
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header("Create Task", "Adding to ${ellipsize(dest_name, 26)} (dev.plasmahq.task)", p, mut v)
+        v.col("tk_t", ui.Box { w: .Fill, gap: SPACE_4 }) { mut v =>
+            v.text("l", "TASK TITLE", lbl_st)
+            v.text_field("in", "e.g. Implement MSC3245 audio playback", s.task_title_field, spec, on_task_title_change)
+        }
+        v.col("tk_d", ui.Box { w: .Fill, gap: SPACE_4 }) { mut v =>
+            v.text("l", "DETAILS", lbl_st)
+            v.text_field("in", "Acceptance criteria or context…", s.task_desc_field, spec, on_task_desc_change)
+        }
+        v.row("tk_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            v.col("tk_a", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_4 }) { mut v =>
+                v.text("l", "ASSIGNEE", lbl_st)
+                v.text_field("in", "@user:server", s.task_assignee_field, spec, on_task_assignee_change)
+            }
+            v.col("tk_tg", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_4 }) { mut v =>
+                v.text("l", "TAGS (COMMA)", lbl_st)
+                v.text_field("in", "UI, E2EE", s.task_tags_field, spec, on_task_tags_change)
+            }
+        }
+        v.row("tk_cols", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+            v.button_box("c_todo", "To Do", .Fill, .Fixed { pt: CTRL_SM }, if s.task_col_draft is .Todo { chip_on } else { chip_off }, .SetTaskDraftColumn { column: .Todo })
+            v.button_box("c_prog", "In Progress", .Fill, .Fixed { pt: CTRL_SM }, if s.task_col_draft is .InProgress { chip_on } else { chip_off }, .SetTaskDraftColumn { column: .InProgress })
+            v.button_box("c_done", "Done", .Fill, .Fixed { pt: CTRL_SM }, if s.task_col_draft is .Done { chip_on } else { chip_off }, .SetTaskDraftColumn { column: .Done })
+        }
+        v.row("acts", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            v.space()
+            v.button_box("cancel", "Cancel", .Hug, .Fixed { pt: CTRL_MD }, cancel_st, .CloseModal)
+            v.button_box("submit", "Add Task", .Hug, .Fixed { pt: CTRL_MD }, primary_st, .SubmitCreateTask)
+        }
+    }
+}
+
+/// Modal for managing Personal Cross-Community Collections (`dev.plasmahq.personal_groups`).
+pub fn draw_manage_personal_groups_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let input_st = modal_input_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_MD)
+    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: CTRL_MD }, font: .Some(ui.Font.sized(TYPE_BODY, ui.FACE_REGULAR)), style: input_st }
+    let lbl_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD) })
+    let row_st = v.style(ui.Style { bg: .Some(p.sidebar_bg), border_w: 1.0, border: .Some(p.border), radius: R_MD, pad: ui.Insets.xy(SPACE_12, SPACE_8) })
+    let chip_on = v.style(pill_button_style(p.accent_tint, p.hover_bg, p.accent, R_PILL, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let chip_off = v.style(ui.Style { border_w: 1.0, border: .Some(p.border), ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_PILL, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD) })
+    let primary_st = v.style(pill_button_style(p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_BOLD))
+    let danger_st = v.style(pill_button_style(p.coral_tint, p.hover_bg, p.coral, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let name_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(TYPE_UI, ui.FACE_BOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR) })
+
+    let active_pg_id: Option<str> = match s.pg_selected_id {
+        .Some(pid) => {
+            let exists = for g in s.snapshot.personal_groups { if g.id == pid { break true } } else { false }
+            if exists { .Some(pid.clone()) } else if !s.snapshot.personal_groups.is_empty() { .Some(s.snapshot.personal_groups[0].id.clone()) } else { .None }
+        }
+        .None => if !s.snapshot.personal_groups.is_empty() { .Some(s.snapshot.personal_groups[0].id.clone()) } else { .None }
+    }
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header("Personal Collections", "Cross-Space room sets stored in dev.plasmahq.personal_groups", p, mut v)
+
+        v.row("pg_new_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            v.col("pg_ico", ui.Box { w: .Fixed { pt: 68.0 } }) { mut v =>
+                v.text_field("in", "DF", s.pg_icon_field, spec, on_pg_icon_change)
+            }
+            v.col("pg_nm", ui.Box { w: .Fill, min_w: 0.0 }) { mut v =>
+                v.text_field("in", "New collection name…", s.pg_name_field, spec, on_pg_name_change)
+            }
+            v.button_box("pg_add", "Create", .Hug, .Fixed { pt: CTRL_MD }, primary_st, .CreatePersonalGroup)
+        }
+
+        if !s.snapshot.personal_groups.is_empty() {
+            v.row("pg_tabs", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                for gi in 0..s.snapshot.personal_groups.len() {
+                    let g = s.snapshot.personal_groups[gi]
+                    let is_sel = active_pg_id == .Some(g.id.clone())
+                    v.button_box("pg_t_${gi}", ellipsize(g.name, 16), .Hug, .Fixed { pt: CTRL_SM }, if is_sel { chip_on } else { chip_off }, .SelectEditingPersonalGroup { group_id: g.id.clone() })
+                }
+            }
+        }
+
+        if active_pg_id is .Some(pid) {
+            let cur_rooms: Vec<str> = []
+            for g in s.snapshot.personal_groups {
+                if g.id == pid { cur_rooms = g.room_ids.clone(); break }
+            }
+            v.row("pg_sel_hdr", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                v.text("l", "ROOMS IN COLLECTION (${cur_rooms.len()})", lbl_st)
+                v.space()
+                v.button_box("pg_del", "Delete Collection", .Hug, .Fixed { pt: CTRL_SM }, danger_st, .DeletePersonalGroup { group_id: pid.clone() })
+            }
+            v.scroll("pg_rooms_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 200.0 }, gap: SPACE_6 }) { mut v =>
+                for ri in 0..s.snapshot.rooms.len() {
+                    let r = s.snapshot.rooms[ri]
+                    let in_g = cur_rooms.contains(r.room_id)
+                    let prefix = if r.kind is .DirectMessage { "@" } else { "#" }
+                    v.row_at("pgr", ri, ui.Box { w: .Fill, align: .Center, gap: SPACE_8, style: row_st }) { mut v =>
+                        v.text("nm", "${prefix}${ellipsize(r.name, 26)}", name_st)
+                        v.space()
+                        v.button_box("tog", if in_g { "✓ Included" } else { "+ Add" }, .Hug, .Fixed { pt: CTRL_SM }, if in_g { chip_on } else { chip_off }, .ToggleRoomInPersonalGroup { group_id: pid.clone(), room_id: r.room_id.clone() })
+                    }
+                }
+            }
+        } else {
+            v.text("pg_empty", "Create a Personal Collection above to group rooms across any Space or DM.", sub_st)
+        }
+    }
+}
+
+/// Modal for the Multi-Account Switcher (`ModalKind.AccountSwitcher`, up to 5 isolated profiles).
+pub fn draw_account_switcher_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let input_st = modal_input_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_MD)
+    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: CTRL_MD }, font: .Some(ui.Font.sized(TYPE_BODY, ui.FACE_REGULAR)), style: input_st }
+    let lbl_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD) })
+    let row_idle = v.style(ui.Style { bg: .Some(p.sidebar_bg), border_w: 1.0, border: .Some(p.border), radius: R_MD, pad: ui.Insets.xy(SPACE_12, SPACE_8) })
+    let row_active = v.style(ui.Style { bg: .Some(p.accent_tint), border_w: 1.0, border: .Some(p.accent_border), radius: R_MD, pad: ui.Insets.xy(SPACE_12, SPACE_8) })
+    let name_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(TYPE_UI, ui.FACE_BOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR) })
+    let badge_st = v.style(ui.Style { bg: .Some(p.emerald_tint), corners: .Capsule, radius: R_PILL, pad: ui.Insets.xy(SPACE_8, SPACE_2) })
+    let badge_txt = v.style(ui.Style { color: .Some(p.emerald), font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center), text_align: .Some(.Center) })
+    let switch_st = v.style(pill_button_style(p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let rem_st = v.style(pill_button_style(p.coral_tint, p.hover_bg, p.coral, R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let add_st = v.style(pill_button_style(p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_16, SPACE_6, TYPE_UI, ui.FACE_BOLD))
+
+    let count = s.account_registry.profiles.len()
+    let at_cap = count >= plasma.model.MAX_ACCOUNT_PROFILES
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header("Switch Account (${count}/${plasma.model.MAX_ACCOUNT_PROFILES})", "Isolated per-account SQLite stores & E2EE keychains", p, mut v)
+
+        v.col("acct_list", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+            if !s.demo_mode {
+                v.row("live_notice", ui.Box { w: .Fill, align: .Center, style: row_idle }) { mut v =>
+                    v.text_box("msg", "Live multi-account switching requires isolated worker relaunch (coming in the next bridge update). Demo Mode supports interactive profile preview.", .Fill, .Hug, sub_st)
+                }
+            }
+            for i in 0..count {
+                let prof = s.account_registry.profiles[i]
+                let is_cur = s.account_registry.active_profile_id == .Some(prof.profile_id.clone())
+                let disp = if prof.display_name.is_empty() { prof.user_id } else { prof.display_name }
+                v.row_at("acct_row", i, ui.Box { w: .Fill, align: .Center, gap: SPACE_8, style: if is_cur { row_active } else { row_idle } }) { mut v =>
+                    v.col("meta", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                        v.text("dn", ellipsize(disp, 24), name_st)
+                        v.text("uid", ellipsize("${prof.user_id} · ${prof.homeserver}", 38), sub_st)
+                    }
+                    if is_cur {
+                        v.row("act_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: badge_st }) { mut v =>
+                            v.text("l", "Active", badge_txt)
+                        }
+                    } else if s.demo_mode {
+                        v.button_box("sw_btn", "Switch", .Hug, .Fixed { pt: CTRL_SM }, switch_st, .SwitchAccountProfile { profile_id: prof.profile_id.clone() })
+                    }
+                    if count > 1 && s.demo_mode {
+                        v.button_box("rm_btn", "Remove", .Hug, .Fixed { pt: CTRL_SM }, rem_st, .RemoveAccountProfile { profile_id: prof.profile_id.clone() })
+                    }
+                }
+            }
+        }
+
+        if s.demo_mode && !at_cap {
+            v.col("acct_add", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                v.text("l", "ADD ACCOUNT PROFILE", lbl_st)
+                v.row("r1", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                    v.text_field("hs", "https://matrix.org", s.acct_hs_field, spec, on_acct_hs_change)
+                    v.text_field("uid", "@user:matrix.org", s.acct_uid_field, spec, on_acct_uid_change)
+                }
+                v.row("r2", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                    v.text_field("dn", "Display name (optional)", s.acct_name_field, spec, on_acct_name_change)
+                    v.button_box("add_btn", "+ Add Account", .Hug, .Fixed { pt: CTRL_MD }, add_st, .AddAccountProfile)
+                }
+            }
+        } else {
+            v.text("cap_msg", "Maximum of ${plasma.model.MAX_ACCOUNT_PROFILES} isolated accounts reached.", sub_st)
+        }
+    }
+}
+
+/// Discord-style Upcoming Events Hub modal (`ModalKind.EventsHub`), scoped to a Space or all Spaces in Home.
+pub fn draw_events_hub_modal(
+    s: PlasmaUiState,
+    space_id: Option<str>,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let card_st = modal_card_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_LG)
+    let now = if s.now_ms > 0 { s.now_ms } else { 1735081900000 }
+
+    let scope_title = "All Upcoming Events"
+    let default_target_rid: Option<str> = s.selected_room_id.clone()
+    if space_id is .Some(sid) {
+        for sp in s.snapshot.spaces {
+            if sp.space_id == sid {
+                scope_title = "${ellipsize(sp.name, 22)} · Events"
+                break
+            }
+        }
+        // Ensure "+ New Event" posts into a channel belonging to this Space.
+        let sel_in_space = match default_target_rid {
+            .Some(rid) => for r in s.snapshot.rooms {
+                if r.room_id == rid && r.parent_space_id == .Some(sid.clone()) { break true }
+            } else {
+                false
+            }
+            .None => false
+        }
+        if !sel_in_space {
+            for r in s.snapshot.rooms {
+                if r.kind is .Channel && r.parent_space_id == .Some(sid.clone()) {
+                    default_target_rid = .Some(r.room_id.clone())
+                    break
+                }
+            }
+        }
+    }
+
+    let up_cnt = plasma.model.count_upcoming_events(s.snapshot.upcoming_events.view_of(), space_id.clone(), now)
+    let filtered = plasma.model.filter_and_sort_events(s.snapshot.upcoming_events.view_of(), space_id.clone(), s.events_hub_filter, now)
+
+    let tab_on = v.style(pill_button_style(p.accent_tint, p.hover_bg, p.text_primary, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let tab_off = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD)
+    })
+    let primary_st = v.style(pill_button_style(p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let row_card_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        pad: ui.Insets.all(SPACE_12),
+    })
+    let title_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(TYPE_HEADER, ui.FACE_BOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR) })
+    let desc_st = v.style(ui.Style { color: .Some(p.text_secondary), font: ui.Font.sized(TYPE_UI, ui.FACE_REGULAR) })
+    let soon_pill_st = v.style(ui.Style {
+        bg: .Some(p.emerald),
+        corners: .Capsule,
+        radius: R_PILL,
+        pad: ui.Insets.xy(SPACE_8, SPACE_2),
+    })
+    let soon_txt_st = v.style(ui.Style {
+        color: .Some(contrast_ink_for(p.emerald)),
+        font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let time_pill_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        corners: .Capsule,
+        radius: R_PILL,
+        pad: ui.Insets.xy(SPACE_8, SPACE_2),
+    })
+    let time_txt_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let going_on = v.style(pill_button_style(p.emerald, p.emerald, contrast_ink_for(p.emerald), R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let maybe_on = v.style(pill_button_style(p.amber, p.amber, contrast_ink_for(p.amber), R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let no_on = v.style(pill_button_style(p.coral, p.coral, contrast_ink_for(p.coral), R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD))
+    let btn_idle = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD)
+    })
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header(
+            scope_title,
+            "Indexed independently of scrollback · 10-min reminder for Going & Maybe RSVPs",
+            p,
+            mut v,
+        )
+
+        v.row("ev_hub_bar", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+            v.button_box("f_up", "Upcoming (${up_cnt})", .Hug, .Fixed { pt: CTRL_SM }, if s.events_hub_filter is .Upcoming { tab_on } else { tab_off }, .SetEventsHubFilter { filter: .Upcoming })
+            v.button_box("f_go", "Going / Maybe", .Hug, .Fixed { pt: CTRL_SM }, if s.events_hub_filter is .Going { tab_on } else { tab_off }, .SetEventsHubFilter { filter: .Going })
+            v.button_box("f_past", "Past", .Hug, .Fixed { pt: CTRL_SM }, if s.events_hub_filter is .Past { tab_on } else { tab_off }, .SetEventsHubFilter { filter: .Past })
+            v.space()
+            if default_target_rid is .Some(trid) && !trid.is_empty() {
+                v.button_box("new_ev_btn", "+ New Event", .Hug, .Fixed { pt: CTRL_SM }, primary_st, .OpenCreateEvent { room_id: trid })
+            }
+        }
+
+        v.scroll("ev_hub_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 360.0 }, gap: SPACE_8 }) { mut v =>
+            if filtered.is_empty() {
+                v.col("ev_empty", ui.Box { w: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(SPACE_24), gap: SPACE_6 }) { mut v =>
+                    v.text("et", "No events in this view", title_st)
+                    v.text_box("es", "Create an event with /event or the + New Event button. Upcoming events stay pinned here even thousands of messages back.", .Fill, .Hug, sub_st)
+                }
+            }
+            for ei in 0..filtered.len() {
+                let entry = filtered[ei]
+                let ev = entry.event
+                let is_soon = plasma.model.is_event_reminder_due(ev.start_ts, now, plasma.model.EVENT_REMINDER_LEAD_MS)
+                    || (now >= ev.start_ts && now < ev.end_ts)
+                let cd_lbl = plasma.model.format_event_countdown(ev.start_ts, ev.end_ts, now)
+                let is_pending = !s.demo_mode && ev.event_id.starts_with(r"$local_")
+                let is_going = ev.my_rsvp == .Some(.Going)
+                let is_maybe = ev.my_rsvp == .Some(.Maybe)
+                let is_no = ev.my_rsvp == .Some(.NotGoing)
+
+                v.col_at("ev_hub_card", ei, ui.Box { w: .Fill, gap: SPACE_6, style: row_card_st }) { mut v =>
+                    v.row("top", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                        v.canvas_static("ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                            paint_calendar_icon(p.accent, 14.0, mut c)
+                        }
+                        v.text_box("t", ev.title, .Fill, .Hug, title_st)
+                        v.row("cd", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: if is_soon { soon_pill_st } else { time_pill_st } }) { mut v =>
+                            v.text("l", cd_lbl, if is_soon { soon_txt_st } else { time_txt_st })
+                        }
+                    }
+                    let loc_tail = if ev.location.is_empty() { "" } else { " · ${ellipsize(ev.location, 24)}" }
+                    v.text_box("meta", "#${ellipsize(entry.room_name, 18)} · ${format_calendar_range(ev.start_ts, ev.end_ts)}${loc_tail}", .Fill, .Hug, sub_st)
+                    if !ev.description.is_empty() {
+                        v.text_box("desc", ellipsize(ev.description, 120), .Fill, .Hug, desc_st)
+                    }
+                    v.row("acts", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                        if !is_pending {
+                            v.button_box("g", "Going (${ev.going_users.len()})", .Hug, .Fixed { pt: CTRL_SM }, if is_going { going_on } else { btn_idle }, .RsvpEventInRoom { room_id: entry.room_id.clone(), event_id: ev.event_id.clone(), status: .Going })
+                            v.button_box("m", "Maybe (${ev.maybe_users.len()})", .Hug, .Fixed { pt: CTRL_SM }, if is_maybe { maybe_on } else { btn_idle }, .RsvpEventInRoom { room_id: entry.room_id.clone(), event_id: ev.event_id.clone(), status: .Maybe })
+                            v.button_box("n", "Can't (${ev.not_going_users.len()})", .Hug, .Fixed { pt: CTRL_SM }, if is_no { no_on } else { btn_idle }, .RsvpEventInRoom { room_id: entry.room_id.clone(), event_id: ev.event_id.clone(), status: .NotGoing })
+                        }
+                        v.space()
+                        v.button_box("ics", "Copy .ics", .Hug, .Fixed { pt: CTRL_SM }, btn_idle, .ExportEventIcsInRoom { room_id: entry.room_id.clone(), event_id: ev.event_id.clone() })
+                        v.button_box("jmp", "Open", .Hug, .Fixed { pt: CTRL_SM }, btn_idle, .JumpToEvent { room_id: entry.room_id.clone(), event_id: ev.event_id.clone() })
+                    }
+                }
+            }
+        }
+    }
+}

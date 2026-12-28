@@ -81,6 +81,16 @@ pub fn PlasmaStore.get_account_data(mut s: PlasmaStore, scope_room_id: str, even
     rows.get_cloned(0)
 }
 
+/// Bulk-loads all room-scoped account data entries for `event_type` in a single query (eliminates N+1 per-room lookups).
+pub fn PlasmaStore.load_room_account_data_by_type(mut s: PlasmaStore, event_type: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
+    query<(str, str)>(
+        mut s,
+        "SELECT scope_room_id, content_json FROM account_data WHERE scope_room_id != '' AND event_type=?",
+        [text(event_type)],
+        { st => try { (string(st, 0)?, string(st, 1)?) } },
+    )?
+}
+
 priv fn read_receipt(st: bsqlite.Statement) -> plasma.model.ReadReceipt fails { Error } {
     plasma.model.ReadReceipt {
         user_id: string(st, 0)?,
@@ -263,4 +273,459 @@ pub fn PlasmaStore.search_local_events(mut s: PlasmaStore, query: str, room_filt
     }
     let pat = like_pattern(std.text.lower(trimmed))
     run_search_query(mut s, pat, room_filter, limit)?
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Schema v5: Group Definitions, Pagination-Proof Event Relations, Mentions Inbox
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Show)
+pub struct StoredGroupDef {
+    pub space_id: str
+    pub group_id: str
+    pub event_id: str
+    pub content_json: str
+}
+
+priv fn read_group_def(st: bsqlite.Statement) -> StoredGroupDef fails { Error } {
+    StoredGroupDef {
+        space_id: string(st, 0)?,
+        group_id: string(st, 1)?,
+        event_id: string(st, 2)?,
+        content_json: string(st, 3)?,
+    }
+}
+
+pub fn PlasmaStore.upsert_group_definition(mut s: PlasmaStore, row: StoredGroupDef) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO group_definitions(space_id, group_id, event_id, content_json) VALUES (?,?,?,?)",
+        [text(row.space_id), text(row.group_id), text(row.event_id), text(row.content_json)],
+    )?
+}
+
+pub fn PlasmaStore.delete_group_definition(mut s: PlasmaStore, space_id: str, group_id: str) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "DELETE FROM group_definitions WHERE space_id=? AND group_id=?",
+        [text(space_id), text(group_id)],
+    )?
+}
+
+pub fn PlasmaStore.load_all_group_definitions(mut s: PlasmaStore) -> Vec<StoredGroupDef> needs { std.sys.Fs } fails { Error } {
+    query<StoredGroupDef>(
+        mut s,
+        "SELECT space_id, group_id, event_id, content_json FROM group_definitions ORDER BY space_id, group_id",
+        [],
+        { st => try read_group_def(st) },
+    )?
+}
+
+@derive(Eq, Show)
+pub struct StoredEventRelation {
+    pub room_id: str
+    pub root_event_id: str
+    pub event_id: str
+    pub relation_type: str
+    pub event_type: str
+    pub sender: str
+    pub origin_server_ts: i64
+    pub content_json: str
+}
+
+priv fn read_event_relation(st: bsqlite.Statement) -> StoredEventRelation fails { Error } {
+    StoredEventRelation {
+        room_id: string(st, 0)?,
+        root_event_id: string(st, 1)?,
+        event_id: string(st, 2)?,
+        relation_type: string(st, 3)?,
+        event_type: string(st, 4)?,
+        sender: string(st, 5)?,
+        origin_server_ts: integer(st, 6)?,
+        content_json: string(st, 7)?,
+    }
+}
+
+pub fn PlasmaStore.upsert_event_relation(mut s: PlasmaStore, row: StoredEventRelation) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO event_relations(room_id, root_event_id, event_id, relation_type, event_type, sender, origin_server_ts, content_json) VALUES (?,?,?,?,?,?,?,?)",
+        [
+            text(row.room_id),
+            text(row.root_event_id),
+            text(row.event_id),
+            text(row.relation_type),
+            text(row.event_type),
+            text(row.sender),
+            .Int(row.origin_server_ts),
+            text(row.content_json),
+        ],
+    )?
+}
+
+pub fn PlasmaStore.load_event_relations(mut s: PlasmaStore, room_id: str, root_event_id: str, relation_type: str) -> Vec<StoredEventRelation> needs { std.sys.Fs } fails { Error } {
+    query<StoredEventRelation>(
+        mut s,
+        "SELECT room_id, root_event_id, event_id, relation_type, event_type, sender, origin_server_ts, content_json FROM event_relations WHERE room_id=? AND root_event_id=? AND relation_type=? ORDER BY origin_server_ts ASC, event_id ASC",
+        [text(room_id), text(root_event_id), text(relation_type)],
+        { st => try read_event_relation(st) },
+    )?
+}
+
+pub fn PlasmaStore.load_room_relations(mut s: PlasmaStore, room_id: str, relation_type: str) -> Vec<StoredEventRelation> needs { std.sys.Fs } fails { Error } {
+    query<StoredEventRelation>(
+        mut s,
+        "SELECT room_id, root_event_id, event_id, relation_type, event_type, sender, origin_server_ts, content_json FROM event_relations WHERE room_id=? AND relation_type=? ORDER BY origin_server_ts ASC, event_id ASC",
+        [text(room_id), text(relation_type)],
+        { st => try read_event_relation(st) },
+    )?
+}
+
+pub fn PlasmaStore.delete_event_relation(mut s: PlasmaStore, room_id: str, event_id: str) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "DELETE FROM event_relations WHERE room_id=? AND event_id=?",
+        [text(room_id), text(event_id)],
+    )?
+}
+
+@derive(Eq, Show)
+pub struct StoredMentionRow {
+    pub room_id: str
+    pub event_id: str
+    pub sender: str
+    pub body: str
+    pub origin_server_ts: i64
+    pub kind: plasma.model.MentionKind
+    pub is_read: bool
+}
+
+priv fn bind_mention_kind(k: plasma.model.MentionKind) -> bsqlite.OwnedVal {
+    match k {
+        .Direct => .Int(0)
+        .Room => .Int(1)
+        .Reply => .Int(2)
+    }
+}
+
+priv fn read_mention_kind(st: bsqlite.Statement, i: u32) -> plasma.model.MentionKind fails { Error } {
+    match integer(st, i)? {
+        1 => .Room
+        2 => .Reply
+        _ => .Direct
+    }
+}
+
+priv fn read_mention_row(st: bsqlite.Statement) -> StoredMentionRow fails { Error } {
+    StoredMentionRow {
+        room_id: string(st, 0)?,
+        event_id: string(st, 1)?,
+        sender: string(st, 2)?,
+        body: string(st, 3)?,
+        origin_server_ts: integer(st, 4)?,
+        kind: read_mention_kind(st, 5)?,
+        is_read: integer(st, 6)? != 0,
+    }
+}
+
+pub fn PlasmaStore.upsert_mention(mut s: PlasmaStore, row: StoredMentionRow) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT INTO mentions_index(room_id, event_id, sender, body, origin_server_ts, kind, is_read) VALUES (?,?,?,?,?,?,?) ON CONFLICT(room_id, event_id) DO UPDATE SET body=excluded.body, origin_server_ts=excluded.origin_server_ts, kind=excluded.kind",
+        [
+            text(row.room_id),
+            text(row.event_id),
+            text(row.sender),
+            text(row.body),
+            .Int(row.origin_server_ts),
+            bind_mention_kind(row.kind),
+            bsqlite.OwnedVal.bool(row.is_read),
+        ],
+    )?
+}
+
+pub fn PlasmaStore.load_mentions(mut s: PlasmaStore, limit: u64) -> Vec<StoredMentionRow> needs { std.sys.Fs } fails { Error } {
+    query<StoredMentionRow>(
+        mut s,
+        "SELECT room_id, event_id, sender, body, origin_server_ts, kind, is_read FROM mentions_index ORDER BY origin_server_ts DESC, event_id DESC LIMIT ?",
+        [bind_count(limit)?],
+        { st => try read_mention_row(st) },
+    )?
+}
+
+pub fn PlasmaStore.mark_mention_read(mut s: PlasmaStore, room_id: str, event_id: str) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "UPDATE mentions_index SET is_read=1 WHERE room_id=? AND event_id=?",
+        [text(room_id), text(event_id)],
+    )?
+}
+
+pub fn PlasmaStore.mark_room_mentions_read(mut s: PlasmaStore, room_id: str) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "UPDATE mentions_index SET is_read=1 WHERE room_id=?",
+        [text(room_id)],
+    )?
+}
+
+pub fn PlasmaStore.mark_room_mentions_read_before(mut s: PlasmaStore, room_id: str, up_to_ts: i64) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "UPDATE mentions_index SET is_read=1 WHERE room_id=? AND is_read=0 AND origin_server_ts <= ?",
+        [text(room_id), .Int(up_to_ts)],
+    )?
+}
+
+pub fn PlasmaStore.mark_all_mentions_read(mut s: PlasmaStore) needs { std.sys.Fs } fails { Error } {
+    write_v2(mut s, "UPDATE mentions_index SET is_read=1 WHERE is_read=0", [])?
+}
+
+pub fn PlasmaStore.delete_mention(mut s: PlasmaStore, room_id: str, event_id: str) needs { std.sys.Fs } fails { Error } {
+    write_v2(mut s, "DELETE FROM mentions_index WHERE room_id=? AND event_id=?", [text(room_id), text(event_id)])?
+}
+
+// ── Phase 2 v6 tables: room_views, space_homes, hierarchy_cache, poll_backfill_state ──
+
+pub fn PlasmaStore.upsert_room_view(mut s: PlasmaStore, room_id: str, content_json: str) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO room_views(room_id, content_json) VALUES (?,?)",
+        [text(room_id), text(content_json)],
+    )?
+}
+
+priv fn read_kv_pair(st: bsqlite.Statement) -> (str, str) fails { Error } {
+    (string(st, 0)?, string(st, 1)?)
+}
+
+priv fn read_single_str(st: bsqlite.Statement) -> str fails { Error } {
+    string(st, 0)?
+}
+
+pub fn PlasmaStore.load_all_room_views(mut s: PlasmaStore) -> Map<str, str> needs { std.sys.Fs } fails { Error } {
+    let rows = query<(str, str)>(
+        mut s,
+        "SELECT room_id, content_json FROM room_views",
+        [],
+        { st => try read_kv_pair(st) },
+    )?
+    let out: Map<str, str> = Map.new()
+    for r in rows { out.insert(r.0.clone(), r.1.clone()) }
+    out
+}
+
+pub fn PlasmaStore.upsert_space_home(mut s: PlasmaStore, space_id: str, content_json: str) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO space_homes(space_id, content_json) VALUES (?,?)",
+        [text(space_id), text(content_json)],
+    )?
+}
+
+pub fn PlasmaStore.load_all_space_homes(mut s: PlasmaStore) -> Map<str, str> needs { std.sys.Fs } fails { Error } {
+    let rows = query<(str, str)>(
+        mut s,
+        "SELECT space_id, content_json FROM space_homes",
+        [],
+        { st => try read_kv_pair(st) },
+    )?
+    let out: Map<str, str> = Map.new()
+    for r in rows { out.insert(r.0.clone(), r.1.clone()) }
+    out
+}
+
+@derive(Eq, Show)
+pub struct StoredHierarchyRow {
+    pub space_id: str
+    pub room_id: str
+    pub name: str
+    pub topic: str
+    pub is_space: bool
+    pub parent_id: str
+    pub sort_order: str
+    pub suggested: bool
+    pub via_json: str
+}
+
+priv fn read_hierarchy_row(st: bsqlite.Statement) -> StoredHierarchyRow fails { Error } {
+    StoredHierarchyRow {
+        space_id: string(st, 0)?,
+        room_id: string(st, 1)?,
+        name: string(st, 2)?,
+        topic: string(st, 3)?,
+        is_space: integer(st, 4)? != 0,
+        parent_id: string(st, 5)?,
+        sort_order: string(st, 6)?,
+        suggested: integer(st, 7)? != 0,
+        via_json: string(st, 8)?,
+    }
+}
+
+pub fn PlasmaStore.replace_space_hierarchy(mut s: PlasmaStore, space_id: str, rows: [StoredHierarchyRow]) needs { std.sys.Fs } fails { Error } {
+    let _ = s.db.exec("SAVEPOINT sp_replace_hier") catch { e => fail sql_error(e) }
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try s.db.exec("ROLLBACK TO sp_replace_hier; RELEASE sp_replace_hier")
+        }
+    }
+    write_v2(mut s, "DELETE FROM hierarchy_cache WHERE space_id=?", [text(space_id)])?
+    for r in rows {
+        write_v2(
+            mut s,
+            "INSERT OR REPLACE INTO hierarchy_cache(space_id, room_id, name, topic, is_space, parent_id, sort_order, suggested, via_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                text(r.space_id),
+                text(r.room_id),
+                text(r.name),
+                text(r.topic),
+                bsqlite.OwnedVal.bool(r.is_space),
+                text(r.parent_id),
+                text(r.sort_order),
+                bsqlite.OwnedVal.bool(r.suggested),
+                text(r.via_json),
+            ],
+        )?
+    }
+    let _ = s.db.exec("RELEASE sp_replace_hier") catch { e => fail sql_error(e) }
+    committed = true
+}
+
+pub fn PlasmaStore.load_all_hierarchy_rows(mut s: PlasmaStore) -> Vec<StoredHierarchyRow> needs { std.sys.Fs } fails { Error } {
+    query<StoredHierarchyRow>(
+        mut s,
+        "SELECT space_id, room_id, name, topic, is_space, parent_id, sort_order, suggested, via_json FROM hierarchy_cache ORDER BY space_id ASC, sort_order ASC, room_id ASC",
+        [],
+        { st => try read_hierarchy_row(st) },
+    )?
+}
+
+@derive(Eq, Show)
+pub struct StoredPollBackfill {
+    pub room_id: str
+    pub poll_event_id: str
+    pub next_batch: str
+    pub complete: bool
+}
+
+priv fn read_poll_backfill(st: bsqlite.Statement) -> StoredPollBackfill fails { Error } {
+    StoredPollBackfill {
+        room_id: string(st, 0)?,
+        poll_event_id: string(st, 1)?,
+        next_batch: string(st, 2)?,
+        complete: integer(st, 3)? != 0,
+    }
+}
+
+pub fn PlasmaStore.upsert_poll_backfill(mut s: PlasmaStore, row: StoredPollBackfill) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO poll_backfill_state(room_id, poll_event_id, next_batch, complete) VALUES (?,?,?,?)",
+        [text(row.room_id), text(row.poll_event_id), text(row.next_batch), bsqlite.OwnedVal.bool(row.complete)],
+    )?
+}
+
+pub fn PlasmaStore.ensure_poll_backfill_pending(mut s: PlasmaStore, room_id: str, poll_event_id: str) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT OR IGNORE INTO poll_backfill_state(room_id, poll_event_id, next_batch, complete) VALUES (?,?,'',0)",
+        [text(room_id), text(poll_event_id)],
+    )?
+}
+
+pub fn PlasmaStore.reset_room_poll_backfills(mut s: PlasmaStore, room_id: str) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "UPDATE poll_backfill_state SET next_batch='', complete=0 WHERE room_id=?",
+        [text(room_id)],
+    )?
+}
+
+pub fn PlasmaStore.load_pending_poll_backfills(mut s: PlasmaStore, limit: u64) -> Vec<StoredPollBackfill> needs { std.sys.Fs } fails { Error } {
+    query<StoredPollBackfill>(
+        mut s,
+        "SELECT room_id, poll_event_id, next_batch, complete FROM poll_backfill_state WHERE complete=0 LIMIT ?",
+        [bind_count(limit)?],
+        { st => try read_poll_backfill(st) },
+    )?
+}
+
+pub fn PlasmaStore.load_incomplete_poll_ids(mut s: PlasmaStore, room_id: str) -> Set<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query<str>(
+        mut s,
+        "SELECT poll_event_id FROM poll_backfill_state WHERE room_id=? AND complete=0",
+        [text(room_id)],
+        { st => try read_single_str(st) },
+    )?
+    let out: Set<str> = Set.new()
+    for pid in rows { let _ = out.insert(pid.clone()) }
+    out
+}
+
+// ── Phase 3 v8 table: persistent scrollback-independent calendar_events index ──
+
+@derive(Eq, Show)
+pub struct StoredCalendarEvent {
+    pub room_id: str
+    pub event_id: str
+    pub creator: str
+    pub created_ts: i64
+    pub start_ts: i64
+    pub end_ts: i64
+    pub content_json: str
+    pub is_state: bool = false
+}
+
+priv fn read_calendar_event(st: bsqlite.Statement) -> StoredCalendarEvent fails { Error } {
+    StoredCalendarEvent {
+        room_id: string(st, 0)?,
+        event_id: string(st, 1)?,
+        creator: string(st, 2)?,
+        created_ts: integer(st, 3)?,
+        start_ts: integer(st, 4)?,
+        end_ts: integer(st, 5)?,
+        content_json: string(st, 6)?,
+        is_state: integer(st, 7)? != 0,
+    }
+}
+
+pub fn PlasmaStore.upsert_calendar_event(mut s: PlasmaStore, row: StoredCalendarEvent) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO calendar_events(room_id, event_id, creator, created_ts, start_ts, end_ts, content_json, is_state) VALUES (?,?,?,?,?,?,?,?)",
+        [
+            text(row.room_id),
+            text(row.event_id),
+            text(row.creator),
+            .Int(row.created_ts),
+            .Int(row.start_ts),
+            .Int(row.end_ts),
+            text(row.content_json),
+            bsqlite.OwnedVal.bool(row.is_state),
+        ],
+    )?
+}
+
+pub fn PlasmaStore.delete_calendar_event(mut s: PlasmaStore, room_id: str, event_id: str) needs { std.sys.Fs } fails { Error } {
+    write_v2(mut s, "DELETE FROM calendar_events WHERE room_id=? AND event_id=?", [text(room_id), text(event_id)])?
+}
+
+pub fn PlasmaStore.is_state_calendar_event(mut s: PlasmaStore, room_id: str, event_id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let rows = query<i64>(
+        mut s,
+        "SELECT is_state FROM calendar_events WHERE room_id=? AND event_id=? LIMIT 1",
+        [text(room_id), text(event_id)],
+        { st => try integer(st, 0) },
+    )?
+    if (try rows.pop()) is .Ok(v) { v != 0 } else { false }
+}
+
+pub fn PlasmaStore.load_all_calendar_events(mut s: PlasmaStore) -> Vec<StoredCalendarEvent> needs { std.sys.Fs } fails { Error } {
+    query<StoredCalendarEvent>(
+        mut s,
+        "SELECT room_id, event_id, creator, created_ts, start_ts, end_ts, content_json, is_state FROM calendar_events ORDER BY start_ts ASC, event_id ASC",
+        [],
+        { st => try read_calendar_event(st) },
+    )?
 }

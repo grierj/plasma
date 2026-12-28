@@ -181,6 +181,34 @@ pub struct UiPrefs {
     pub sliding_sync_enabled: bool = false
     pub sidebar_width: f32 = 256.0
     pub sidebar_collapsed: bool = false
+    pub shaped_status_dots: bool = false
+    pub hover_only_gifs: bool = false
+    pub desaturation: f32 = 0.0
+    pub dnd_enabled: bool = false
+    pub dnd_except_rooms: Vec<str> = []
+    pub dnd_except_users: Vec<str> = []
+    pub timed_mutes: Vec<TimedMute> = []
+    pub shortcut_cycle_groups: str = "ctrl+tab"
+    pub shortcut_next_unread_group: str = "ctrl+shift+down"
+    pub shortcut_direct_group_digits: bool = true
+}
+
+pub fn normalize_cycle_groups_shortcut(raw: str) -> str {
+    let lo = to_lower_ascii(raw.trim())
+    if lo == "ctrl+tab" || lo == "ctrl+bracket" || lo == "alt+bracket" || lo == "off" {
+        lo
+    } else {
+        "ctrl+tab"
+    }
+}
+
+pub fn normalize_next_unread_shortcut(raw: str) -> str {
+    let lo = to_lower_ascii(raw.trim())
+    if lo == "ctrl+shift+down" || lo == "ctrl+j" || lo == "ctrl+shift+n" || lo == "off" {
+        lo
+    } else {
+        "ctrl+shift+down"
+    }
 }
 
 pub fn UiPrefs.normalized(p: UiPrefs) -> UiPrefs {
@@ -230,6 +258,35 @@ pub fn UiPrefs.normalized(p: UiPrefs) -> UiPrefs {
     } else {
         p.sidebar_width
     }
+    let desat = if !std.f32.is_finite(p.desaturation) || p.desaturation < 0.0 {
+        0.0
+    } else if p.desaturation > 1.0 {
+        1.0
+    } else {
+        p.desaturation
+    }
+    let exc_rooms: Vec<str> = []
+    for r in p.dnd_except_rooms {
+        if !r.is_empty() && !exc_rooms.contains(r) { exc_rooms.push(r.clone()) }
+    }
+    let exc_users: Vec<str> = []
+    for u in p.dnd_except_users {
+        if !u.is_empty() && !exc_users.contains(u) { exc_users.push(u.clone()) }
+    }
+    let mutes: Vec<TimedMute> = []
+    for m in p.timed_mutes {
+        if !m.room_id.is_empty() {
+            let replaced = false
+            for ex in mut mutes {
+                if ex.room_id == m.room_id {
+                    ex.until_ts = m.until_ts
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced { mutes.push(m.clone()) }
+        }
+    }
     UiPrefs {
         message_font_size: fsz,
         density: dens,
@@ -245,6 +302,16 @@ pub fn UiPrefs.normalized(p: UiPrefs) -> UiPrefs {
         sliding_sync_enabled: p.sliding_sync_enabled,
         sidebar_width: sb_w,
         sidebar_collapsed: p.sidebar_collapsed,
+        shaped_status_dots: p.shaped_status_dots,
+        hover_only_gifs: p.hover_only_gifs,
+        desaturation: desat,
+        dnd_enabled: p.dnd_enabled,
+        dnd_except_rooms: move exc_rooms,
+        dnd_except_users: move exc_users,
+        timed_mutes: move mutes,
+        shortcut_cycle_groups: normalize_cycle_groups_shortcut(p.shortcut_cycle_groups),
+        shortcut_next_unread_group: normalize_next_unread_shortcut(p.shortcut_next_unread_group),
+        shortcut_direct_group_digits: p.shortcut_direct_group_digits,
     }
 }
 
@@ -261,6 +328,7 @@ pub enum SlashCommand {
     Verify { user_id: str }
     Pin { event_id: str }
     Search { query: str }
+    Poll { question: str }
     Shrug { text: str }
     Plain { text: str }
 }
@@ -367,6 +435,7 @@ pub fn parse_slash_command(text: str) -> Option<SlashCommand> {
         "search" => {
             if rest.is_empty() { .None } else { .Some(.Search { query: rest }) }
         }
+        "poll" => .Some(.Poll { question: rest })
         "shrug" => .Some(.Shrug { text: rest })
         "plain" => .Some(.Plain { text: rest })
         _ => .None

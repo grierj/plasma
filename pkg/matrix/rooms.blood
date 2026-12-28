@@ -20,6 +20,19 @@ pub fn send_event(mut c: MatrixClient, room_id: str, event_type: str, content_js
     put_event(mut c, room_path(room_id, action), content_json)?
 }
 
+/// Sends a Matrix v1.20 delayed event (`PUT /rooms/{roomId}/delayed_event/{eventType}/{txnId}`)
+/// with `{"content": ..., "delay_ms": ...}` and strictly requires a `delay_id` response.
+pub fn send_delayed_event(mut c: MatrixClient, room_id: str, event_type: str, content_json: str, delay_ms: u64) -> str needs { http.Client } fails { Error } {
+    let action = "delayed_event/${component(event_type)}/${next_txn_id(mut c)}"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("delay_ms", delay_ms)
+    object_field(mut w, "content", content_json)?
+    w.end_object()
+    let raw = request_json(mut c, .Put, room_path(room_id, action), "", .Some(w.finish()))?
+    response_field(raw, "delay_id")?
+}
+
 priv fn text_fields(mut w: std.json.Writer, body: str, html: Option<str>, msgtype: str) {
     w.field_str("msgtype", msgtype)
     w.field_str("body", body)
@@ -198,9 +211,20 @@ pub fn create_room(mut c: MatrixClient, req: CreateRoomRequest) -> str needs { h
     response_field(post_json(mut c, "/_matrix/client/v3/createRoom", w.finish())?, "room_id")?
 }
 
-pub fn join_room(mut c: MatrixClient, room_id_or_alias: str) -> str needs { http.Client } fails { Error } {
+pub fn join_room_with_via(mut c: MatrixClient, room_id_or_alias: str, via: [str]) -> str needs { http.Client } fails { Error } {
     let path = "/_matrix/client/v3/join/${component(room_id_or_alias)}"
-    response_field(post_json(mut c, path, "{}")?, "room_id")?
+    let query = ""
+    for srv in via {
+        let trimmed = srv.trim()
+        if trimmed.is_empty() { continue }
+        if !query.is_empty() { query.push("&") }
+        query.push("server_name=${component(trimmed)}")
+    }
+    response_field(request_json(mut c, .Post, path, query, .Some("{}"))?, "room_id")?
+}
+
+pub fn join_room(mut c: MatrixClient, room_id_or_alias: str) -> str needs { http.Client } fails { Error } {
+    join_room_with_via(mut c, room_id_or_alias, [])?
 }
 
 pub fn leave_room(mut c: MatrixClient, room_id: str) needs { http.Client } fails { Error } {
@@ -244,6 +268,23 @@ pub fn set_space_child(mut c: MatrixClient, space_id: str, child_id: str, via: V
     w.field_bool("suggested", suggested)
     w.end_object()
     let _ = send_state_event(mut c, space_id, "m.space.child", child_id, w.finish())?
+}
+
+pub fn remove_space_child(mut c: MatrixClient, space_id: str, child_id: str) needs { http.Client } fails { Error } {
+    let _ = send_state_event(mut c, space_id, "m.space.child", child_id, "{}")?
+}
+
+pub fn set_space_parent(mut c: MatrixClient, child_id: str, space_id: str, via: Vec<str>, canonical: bool) needs { http.Client } fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("via", via)
+    w.field_bool("canonical", canonical)
+    w.end_object()
+    let _ = send_state_event(mut c, child_id, "m.space.parent", space_id, w.finish())?
+}
+
+pub fn remove_space_parent(mut c: MatrixClient, child_id: str, space_id: str) needs { http.Client } fails { Error } {
+    let _ = send_state_event(mut c, child_id, "m.space.parent", space_id, "{}")?
 }
 
 pub fn set_typing(mut c: MatrixClient, room_id: str, typing: bool, timeout_ms: u64) needs { http.Client } fails { Error } {

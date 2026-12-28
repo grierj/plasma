@@ -481,3 +481,221 @@ test "formal proof: crop_square_rgba and downsample_rgba_max_dim preserve exact 
         true
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 4. Exhaustive Production Conformance Proof: 10-Minute Event Reminder Engine
+//    (`collect_event_reminder_notifications` in `bridge.blood`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Copy, Eq, Hash, Show)
+priv enum EvTimePhase {
+    BeforeWindow // start_ts - now > 10m (e.g. 25m before)
+    InWindow     // 0 < start_ts - now <= 10m (e.g. 8m before)
+    Started      // now >= start_ts
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct EvRemState {
+    pub rsvp: u8 // 0=None, 1=Going, 2=Maybe, 3=NotGoing
+    pub phase: EvTimePhase
+    pub cancelled: bool
+    pub fired_count: u8
+    pub last_fired: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum EvRemAct {
+    SetRsvp { rsvp: u8 }
+    AdvancePhase
+    CancelEvent
+    TickCheck
+}
+
+@derive(Copy)
+priv struct EvRemModel {
+    pub bug_notify_not_going: bool = false
+    pub bug_notify_early: bool = false
+    pub bug_notify_duplicate: bool = false
+}
+
+impl verify.Named<EvRemAct> for EvRemModel {
+    fn action_name(_m: Self, a: EvRemAct) -> str {
+        match a {
+            .SetRsvp { rsvp } => "set_rsvp_${rsvp}"
+            .AdvancePhase => "advance_phase"
+            .CancelEvent => "cancel_event"
+            .TickCheck => "tick_check"
+        }
+    }
+}
+
+impl verify.Model<EvRemState, EvRemAct> for EvRemModel {
+    fn init(_m: Self, mut out: Vec<EvRemState>) {
+        out.push(EvRemState {
+            rsvp: 0u8,
+            phase: .BeforeWindow,
+            cancelled: false,
+            fired_count: 0u8,
+            last_fired: false,
+        })
+    }
+
+    fn actions(_m: Self, s: EvRemState, mut out: Vec<EvRemAct>) {
+        if !s.cancelled {
+            for r in 0..4u8 {
+                if s.rsvp != r { out.push(.SetRsvp { rsvp: r }) }
+            }
+            out.push(.CancelEvent)
+        }
+        if !(s.phase is .Started) { out.push(.AdvancePhase) }
+        out.push(.TickCheck)
+    }
+
+    fn step(m: Self, s: EvRemState, a: EvRemAct) -> Option<EvRemState> {
+        let next = s
+        next.last_fired = false
+        match a {
+            .SetRsvp { rsvp } => {
+                next.rsvp = rsvp
+                .Some(next)
+            }
+            .AdvancePhase => {
+                next.phase = match s.phase {
+                    .BeforeWindow => .InWindow
+                    .InWindow => .Started
+                    .Started => .Started
+                }
+                .Some(next)
+            }
+            .CancelEvent => {
+                next.cancelled = true
+                .Some(next)
+            }
+            .TickCheck => {
+                let rsvp_ok = s.rsvp == 1u8 || s.rsvp == 2u8 || (m.bug_notify_not_going && s.rsvp == 3u8)
+                let time_ok = (s.phase is .InWindow) || (m.bug_notify_early && (s.phase is .BeforeWindow))
+                let not_yet = s.fired_count == 0u8 || m.bug_notify_duplicate
+                if !s.cancelled && rsvp_ok && time_ok && not_yet {
+                    next.fired_count = if s.fired_count < 2u8 { s.fired_count + 1u8 } else { 2u8 }
+                    next.last_fired = true
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: EvRemState, mut broken: Vec<verify.FailureId>) {
+        if s.fired_count > 1u8 {
+            broken.push(verify.FailureId.invariant("once_only", .Custom("duplicate_event_reminder")))
+        }
+        if s.last_fired && (s.rsvp == 0u8 || s.rsvp == 3u8) {
+            broken.push(verify.FailureId.invariant("rsvp_eligible", .Custom("notified_ineligible_rsvp")))
+        }
+        if s.last_fired && !(s.phase is .InWindow) {
+            broken.push(verify.FailureId.invariant("time_window", .Custom("notified_outside_10m_window")))
+        }
+        if s.last_fired && s.cancelled {
+            broken.push(verify.FailureId.invariant("not_cancelled", .Custom("notified_cancelled_event")))
+        }
+    }
+}
+
+priv struct EvRemSut {
+    pub tracker: NotificationTracker
+    pub rsvp: u8
+    pub phase: EvTimePhase
+    pub cancelled: bool
+    pub fired_count: u8
+    pub last_fired: bool
+}
+
+impl verify.Sut<EvRemState, EvRemAct> for EvRemSut {
+    fn reset(mut sut: Self) {
+        sut.tracker = NotificationTracker {}
+        sut.rsvp = 0u8
+        sut.phase = .BeforeWindow
+        sut.cancelled = false
+        sut.fired_count = 0u8
+        sut.last_fired = false
+    }
+
+    fn apply(mut sut: Self, a: EvRemAct) fails { verify.Refused } {
+        sut.last_fired = false
+        match a {
+            .SetRsvp { rsvp } => { sut.rsvp = rsvp }
+            .AdvancePhase => {
+                sut.phase = match sut.phase {
+                    .BeforeWindow => .InWindow
+                    .InWindow => .Started
+                    .Started => .Started
+                }
+            }
+            .CancelEvent => { sut.cancelled = true }
+            .TickCheck => {
+                let start_ts: i64 = 1735082500000
+                let now_ms: i64 = match sut.phase {
+                    .BeforeWindow => start_ts - 25 * 60 * 1000
+                    .InWindow => start_ts - 8 * 60 * 1000
+                    .Started => start_ts + 60 * 1000
+                }
+                let my_rsvp: Option<plasma.model.RsvpStatus> = match sut.rsvp {
+                    1u8 => .Some(.Going)
+                    2u8 => .Some(.Maybe)
+                    3u8 => .Some(.NotGoing)
+                    _ => .None
+                }
+                let snap = plasma.model.UiSnapshot {}
+                if !sut.cancelled {
+                    snap.upcoming_events.push(plasma.model.CalendarEventEntry {
+                        room_id: "!r1:x",
+                        room_name: "general",
+                        space_id: .Some("!sp1:x"),
+                        is_encrypted: true,
+                        event: plasma.model.CalendarEventView {
+                            event_id: r"$ev1",
+                            title: "Release Party",
+                            location: "Stage",
+                            start_ts,
+                            end_ts: start_ts + 3600000,
+                            my_rsvp,
+                        },
+                    })
+                }
+                let out: Vec<plasma.platform.NotificationRequest> = []
+                let _ = collect_event_reminder_notifications(mut sut.tracker, snap, mut out, plasma.model.UiPrefs {}, now_ms)
+                if !out.is_empty() {
+                    sut.fired_count = if sut.fired_count < 2u8 { sut.fired_count + 1u8 } else { 2u8 }
+                    sut.last_fired = true
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> EvRemState {
+        EvRemState {
+            rsvp: sut.rsvp,
+            phase: sut.phase,
+            cancelled: sut.cancelled,
+            fired_count: sut.fired_count,
+            last_fired: sut.last_fired,
+        }
+    }
+}
+
+test "formal proof (production conformance): 10-minute event reminder engine notifies Going/Maybe once inside window and never outside" {
+    let sp = verify.spec<EvRemModel, EvRemState, EvRemAct>(EvRemModel {})
+    let space = sp.explore(.{ name: "event_10m_reminder", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 20
+    let sut = EvRemSut { tracker: NotificationTracker {}, rsvp: 0u8, phase: .BeforeWindow, cancelled: false, fired_count: 0u8, last_fired: false }
+    sp.conform(space, mut sut, .{ name: "event_10m_reminder_conform" })
+
+    // Mutation gates: prove every safety invariant catches its mutant!
+    let m_ng = verify.spec<EvRemModel, EvRemState, EvRemAct>(EvRemModel { bug_notify_not_going: true }).try_explore(.{ name: "ev_mut_ng" }).verdict
+    let m_early = verify.spec<EvRemModel, EvRemState, EvRemAct>(EvRemModel { bug_notify_early: true }).try_explore(.{ name: "ev_mut_early" }).verdict
+    let m_dup = verify.spec<EvRemModel, EvRemState, EvRemAct>(EvRemModel { bug_notify_duplicate: true }).try_explore(.{ name: "ev_mut_dup" }).verdict
+    verify.assert_all_break([
+        verify.breaks("notify_not_going", m_ng, op: .Some("rsvp_eligible"), kind: .Some(.Custom("notified_ineligible_rsvp"))),
+        verify.breaks("notify_too_early", m_early, op: .Some("time_window"), kind: .Some(.Custom("notified_outside_10m_window"))),
+        verify.breaks("notify_duplicate", m_dup, op: .Some("once_only"), kind: .Some(.Custom("duplicate_event_reminder"))),
+    ])
+}

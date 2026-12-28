@@ -525,20 +525,78 @@ pub fn palette_by_preset(preset: str, system_colors: Option<SystemPaletteInput>)
     palette(.Dark)
 }
 
+priv fn desaturate_color(c: ui.Color, amount: f32) -> ui.Color {
+    let t = std.num.clamp<f32>(amount, 0.0, 1.0)
+    if t <= 0.001 { return c }
+    let l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+    ui.Color {
+        r: c.r + (l - c.r) * t,
+        g: c.g + (l - c.g) * t,
+        b: c.b + (l - c.b) * t,
+        a: c.a,
+    }
+}
+
+/// Applies accessibility color desaturation (`0.0..=1.0`) across a `PlasmaPalette` while preserving
+/// text/surface contrast ratios.
+pub fn apply_palette_desaturation(p: PlasmaPalette, amount: f32) -> PlasmaPalette {
+    let t = std.num.clamp<f32>(amount, 0.0, 1.0)
+    if t <= 0.001 { return p }
+    let acc = desaturate_color(p.accent, t)
+    PlasmaPalette {
+        mode: p.mode,
+        rail_bg: desaturate_color(p.rail_bg, t),
+        sidebar_bg: desaturate_color(p.sidebar_bg, t),
+        canvas_bg: desaturate_color(p.canvas_bg, t),
+        elevated_bg: desaturate_color(p.elevated_bg, t),
+        code_bg: desaturate_color(p.code_bg, t),
+        input_bg: desaturate_color(p.input_bg, t),
+        hover_bg: desaturate_color(p.hover_bg, t),
+        active_bg: desaturate_color(p.active_bg, t),
+        pressed_bg: desaturate_color(p.pressed_bg, t),
+        border: desaturate_color(p.border, t),
+        accent: acc,
+        accent_hover: desaturate_color(p.accent_hover, t),
+        accent_tint: desaturate_color(p.accent_tint, t),
+        accent_border: desaturate_color(p.accent_border, t),
+        on_accent: contrast_ink_for(acc),
+        emerald: desaturate_color(p.emerald, t),
+        emerald_tint: desaturate_color(p.emerald_tint, t),
+        amber: desaturate_color(p.amber, t),
+        amber_tint: desaturate_color(p.amber_tint, t),
+        coral: desaturate_color(p.coral, t),
+        coral_tint: desaturate_color(p.coral_tint, t),
+        text_primary: p.text_primary,
+        text_secondary: desaturate_color(p.text_secondary, t),
+        text_muted: desaturate_color(p.text_muted, t),
+        link: desaturate_color(p.link, t),
+        link_hover: desaturate_color(p.link_hover, t),
+        role_owner: desaturate_color(p.role_owner, t),
+        role_admin: desaturate_color(p.role_admin, t),
+        role_moderator: desaturate_color(p.role_moderator, t),
+        role_trusted: desaturate_color(p.role_trusted, t),
+        role_member: desaturate_color(p.role_member, t),
+        role_muted: desaturate_color(p.role_muted, t),
+        scrim: p.scrim,
+    }
+}
+
 /// Resolves the active `PlasmaPalette` for `s`, honoring `ThemeMode.Slop`, `prefs.theme_preset`,
-/// `system_theme_colors`, and direct `s.mode` overrides.
+/// `system_theme_colors`, `prefs.desaturation`, and direct `s.mode` overrides.
 pub fn palette_for(s: PlasmaUiState) -> PlasmaPalette {
-    if s.mode is .Slop {
-        return palette(.Slop)
+    let base = if s.mode is .Slop {
+        palette(.Slop)
+    } else {
+        let preset = plasma.model.normalize_theme_preset(s.prefs.theme_preset)
+        if s.mode is .Light && preset == "obsidian" {
+            palette(.Light)
+        } else if s.mode is .Dark && preset == "alabaster" {
+            palette(.Dark)
+        } else {
+            palette_by_preset(preset, s.system_theme_colors)
+        }
     }
-    let preset = plasma.model.normalize_theme_preset(s.prefs.theme_preset)
-    if s.mode is .Light && preset == "obsidian" {
-        return palette(.Light)
-    }
-    if s.mode is .Dark && preset == "alabaster" {
-        return palette(.Dark)
-    }
-    palette_by_preset(preset, s.system_theme_colors)
+    apply_palette_desaturation(base, s.prefs.desaturation)
 }
 
 /// Returns the `ui.tokens.Theme` (`.Light` or `.Dark`) matching the active palette of `s`.
@@ -576,6 +634,54 @@ pub fn presence_color(p: PlasmaPalette, pres: plasma.model.Presence) -> ui.Color
         .Online => p.emerald
         .Unavailable => p.amber
         .Offline => p.role_muted
+    }
+}
+
+/// Draws a presence status dot. When `shaped` is enabled (accessibility colorblind mode),
+/// renders distinct geometric shapes: solid circle (online), crescent/bar (away), hollow ring (offline).
+pub fn draw_status_dot(
+    key: str,
+    pres: plasma.model.Presence,
+    shaped: bool,
+    size: f32,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let col = presence_color(p, pres)
+    if !shaped {
+        let dot_st = v.style(ui.Style {
+            bg: .Some(col),
+            corners: .Circle,
+            radius: size * 0.5,
+        })
+        v.rect(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: dot_st })
+        return
+    }
+    let bg_cut = p.elevated_bg
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let cx = size * 0.50
+        let cy = size * 0.50
+        match pres {
+            .Online => {
+                // Solid filled circle
+                let st = ui.canvas.StrokeStyle { width: size * 0.44, ink: col, caps: ui.CAP_ROUND }
+                c.arc(ui.canvas.Pt.new(cx, cy), size * 0.22, 0.0, 6.28318, st)
+            }
+            .Unavailable => {
+                // Distinct crescent moon (bold circle + high-contrast upper-right cutout)
+                let st = ui.canvas.StrokeStyle { width: size * 0.44, ink: col, caps: ui.CAP_ROUND }
+                c.arc(ui.canvas.Pt.new(cx, cy), size * 0.22, 0.0, 6.28318, st)
+                let cut = ui.canvas.StrokeStyle { width: size * 0.34, ink: bg_cut, caps: ui.CAP_ROUND }
+                c.arc(ui.canvas.Pt.new(size * 0.72, size * 0.30), size * 0.17, 0.0, 6.28318, cut)
+            }
+            .Offline => {
+                // Distinct hollow ring (clean outer stroke with clear dark center)
+                let fill_bg = ui.canvas.StrokeStyle { width: size * 0.36, ink: bg_cut, caps: ui.CAP_ROUND }
+                c.arc(ui.canvas.Pt.new(cx, cy), size * 0.18, 0.0, 6.28318, fill_bg)
+                let ring = ui.canvas.StrokeStyle { width: 1.8, ink: col, caps: ui.CAP_ROUND }
+                c.arc(ui.canvas.Pt.new(cx, cy), size * 0.36, 0.0, 6.28318, ring)
+            }
+        }
     }
 }
 
@@ -701,6 +807,8 @@ pub fn format_unread(count: u64) -> str {
 /// Truncates `text` cleanly to at most `max_chars` UTF-8 scalars, appending `"…"` if shortened.
 pub fn ellipsize(text: str, max_chars: u64) -> str {
     if max_chars == 0 || text.is_empty() { return "" }
+    // Byte length is an upper bound on UTF-8 scalar count; skip decoding when it already fits.
+    if text.len() <= max_chars { return text.clone() }
     let count: u64 = 0
     let at: u64 = 0
     let cut_byte: u64 = 0
@@ -1475,16 +1583,16 @@ pub fn draw_clipped_avatar(
             clip_children: has_img,
         })
     }
-    let mono_ink = if wcag_contrast_ratio(fg, bg) >= 4.5 { fg } else { contrast_ink_for(bg) }
-    let av_txt_st = v.style(ui.Style {
-        color: .Some(mono_ink),
-        font: ui.Font.aligned(font_pt, ui.FACE_BOLD, .Center),
-        text_align: .Some(.Center),
-    })
     v.col(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: av_st }) { mut v =>
         if img_opt is .Some(img_id) {
             v.image("img", ui.Size { w: size, h: size }, img_id)
         } else {
+            let mono_ink = if wcag_contrast_ratio(fg, bg) >= 4.5 { fg } else { contrast_ink_for(bg) }
+            let av_txt_st = v.style(ui.Style {
+                color: .Some(mono_ink),
+                font: ui.Font.aligned(font_pt, ui.FACE_BOLD, .Center),
+                text_align: .Some(.Center),
+            })
             v.text("ini", initials_of(label), av_txt_st)
         }
     }

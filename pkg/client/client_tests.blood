@@ -1472,3 +1472,347 @@ test "search_messages records server_error when server search fails while still 
         }
     }
 }
+
+test "Phase 1 encrypted polls, Group Subs via nested Spaces, and E2EE Mentions Inbox" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plasma_phase1_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(dir.join("alice.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(dir.join("bob.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let (_, room) = setup(mut alice, mut bob, HOME)?
+
+            // 1. Encrypted MSC3381 poll with paired plain-text fallback collapsed in Plasma
+            let poll_id = alice.create_poll(room, "Friday game night?", ["Minecraft", "Valorant", "Portal 2"], 1, true, .AfterVote, true)?
+            bob.sync_once(0)?
+            let bob_items = messages(mut bob, room)?
+            // Paired fallback text message must be collapsed into the single native poll card
+            assert bob_items.len() == 1
+            assert bob_items[0].kind is .Poll
+            let pv0 = bob_items[0].poll.clone().get()?
+            assert pv0.question == "Friday game night?" && !pv0.show_results && pv0.total_voters == 0
+
+            // Bob votes (encrypted with hoisted outer m.relates_to), Alice syncs and votes too
+            let _ = bob.vote_poll(room, poll_id, ["opt_2"])?
+            alice.sync_once(0)?
+            let _ = alice.vote_poll(room, poll_id, ["opt_1"])?
+            bob.sync_once(0)?
+            let alice_items = messages(mut alice, room)?
+            assert alice_items.len() == 1
+            let pv1 = alice_items[0].poll.clone().get()?
+            assert pv1.show_results && pv1.total_voters == 2 && pv1.options[0].count == 1 && pv1.options[1].count == 1
+
+            // Local encrypted search finds the poll question
+            let poll_hits = alice.search_messages("Friday game", .Some(room.clone()))?
+            assert !poll_hits.is_empty()
+
+            // Alice ends the poll; subsequent vote by Bob is ignored
+            let _ = alice.end_poll(room, poll_id)?
+            bob.sync_once(0)?
+            let _ = bob.vote_poll(room, poll_id, ["opt_3"])?
+            alice.sync_once(0)?
+            let pv_end = messages(mut alice, room)?[0].poll.clone().get()?
+            assert pv_end.closed && pv_end.options[2].count == 0
+
+            // 2. E2EE Mentions Inbox catches direct @alice mention
+            let _ = bob.send_message(room, "Hey @alice check out the poll results!", .None)?
+            alice.sync_once(0)?
+            let snap_m = alice.snapshot()?
+            assert !snap_m.mentions.is_empty()
+            assert !snap_m.mentions[0].is_read
+            alice.mark_all_mentions_read()?
+            assert alice.snapshot()?.mentions[0].is_read
+
+            // 3. Space Group Subs: root Space -> child Group Space -> channel; follow/unfollow keeps room membership
+            let root_sp = alice.create_space("Omarchy", "Community root")?
+            let grp_sp = alice.create_space("Gaming", "Games and streams")?
+            let grp_ch = alice.create_room("minecraft", "Blocks", .Some(grp_sp.clone()), true, false)?
+            plasma.matrix.set_space_child(mut alice.mc, root_sp, grp_sp, ["matrix.test"], "01", true)?
+            let gdef = plasma.model.encode_group_definition(plasma.model.GroupDefinition {
+                space_id: root_sp.clone(),
+                group_id: grp_sp.clone(),
+                policy: .Optional,
+                icon: "GM",
+                description: "Game nights",
+            })
+            let _ = plasma.matrix.send_state_event(mut alice.mc, root_sp, plasma.model.EVENT_SPACE_GROUPS, grp_sp, gdef)?
+            alice.sync_once(0)?
+
+            // Child Group Space must NOT clutter top-level snap.spaces rail; appears under root_sp.groups
+            let snap_g1 = alice.snapshot()?
+            let root_found: Option<plasma.model.SpaceSummary> = .None
+            for sp in snap_g1.spaces {
+                assert sp.space_id != grp_sp
+                if sp.space_id == root_sp { root_found = .Some(sp.clone()) }
+            }
+            let r1 = root_found.get()?
+            assert r1.groups.len() == 1
+            assert r1.groups[0].group_id == grp_sp
+            assert r1.groups[0].channel_ids.contains(grp_ch)
+            assert !r1.groups[0].followed
+
+            let _ = alice.follow_group(root_sp, grp_sp, [])?
+            let snap_g2 = alice.snapshot()?
+            let r2_followed = false
+            for sp in snap_g2.spaces {
+                if sp.space_id == root_sp { r2_followed = sp.groups[0].followed }
+            }
+            assert r2_followed
+
+            alice.unfollow_group(root_sp, grp_sp, false)?
+            let snap_g3 = alice.snapshot()?
+            let r3_followed = true
+            for sp in snap_g3.spaces {
+                if sp.space_id == root_sp { r3_followed = sp.groups[0].followed }
+            }
+            assert !r3_followed
+            // Unfollowing NEVER removes room membership
+            let still_in_ch = for r in snap_g3.rooms {
+                if r.room_id == grp_ch { break true }
+            } else {
+                false
+            }
+            assert still_in_ch
+        }
+    }
+}
+
+test "phase 2: group admin lifecycle, space home, encrypted forum posts, and recursive role template scope" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_phase2_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(td.join("a.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(td.join("b.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let (_, _) = setup(mut alice, mut bob, HOME)?
+
+            let root_sp = alice.create_space("Plasma HQ", "Main community")?
+            let home_ch = alice.create_room("general", "Home chat", .Some(root_sp.clone()), true, false)?
+            let grp_id = alice.create_group(root_sp, "Engineering", "</>", "Core systems", .Suggested)?
+            alice.move_channel_to_group(root_sp, home_ch, .Some(grp_id.clone()))?
+            alice.sync_once(0)?
+
+            // Channel moved to Engineering group; recursive role template targets it, direct-only does not.
+            let tpl = plasma.model.SpaceRoleTemplate {
+                id: "tpl_hq",
+                name: "HQ Template",
+                roles: plasma.model.default_custom_roles(),
+                power_levels: plasma.model.PowerLevels.default(),
+            }
+            let direct_diff = alice.preview_space_role_propagation(root_sp, tpl.clone(), false)?
+            assert direct_diff.is_empty()
+            let recursive_diff = alice.preview_space_role_propagation(root_sp, tpl, true)?
+            assert recursive_diff.len() == 1 && recursive_diff[0].room_id == home_ch
+
+            // Space Home + Forum Room View + encrypted Forum Post round-trip.
+            alice.save_space_home(root_sp, plasma.model.SpaceHomeConfig {
+                headline: "Welcome to Plasma HQ",
+                welcome_body: "Zero-server encrypted community UX.",
+                featured_room_ids: [home_ch.clone()],
+                quick_links: [plasma.model.SpaceQuickLink { label: "Site", url: "https://plasmahq.dev" }],
+            })?
+            alice.set_room_view(home_ch, plasma.model.RoomViewConfig {
+                view: .Forum,
+                tags: ["RFC", "Release"],
+                description: "Design discussions",
+            })?
+            let post_id = alice.create_forum_post(home_ch, "Phase 2 Launch", "Forums & Media Galleries work in E2EE!", ["RFC"])?
+            assert !post_id.is_empty()
+            alice.sync_once(0)?
+
+            let snap1 = alice.snapshot()?
+            let saw_home = false
+            for sp in snap1.spaces {
+                if sp.space_id == root_sp {
+                    if sp.home_config is .Some(hc) {
+                        saw_home = hc.headline == "Welcome to Plasma HQ"
+                    }
+                }
+            }
+            assert saw_home
+            let saw_forum_room = false
+            for r in snap1.rooms {
+                if r.room_id == home_ch {
+                    saw_forum_room = r.view_config.view == .Forum && r.view_config.tags.len() == 2
+                }
+            }
+            assert saw_forum_room
+            let msgs = snap1.messages_by_room.get_cloned(home_ch) ?? []
+            let saw_post_meta = false
+            for m in msgs {
+                if m.event_id == post_id {
+                    if m.forum_post is .Some(fp) {
+                        saw_post_meta = fp.title == "Phase 2 Launch" && fp.tags.len() == 1 && fp.tags[0] == "RFC"
+                    }
+                }
+            }
+            assert saw_post_meta
+
+            // Non-destructive Delete Group moves channel cleanly back to Home.
+            let moved_back = alice.delete_group(root_sp, grp_id)?
+            assert moved_back == 1
+            alice.sync_once(0)?
+            let snap2 = alice.snapshot()?
+            let back_in_home = false
+            for sp in snap2.spaces {
+                if sp.space_id == root_sp {
+                    back_in_home = sp.home_room_ids.contains(home_ch) && sp.groups.is_empty()
+                }
+            }
+            assert back_in_home
+        }
+    }
+}
+
+test "phase 3: E2EE Calendar RSVPs, When2Meet Availability Grids, Kanban Tasks, Personal Collections, Emote Packs & Stickers" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_phase3_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(td.join("a.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(td.join("b.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let (_, room_id) = setup(mut alice, mut bob, HOME)?
+            let alice_id = alice.snapshot()?.session.get()?.user_id.clone()
+            let bob_id = bob.snapshot()?.session.get()?.user_id.clone()
+
+            // 1. Encrypted Calendar Event + Bob RSVP Going -> Maybe
+            let cal_id = alice.create_calendar_event(room_id, "Release Sync", "Agenda", "Stage 1", 1735200000000, 1735203600000, .None)?
+            bob.sync_once(0)?
+            let _ = bob.rsvp_calendar_event(room_id, cal_id, .Going)?
+            let _ = bob.rsvp_calendar_event(room_id, cal_id, .Maybe)?
+
+            // 2. Encrypted When2Meet Schedule Grid + Alice & Bob bitmasks
+            let sched_id = alice.create_schedule_grid(room_id, "Weekly Sync", ["Thu", "Fri"], ["6 PM", "7 PM"])?
+            bob.sync_once(0)?
+            let _ = alice.submit_schedule_avail(room_id, sched_id, 0b0101u64)?
+            let _ = bob.submit_schedule_avail(room_id, sched_id, 0b0110u64)?
+
+            // 3. Encrypted Task Card + independent column & assignee updates + Task Board room view
+            alice.set_room_view(room_id, plasma.model.RoomViewConfig { view: .List, description: "Kanban Board" })?
+            let task_id = alice.create_task(room_id, "Wire Phase 3", "Proofs & UI", .Todo, alice_id, ["E2EE"], .None)?
+            bob.sync_once(0)?
+            let _ = bob.update_task(room_id, task_id, .Some(.InProgress), .None)?
+            let _ = alice.update_task(room_id, task_id, .None, .Some(bob_id.clone()))?
+
+            // 4. Personal Collections + Sticker
+            alice.save_personal_groups([
+                plasma.model.PersonalGroup { id: "pg_focus", name: "Focus", icon: "FC", room_ids: [room_id.clone()] },
+            ])?
+            let stk_id = alice.send_sticker(room_id, "CoffeePug", "mxc://plasmahq.dev/pug")?
+
+            alice.sync_once(0)?
+            bob.sync_once(0)?
+
+            let a_snap = alice.snapshot()?
+            let b_snap = bob.snapshot()?
+            assert a_snap.personal_groups.len() == 1 && a_snap.personal_groups[0].id == "pg_focus"
+
+            let b_msgs = b_snap.messages_by_room.get_cloned(room_id) ?? []
+            let saw_cal = false
+            let saw_sched = false
+            let saw_task = false
+            let saw_stk = false
+            for m in b_msgs {
+                if m.event_id == cal_id && m.calendar_event is .Some(cev) {
+                    saw_cal = cev.title == "Release Sync" && cev.maybe_users.contains(bob_id) && cev.going_users.is_empty()
+                }
+                if m.event_id == sched_id && m.schedule is .Some(sv) {
+                    // Bit 2 (Fri 6 PM) has both Alice (0b0101) & Bob (0b0110) => max_count == 2, best_slot == [2]
+                    saw_sched = sv.max_count == 2u64 && sv.best_slot_indices.contains(2u64) && sv.total_responders == 2u64
+                }
+                if m.event_id == task_id && m.task is .Some(tv) {
+                    saw_task = tv.column == .InProgress && tv.assignee == bob_id
+                }
+                if m.event_id == stk_id {
+                    saw_stk = m.kind is .Sticker && m.body == "CoffeePug"
+                }
+            }
+            assert saw_cal
+            assert saw_sched
+            assert saw_task
+            assert saw_stk
+        }
+    }
+}
+
+test "phase 3 Events Hub: encrypted events survive past scrollback window with live RSVPs; unencrypted events mirror to room state for late joiners" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_events_hub_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(td.join("a.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(td.join("b.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let (_, enc_room) = setup(mut alice, mut bob, HOME)?
+            let bob_id = bob.snapshot()?.session.get()?.user_id.clone()
+
+            // 1. Encrypted room: create event, push 6 newer messages, shrink timeline window to 2!
+            let enc_cal = alice.create_calendar_event(enc_room, "Encrypted Meetup", "Private agenda", "Lounge", 1735300000000, 1735303600000, .None)?
+            bob.sync_once(0)?
+            let _ = bob.rsvp_calendar_event(enc_room, enc_cal, .Going)?
+            for i in 0..6u64 {
+                let _ = alice.send_message(enc_room, "Scrollback filler message ${i}", .None)?
+            }
+            alice.sync_once(0)?
+            bob.sync_once(0)?
+            // Shrink Bob's timeline window to 2 so `enc_cal` is completely scrolled out of `messages_by_room`!
+            bob.store.set_meta("window:${enc_room}", "2")?
+            let b_snap = bob.snapshot()?
+            let b_tl = b_snap.messages_by_room.get_cloned(enc_room) ?? []
+            let in_tl = for m in b_tl { if m.event_id == enc_cal { break true } } else { false }
+            assert !in_tl
+            // Yet `snap.upcoming_events` STILL surfaces the event with Bob's Going RSVP!
+            let found_enc = false
+            for entry in b_snap.upcoming_events {
+                if entry.room_id == enc_room && entry.event.event_id == enc_cal {
+                    found_enc = entry.is_encrypted
+                        && entry.event.title == "Encrypted Meetup"
+                        && entry.event.my_rsvp == .Some(.Going)
+                        && entry.event.going_users.contains(bob_id)
+                }
+            }
+            assert found_enc
+            // And redacting the event removes it cleanly from `upcoming_events`!
+            alice.redact_message(enc_room, enc_cal, "Cancelled")?
+            bob.sync_once(0)?
+            let b_after_red = bob.snapshot()?
+            let still_present = for entry in b_after_red.upcoming_events {
+                if entry.event.event_id == enc_cal { break true }
+            } else {
+                false
+            }
+            assert !still_present
+
+            // 2. Unencrypted public room: event mirrors to room state so a LATE-JOINING Bob immediately sees it!
+            let pub_room = alice.create_room("townhall", "Public community", .None, false, true)?
+            let pub_cal = alice.create_calendar_event(pub_room, "Public Town Hall", "Open Q&A", "Main Stage", 1735400000000, 1735403600000, .None)?
+            let _ = alice.send_message(pub_room, "Welcome everyone!", .None)?
+            // Bob joins AFTER the event was posted!
+            let _ = bob.join_room(pub_room)?
+            bob.sync_once(0)?
+            let b_pub_snap = bob.snapshot()?
+            let found_pub = false
+            for entry in b_pub_snap.upcoming_events {
+                if entry.room_id == pub_room && entry.event.event_id == pub_cal {
+                    found_pub = !entry.is_encrypted && entry.event.title == "Public Town Hall"
+                }
+            }
+            assert found_pub
+        }
+    }
+}

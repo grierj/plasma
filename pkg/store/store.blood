@@ -441,14 +441,18 @@ pub struct SpaceChildRow {
     pub child_id: str
     pub sort_order: str
     pub suggested: bool
+    pub via_json: str = "[]"
+    pub origin_server_ts: i64 = 0
 }
 
 pub fn PlasmaStore.upsert_space_child(mut s: PlasmaStore, row: SpaceChildRow) needs { std.sys.Fs } fails { Error } {
-    s.write("INSERT OR REPLACE INTO space_children(space_id, child_id, sort_order, suggested) VALUES (?,?,?,?)", [
+    s.write("INSERT OR REPLACE INTO space_children(space_id, child_id, sort_order, suggested, via_json, origin_server_ts) VALUES (?,?,?,?,?,?)", [
         text(row.space_id),
         text(row.child_id),
         text(row.sort_order),
         bsqlite.OwnedVal.bool(row.suggested),
+        text(if row.via_json.is_empty() { "[]" } else { row.via_json }),
+        .Int(row.origin_server_ts),
     ])?
 }
 
@@ -458,18 +462,20 @@ priv fn read_space_children(st: bsqlite.Statement) -> SpaceChildRow fails { Erro
         child_id: string(st, 1)?,
         sort_order: string(st, 2)?,
         suggested: integer(st, 3)? != 0,
+        via_json: string(st, 4)?,
+        origin_server_ts: integer(st, 5)?,
     }
 }
 
 pub fn PlasmaStore.load_space_children(mut s: PlasmaStore, space_id: str) -> Vec<SpaceChildRow> needs { std.sys.Fs } fails { Error } {
     query<SpaceChildRow>(mut s,
-        "SELECT space_id, child_id, sort_order, suggested FROM space_children WHERE space_id=? ORDER BY sort_order,child_id",
+        "SELECT space_id, child_id, sort_order, suggested, via_json, origin_server_ts FROM space_children WHERE space_id=? ORDER BY sort_order,child_id",
         [text(space_id)], { st => try read_space_children(st) })?
 }
 
 pub fn PlasmaStore.load_all_space_children(mut s: PlasmaStore) -> Vec<SpaceChildRow> needs { std.sys.Fs } fails { Error } {
     query<SpaceChildRow>(mut s,
-        "SELECT space_id, child_id, sort_order, suggested FROM space_children ORDER BY space_id,sort_order,child_id",
+        "SELECT space_id, child_id, sort_order, suggested, via_json, origin_server_ts FROM space_children ORDER BY space_id,sort_order,child_id",
         [], { st => try read_space_children(st) })?
 }
 
@@ -693,7 +699,7 @@ pub fn PlasmaStore.get_media(mut s: PlasmaStore, mxc_uri: str) -> Option<StoredM
     let rows = query<StoredMedia>(mut s,
         "SELECT mxc_uri, content_type, data, fetched_ts FROM media_cache WHERE mxc_uri=?",
         [text(mxc_uri)], { st => try read_media_cache(st) })?
-    rows.get_cloned(0)
+    (try rows.pop()).ok()
 }
 
 pub struct StoredEvent {
@@ -725,8 +731,16 @@ pub fn PlasmaStore.delete_room(mut s: PlasmaStore, room_id: str) needs { std.sys
     s.write("DELETE FROM rooms WHERE room_id=?", [text(room_id)])?
 }
 
-/// Removes room summary and associated projection/membership/search/receipt/space rows on leave.
+/// Removes room summary and associated projection/membership/search/receipt/space rows on leave
+/// inside a nestable SQLite savepoint so all 16 deletes commit atomically in one transaction.
 pub fn PlasmaStore.delete_room_data(mut s: PlasmaStore, room_id: str) needs { std.sys.Fs } fails { Error } {
+    let _ = s.db.exec("SAVEPOINT sp_delete_room") catch { e => fail sql_error(e) }
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try s.db.exec("ROLLBACK TO sp_delete_room; RELEASE sp_delete_room")
+        }
+    }
     s.write("DELETE FROM rooms WHERE room_id=?", [text(room_id)])?
     s.write("DELETE FROM room_members WHERE room_id=?", [text(room_id)])?
     s.write("DELETE FROM read_receipts WHERE room_id=?", [text(room_id)])?
@@ -735,7 +749,44 @@ pub fn PlasmaStore.delete_room_data(mut s: PlasmaStore, room_id: str) needs { st
     s.write("DELETE FROM custom_roles WHERE room_id=?", [text(room_id)])?
     s.write("DELETE FROM account_data WHERE scope_room_id=?", [text(room_id)])?
     s.write("DELETE FROM space_children WHERE space_id=? OR child_id=?", [text(room_id), text(room_id)])?
+    s.write("DELETE FROM group_definitions WHERE space_id=? OR group_id=?", [text(room_id), text(room_id)])?
+    s.write("DELETE FROM event_relations WHERE room_id=?", [text(room_id)])?
+    s.write("DELETE FROM mentions_index WHERE room_id=?", [text(room_id)])?
+    s.write("DELETE FROM room_views WHERE room_id=?", [text(room_id)])?
+    s.write("DELETE FROM space_homes WHERE space_id=?", [text(room_id)])?
+    s.write("DELETE FROM hierarchy_cache WHERE space_id=? OR room_id=?", [text(room_id), text(room_id)])?
+    s.write("DELETE FROM poll_backfill_state WHERE room_id=?", [text(room_id)])?
+    s.write("DELETE FROM calendar_events WHERE room_id=?", [text(room_id)])?
     s.write("DELETE FROM events WHERE room_id=?", [text(room_id)])?
+    let _ = s.db.exec("RELEASE sp_delete_room") catch { e => fail sql_error(e) }
+    committed = true
+}
+
+/// Fast point lookup of a single event's sender using the `events(event_id)` UNIQUE index.
+pub fn PlasmaStore.load_event_sender(mut s: PlasmaStore, room_id: str, event_id: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query<str>(
+        mut s,
+        "SELECT sender FROM events WHERE room_id=? AND event_id=? LIMIT 1",
+        [text(room_id), text(event_id)],
+        { st => try string(st, 0) },
+    )?
+    (try rows.pop()).ok()
+}
+
+/// Fast point lookup of an already-decrypted event's plaintext JSON (preserves own local-echo plaintext
+/// when sync echoes back the encrypted wire event with the authoritative server `origin_server_ts`).
+pub fn PlasmaStore.load_event_decrypted(mut s: PlasmaStore, room_id: str, event_id: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query<str>(
+        mut s,
+        "SELECT decrypted_json FROM events WHERE room_id=? AND event_id=? AND decrypted_json IS NOT NULL LIMIT 1",
+        [text(room_id), text(event_id)],
+        { st => try string(st, 0) },
+    )?
+    if (try rows.pop()) is .Ok(dec) && !dec.is_empty() {
+        .Some(dec)
+    } else {
+        .None
+    }
 }
 
 pub fn PlasmaStore.delete_space_child(mut s: PlasmaStore, space_id: str, child_id: str) needs { std.sys.Fs } fails { Error } {
@@ -756,7 +807,7 @@ pub fn PlasmaStore.set_device_verified(mut s: PlasmaStore, user_id: str, device_
 }
 
 pub fn PlasmaStore.append_event(mut s: PlasmaStore, room_id: str, event_id: str, sender: str, event_type: str, origin_server_ts: i64, raw_json: str, decrypted_json: Option<str>) needs { std.sys.Fs } fails { Error } {
-    s.write("INSERT INTO events(room_id,event_id,sender,event_type,origin_server_ts,raw_json,decrypted_json) VALUES (?,?,?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET origin_server_ts=CASE WHEN events.raw_json LIKE '%\"local_echo\":true%' THEN excluded.origin_server_ts ELSE events.origin_server_ts END, raw_json=CASE WHEN events.raw_json LIKE '%\"local_echo\":true%' THEN excluded.raw_json ELSE events.raw_json END, decrypted_json=COALESCE(events.decrypted_json, excluded.decrypted_json)",
+    s.write("INSERT INTO events(room_id,event_id,sender,event_type,origin_server_ts,raw_json,decrypted_json) VALUES (?,?,?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET origin_server_ts=CASE WHEN events.raw_json LIKE '%\"local_echo\":true%' THEN excluded.origin_server_ts ELSE events.origin_server_ts END, raw_json=CASE WHEN events.raw_json LIKE '%\"local_echo\":true%' OR excluded.raw_json LIKE '%\"redacted_because\"%' THEN excluded.raw_json ELSE events.raw_json END, decrypted_json=CASE WHEN excluded.raw_json LIKE '%\"redacted_because\"%' THEN NULL ELSE COALESCE(events.decrypted_json, excluded.decrypted_json) END",
         [text(room_id), text(event_id), text(sender), text(event_type), .Int(origin_server_ts), text(raw_json), optional(decrypted_json)])?
 }
 
@@ -767,12 +818,14 @@ pub fn PlasmaStore.update_event_decrypted(mut s: PlasmaStore, event_id: str, dec
 priv const EVENT_COLUMNS: str = "SELECT seq, room_id, event_id, sender, event_type, origin_server_ts, raw_json, decrypted_json FROM events WHERE room_id=?"
 
 priv fn chronological(move rows: Vec<StoredEvent>) -> Vec<StoredEvent> {
-    let out: Vec<StoredEvent> = []
-    while !rows.is_empty() {
-        let row = rows.pop() catch { NotFound => break }
-        out.push(row)
+    let n = rows.len()
+    let i: u64 = 0
+    while i < n / 2 {
+        let j = n - 1 - i
+        rows.swap(i, j)
+        i += 1
     }
-    out
+    rows
 }
 
 pub fn PlasmaStore.load_recent_events(mut s: PlasmaStore, room_id: str, limit: u64) -> Vec<StoredEvent> needs { std.sys.Fs } fails { Error } {
