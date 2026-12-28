@@ -1,6 +1,6 @@
 # plasma.crypto
 
-Blood 0.0.22, package version 0.1.0. The package requires no host capabilities or workspace dependencies. Its cryptography and the Blood standard library have not been audited for production use.
+Blood 0.0.26, package version 0.1.0. The package requires no host capabilities or workspace dependencies. Its cryptography and the Blood standard library have not been audited for production use.
 
 ## Integration notes
 

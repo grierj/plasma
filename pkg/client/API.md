@@ -168,7 +168,7 @@ pub fn run_worker(db_path: str, default_homeserver: str, cmd_rx: std.sync.Channe
     evt_tx: std.sync.Sink<EngineEvent>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random }
 ```
 
-## Blood 0.0.22 verification
+## Blood 0.0.26 verification
 
 The three lint advisories concern positional parameters in the requested public API. All three commands exited with status 0.
 

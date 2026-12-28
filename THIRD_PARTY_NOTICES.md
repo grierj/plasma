@@ -13,7 +13,7 @@ source builds incorporate or link against the following third-party components:
 - **License:** See upstream repository license
 - **Usage:** Embedded SQLite bindings for Plasma's local WAL-mode Schema v2 store.
 
-## Blood Standard & Workspace Libraries (`0.0.22`)
-- **Source:** Blood toolchain (`0.0.22`) and Blood package registry (`http`, `md`, `fuzzy`, `image`, `ui` family)
+## Blood Standard & Workspace Libraries (`0.0.26`)
+- **Source:** Blood toolchain (`0.0.26`) and Blood package registry (`http`, `md`, `fuzzy`, `image`, `ui` family)
 - **License:** See upstream Blood toolchain and package licenses
-- **Usage:** Compiled into Plasma; `vendor/ui*` carries a local workspace copy of Blood `0.0.22`'s `ui` packages for Linux build compatibility (see `docs/BLOOD_FINDINGS.md`).
+- **Usage:** Compiled into Plasma; `vendor/ui*` carries a local workspace copy originally vendored from Blood `0.0.22`'s `ui` packages for Linux build compatibility (see `docs/BLOOD_FINDINGS.md`).

@@ -1,6 +1,6 @@
 # Blood Findings (`plasma`)
 
-Issues and workarounds encountered building Plasma on Blood `0.0.22` (Linux x86-64).
+Issues and workarounds encountered building Plasma on Blood `0.0.22`–`0.0.26` (Linux x86-64).
 
 ## F-001 — `ui` external `.Blood` dependency fails to compile on Linux due to `-fno-gnu-inline-asm` vs `UI_LINUX_DEP_LIB`
 - **Where:** `pkg/ui/linux/ui_linux.h:75` (`UI_LINUX_DEP_LIB`) compiled as an external `.Blood` package.

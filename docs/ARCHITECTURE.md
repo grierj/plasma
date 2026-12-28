@@ -1,6 +1,6 @@
 # Plasma Architecture
 
-Plasma is a from-scratch Matrix desktop client written 100% in **Blood (`0.0.22`)**, pairing a Discord-class native GPU UI (`pkg/ui` on Vulkan/`wgpu-native`) with full Matrix Client-Server API v3 + Simplified Sliding Sync (MSC3575) connectivity (`pkg/matrix`), a pure-Blood Matrix E2EE stack (`pkg/crypto`), WAL-mode SQLite Schema v2 persistence (`pkg/store` over `grierj/blood-sqlite`), and Linux desktop platform integration (`pkg/platform`).
+Plasma is a from-scratch Matrix desktop client written 100% in **Blood (`0.0.26`)**, pairing a Discord-class native GPU UI (`pkg/ui` on Vulkan/`wgpu-native`) with full Matrix Client-Server API v3 + Simplified Sliding Sync (MSC3575) connectivity (`pkg/matrix`), a pure-Blood Matrix E2EE stack (`pkg/crypto`), WAL-mode SQLite Schema v2 persistence (`pkg/store` over `grierj/blood-sqlite`), and Linux desktop platform integration (`pkg/platform`).
 
 ## Security Notice
 
