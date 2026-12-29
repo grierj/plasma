@@ -1,4 +1,4 @@
-# Installing Plasma (`v0.5.2`)
+# Installing Plasma (`v0.5.3`)
 
 > **Runbook for AI coding agents & humans.**
 > This file is structured as a deterministic, step-by-step installation guide so an AI agent (Claude Code, Codex, Antigravity, Gemini CLI, Cursor, etc.) can safely install Plasma onto a local machine with minimal guesswork.
@@ -34,20 +34,20 @@ command -v curl tar sha256sum gh blood clang || true
 
 | Host Check Result | Path to Follow |
 | --- | --- |
-| Linux `x86_64` with **glibc >= 2.38** (Arch/Omarchy, Ubuntu 24.04+, Debian 13+, Fedora 39+, openSUSE Tumbleweed) | **Path A — Prebuilt GitHub Release** (~15 seconds, includes bundled `libwgpu_native.so`) |
-| Linux `x86_64` with glibc < 2.38, Linux `aarch64`, macOS, or user asked to build from source | **Path B — Build from Source** (Blood `0.0.26` + `wgpu-native` v29.0.1.1) |
+| Linux `x86_64` with **glibc >= 2.38** (Arch/Omarchy, Ubuntu 24.04+, Debian 13+, Fedora 39+, openSUSE Tumbleweed) | **Path A — Prebuilt GitHub Release** (~15 seconds, self-contained single binary with statically linked `bgpu-native`) |
+| Linux `x86_64` with glibc < 2.38, Linux `aarch64`, macOS, or user asked to build from source | **Path B — Build from Source** (Blood `0.0.26` + `bgpu-native` `v0.1.5` or `wgpu-native` v29) |
 
-*(Note: `v0.5.2` prebuilt binaries are published for Linux `x86_64` only.)*
+*(Note: `v0.5.3` prebuilt binaries are published for Linux `x86_64` only.)*
 
 ---
 
-## Step 2A — Path A: Install Prebuilt Release (`v0.5.2` Linux `x86_64`)
+## Step 2A — Path A: Install Prebuilt Release (`v0.5.3` Linux `x86_64`)
 
 ### 1. Download & verify checksums
 
 ```bash
 set -euo pipefail
-VERSION="v0.5.2"
+VERSION="v0.5.3"
 ARCHIVE="plasma-${VERSION}-linux-x86_64.tar.gz"
 BASE_URL="https://github.com/grierj/plasma/releases/download/${VERSION}"
 TMPDIR_PLASMA="$(mktemp -d /tmp/plasma-install-XXXXXX)"
@@ -77,17 +77,19 @@ BUNDLE_DIR="$TMPDIR_PLASMA/plasma-${VERSION}-linux-x86_64"
 
 ### 3. Install into `$HOME/.local` (no `sudo` required)
 
-The release binary uses a portable `RUNPATH` (`$ORIGIN/../lib:$ORIGIN/lib:$ORIGIN`), so keeping `bin/plasma` and `lib/libwgpu_native.so` under the same prefix (`~/.local`) lets the dynamic linker resolve `libwgpu_native.so` automatically without touching `/usr/lib` or `LD_LIBRARY_PATH`.
+Prebuilt Linux releases statically link `bgpu-native`, so `bin/plasma` is a self-contained single binary with no `libwgpu_native.so` sidecar required.
 
 ```bash
 mkdir -p \
     "$HOME/.local/bin" \
-    "$HOME/.local/lib" \
     "$HOME/.local/share/icons/hicolor/scalable/apps" \
     "$HOME/.local/share/doc/plasma"
 
 install -m 0755 "$BUNDLE_DIR/bin/plasma" "$HOME/.local/bin/plasma"
-install -m 0755 "$BUNDLE_DIR/lib/libwgpu_native.so" "$HOME/.local/lib/libwgpu_native.so"
+if [ -f "$BUNDLE_DIR/lib/libwgpu_native.so" ]; then
+    mkdir -p "$HOME/.local/lib"
+    install -m 0755 "$BUNDLE_DIR/lib/libwgpu_native.so" "$HOME/.local/lib/libwgpu_native.so"
+fi
 install -m 0644 "$BUNDLE_DIR/share/icons/hicolor/scalable/apps/plasma.svg" \
     "$HOME/.local/share/icons/hicolor/scalable/apps/plasma.svg"
 install -m 0644 "$BUNDLE_DIR/README.md" "$BUNDLE_DIR/LICENSE" "$BUNDLE_DIR/THIRD_PARTY_NOTICES.md" \
@@ -125,38 +127,39 @@ Use this path on older glibc, non-`x86_64` Linux, or when building from source i
 
 - **Blood toolchain `0.0.26`** (`blood --version` should report `0.0.26`). Install or update following the official Blood toolchain instructions if missing.
 - **C compiler:** `clang` (`command -v clang`).
-- **`wgpu-native` v29.0.1.1** installed under `$HOME/.local/wgpu-native` (or export `WGPU_NATIVE_PREFIX` to a custom directory):
+- **`bgpu-native` `v0.1.5`** (pure-Blood WebGPU/Vulkan library, statically linked by `scripts/wgpu-cc`) installed under `$HOME/.local/bgpu-native` (or export `WGPU_NATIVE_PREFIX` to a custom `bgpu-native` or `wgpu-native` v29 prefix):
 
 ```bash
-# Example for Linux x86_64 (choose the matching gfx-rs/wgpu-native asset for your OS/arch)
-mkdir -p "$HOME/.local/wgpu-native"
-curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip" \
-    -o /tmp/wgpu-native.zip
-unzip -qo /tmp/wgpu-native.zip -d "$HOME/.local/wgpu-native"
-rm -f /tmp/wgpu-native.zip
+# Linux x86_64 — statically linked into bin/plasma (no runtime libwgpu_native.so needed)
+mkdir -p "$HOME/.local/bgpu-native"
+curl -fsSL "https://github.com/Joseluk/bgpu/releases/download/bgpu-native-v0.1.5/bgpu-native-linux-x86_64.zip" \
+    -o /tmp/bgpu-native.zip
+unzip -qo /tmp/bgpu-native.zip -d "$HOME/.local/bgpu-native"
+rm -f /tmp/bgpu-native.zip
 ```
+
+*(Building against `gfx-rs/wgpu-native` v29 under `$HOME/.local/wgpu-native` or a custom `WGPU_NATIVE_PREFIX` also remains supported; `scripts/wgpu-cc` falls back to dynamic linking automatically.)*
 
 ### 2. Clone, build, and install
 
 ```bash
 git clone https://github.com/grierj/plasma.git
 cd plasma
-git checkout v0.5.2
+git checkout v0.5.3
 
 PLASMA_RELEASE=1 BLOOD_CC="$PWD/scripts/wgpu-cc" blood build plasma.main -o bin/plasma
 
 mkdir -p \
     "$HOME/.local/bin" \
-    "$HOME/.local/lib" \
     "$HOME/.local/share/icons/hicolor/scalable/apps"
 
 install -m 0755 bin/plasma "$HOME/.local/bin/plasma"
-install -m 0755 "${WGPU_NATIVE_PREFIX:-$HOME/.local/wgpu-native}/lib/libwgpu_native.so" \
-    "$HOME/.local/lib/libwgpu_native.so"
 install -m 0644 packaging/linux/plasma.svg \
     "$HOME/.local/share/icons/hicolor/scalable/apps/plasma.svg"
 "$HOME/.local/bin/plasma" --install-desktop
 ```
+
+*(If you built dynamically against `wgpu-native` instead of static `bgpu-native`, also copy `${WGPU_NATIVE_PREFIX:-$HOME/.local/wgpu-native}/lib/libwgpu_native.so` to `$HOME/.local/lib/libwgpu_native.so`.)*
 
 *(Optional: Arch Linux users can inspect [`packaging/linux/PKGBUILD`](packaging/linux/PKGBUILD) as a template for `makepkg`.)*
 
@@ -199,19 +202,19 @@ If any library is missing or optional desktop features are absent, **ask the use
 Run **all 4 checks** and report their output to the user:
 
 ```bash
-# 1. Confirm binary executes and reports v0.5.2
+# 1. Confirm binary executes and reports v0.5.3
 "$HOME/.local/bin/plasma" --version
-# Expected: plasma 0.5.2 (blood 0.0.26)
+# Expected: plasma 0.5.3 (blood 0.0.26)
 
-# 2. Confirm zero missing shared libraries and bundled libwgpu_native.so resolves locally
-ldd "$HOME/.local/bin/plasma" | grep -E "not found|libwgpu_native"
-# Expected: libwgpu_native.so => /home/<user>/.local/lib/libwgpu_native.so (and NO "not found" lines)
+# 2. Confirm zero missing shared libraries
+! ldd "$HOME/.local/bin/plasma" | grep "not found"
+# Expected: exit 0 (no "not found" lines; static bgpu-native releases need no libwgpu_native.so)
 
 # 3. Confirm redacted diagnostics run cleanly
 "$HOME/.local/bin/plasma" --diagnostics
 # Expected: exit 0, telemetry-free summary showing keyring_backend and ~/.local/share/plasma
 
-# 4. Confirm real Vulkan / wgpu-native rendering works offscreen
+# 4. Confirm real Vulkan rendering works offscreen
 "$HOME/.local/bin/plasma" --headless-render /tmp/plasma-install-check.png --demo \
     && test -s /tmp/plasma-install-check.png \
     && rm -f /tmp/plasma-install-check.png \
@@ -236,7 +239,7 @@ plasma --homeserver https://matrix.org # Connect to a live Matrix homeserver
 | Symptom | Cause & Fix |
 | --- | --- |
 | `GLIBC_2.38 not found` | Host OS has glibc < 2.38. Switch to **Path B — Build from Source**. |
-| `libwgpu_native.so: cannot open shared object file` | Binary was moved without `../lib/libwgpu_native.so`. Keep `bin/plasma` and `lib/libwgpu_native.so` under the same prefix (`~/.local`). |
+| `libwgpu_native.so: cannot open shared object file` | Only applies to dynamic `wgpu-native` builds: keep `bin/plasma` and `lib/libwgpu_native.so` under the same prefix (`~/.local`), or rebuild statically with `bgpu-native`. |
 | `failed to open headless Vulkan window` | Missing Vulkan ICD loader or GPU driver. Check `/usr/share/vulkan/icd.d/` and install `mesa-vulkan-drivers` (or `vulkan-radeon` / `vulkan-intel` / `nvidia-utils`). |
 | `keyring_backend: none` in `--diagnostics` | No unlocked Secret Service daemon (e.g., headless SSH). Install `libsecret` / `gnome-keyring` or pass a 64-char hex key via `PLASMA_KEYRING_KEY_HEX`. |
 | `plasma: command not found` | `$HOME/.local/bin` is not in `PATH` yet. Add it to your shell rc or invoke `~/.local/bin/plasma`. |

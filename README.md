@@ -44,7 +44,7 @@ Zero C/Rust crypto dependencies — the entire Matrix cryptographic stack is imp
 - **MatrixRTC Call State** — MatrixRTC membership and voice/video call state management.
 
 ### 3. Discord-Class Native GPU UI (`pkg/ui`)
-- **Native Vulkan / `wgpu-native` Rendering** — fast, crisp desktop UI built on Blood's `ui` and `ui.app` stack without Electron or webviews.
+- **Native Vulkan Rendering (`bgpu-native`)** — fast, crisp desktop UI built on Blood's `ui` and `ui.app` stack without Electron or webviews, statically linked via pure-Blood [`bgpu-native`](https://github.com/Joseluk/bgpu) for single-binary Linux releases.
 - **Themes** — **Obsidian Dark** (`--dark`, default) and **Alabaster Light** (`--light`), switchable on the fly via `Ctrl+Shift+D`.
 - **Roles & Permissions Studio** — Discord-style role management backed directly by standard Matrix `m.room.power_levels` for full Element/homeserver interoperability:
   - Custom roles with colors, badges, hoisting, and power levels
@@ -66,7 +66,7 @@ Zero C/Rust crypto dependencies — the entire Matrix cryptographic stack is imp
 
 - **Blood toolchain:** `0.0.26` (`blood` on `PATH`)
 - **C compiler:** `clang`
-- **`wgpu-native` v29:** installed under `$HOME/.local/wgpu-native` (or specify `WGPU_NATIVE_PREFIX=/path/to/wgpu-native`)
+- **`bgpu-native` `v0.1.5`:** installed under `$HOME/.local/bgpu-native` (statically linked by `scripts/wgpu-cc` into a single binary; `gfx-rs/wgpu-native` v29 under `$HOME/.local/wgpu-native` or `WGPU_NATIVE_PREFIX=/path/to/prefix` also remains supported)
 - **Linux runtime libraries & tools:**
   - Vulkan ICD loader (`vulkan-icd-loader`) + GPU Vulkan driver
   - `libsecret` (`secret-tool`) for OS keyring support
@@ -78,16 +78,16 @@ Zero C/Rust crypto dependencies — the entire Matrix cryptographic stack is imp
 
 ## Building & Running
 
-Build the Plasma desktop binary using the `wgpu-native` compiler wrapper:
+Build the Plasma desktop binary using the GPU linker wrapper (auto-detects `$HOME/.local/bgpu-native` for static linking, falling back to `$HOME/.local/wgpu-native`):
 
 ```bash
 BLOOD_CC="$PWD/scripts/wgpu-cc" blood build plasma.main -o bin/plasma
 ```
 
-If `wgpu-native` v29 is installed in a non-default location, export `WGPU_NATIVE_PREFIX`:
+To use a custom `bgpu-native` or `wgpu-native` v29 installation, export `WGPU_NATIVE_PREFIX` (and optionally `WGPU_STATIC=0` to force dynamic linking):
 
 ```bash
-WGPU_NATIVE_PREFIX=/opt/wgpu-native BLOOD_CC="$PWD/scripts/wgpu-cc" blood build plasma.main -o bin/plasma
+WGPU_NATIVE_PREFIX=/opt/bgpu-native BLOOD_CC="$PWD/scripts/wgpu-cc" blood build plasma.main -o bin/plasma
 ```
 
 ### Quick Start
@@ -115,7 +115,7 @@ WGPU_NATIVE_PREFIX=/opt/wgpu-native BLOOD_CC="$PWD/scripts/wgpu-cc" blood build 
 | `--sliding-sync` | Use Simplified Sliding Sync (MSC3575) instead of standard `/sync`. |
 | `--diagnostics` | Print telemetry-free, home-path-redacted diagnostics and exit. |
 | `--install-desktop` | Install the XDG `plasma.desktop` application entry and exit. |
-| `--headless-render <path>` | Render offscreen via Vulkan/`wgpu-native` to a PNG image and exit. |
+| `--headless-render <path>` | Render offscreen via Vulkan/`bgpu-native` to a PNG image and exit. |
 | `--login-screen` | Start directly on the login screen. |
 | `--frames <n>` | Number of frames to step during `--headless-render` (default: `4`). |
 | `--width <px>` | Window width in points (default: `1440`, minimum `320`). |
@@ -176,8 +176,8 @@ Spins up a local Matrix Synapse container and runs a real Rust `vodozemac` peer 
 
 ```bash
 ./packaging/build-release.sh
-# Produces dist/plasma-v0.5.2-linux-x86_64.tar.gz and dist/SHA256SUMS
-# Bundle layout: bin/plasma, lib/libwgpu_native.so, share/applications/plasma.desktop,
+# Produces dist/plasma-v0.5.3-linux-x86_64.tar.gz and dist/SHA256SUMS
+# Bundle layout (static bgpu-native): bin/plasma, share/applications/plasma.desktop,
 #                share/icons/hicolor/scalable/apps/plasma.svg, INSTALL.md, README.md,
 #                LICENSE, THIRD_PARTY_NOTICES.md, and inner SHA256SUMS
 ```

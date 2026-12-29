@@ -12,4 +12,8 @@ Issues and workarounds encountered building Plasma on Blood `0.0.22`–`0.0.26` 
 - **Unvendor trigger:** Once those three capabilities land in upstream Blood `pkg/ui`, drop `vendor/ui*` entirely and depend directly on `ui` / `ui.app` (`source: .Blood`).
 
 ## F-002 — `bsqlite` fork
-- Plasma uses [`grierj/blood-sqlite`](https://github.com/grierj/blood-sqlite) (`master`, `pkg/bsqlite`) instead of upstream `.Blood` `bsqlite` for its latest query/write fixes and performance improvements.
+- Plasma uses [`grierj/blood-sqlite`](https://github.com/grierj/blood-sqlite) (`v1.1.0`, `pkg/bsqlite`) instead of upstream `.Blood` `bsqlite` for its latest query/write fixes, SQL bindings, and ~3x performance improvements.
+
+## F-003 — Linux WebGPU static linking via `bgpu-native`
+- Upstream Blood `pkg/ui` on Linux currently depends on `libwgpu_native` (tracked in [`anomalyco/blood#180`](https://github.com/anomalyco/blood/issues/180) and [`#812`](https://github.com/anomalyco/blood/issues/812)).
+- Plasma's Linux wrapper ([`scripts/wgpu-cc`](../scripts/wgpu-cc)) and release packager ([`packaging/build-release.sh`](../packaging/build-release.sh)) default to [`Joseluk/bgpu`](https://github.com/Joseluk/bgpu) `bgpu-native` `v0.1.5` (`$HOME/.local/bgpu-native`) and link its symbol-localized `libwgpu_native.a` statically into `bin/plasma`, producing a single self-contained Linux binary with no sibling `lib/libwgpu_native.so`. Dynamic `wgpu-native` builds remain supported via `WGPU_NATIVE_PREFIX` / `WGPU_STATIC=0`.

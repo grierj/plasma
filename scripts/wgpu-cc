@@ -1,5 +1,12 @@
 #!/bin/sh
-prefix="${WGPU_NATIVE_PREFIX:-$HOME/.local/wgpu-native}"
+if [ -n "${WGPU_NATIVE_PREFIX:-}" ]; then
+    prefix="$WGPU_NATIVE_PREFIX"
+elif [ -d "$HOME/.local/bgpu-native" ]; then
+    prefix="$HOME/.local/bgpu-native"
+else
+    prefix="$HOME/.local/wgpu-native"
+fi
+
 compile_only=0
 has_input=0
 for arg in "$@"; do
@@ -20,6 +27,43 @@ fi
 if [ "$compile_only" = "1" ]; then
     exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" "$@"
 fi
+
+# Prefer static linking for bgpu-native (whose libwgpu_native.a localizes
+# internal Blood runtime symbols) or when explicitly requested via WGPU_STATIC=1.
+static_lib="$prefix/lib/libwgpu_native.a"
+use_static=0
+case "${WGPU_STATIC:-auto}" in
+    1|yes|true)
+        if [ -f "$static_lib" ]; then
+            use_static=1
+        fi
+        ;;
+    0|no|false)
+        use_static=0
+        ;;
+    *)
+        if [ -f "$static_lib" ] && { [ -f "$prefix/include/webgpu/bgpu_metal.h" ] || [ ! -f "$prefix/lib/libwgpu_native.so" ]; }; then
+            use_static=1
+        fi
+        ;;
+esac
+
+if [ "$use_static" = "1" ]; then
+    i=1
+    n=$#
+    while [ "$i" -le "$n" ]; do
+        arg=$1
+        shift
+        if [ "$arg" = "-lwgpu_native" ]; then
+            set -- "$@" "$static_lib"
+        else
+            set -- "$@" "$arg"
+        fi
+        i=$((i + 1))
+    done
+    exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" "$@"
+fi
+
 if [ "${PLASMA_RELEASE:-0}" = "1" ]; then
     exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,'$ORIGIN/../lib:$ORIGIN/lib:$ORIGIN' "$@"
 fi
