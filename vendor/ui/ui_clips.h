@@ -62,7 +62,7 @@
 #ifndef UI_RUN_TRIM_CAP
 #define UI_RUN_TRIM_CAP 0x04u
 #endif
-// TextRun.align bit 3: clip lane 1 holds a bit-copied uint32_t draw band (0..=255). Always paired
+// TextRun.align bit 3: the low byte of clip lane 1 is the band; upper bits carry text style. Paired
 // with UI_RUN_CLIP_INDEX; lane 0 holds a slot in 0..fb_cn or UI_NO_CLIP when unclipped.
 #ifndef UI_RUN_BANDED
 #define UI_RUN_BANDED 0x08u
@@ -123,6 +123,97 @@ static inline uint32_t ui_run_band(const TextRun *tr) {
     memcpy(&lane1, (const uint8_t *)&tr->clip + sizeof(uint32_t), sizeof(lane1));
     return lane1 & UI_MAX_DRAW_BAND;
 }
+
+// Indexed, banded text uses lane 2 for presentation scale. A zero lane is identity.
+static inline float ui_run_scale(const TextRun *tr) {
+    if ((tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) != (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) return 1.0f;
+    float scale;
+    memcpy(&scale, (const uint8_t *)&tr->clip + 2 * sizeof(float), sizeof(scale));
+    return isfinite(scale) && scale > 0.0f ? scale : 1.0f;
+}
+
+// Indexed, banded text uses lane 3 for total vertical presentation scale; zero inherits scale_x.
+static inline float ui_run_scale_y(const TextRun *tr, float scale_x) {
+    if ((tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) != (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) return scale_x;
+    float scale_y;
+    memcpy(&scale_y, (const uint8_t *)&tr->clip + 3 * sizeof(float), sizeof(scale_y));
+    return isfinite(scale_y) && scale_y > 0.0f ? scale_y : scale_x;
+}
+
+// Decodes Font.run_style's baseline pitch (1/16 pt, bits 19..30) and untrimmed flag (bit 31)
+// from indexed, banded TextRun clip lane 1 (matches pkg/ui/slab/slab.blood and host/text.blood).
+static inline float ui_run_line_pitch(const TextRun *tr, bool *out_untrimmed) {
+    if (out_untrimmed) *out_untrimmed = false;
+    if (!tr || (tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) !=
+        (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) {
+        return 0.0f;
+    }
+    uint32_t lane1 = 0u;
+    memcpy(&lane1, (const uint8_t *)&tr->clip + sizeof(uint32_t), sizeof(lane1));
+    uint32_t pitch_16 = (lane1 >> 19u) & 0xFFFu;
+    if (pitch_16 == 0u) return 0.0f;
+    if (out_untrimmed) *out_untrimmed = (lane1 & 0x80000000u) != 0u;
+    return (float)pitch_16 / 16.0f;
+}
+
+// Matches ui.line_inset in pkg/ui/slab/slab.blood: extra leading follows the ascent ratio;
+// contracting a line reverses the split.
+static inline float ui_line_inset(float pitch, float natural, float baseline) {
+    if (!(natural > 0.0f) || !isfinite(natural) || !isfinite(pitch) || !isfinite(baseline)) {
+        return 0.0f;
+    }
+    float ratio = baseline / natural;
+    float extra = pitch - natural;
+    return extra * (extra >= 0.0f ? ratio : (1.0f - ratio));
+}
+
+// Unions the run's screen-space vertical box [*box_y, *box_y + *box_h] with a natural-space span
+// [ly0, ly1] (scaled by zoom_y, shifted by shift_y), writes back the finite positive unclipped
+// union, intersects with the parent clip, and reports whether the resulting height exceeds 0.5 pt.
+static inline bool ui_apply_run_vspan(
+    float *box_y, float *box_h, double ly0, double ly1, bool have_span,
+    float zoom_y, float shift_y, bool has_clip, float parent_y, float parent_h,
+    float *out_cy, float *out_ch
+) {
+    double uy0 = (double)*box_y;
+    double uy1 = uy0 + (double)*box_h;
+    if (have_span) {
+        double sy0 = ly0 * (double)zoom_y + (double)shift_y;
+        double sy1 = ly1 * (double)zoom_y + (double)shift_y;
+        if (isfinite(sy0) && isfinite(sy1) && sy1 >= sy0) {
+            uy0 = fmin(uy0, sy0);
+            uy1 = fmax(uy1, sy1);
+            float ny = (float)uy0, nh = (float)(uy1 - uy0);
+            if (isfinite(ny) && isfinite(nh) && nh > 0.0f) {
+                *box_y = ny;
+                *box_h = nh;
+            }
+        }
+    }
+    if (has_clip) {
+        double py0 = (double)parent_y;
+        double py1 = fmin(py0 + (double)parent_h, (double)(parent_y + parent_h));
+        uy0 = fmax(uy0, py0);
+        uy1 = fmin(uy1, py1);
+    }
+    float cy = (float)uy0;
+    float ch = (float)fmax(0.0, uy1 - (double)cy);
+    if (has_clip && ch > 0.0f && cy + ch > parent_y + parent_h) ch = nextafterf(ch, 0.0f);
+    *out_cy = cy;
+    *out_ch = ch;
+    return isfinite(cy) && isfinite(ch) && ch > 0.5f;
+}
+
+// Shape in natural coordinates, then scale the glyph instances. Clip boxes stay in screen space.
+static inline TextRun ui_natural_run_xy(const TextRun *tr, float scale_x, float scale_y) {
+    TextRun run = *tr;
+    run.rect[0] /= scale_x;
+    run.rect[1] /= scale_y;
+    run.rect[2] /= scale_x;
+    run.rect[3] /= scale_y;
+    return run;
+}
+
 
 static inline uint32_t ui_icon_band(const IconRun *ic) {
     if (!ic) return 0u;

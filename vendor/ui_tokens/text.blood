@@ -47,11 +47,48 @@ priv fn is_fitzpatrick(c: u32) -> bool {
     c >= 0x1F3FBu32 && c <= 0x1F3FFu32
 }
 
-/// Standalone code-point width for terminal layout, preserving Hangul conjoining jamo fillers
+/// Whether `codepoint` is a control, line/paragraph separator, bidirectional formatter, or
+/// invisible format scalar that should be filtered from untrusted single-line labels and URL
+/// previews.
+///
+/// Returns `true` for `ZWNJ`/`ZWJ` (`U+200C`/`U+200D`) and `LS`/`PS` (`U+2028`/`U+2029`), so do
+/// not use it for general prose or emoji rendering. Does not reject UTF-16 surrogates
+/// (`0xD800..=0xDFFF`) or values above `0x10_FFFF`; callers validating raw integers must check
+/// scalar-value bounds separately.
+@inline
+pub fn is_hidden_or_control(codepoint: u32) -> bool {
+    codepoint <= 0x1F
+        || codepoint == 0x7F
+        || (codepoint >= 0x80 && codepoint <= 0x9F)
+        || codepoint == 0x00AD
+        || codepoint == 0x061C
+        || codepoint == 0x180E
+        || (codepoint >= 0x200B && codepoint <= 0x200F)
+        || codepoint == 0x2028
+        || codepoint == 0x2029
+        || (codepoint >= 0x202A && codepoint <= 0x202E)
+        || (codepoint >= 0x2060 && codepoint <= 0x2064)
+        || bidi_is_isolate_formatter(codepoint)
+        || (codepoint >= 0x206A && codepoint <= 0x206F)
+        || codepoint == 0xFEFF
+        || (codepoint >= 0xFFF9 && codepoint <= 0xFFFB)
+        || (codepoint >= 0xE0000 && codepoint <= 0xE007F)
+}
+
+/// Non-conjoining Hangul fillers (`U+3164` and `U+FFA0`, `Default_Ignorable_Code_Point`), which
+/// `std.text.char_width` scores as 2 and 1. Conjoining jamo fillers `U+115F` and `U+1160` are
+/// excluded so they keep widths 2 and 1.
+priv fn is_hangul_filler(c: u32) -> bool {
+    c == 0x3164 || c == 0xFFA0
+}
+
+/// Standalone code-point width for terminal layout, treating non-conjoining Hangul fillers
+/// (`U+3164` and `U+FFA0`) as width 0 while preserving Hangul conjoining jamo fillers
 /// (`U+115F` and `U+1160`) as width 2/1 and lone regional indicators (`U+1F1E6..=U+1F1FF`)
 /// as width 1 per OpenTUI's width map.
 pub fn scalar_width(c: u32) -> u64 {
     if c >= 32u32 && c < 127u32 { return 1u64 }
+    if is_hangul_filler(c) { return 0 }
     if c == 0x1160u32 || (c >= 0x1F1E6u32 && c <= 0x1F1FFu32) { return 1u64 }
     std.text.char_width(std.text.Char(c))
 }
@@ -75,14 +112,24 @@ priv fn cluster_width_joined(s: str, at: u64, end_raw: u64, is_wide_mode: bool) 
     let has_dev_linker: bool = is_devanagari_virama(c0)
     let should_widen: bool = false
     // Stop strictly at `end` (zero-alloc) so excluded trailing bytes never leak into `base_w`.
-    // Skip `base_w` when starting on a regional indicator: stdlib scores a lone RI as 2, whereas
-    // `scalar_width` scores it as 1; flag pairs and VS16 widen directly in the loop below.
-    let base_w: u64 = if is_wide_mode || is_ri0 { 0u64 } else { std.text.cluster_bounded(s, at, end).width }
+    // Skip `base_w` when starting on a regional indicator or a non-conjoining Hangul filler:
+    // stdlib scores a lone RI as 2 and U+3164/U+FFA0 as 2/1, whereas `scalar_width` scores them
+    // as 1 and 0; flag pairs and VS16 widen directly in the loop below.
+    let base_end: u64 = at
+    let base_w: u64 = 0
+    if !is_wide_mode && !is_ri0 && !is_hangul_filler(c0) {
+        let base = std.text.cluster_bounded(s, at, end)
+        base_end = base.end
+        base_w = base.width
+    }
     let i: u64 = at + d0.len
     while i < end {
         let d: std.text.Decoded = std.text.decode_char_bounded(s, i, end)
         if d.len == 0u64 { break }
         let c: u32 = d.c
+        // `std.text.cluster_bounded` widens `Prepend` + `U+3164` to 2; drop `base_w` only when
+        // the filler sits inside that first cluster so a trailing filler after a ZWJ emoji keeps 2.
+        if i < base_end && is_hangul_filler(c) { base_w = 0 }
         let cw: u64 = scalar_width(c)
         if is_wide_mode && cw > 0u64 && !is_fitzpatrick(c)
             && !(has_linker && c == 0x0930u32) && !(is_hangul_l && c == 0x1160u32) {
