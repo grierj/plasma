@@ -118,7 +118,7 @@ Twenty ad-hoc font sizes collapse into an **8-step semantic scale** (never below
 ### Control Height Tiers
 | Token | Height | Usage |
 | :--- | ---: | :--- |
-| `CTRL_SM` | `28pt` | Compact buttons, toolbar icons, close `"x"` buttons (`28×28`), segmented pills, inline actions |
+| `CTRL_SM` | `28pt` | Compact buttons, toolbar icons, close `"X"` buttons (`28×28`), segmented pills, inline actions |
 | `CTRL_MD` | `32pt` | Default buttons, sidebar room rows (`34–36pt` single-line), standard modal inputs |
 | `CTRL_LG` | `40pt` | Primary search/explore inputs, login inputs, hero CTAs, rail bottom buttons (`40×40`) |
 

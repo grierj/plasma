@@ -215,6 +215,15 @@ fn refresh_field_chrome_host_text(decl: ui.engine.Decl, fields: [ui.engine.Field
 /// Caps per-frame selection highlight rects for a multiline field so `shown.field_paints`
 /// never grows past its pre-reserved `sub_cap(cap, 16, cap * 2)` floor.
 priv const MAX_ML_SEL_RECTS: u64 = 12u64
+priv const MAX_ML_SQUIGGLES: u64 = 24u64
+
+@budget(max_heap_allocs: 0)
+priv fn has_field_underlines(underlines: [ui.engine.FieldUnderline], node_ix: u32) -> bool {
+    for ul in underlines {
+        if ul.node == node_ix && ul.end > ul.start { return true }
+    }
+    false
+}
 
 @budget(max_heap_allocs: 0)
 priv fn ml_step_cluster(bytes: [u8], base: u64, pos: u64, para_end: u64) -> u64 {
@@ -447,13 +456,16 @@ priv fn paint_multiline_field_chrome<T: ui.engine.TextSystem>(
     text: T, font: ui.Font, lh: f32, buf: Vec<u8>, base: u64, avail: u64,
     node: ui.Id, node_ix: u32, at: ui.Rect, tr: ui.Rect,
     sel_lo: u64, sel_hi: u64, caret_pos: u64,
-    underline_lo: u64, underline_hi: u64, draw_caret: bool,
+    underline_lo: u64, underline_hi: u64, draw_caret: bool, is_focused: bool,
+    underlines: [ui.engine.FieldUnderline], has_squiggles: bool,
     caret_color: ui.Color, selection_color: ui.Color,
     u16_lo: u32, u16_hi: u32, mut shown: ui.engine.Shown, mut eph: ui.engine.Ephemera
 ) needs { HostTextOps } {
     if tr.w <= 0.0 {
-        eph.field_scroll_id = node
-        eph.field_scroll_y = 0.0
+        if is_focused {
+            eph.field_scroll_id = node
+            eph.field_scroll_y = 0.0
+        }
         return
     }
     let wrapped = tr.h > font.effective_pt() * ui.engine.RUN_WRAP_HEIGHT_RATIO
@@ -499,7 +511,7 @@ priv fn paint_multiline_field_chrome<T: ui.engine.TextSystem>(
     }
     let caret_top = if wrapped { caret_line_idx.to_f32() * lh } else { 0.0 }
     let caret_bot = caret_top + caret_h
-    let scroll_y: f32 = if wrapped && max_scroll > 0.0 {
+    let scroll_y: f32 = if is_focused && wrapped && max_scroll > 0.0 {
         let s = field_clamp_f32(prev_scroll, 0.0, max_scroll)
         let s2 = if caret_top < s {
             caret_top
@@ -509,11 +521,15 @@ priv fn paint_multiline_field_chrome<T: ui.engine.TextSystem>(
             s
         }
         field_clamp_f32(s2, 0.0, max_scroll)
+    } else if !is_focused && wrapped && max_scroll > 0.0 {
+        field_clamp_f32(prev_scroll, 0.0, max_scroll)
     } else {
         0.0
     }
-    eph.field_scroll_id = node
-    eph.field_scroll_y = scroll_y
+    if is_focused {
+        eph.field_scroll_id = node
+        eph.field_scroll_y = scroll_y
+    }
     if scroll_y > 0.0 {
         let min_h = std.num.max<f32>(content_h + 4.0, tr.h + scroll_y + 4.0)
         shown.field_slides.push(ui.engine.TextSlide {
@@ -525,10 +541,11 @@ priv fn paint_multiline_field_chrome<T: ui.engine.TextSystem>(
             min_h
         })
     }
-    // Pass 2 (only when a selection or IME underline exists): emit rects shifted by `-scroll_y`
+    // Pass 2 (selection, IME underline, or spellcheck squiggles): emit rects shifted by `-scroll_y`
     // and vertically clipped to `[oy, oy + tr.h]`.
-    if sel_lo < sel_hi || underline_lo < underline_hi {
+    if (is_focused && (sel_lo < sel_hi || underline_lo < underline_hi)) || has_squiggles {
         let sel_rects: u64 = 0u64
+        let sq_rects: u64 = 0u64
         let line_idx: u64 = 0u64
         let sp0: u64 = 0u64
         loop {
@@ -545,7 +562,7 @@ priv fn paint_multiline_field_chrome<T: ui.engine.TextSystem>(
                 let ry0 = std.num.max<f32>(ly, oy)
                 let ry1 = std.num.min<f32>(ly + caret_h, oy + tr.h)
                 let vis_line = ry1 > ry0
-                if sel_lo < sel_hi && vis_line && sel_rects < MAX_ML_SEL_RECTS {
+                if is_focused && sel_lo < sel_hi && vis_line && sel_rects < MAX_ML_SEL_RECTS {
                     let ov_lo = if sel_lo > cur { sel_lo } else { cur }
                     let ov_hi = if sel_hi < l1 { sel_hi } else { l1 }
                     let crosses_nl = l1 == sp1 && sp1 < avail && sel_lo <= sp1 && sel_hi > sp1
@@ -563,7 +580,7 @@ priv fn paint_multiline_field_chrome<T: ui.engine.TextSystem>(
                         }
                     }
                 }
-                if underline_lo < underline_hi && vis_line && sel_rects < MAX_ML_SEL_RECTS {
+                if is_focused && underline_lo < underline_hi && vis_line && sel_rects < MAX_ML_SEL_RECTS {
                     let uo_lo = if underline_lo > cur { underline_lo } else { cur }
                     let uo_hi = if underline_hi < l1 { underline_hi } else { l1 }
                     if uo_hi > uo_lo {
@@ -582,6 +599,31 @@ priv fn paint_multiline_field_chrome<T: ui.engine.TextSystem>(
                         }
                     }
                 }
+                if has_squiggles && vis_line && sq_rects < MAX_ML_SQUIGGLES {
+                    for ul in underlines {
+                        if sq_rects >= MAX_ML_SQUIGGLES { break }
+                        if ul.node != node_ix || ul.end <= ul.start { continue }
+                        let ul_lo = ul.start.to_u64()
+                        let ul_hi = ul.end.to_u64()
+                        let uo_lo = if ul_lo > cur { ul_lo } else { cur }
+                        let uo_hi = if ul_hi < l1 { ul_hi } else { l1 }
+                        if uo_hi > uo_lo {
+                            let ux0 = if uo_lo <= cur { 0.0 } else { ml_span_w(text, font, buf, (base + cur).to_u32(), (uo_lo - cur).to_u32()) }
+                            let ux1 = ml_span_w(text, font, buf, (base + cur).to_u32(), (uo_hi - cur).to_u32())
+                            let uw = ui.nonneg_f32(std.num.min<f32>(ux1, tr.w) - ux0)
+                            let sq_h: f32 = 3.0
+                            let uy = ly + caret_h - 2.0
+                            if uw >= 2.0 && uy >= oy - 1.0 && uy <= oy + tr.h + 1.0 {
+                                shown.field_paints.push(ui.engine.PaintAt {
+                                    node: node_ix
+                                    mark: ui.PaintRect { at: ui.Rect.new(ox + ux0, uy, uw, sq_h), fill: ul.color }
+                                    wavy: true
+                                })
+                                sq_rects += 1u64
+                            }
+                        }
+                    }
+                }
                 line_idx += 1u64
                 if next_cur <= cur || next_cur >= sp1 { break }
                 cur = next_cur
@@ -590,19 +632,21 @@ priv fn paint_multiline_field_chrome<T: ui.engine.TextSystem>(
             sp0 = sp1 + 1u64
         }
     }
-    let caret_x_local = ox + caret_x_off
-    let caret_y_local = oy + caret_top - scroll_y
-    let cx = if at.w >= 1.5 && caret_x_local > at.w - 1.5 { at.w - 1.5 } else if caret_x_local < 0.0 { 0.0 } else { caret_x_local }
-    let cy_max = if tr.h >= caret_h { oy + tr.h - caret_h } else { oy }
-    let cy = field_clamp_f32(caret_y_local, oy, cy_max)
-    if draw_caret {
-        shown.field_paints.push(ui.engine.PaintAt {
-            node: node_ix
-            mark: ui.PaintRect { at: ui.Rect.new(cx, cy, 1.5, caret_h), fill: caret_color }
-            caret_ink: true
-        })
+    if is_focused {
+        let caret_x_local = ox + caret_x_off
+        let caret_y_local = oy + caret_top - scroll_y
+        let cx = if at.w >= 1.5 && caret_x_local > at.w - 1.5 { at.w - 1.5 } else if caret_x_local < 0.0 { 0.0 } else { caret_x_local }
+        let cy_max = if tr.h >= caret_h { oy + tr.h - caret_h } else { oy }
+        let cy = field_clamp_f32(caret_y_local, oy, cy_max)
+        if draw_caret {
+            shown.field_paints.push(ui.engine.PaintAt {
+                node: node_ix
+                mark: ui.PaintRect { at: ui.Rect.new(cx, cy, 1.5, caret_h), fill: caret_color }
+                caret_ink: true
+            })
+        }
+        shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + cy, 1.5, caret_h), u16_lo, u16_hi)
     }
-    shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + cy, 1.5, caret_h), u16_lo, u16_hi)
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
@@ -673,7 +717,17 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
             let lh = ml_line_h_of(text, run_font)
             let adv = ml_measure_adv(text, run_font, decl.bytes, text_at, avail)
             shown.field_metrics.push(ui.engine.FieldMetrics { node: f.node, line_h: lh, char_adv: adv })
-            if !focused { continue }
+            let uls = decl.field_underlines.view_of()
+            let has_sq = has_field_underlines(uls, f.node)
+            if !focused {
+                if has_sq {
+                    paint_multiline_field_chrome(text, run_font, lh, decl.bytes, text_at.to_u64(), avail.to_u64(),
+                        f.id, f.node, at, tr, 0u64, 0u64, 0u64,
+                        0u64, 0u64, false, false, uls, true,
+                        caret_color, selection_color, 0u32, 0u32, mut shown, mut eph)
+                }
+                continue
+            }
             seen_ml_scroll = true
             if pre_info is .Some((plen, p_cs, p_ce)) {
                 let base = text_at.to_u64()
@@ -693,7 +747,7 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
                 let u16_hi = if lo == hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), hi.to_u64(), hi.to_u64()) }
                 paint_multiline_field_chrome(text, run_font, lh, shown.field_text, 0u64, comp_len.to_u64(),
                     f.id, f.node, at, tr, clause_lo.to_u64(), clause_hi.to_u64(), clause_hi.to_u64(),
-                    lo.to_u64(), mark_hi.to_u64(), clause_lo == clause_hi,
+                    lo.to_u64(), mark_hi.to_u64(), clause_lo == clause_hi, true, uls, false,
                     caret_color, selection_color, u16_lo, u16_hi, mut shown, mut eph)
                 continue
             }
@@ -702,7 +756,7 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
             let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
             paint_multiline_field_chrome(text, run_font, lh, decl.bytes, text_at.to_u64(), avail.to_u64(),
                 f.id, f.node, at, tr, sel_lo.to_u64(), sel_hi.to_u64(), caret_clamped.to_u64(),
-                0u64, 0u64, true, caret_color, selection_color, u16_lo, u16_hi, mut shown, mut eph)
+                0u64, 0u64, true, true, uls, has_sq, caret_color, selection_color, u16_lo, u16_hi, mut shown, mut eph)
             continue
         }
         let room = if tr.w > 1.5 { tr.w - 1.5 } else { 0.0 }

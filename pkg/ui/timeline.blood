@@ -1,10 +1,11 @@
 namespace plasma.ui
 
-/// One inline text span, optionally linked to a validated `http://` or `https://` URL.
+/// One inline text span, optionally linked to an external URL or resolved Matrix user mention.
 @derive(Eq, Show)
 pub struct TextSeg {
     pub text: str
     pub url: Option<str> = .None
+    pub mention_user_id: Option<str> = .None
 }
 
 priv struct PackedLine {
@@ -38,11 +39,233 @@ priv fn trim_trailing_newlines(raw: str) -> str {
 priv fn push_seg_merged(mut line: Vec<TextSeg>, text: str, url: Option<str>) {
     if text.is_empty() { return }
     let n = line.len()
-    if n > 0 && line[n - 1].url == url {
+    if n > 0 && line[n - 1].url == url && line[n - 1].mention_user_id.is_none() {
         line[n - 1].text.push(text)
     } else {
-        line.push(TextSeg { text: text.clone(), url: url.clone() })
+        line.push(TextSeg { text: text.clone(), url: url.clone(), mention_user_id: .None })
     }
+}
+
+priv fn push_seg_merged_full(mut line: Vec<TextSeg>, seg: TextSeg) {
+    if seg.text.is_empty() { return }
+    let n = line.len()
+    if seg.mention_user_id.is_none() && n > 0 && line[n - 1].url == seg.url && line[n - 1].mention_user_id.is_none() {
+        line[n - 1].text.push(seg.text)
+    } else {
+        line.push(seg.clone())
+    }
+}
+
+priv fn is_mention_mxid_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.' || b == '_' || b == '=' || b == '/' || b == '-' || b == '+' || b == ':' || b == '[' || b == ']'
+}
+
+priv fn is_mention_boundary_byte(b: u8) -> bool {
+    !((b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_' || b == '.' || b == '-')
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn percent_decode_ascii(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw.byte(i) == '%' && i + 2 < n {
+            if hex_nibble(raw.byte(i + 1)) is .Some(hi) && hex_nibble(raw.byte(i + 2)) is .Some(lo) {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn matrix_to_user_id_from_url(url: str) -> Option<str> {
+    let prefix = "https://matrix.to/#/"
+    if !url.starts_with(prefix) { return .None }
+    let tail_v: view str = url[prefix.len()..]
+    let decoded = percent_decode_ascii(tail_v.to_owned())
+    let end = decoded.len()
+    for i in 0..decoded.len() {
+        if decoded.byte(i) == '?' {
+            end = i
+            break
+        }
+    }
+    let clean_v: view str = decoded[0..end]
+    let uid = clean_v.to_owned()
+    if uid.starts_with("@") && uid.contains(":") && uid.len() >= 4 {
+        .Some(move uid)
+    } else {
+        .None
+    }
+}
+
+/// Extracts `(label, user_id)` mention pairs from Element/Matrix `formatted_body` HTML anchors
+/// (`<a href="https://matrix.to/#/@user:server">Display Name</a>`).
+pub fn extract_formatted_html_mentions(html: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = html.len()
+    let needle = "https://matrix.to/#/"
+    let nlen = needle.len()
+    let i: u64 = 0
+    while i + nlen < n {
+        if html[i..i + nlen] == needle {
+            let href_end = i + nlen
+            while href_end < n {
+                let b = html.byte(href_end)
+                if b == '"' || b == '\'' || b == '>' || b <= 32u8 { break }
+                href_end += 1
+            }
+            let href_v: view str = html[i..href_end]
+            if matrix_to_user_id_from_url(href_v.to_owned()) is .Some(uid) {
+                let tag_close = href_end
+                while tag_close < n && html.byte(tag_close) != '>' { tag_close += 1 }
+                if tag_close < n {
+                    let lbl_start = tag_close + 1
+                    let lbl_end = lbl_start
+                    while lbl_end < n && html.byte(lbl_end) != '<' { lbl_end += 1 }
+                    if lbl_end > lbl_start {
+                        let lbl_v: view str = html[lbl_start..lbl_end]
+                        let label = lbl_v.to_owned().trim()
+                        if !label.is_empty() {
+                            out.push((move label, move uid))
+                        }
+                    }
+                    i = lbl_end
+                    continue
+                }
+            }
+            i = href_end
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn split_text_with_mentions(
+    text: str,
+    html_mentions: [(str, str)],
+    members: [plasma.model.RoomMember],
+    mut out: Vec<TextSeg>,
+) {
+    let n = text.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '@' && (i == 0 || is_mention_boundary_byte(text.byte(i - 1))) {
+            let end = i + 1
+            let colon_pos: Option<u64> = .None
+            while end < n && is_mention_mxid_char(text.byte(end)) {
+                if text.byte(end) == ':' && colon_pos.is_none() {
+                    colon_pos = .Some(end)
+                }
+                end += 1
+            }
+            while end > i + 1 {
+                let lb = text.byte(end - 1)
+                if lb == '.' || lb == ':' || lb == ',' || lb == ';' {
+                    end -= 1
+                } else {
+                    break
+                }
+            }
+            if colon_pos is .Some(cp) && cp > i + 1 && end > cp + 1 {
+                if i > seg_start {
+                    let pre_v: view str = text[seg_start..i]
+                    push_seg_merged(mut out, pre_v.to_owned(), .None)
+                }
+                let uid_v: view str = text[i..end]
+                let uid = uid_v.to_owned()
+                let disp = resolve_member_display_name(members, uid)
+                out.push(TextSeg { text: move disp, url: .None, mention_user_id: .Some(move uid) })
+                seg_start = end
+                i = end
+                continue
+            }
+        }
+        if !html_mentions.is_empty() && (i == 0 || is_mention_boundary_byte(text.byte(i - 1))) {
+            let matched: Option<(str, str)> = .None
+            for hm_i in 0..html_mentions.len() {
+                let (lbl, uid) = html_mentions[hm_i]
+                let llen = lbl.len()
+                if llen > 0 && i + llen <= n && text[i..i + llen] == lbl
+                    && (i + llen == n || is_mention_boundary_byte(text.byte(i + llen))) {
+                    matched = .Some((lbl.clone(), uid.clone()))
+                    break
+                }
+            }
+            if matched is .Some((lbl, uid)) {
+                if i > seg_start {
+                    let pre_v: view str = text[seg_start..i]
+                    push_seg_merged(mut out, pre_v.to_owned(), .None)
+                }
+                let disp = resolve_member_display_name(members, uid)
+                let shown_lbl = if disp == uid { lbl.clone() } else { disp }
+                out.push(TextSeg { text: move shown_lbl, url: .None, mention_user_id: .Some(move uid) })
+                seg_start = i + lbl.len()
+                i = seg_start
+                continue
+            }
+        }
+        i += 1
+    }
+    if seg_start < n {
+        let tail_v: view str = text[seg_start..n]
+        push_seg_merged(mut out, tail_v.to_owned(), .None)
+    }
+}
+
+/// Resolves `@user:server` mentions and `matrix.to` HTML mention anchors into atomic `TextSeg` pills.
+pub fn resolve_mentions_in_lines(
+    raw_lines: Vec<Vec<TextSeg>>,
+    formatted_html: str,
+    members: [plasma.model.RoomMember],
+) -> Vec<Vec<TextSeg>> {
+    let html_mentions = if formatted_html.contains("matrix.to/#/") {
+        extract_formatted_html_mentions(formatted_html)
+    } else {
+        []
+    }
+    let out_lines: Vec<Vec<TextSeg>> = []
+    for li in 0..raw_lines.len() {
+        let row: Vec<TextSeg> = []
+        for si in 0..raw_lines[li].len() {
+            let seg = raw_lines[li][si]
+            if seg.mention_user_id.is_some() {
+                row.push(seg.clone())
+            } else if seg.url is .Some(u) {
+                if matrix_to_user_id_from_url(u) is .Some(uid) {
+                    let disp = resolve_member_display_name(members, uid)
+                    let shown_lbl = if disp == uid && !seg.text.trim().is_empty() { seg.text.clone() } else { disp }
+                    row.push(TextSeg { text: move shown_lbl, url: .None, mention_user_id: .Some(move uid) })
+                } else {
+                    push_seg_merged_full(mut row, seg.clone())
+                }
+            } else {
+                split_text_with_mentions(seg.text, html_mentions.view_of(), members, mut row)
+            }
+        }
+        out_lines.push(move row)
+    }
+    out_lines
 }
 
 priv fn split_bare_urls_into_segs(text: str, mut line: Vec<TextSeg>) {
@@ -511,10 +734,11 @@ pub fn extract_message_links(body: str) -> Vec<MessageLink> {
     out
 }
 
-priv fn lines_have_any_link(lines: [Vec<TextSeg>]) -> bool {
+priv fn lines_have_any_rich_seg(lines: [Vec<TextSeg>], clickable_urls: bool) -> bool {
     for ln in lines {
         for seg in ln {
-            if seg.url.is_some() { return true }
+            if seg.mention_user_id.is_some() { return true }
+            if clickable_urls && seg.url.is_some() { return true }
         }
     }
     false
@@ -531,6 +755,10 @@ priv fn trim_end_spaces(s: str) -> str {
 }
 
 priv fn tokenize_seg_words(seg: TextSeg, mut out: Vec<TextSeg>) {
+    if seg.mention_user_id.is_some() {
+        out.push(seg.clone())
+        return
+    }
     let s = seg.text
     let n = s.len()
     let i: u64 = 0
@@ -542,21 +770,25 @@ priv fn tokenize_seg_words(seg: TextSeg, mut out: Vec<TextSeg>) {
             while i < n && s.byte(i) != ' ' { i += 1 }
         }
         let tok: view str = s[start..i]
-        out.push(TextSeg { text: tok.to_owned(), url: seg.url.clone() })
+        out.push(TextSeg { text: tok.to_owned(), url: seg.url.clone(), mention_user_id: .None })
     }
 }
 
 priv fn flush_packed_row(mut cur: Vec<TextSeg>, mut out: Vec<PackedLine>) {
     if cur.is_empty() { return }
     let last = cur.len() - 1
-    cur[last].text = trim_end_spaces(cur[last].text)
-    if cur[last].text.is_empty() {
-        let _ = (try cur.pop()).ok()
+    if cur[last].mention_user_id.is_none() {
+        cur[last].text = trim_end_spaces(cur[last].text)
+        if cur[last].text.is_empty() {
+            let _ = (try cur.pop()).ok()
+        }
     }
     if !cur.is_empty() {
         out.push(PackedLine { segs: std.mem.replace(mut cur, []), wrap_full: false })
     }
 }
+
+priv const MENTION_PILL_CHROME_W: f32 = 34.0
 
 priv fn pack_inline_lines(
     raw_lines: Vec<Vec<TextSeg>>,
@@ -571,8 +803,12 @@ priv fn pack_inline_lines(
         if raw_line.is_empty() { continue }
         if raw_line.len() == 1 {
             let only = raw_line[0]
-            if only.url.is_none() {
+            if only.url.is_none() && only.mention_user_id.is_none() {
                 packed.push(PackedLine { segs: [only.clone()], wrap_full: true })
+                continue
+            }
+            if only.mention_user_id.is_some() {
+                packed.push(PackedLine { segs: [only.clone()], wrap_full: false })
                 continue
             }
             let w = v.measure_text(only.text, font)
@@ -591,21 +827,22 @@ priv fn pack_inline_lines(
         let cur_w: f32 = 0.0
         for t_ix in 0..tokens.len() {
             let tok = tokens[t_ix]
-            let is_space = tok.text.len() > 0 && tok.text.byte(0) == ' '
+            let is_mention = tok.mention_user_id.is_some()
+            let is_space = !is_mention && tok.text.len() > 0 && tok.text.byte(0) == ' '
             if cur.is_empty() && is_space {
                 continue
             }
-            let tw = v.measure_text(tok.text, font)
+            let tw = v.measure_text(tok.text, font) + (if is_mention { MENTION_PILL_CHROME_W } else { 0.0 })
             if !cur.is_empty() && cur_w + tw > max_w {
                 flush_packed_row(mut cur, mut packed)
                 cur_w = 0.0
                 if is_space { continue }
             }
-            if cur.is_empty() && tw > max_w {
+            if cur.is_empty() && tw > max_w && !is_mention {
                 packed.push(PackedLine { segs: [tok.clone()], wrap_full: true })
                 continue
             }
-            push_seg_merged(mut cur, tok.text, tok.url)
+            push_seg_merged_full(mut cur, tok.clone())
             cur_w += tw
         }
         flush_packed_row(mut cur, mut packed)
@@ -613,8 +850,148 @@ priv fn pack_inline_lines(
     packed
 }
 
-/// Renders text with inline clickable `http://`/`https://` links directly in place when `clickable_urls` is true,
-/// falling back to a single plain `text_box` when disabled or when no valid links are present.
+priv fn draw_inline_mention_pill(
+    key: str,
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
+    uid: str,
+    label: str,
+    cur_x: f32,
+    avail_w: f32,
+    font: ui.Font,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let me_id = current_user_id(s)
+    let is_self = !me_id.is_empty() && uid == me_id
+    let pill_id = v.scope_id().child(key)
+    let is_hovered = v.hover_within(pill_id)
+    let pill_bg = if is_self { p.amber_tint } else { p.accent_tint }
+    let pill_border = if is_self { p.amber } else { p.accent_border }
+    let pill_ink = if is_self { p.amber } else { p.accent }
+    let pill_st = v.style(ui.Style {
+        overlay: is_hovered,
+        blocks_input: false,
+        bg: .Some(pill_bg),
+        hover_bg: .Some(if is_self { p.amber_tint } else { p.hover_bg }),
+        border_w: 1.0,
+        border: .Some(pill_border),
+        corners: .Capsule,
+        radius: R_PILL,
+        pad: ui.Insets { left: SPACE_2, top: SPACE_2, right: SPACE_8, bottom: SPACE_2, specified: true },
+    })
+    let pill_txt_st = v.style(ui.Style {
+        color: .Some(pill_ink),
+        font: ui.Font.sized(std.num.max<f32>(TYPE_UI, font.effective_pt() - 0.5), ui.FACE_SEMIBOLD),
+    })
+    let mem_opt = find_room_member(s, room.room_id, uid)
+    let av_mxc: Option<str> = match mem_opt {
+        .Some(m) => m.avatar_mxc.clone()
+        .None => .None
+    }
+    let pill_lbl = ellipsize(label, 24)
+    let lbl_w = v.measure_text(pill_lbl, ui.Font.sized(std.num.max<f32>(TYPE_UI, font.effective_pt() - 0.5), ui.FACE_SEMIBOLD))
+    let pill_w = lbl_w + MENTION_PILL_CHROME_W
+
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: SPACE_4, style: pill_st }) { mut v =>
+        if is_hovered {
+            let tip_font = ui.Font.sized(TYPE_CAPTION, ui.FACE_MONO)
+            let tip_text = ellipsize(uid, 42)
+            let tip_tw = v.measure_text(tip_text, tip_font)
+            let tip_w = tip_tw + SPACE_16
+            let tip_h: f32 = 24.0
+            let place_right = cur_x + pill_w + tip_w + SPACE_12 <= avail_w
+            let tip_x: f32 = if place_right {
+                pill_w + SPACE_6
+            } else {
+                0.0
+            }
+            let tip_y: f32 = if place_right {
+                -2.0
+            } else {
+                -(tip_h + SPACE_4)
+            }
+            let tip_bg = p.text_primary
+            let tip_ink = contrast_ink_for(tip_bg)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(tip_x, tip_y, tip_w, tip_h),
+                fill: tip_bg,
+                radius: R_SM,
+                border_w: 1.0,
+                border_color: p.border,
+            })
+            let _ = v.paint_text(tip_text, ui.PaintText {
+                at: ui.Rect.new(tip_x + SPACE_8, tip_y + 4.0, tip_tw + SPACE_4, tip_h - 6.0),
+                font: tip_font,
+                color: tip_ink,
+            })
+        }
+        v.on_click(.OpenMemberCard { user_id: uid.clone() })
+        draw_clipped_avatar("av", SPACE_16, SPACE_8, false, user_color(p, uid), p.on_accent, pill_lbl, TYPE_MICRO, lookup_image(s, av_mxc), mut v)
+        v.text("lbl", pill_lbl, pill_txt_st)
+    }
+}
+
+/// Renders text with inline clickable `http://`/`https://` links and display-name mention pills
+/// (hover reveals underlying Matrix ID; click opens Member Profile).
+pub fn draw_inline_linked_text_with_mentions(
+    key: str,
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
+    raw_lines: Vec<Vec<TextSeg>>,
+    flat_text: str,
+    clickable_urls: bool,
+    avail_w: f32,
+    font: ui.Font,
+    plain_st: ui.StyleId,
+    link_st: ui.StyleId,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    if !lines_have_any_rich_seg(raw_lines.view_of(), clickable_urls) {
+        v.text_box(key, flat_text, .Fill, .Hug, plain_st)
+        return
+    }
+    let packed = pack_inline_lines(raw_lines, avail_w, font, mut v)
+    if packed.is_empty() {
+        v.text_box(key, flat_text, .Fill, .Hug, plain_st)
+        return
+    }
+    v.col(key, ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+        for li in 0..packed.len() {
+            let pl = packed[li]
+            if pl.wrap_full && pl.segs.len() == 1 && pl.segs[0].mention_user_id.is_none() {
+                let seg = pl.segs[0]
+                if clickable_urls && seg.url is .Some(u) {
+                    v.text_box("ln_${li}", seg.text, .Fill, .Hug, link_st)
+                    v.on_click(.OpenExternalUrl { url: u.clone() })
+                } else {
+                    v.text_box("ln_${li}", seg.text, .Fill, .Hug, plain_st)
+                }
+            } else {
+                v.row_at("ln", li, ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 0.0 }) { mut v =>
+                    let cur_x: f32 = 0.0
+                    for si in 0..pl.segs.len() {
+                        let seg = pl.segs[si]
+                        if seg.mention_user_id is .Some(uid) {
+                            draw_inline_mention_pill("m_${si}", s, room, uid, seg.text, cur_x, avail_w, font, p, mut v)
+                            cur_x += v.measure_text(seg.text, font) + MENTION_PILL_CHROME_W
+                        } else if clickable_urls && seg.url is .Some(u) {
+                            v.text("s_${si}", seg.text, link_st)
+                            v.on_click(.OpenExternalUrl { url: u.clone() })
+                            cur_x += v.measure_text(seg.text, font)
+                        } else {
+                            v.text("s_${si}", seg.text, plain_st)
+                            cur_x += v.measure_text(seg.text, font)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Backward-compatible wrapper rendering inline links without mention lookup context.
 pub fn draw_inline_linked_text(
     key: str,
     raw_lines: Vec<Vec<TextSeg>>,
@@ -626,7 +1003,7 @@ pub fn draw_inline_linked_text(
     link_st: ui.StyleId,
     mut v: ui.View<PlasmaMsg>,
 ) {
-    if !clickable_urls || !lines_have_any_link(raw_lines.view_of()) {
+    if !clickable_urls || !lines_have_any_rich_seg(raw_lines.view_of(), true) {
         v.text_box(key, flat_text, .Fill, .Hug, plain_st)
         return
     }
@@ -664,6 +1041,8 @@ pub fn draw_inline_linked_text(
 }
 
 priv fn draw_markdown_body(
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
     msg_item: plasma.model.TimelineItem,
     cm: ChatMetrics,
     clickable_urls: bool,
@@ -760,6 +1139,15 @@ priv fn draw_markdown_body(
         bg: .Some(p.border),
     })
 
+    let members_vec: Vec<plasma.model.RoomMember> = match s.snapshot.members_by_room.get_view(room.room_id) {
+        .Some(ms) => {
+            let mv: Vec<plasma.model.RoomMember> = []
+            for m in ms { mv.push(m.clone()) }
+            mv
+        }
+        .None => []
+    }
+    let fmt_html = msg_item.formatted_html ?? ""
     let blocks = parse_markdown_blocks(msg_item.body)
     v.col("md_blocks", ui.Box { w: .Fill, min_w: 0.0, max_w: READABLE_PROSE_MAX_W, gap: cm.block_gap }) { mut v =>
         for b_ix in 0..blocks.len() {
@@ -785,7 +1173,7 @@ priv fn draw_markdown_body(
                         for li in 0..lines.len() {
                             let row: Vec<TextSeg> = []
                             if li == 0 {
-                                row.push(TextSeg { text: em_prefix.clone(), url: .None })
+                                row.push(TextSeg { text: em_prefix.clone(), url: .None, mention_user_id: .None })
                             }
                             for seg in lines[li] {
                                 push_seg_merged(mut row, seg.text.clone(), seg.url.clone())
@@ -796,10 +1184,11 @@ priv fn draw_markdown_body(
                     } else {
                         lines.clone()
                     }
+                    let resolved_lines = resolve_mentions_in_lines(use_lines, fmt_html, members_vec.view_of())
                     let f = if strong_lead { para_strong_font } else { para_font }
                     let pst = if strong_lead { para_strong_st } else { para_st }
                     let lst = if strong_lead { link_strong_st } else { link_st }
-                    draw_inline_linked_text("p_${b_ix}", use_lines, body_txt, clickable_urls, prose_w, f, pst, lst, mut v)
+                    draw_inline_linked_text_with_mentions("p_${b_ix}", s, room, resolved_lines, body_txt, clickable_urls, prose_w, f, pst, lst, p, mut v)
                 }
                 .CodeBlock { lang, code } => {
                     v.col_at("code", b_ix, ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_4, style: code_box_st }) { mut v =>
@@ -812,13 +1201,15 @@ priv fn draw_markdown_body(
                 .Quote { text, lines } => {
                     v.row_at("quote", b_ix, ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_8, align: .Center }) { mut v =>
                         v.stack("rail", ui.Box { w: .Fixed { pt: SPACE_4 }, h: .Fixed { pt: SPACE_20 }, style: quote_rail_st }) { _ => {} }
-                        draw_inline_linked_text("qtxt", lines.clone(), text, clickable_urls, prose_w - SPACE_12, quote_font, quote_txt_st, quote_link_st, mut v)
+                        let resolved_q = resolve_mentions_in_lines(lines.clone(), fmt_html, members_vec.view_of())
+                        draw_inline_linked_text_with_mentions("qtxt", s, room, resolved_q, text, clickable_urls, prose_w - SPACE_12, quote_font, quote_txt_st, quote_link_st, p, mut v)
                     }
                 }
                 .Bullet { marker, text, lines } => {
                     v.row_at("li", b_ix, ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_8, align: .Start }) { mut v =>
                         v.text("mk", marker, bullet_mk_st)
-                        draw_inline_linked_text("itxt", lines.clone(), text, clickable_urls, prose_w - SPACE_24, para_font, para_st, link_st, mut v)
+                        let resolved_b = resolve_mentions_in_lines(lines.clone(), fmt_html, members_vec.view_of())
+                        draw_inline_linked_text_with_mentions("itxt", s, room, resolved_b, text, clickable_urls, prose_w - SPACE_24, para_font, para_st, link_st, p, mut v)
                     }
                 }
                 .Rule => {
@@ -1723,7 +2114,7 @@ pub fn draw_message_body_and_extras(
         if extra_lines > 0 && !is_expanded {
             let short_item = item.clone()
             short_item.body = folded_body
-            draw_markdown_body(short_item, cm, s.prefs.clickable_urls, avail_w, p, mut v)
+            draw_markdown_body(s, room, short_item, cm, s.prefs.clickable_urls, avail_w, p, mut v)
             let fold_btn_st = v.style(ui.Style {
                 border_w: 1.0,
                 border: .Some(p.accent_border),
@@ -1736,7 +2127,7 @@ pub fn draw_message_body_and_extras(
                 v.button_box("fold_btn", more_lbl, .Hug, .Fixed { pt: CTRL_SM }, fold_btn_st, .ToggleExpandLongMessage { event_id: item.event_id.clone() })
             }
         } else {
-            draw_markdown_body(item, cm, s.prefs.clickable_urls, avail_w, p, mut v)
+            draw_markdown_body(s, room, item, cm, s.prefs.clickable_urls, avail_w, p, mut v)
             if extra_lines > 0 {
                 let fold_btn_st = v.style(ui.Style {
                     border_w: 1.0,
@@ -1749,7 +2140,7 @@ pub fn draw_message_body_and_extras(
             }
         }
     } else {
-        draw_markdown_body(item, cm, s.prefs.clickable_urls, avail_w, p, mut v)
+        draw_markdown_body(s, room, item, cm, s.prefs.clickable_urls, avail_w, p, mut v)
     }
     if s.mode is .Slop {
         draw_slop_message_annotations(item, me_id, p, mut v)

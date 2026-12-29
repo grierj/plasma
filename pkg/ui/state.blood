@@ -394,6 +394,7 @@ pub enum PlasmaMsg {
     SetLineSpacing { spacing: f32 }
     ResetTextPrefs
     ToggleClickableUrls
+    ToggleSpellcheck
     OpenExternalUrl { url: str }
     OpenEmojiPicker { event_id: str }
     EmojiQueryChanged(ui.FieldChange)
@@ -632,6 +633,13 @@ pub struct PlasmaUiState {
     pub selected_room_id: Option<str> = .None
     pub collapsed_categories: Set<str> = Set.new()
     pub composer: ui.TextField = ui.TextField {}
+    pub system_dict_sorted: str = ""
+    pub composer_spell_rev: u64 = 0
+    pub composer_spell_room: str = ""
+    pub composer_spell_spans: Vec<SpellSpan> = []
+    pub thread_spell_rev: u64 = 0
+    pub thread_spell_room: str = ""
+    pub thread_spell_spans: Vec<SpellSpan> = []
     pub reply_to: Option<plasma.model.ReplyRef> = .None
     pub editing_event_id: Option<str> = .None
     pub pre_edit_draft: Option<str> = .None
@@ -694,7 +702,7 @@ pub struct PlasmaUiState {
     pub switcher_selected_ix: u64 = 0
     pub autocomplete_selected_ix: u64 = 0
     pub update_status: UpdateStatus = .Idle
-    pub app_version: str = "0.5.1"
+    pub app_version: str = "0.5.2"
     pub workspace_view: WorkspaceView = .Chat
     pub right_panel: RightPanel = .None
     pub settings_section: SettingsSection = .Appearance
@@ -1935,6 +1943,110 @@ priv const SLASH_COMMANDS: [str; 13] = [
     "/nick", "/join", "/leave", "/verify", "/pin", "/search", "/poll",
 ]
 
+/// Enriches the UI state's spellcheck dictionary with system/custom wordlist text.
+pub fn PlasmaUiState.load_system_dictionary(mut s: PlasmaUiState, raw: str) {
+    if raw.is_empty() { return }
+    s.system_dict_sorted = build_sorted_system_dictionary(raw)
+    refresh_composer_spellcheck(mut s)
+    refresh_thread_spellcheck(mut s)
+}
+
+/// Recomputes cached misspelled byte spans for the active main composer draft.
+pub fn refresh_composer_spellcheck(mut s: PlasmaUiState) {
+    let rid = s.selected_room_id ?? ""
+    s.composer_spell_rev = s.composer.rev
+    s.composer_spell_room = rid.clone()
+    if !s.prefs.spellcheck_enabled || s.composer.value.is_empty() {
+        s.composer_spell_spans = []
+        return
+    }
+    let members: Vec<plasma.model.RoomMember> = match s.snapshot.members_by_room.get_view(rid) {
+        .Some(ms) => {
+            let mv: Vec<plasma.model.RoomMember> = []
+            for m in ms { mv.push(m.clone()) }
+            mv
+        }
+        .None => []
+    }
+    s.composer_spell_spans = find_misspelled_spans(s.composer.value, s.system_dict_sorted, members.view_of())
+}
+
+/// Recomputes cached misspelled byte spans for the active thread composer draft.
+pub fn refresh_thread_spellcheck(mut s: PlasmaUiState) {
+    let rid = s.selected_room_id ?? ""
+    s.thread_spell_rev = s.thread_composer.rev
+    s.thread_spell_room = rid.clone()
+    if !s.prefs.spellcheck_enabled || s.thread_composer.value.is_empty() {
+        s.thread_spell_spans = []
+        return
+    }
+    let members: Vec<plasma.model.RoomMember> = match s.snapshot.members_by_room.get_view(rid) {
+        .Some(ms) => {
+            let mv: Vec<plasma.model.RoomMember> = []
+            for m in ms { mv.push(m.clone()) }
+            mv
+        }
+        .None => []
+    }
+    s.thread_spell_spans = find_misspelled_spans(s.thread_composer.value, s.system_dict_sorted, members.view_of())
+}
+
+/// Looks up a member by Matrix user ID in `room_id`'s member roster.
+pub fn find_room_member(s: PlasmaUiState, room_id: str, user_id: str) -> Option<plasma.model.RoomMember> {
+    if s.snapshot.members_by_room.get_view(room_id) is .Some(members) {
+        for i in 0..members.len() {
+            if members[i].user_id == user_id {
+                return .Some(members[i].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the preferred human-readable display name for `user_id` within `members`,
+/// falling back to the localpart (without `@` and homeserver) if no display name is set.
+pub fn resolve_member_display_name(members: [plasma.model.RoomMember], user_id: str) -> str {
+    for i in 0..members.len() {
+        if members[i].user_id == user_id && !members[i].display_name.trim().is_empty() {
+            return members[i].display_name.trim()
+        }
+    }
+    if user_id.starts_with("@") {
+        for ci in 1..user_id.len() {
+            if user_id.byte(ci) == ':' {
+                let v: view str = user_id[1..ci]
+                if !v.is_empty() { return v.to_owned() }
+                break
+            }
+        }
+    }
+    user_id.clone()
+}
+
+priv fn mention_match_rank(display_name: str, user_id: str, q_tail: str) -> Option<u8> {
+    if q_tail.is_empty() { return .Some(0u8) }
+    let name_lo = ascii_lower(display_name)
+    if name_lo.starts_with(q_tail) { return .Some(0u8) }
+    // Word-boundary prefix in display name (e.g. "Aria Chen" matches "chen")
+    for wi in 1..name_lo.len() {
+        if name_lo.byte(wi - 1) == ' ' {
+            let tail: view str = name_lo[wi..]
+            if tail.starts_with(q_tail) { return .Some(1u8) }
+        }
+    }
+    if name_lo.contains(q_tail) { return .Some(2u8) }
+    let uid_lo = ascii_lower(user_id)
+    let local_lo: str = if uid_lo.starts_with("@") {
+        let v: view str = uid_lo[1..]
+        v.to_owned()
+    } else {
+        uid_lo.clone()
+    }
+    if local_lo.starts_with(q_tail) { return .Some(3u8) }
+    if uid_lo.contains(q_tail) { return .Some(4u8) }
+    .None
+}
+
 /// Computes slash-command, `@mention`, or `#channel` autocomplete suggestions for `composer_text`.
 pub fn compute_autocomplete_items(s: PlasmaUiState, composer_text: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -1966,21 +2078,25 @@ pub fn compute_autocomplete_items(s: PlasmaUiState, composer_text: str) -> Vec<s
     let tok = last_token_of(composer_text)
     if tok.starts_with("@") {
         let needle = ascii_lower(tok)
+        let q_tail: str = if needle.len() > 1 {
+            let v: view str = needle[1..]
+            v.to_owned()
+        } else {
+            ""
+        }
         if s.selected_room_id is .Some(rid) {
             if s.snapshot.members_by_room.get_view(rid) is .Some(members) {
-                for i in 0..members.len() {
-                    let uid = members[i].user_id.clone()
-                    let uid_lo = ascii_lower(uid)
-                    let name_lo = ascii_lower(members[i].display_name.clone())
-                    let q_tail: str = if needle.len() > 1 {
-                        let v: view str = needle[1..]
-                        v.to_owned()
-                    } else {
-                        ""
-                    }
-                    if q_tail.is_empty() || uid_lo.contains(q_tail) || name_lo.contains(q_tail) {
-                        out.push(uid.clone())
-                        if out.len() >= 6 { break }
+                // Display-name prefix matches rank ahead of substring and MXID matches.
+                for rank in 0u8..5u8 {
+                    for i in 0..members.len() {
+                        if members[i].membership != .Join { continue }
+                        if mention_match_rank(members[i].display_name, members[i].user_id, q_tail) == .Some(rank) {
+                            let uid = members[i].user_id.clone()
+                            if !out.contains(uid) {
+                                out.push(move uid)
+                                if out.len() >= 6 { return out }
+                            }
+                        }
                     }
                 }
             }

@@ -909,3 +909,49 @@ test "formal proof (production): mentions honor explicit m.mentions, check @room
         }
     }
 }
+
+test "formal proof (production): outgoing mentions emit spec m.mentions and matrix.to display-name formatted_body" {
+    verify.property(.{ name: "outgoing_mentions_spec_wire_format", seed: 702905, trials: 60 }) { mut t =>
+        let names: [str; 4] = ["Mike", "Chris", "Aria Chen", "Devon"]
+        let uids: [str; 4] = [
+            "@totallynotmike:matrix.org",
+            "@ch1a_:matrix.org",
+            "@aria:plasma.chat",
+            "@devon:plasma.chat",
+        ]
+        let pick = t.pick(4)
+        let include_room = t.bool()
+        let can_notify_room = t.bool()
+        let members: Vec<plasma.model.RoomMember> = []
+        for idx in 0..4u64 {
+            members.push(plasma.model.RoomMember {
+                user_id: uids[idx].clone(),
+                display_name: names[idx].clone(),
+                membership: .Join,
+                power_level: 0,
+            })
+        }
+        let body = if include_room {
+            "Hey ${uids[pick]} and @room please check test@example.com"
+        } else {
+            "Hey ${uids[pick]} please check test@example.com"
+        }
+        let content_json = "{${text_fields_with_mentions(body, members.view_of(), can_notify_room)}}"
+        let .Ok(doc) = try document(content_json) else { return false }
+        let root = doc.root()
+        let .Some(fmt_node) = root.get("formatted_body") else { return false }
+        let .Some(fmt) = fmt_node.as_str() else { return false }
+        let expected_link = "<a href=\"https://matrix.to/#/${uids[pick]}\">${names[pick]}</a>"
+        let has_link = fmt.contains(expected_link)
+        let no_email_link = !fmt.contains("matrix.to/#/test@example.com")
+        let .Some(mnode) = root.get("m.mentions") else { return false }
+        let m_str = mnode.encode()
+        let has_uid = m_str.contains(uids[pick])
+        let room_ok = if include_room && can_notify_room {
+            m_str.contains("\"room\":true")
+        } else {
+            !m_str.contains("\"room\":true")
+        }
+        has_link && no_email_link && has_uid && room_ok
+    }
+}

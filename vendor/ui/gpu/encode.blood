@@ -331,7 +331,14 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     ui.engine.grow_vec(mut fb.icons, decl.icons.len() + ghost_icons)
     ui.engine.grow_vec(mut fb.tris, std.num.max<u64>(decl.tris.len(), shown.tris.len()))
     ui.engine.grow_vec(mut fb.images, decl.images.len())
-    ui.engine.grow_vec(mut fb.strokes, std.num.max<u64>(decl.strokes.len(), shown.live.len()))
+    let wavy_strokes_cap: u64 = 0u64
+    for fp in shown.field_paints {
+        if fp.wavy && fp.mark.at.w > 0.0 {
+            let segs = std.num.min<u64>(128u64, (fp.mark.at.w / 2.6).to_u64() + 2u64)
+            wavy_strokes_cap += segs
+        }
+    }
+    ui.engine.grow_vec(mut fb.strokes, std.num.max<u64>(decl.strokes.len(), shown.live.len()) + wavy_strokes_cap)
     let ml_fields: u64 = 0
     for mk in decl.marks { if mk.multiline_field { ml_fields += 1 } }
     let ghost_field_clips: u64 = 0
@@ -1441,6 +1448,10 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
             let item = shown.field_paints[fi]
             fi += 1
             let mark = item.mark
+            if item.wavy {
+                emit_wavy_underline(mark, target, shown, mut bands, mut fb)
+                continue
+            }
             if item.caret_ink && target < shown.style.len() && target < shown.state.len()
                 && shown.style[target].caret_ink is .None {
                 let state = paint_state(shown.state[target], shown.focus_visible)
@@ -1460,4 +1471,49 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
     emit_sidecars_before(decl, shown, theme, gctx, std.u64.MAX, mut bands, mut fb)
     if bands.tris_mixed { stable_partition_base_first(mut fb.tris) { t => ui.canvas.tri_is_overlay(t) } }
     if bands.strokes_mixed { stable_partition_base_first(mut fb.strokes) { s => ui.canvas.stroke_is_overlay(s) } }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_wavy_underline(p: ui.PaintRect, i: u64, s: ui.engine.Shown, mut bands: DrawBands, mut fb: FrameBuffers) {
+    let box = s.presented[i]
+    let alpha = s.alpha[i]
+    if !(box.w > 0.0 && box.h > 0.0 && alpha > 0.0 && alpha <= 1.0 && p.fill.a > 0.0) { return }
+    if !ui.paint_bounds_ok(box) || !ui.paint_bounds_ok(s.clip[i]) { return }
+    let rect = p.at.offset(box.x, box.y)
+    if !(rect.w >= 2.0 && ui.paint_bounds_ok(rect)) { return }
+    let base_r = s.clip_radii_at(i)
+    let (clip, clip_r) = ui.engine.clip_rounded_to(s.clip[i], base_r, box, resolve_corner_radii(s.style[i], box))
+    if !ui.paint_bounds_ok(clip) || !touches_clip(rect, clip, 2.0) { return }
+    let cix = intern_fb_clip(mut fb, clip, clip_r)
+    if cix.to_u64() >= ui.engine.MAX_CLIPS { return }
+    let is_ov = s.style[i].overlay
+    let caps: u32 = ui.CAP_ROUND | (if is_ov { ui.canvas.STROKE_OVERLAY } else { 0u32 })
+    let step: f32 = 2.6
+    let amp: f32 = 1.8
+    let y_mid = rect.y + 1.0
+    let band = band_place_aabb(mut bands, is_ov, RANK_STROKE, rect.x, y_mid - amp - 1.0, rect.right(), y_mid + amp + 1.0, clip)
+    if is_ov {
+        bands.saw_ov_stroke = true
+    } else if bands.saw_ov_stroke {
+        bands.strokes_mixed = true
+    }
+    let x = rect.x
+    let end_x = rect.right()
+    let seg_i: u64 = 0u64
+    while x < end_x && seg_i < 128u64 {
+        let nx = std.num.min<f32>(x + step, end_x)
+        let w_seg = nx - x
+        if w_seg < 0.5 { break }
+        let cx = x + w_seg * 0.5
+        let cy = if (seg_i & 1u64) == 0u64 { y_mid - amp } else { y_mid + amp }
+        let inst = ui.engine.stroke_inst(
+            x, y_mid, cx, cy, nx, y_mid,
+            0.68, w_seg * 1.4,
+            0.0, 1.0, 0.0, 0.0,
+            0u32, ui.engine.STROKE_BEZIER, caps, p.fill, alpha, cix,
+        )
+        fb.strokes.push(inst.with_band(band))
+        x = nx
+        seg_i += 1u64
+    }
 }

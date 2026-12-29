@@ -156,23 +156,36 @@ pub fn draw_shared_composer(
         radius: R_LG,
         pad: ui.Insets.all(SPACE_6),
     })
+    let ac_hdr_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_SEMIBOLD),
+        pad: ui.Insets.xy(SPACE_8, SPACE_2),
+    })
     let ac_item_st = v.style(ui.Style {
         bg: .None,
         hover_bg: .Some(p.hover_bg),
         radius: R_SM,
-        pad: ui.Insets.xy(SPACE_12, SPACE_4),
+        pad: ui.Insets.xy(SPACE_8, SPACE_4),
     })
     let ac_item_sel_st = v.style(ui.Style {
-        bg: .Some(p.accent_tint),
+        bg: .Some(p.active_bg),
         hover_bg: .Some(p.hover_bg),
         border_w: 1.0,
         border: .Some(p.accent_border),
         radius: R_SM,
-        pad: ui.Insets.xy(SPACE_12, SPACE_4),
+        pad: ui.Insets.xy(SPACE_8, SPACE_4),
     })
     let ac_txt_st = v.style(ui.Style {
         color: .Some(p.text_primary),
         font: ui.Font.sized(TYPE_UI, ui.FACE_MONO),
+    })
+    let ac_name_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+    })
+    let ac_mxid_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_MONO),
     })
     let hint_txt_st = v.style(ui.Style {
         color: .Some(p.text_muted),
@@ -196,31 +209,56 @@ pub fn draw_shared_composer(
     v.col(outer_key, ui.Box { w: .Fill, gap: SPACE_6, style: outer_st }) { mut v =>
         if !is_thread && s.show_autocomplete && !s.autocomplete_items.is_empty() {
             let show_ac_hint = avail_w >= 380.0
-            v.col("autocomplete_popup", ui.Box { w: .Fill, max_w: 420.0, gap: SPACE_2, style: ac_card_st }) { mut v =>
+            let is_user_ac = s.autocomplete_items[0].starts_with("@")
+            v.col("autocomplete_popup", ui.Box { w: .Fill, max_w: if is_user_ac { 480.0 } else { 420.0 }, gap: SPACE_2, style: ac_card_st }) { mut v =>
+                if is_user_ac {
+                    v.text("ac_hdr", "Users", ac_hdr_st)
+                }
                 let cap = if s.autocomplete_items.len() > 5 { 5 } else { s.autocomplete_items.len() }
                 let sel_ix = if s.autocomplete_selected_ix < cap { s.autocomplete_selected_ix } else { 0u64 }
                 for ac_i in 0..cap {
                     let item_str = s.autocomplete_items[ac_i]
                     let is_sel = ac_i == sel_ix
-                    let item_cap: u64 = if !show_ac_hint {
-                        28
-                    } else if is_sel {
-                        34
-                    } else {
-                        44
-                    }
+                    let is_user_item = item_str.starts_with("@")
                     v.row_at("ac_item", ac_i, ui.Box {
                         w: .Fill,
-                        h: .Fixed { pt: CTRL_SM },
+                        h: .Fixed { pt: if is_user_item { CTRL_MD } else { CTRL_SM } },
                         align: .Center,
                         gap: SPACE_8,
                         style: if is_sel { ac_item_sel_st } else { ac_item_st },
                     }) { mut v =>
                         v.on_click(.PickAutocomplete { item: item_str.clone() })
-                        v.text("t", ellipsize(item_str, item_cap), ac_txt_st)
-                        if is_sel && show_ac_hint {
+                        if is_user_item {
+                            let mem_opt = find_room_member(s, room.room_id, item_str)
+                            let disp_name = match mem_opt {
+                                .Some(m) if !m.display_name.trim().is_empty() => m.display_name.trim()
+                                _ => {
+                                    let empty_m: Vec<plasma.model.RoomMember> = []
+                                    resolve_member_display_name(empty_m.view_of(), item_str)
+                                }
+                            }
+                            let av_mxc: Option<str> = match mem_opt {
+                                .Some(m) => m.avatar_mxc.clone()
+                                .None => .None
+                            }
+                            draw_clipped_avatar("av", SPACE_20, avatar_radius(SPACE_20), false, user_color(p, item_str), p.on_accent, disp_name, TYPE_MICRO, lookup_image(s, av_mxc), mut v)
+                            v.text("t", ellipsize(disp_name, if show_ac_hint { 20 } else { 14 }), ac_name_st)
                             v.space()
-                            v.text("hint", "Tab / Enter", hint_txt_st)
+                            let mxid_cap: u64 = if !show_ac_hint { 18 } else if is_sel { 26 } else { 32 }
+                            v.text(if is_sel { "hint" } else { "mxid" }, ellipsize(item_str, mxid_cap), ac_mxid_st)
+                        } else {
+                            let item_cap: u64 = if !show_ac_hint {
+                                28
+                            } else if is_sel {
+                                34
+                            } else {
+                                44
+                            }
+                            v.text("t", ellipsize(item_str, item_cap), ac_txt_st)
+                            if is_sel && show_ac_hint {
+                                v.space()
+                                v.text("hint", "Tab / Enter", hint_txt_st)
+                            }
                         }
                     }
                 }
@@ -392,8 +430,27 @@ pub fn draw_shared_composer(
                     }
                 }
 
+                let spell_color = ui.Color.from_rgb(0xff3b30, 1.0)
                 if is_thread {
                     v.multiline_field(input_key, placeholder, s.thread_composer, spec, on_shared_thread_composer_change)
+                    if s.prefs.spellcheck_enabled && !s.thread_composer.value.is_empty() {
+                        let spans: Vec<SpellSpan> = if s.thread_spell_rev == s.thread_composer.rev && s.thread_spell_room == room.room_id {
+                            s.thread_spell_spans.clone()
+                        } else {
+                            let ms: Vec<plasma.model.RoomMember> = match s.snapshot.members_by_room.get_view(room.room_id) {
+                                .Some(list) => {
+                                    let mv: Vec<plasma.model.RoomMember> = []
+                                    for m in list { mv.push(m.clone()) }
+                                    mv
+                                }
+                                .None => []
+                            }
+                            find_misspelled_spans(s.thread_composer.value, s.system_dict_sorted, ms.view_of())
+                        }
+                        for sp in spans {
+                            v.field_squiggle(sp.start, sp.end, spell_color)
+                        }
+                    }
                     if can_post {
                         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendThreadReply)
                     }
@@ -401,6 +458,24 @@ pub fn draw_shared_composer(
                     v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .ThreadComposerNewline)
                 } else {
                     v.multiline_field(input_key, placeholder, s.composer, spec, on_shared_composer_change)
+                    if s.prefs.spellcheck_enabled && !s.composer.value.is_empty() {
+                        let spans: Vec<SpellSpan> = if s.composer_spell_rev == s.composer.rev && s.composer_spell_room == room.room_id {
+                            s.composer_spell_spans.clone()
+                        } else {
+                            let ms: Vec<plasma.model.RoomMember> = match s.snapshot.members_by_room.get_view(room.room_id) {
+                                .Some(list) => {
+                                    let mv: Vec<plasma.model.RoomMember> = []
+                                    for m in list { mv.push(m.clone()) }
+                                    mv
+                                }
+                                .None => []
+                            }
+                            find_misspelled_spans(s.composer.value, s.system_dict_sorted, ms.view_of())
+                        }
+                        for sp in spans {
+                            v.field_squiggle(sp.start, sp.end, spell_color)
+                        }
+                    }
                     if s.show_autocomplete && !s.autocomplete_items.is_empty() {
                         v.on_key(ui.KeyIn.Tab, ui.Mods {}, .AutocompleteConfirm)
                         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .AutocompleteConfirm)

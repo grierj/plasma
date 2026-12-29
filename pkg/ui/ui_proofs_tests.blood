@@ -3125,3 +3125,226 @@ test "phase 3 UI: Calendar Events, Availability Grids, Kanban Task Board, Voice 
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert ui.lint_layout(w, cfg_dark).is_empty()
 }
+
+test "formal proof (production): display-name mention autocomplete, pill resolution, and zero-shift hover MXID tooltip" {
+    // 1. Property proof: display-name prefix ranking, MXID & Element matrix.to pill resolution, email non-collision
+    verify.property(.{ name: "display_name_mention_resolution_and_ranking", seed: 910201, trials: 60 }) { mut t =>
+        let names: [str; 5] = ["Mike", "Chris", "Aria Chen", "Devon Brooks", "Elena"]
+        let mxids: [str; 5] = [
+            "@totallynotmike:matrix.org",
+            "@ch1a_:matrix.org",
+            "@aria:plasma.chat",
+            "@devon:plasma.chat",
+            "@elena99:example.org",
+        ]
+        let pick = t.pick(5)
+        let target_name = names[pick].clone()
+        let target_uid = mxids[pick].clone()
+
+        let s = PlasmaUiState.new_demo(.Dark)
+        let rid = "!hq_general:plasma.chat"
+        s.selected_room_id = .Some(rid.clone())
+        let roster: Vec<plasma.model.RoomMember> = []
+        for idx in 0..5u64 {
+            roster.push(plasma.model.RoomMember {
+                user_id: mxids[idx].clone(),
+                display_name: names[idx].clone(),
+                membership: .Join,
+                power_level: 0,
+            })
+        }
+        s.snapshot.members_by_room.insert(rid.clone(), roster.clone())
+
+        // Autocomplete search by display-name prefix ranks the matching member at slot 0
+        let q_len = if target_name.len() >= 3 { 3u64 } else { target_name.len() }
+        let q_prefix: view str = target_name[0..q_len]
+        let ac_query = "@"
+        ac_query.push(q_prefix.to_owned())
+        let ac = compute_autocomplete_items(s, ac_query)
+        let ac_ok = !ac.is_empty() && ac[0] == target_uid
+
+        // Raw MXID in message body resolves to display name pill with underlying MXID
+        let raw_body = "Hey ${target_uid} check foo@example.com please"
+        let raw_lines = split_plain_lines_with_links(raw_body)
+        let resolved = resolve_mentions_in_lines(raw_lines, "", roster.view_of())
+        let found_mention = false
+        let saw_email_pill = false
+        for ln in resolved {
+            for seg in ln {
+                if seg.mention_user_id is .Some(u) {
+                    if u == target_uid && seg.text == target_name { found_mention = true }
+                    if u.contains("example.com") { saw_email_pill = true }
+                }
+            }
+        }
+
+        // Element-style formatted_body matrix.to link resolves display name back to underlying MXID
+        let el_html = "<a href=\"https://matrix.to/#/${target_uid}\">${target_name}</a>: tis the season"
+        let el_body = "${target_name}: tis the season"
+        let el_lines = resolve_mentions_in_lines(split_plain_lines_with_links(el_body), el_html, roster.view_of())
+        let found_el = false
+        for ln in el_lines {
+            for seg in ln {
+                if seg.mention_user_id is .Some(eu) && eu == target_uid && seg.text == target_name {
+                    found_el = true
+                }
+            }
+        }
+        ac_ok && found_mention && !saw_email_pill && found_el
+    }
+
+    // 2. Live Scene check: pill renders display name, hover reveals MXID with 0.0pt shift, click opens MemberCard
+    let s = PlasmaUiState.new_demo(.Dark)
+    let rid = "!hq_general:plasma.chat"
+    s.selected_room_id = .Some(rid.clone())
+    let roster: Vec<plasma.model.RoomMember> = [
+        plasma.model.RoomMember {
+            user_id: "@totallynotmike:matrix.org",
+            display_name: "Mike",
+            membership: .Join,
+            power_level: 0,
+        },
+        plasma.model.RoomMember {
+            user_id: "@grier:plasma.chat",
+            display_name: "Grier",
+            membership: .Join,
+            power_level: 100,
+        },
+    ]
+    s.snapshot.members_by_room.insert(rid.clone(), move roster)
+    let msg_ev = plasma.model.TimelineItem {
+        event_id: r"$ev_mention_mike",
+        room_id: rid.clone(),
+        sender: "@grier:plasma.chat",
+        sender_name: "Grier",
+        origin_server_ts: 1798500000000,
+        body: "Hey @totallynotmike:matrix.org welcome aboard!",
+        kind: .Text,
+    }
+    s.snapshot.messages_by_room.insert(rid.clone(), [move msg_ev])
+
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let cfg = ui.LayoutLintConfig {
+        theme: active_kit_theme(s),
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW | ui.LINT_CONCENTRIC_RADIUS,
+    }
+    assert ui.lint_layout(w, cfg).is_empty()
+
+    // Locate the rendered mention pill node (`m_1`)
+    let msg_row_id = messages_scroll_id().child("msg_group").index(0)
+    let pill_id = msg_row_id.child("msg_body").child("head_row").child("body_col").child("md_blocks").child("p_0").child("ln").index(0).child("m_1")
+    let row_before = w.rect_of(msg_row_id).get()?
+    let pill_rect = w.rect_of(pill_id).get()?
+    assert pill_rect.w > 20.0 && pill_rect.h > 14.0
+
+    // Hover the mention pill -> tooltip reveals @totallynotmike:matrix.org with 0.0pt row shift
+    let cx = pill_rect.x + pill_rect.w * 0.5
+    let cy = pill_rect.y + pill_rect.h * 0.5
+    w.input_with(mut s, .Move { x: cx, y: cy }, draw, on_scene)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let row_after = w.rect_of(msg_row_id).get()?
+    assert (row_after.y - row_before.y).abs() <= 0.01 && (row_after.h - row_before.h).abs() <= 0.01
+    assert !w.slab.v.decl.paint_texts.is_empty()
+    let saw_mxid_tip = for pt in w.slab.v.decl.paint_texts {
+        let off = pt.byte_off.to_u64()
+        let len = pt.byte_len.to_u64()
+        let slice = std.text.from_utf8_lossy(w.slab.v.decl.bytes[off..off + len])
+        if slice == "@totallynotmike:matrix.org" { break true }
+    } else {
+        false
+    }
+    assert saw_mxid_tip
+    assert ui.lint_layout(w, cfg).is_empty()
+
+    // Click the mention pill -> opens MemberCard for @totallynotmike:matrix.org
+    w.input_with(mut s, .Down { x: cx, y: cy }, draw, on_scene)
+    w.input_with(mut s, .Up { x: cx, y: cy }, draw, on_scene)
+    assert s.modal is .MemberCard { user_id } && user_id == "@totallynotmike:matrix.org"
+}
+
+test "formal proof (production): composer spellcheck spans, exclusions, toggleability, and GPU wavy squiggles" {
+    // 1. Property proof: exact spans, bounds invariants, morphology, exclusions, and system wordlist ingestion
+    verify.property(.{ name: "composer_spellcheck_invariants", seed: 910202, trials: 60 }) { mut t =>
+        let valid_words: [str; 8] = ["correct", "testing", "encrypted", "running", "quickly", "don't", "messages", "plasma"]
+        let bad_words: [str; 6] = ["ntt", "speelled", "qwzxv", "mispelled", "tehre", "blargx"]
+        let vw = valid_words[t.pick(8)]
+        let bw = bad_words[t.pick(6)]
+        let members: Vec<plasma.model.RoomMember> = [
+            plasma.model.RoomMember { user_id: "@ch1a_:matrix.org", display_name: "Chris", membership: .Join, power_level: 0 },
+            plasma.model.RoomMember { user_id: "@grier:plasma.chat", display_name: "Grier", membership: .Join, power_level: 100 },
+        ]
+        // Exclusions: @mentions, URLs, inline code, ALL-CAPS acronyms, numbers, room member display names
+        let text = "${bw} ${vw} @ch1a_:matrix.org https://plasmahq.dev/docs `zzxq` E2EE v0.5.1 Chris"
+        let spans = find_misspelled_spans(text, "", members.view_of())
+        let single_ok = spans.len() == 1u64 && spans[0].start == 0u64 && spans[0].end == bw.len()
+
+        // Verify strict ordering & non-overlap on arbitrary multi-error text
+        let multi = "ntt speelled correct"
+        let mspans = find_misspelled_spans(multi, "", members.view_of())
+        let multi_ok = mspans.len() == 2u64
+            && mspans[0].start == 0u64 && mspans[0].end == 3u64
+            && mspans[1].start == 4u64 && mspans[1].end == 12u64
+        let order_ok = true
+        for si in 0..mspans.len() {
+            if !(mspans[si].start < mspans[si].end && mspans[si].end <= multi.len()) { order_ok = false }
+            if si > 0 && !(mspans[si - 1].end < mspans[si].start) { order_ok = false }
+        }
+
+        // System dictionary ingestion (including Hunspell /flags stripping & deduplication)
+        let extra = build_sorted_system_dictionary("Zebra/SM\n${bw}/S\n123bad\n${bw}\n")
+        let dict_ok = sorted_dict_contains(extra, bw) && find_misspelled_spans("${bw} ${vw}", extra, members.view_of()).is_empty()
+        single_ok && multi_ok && order_ok && dict_ok
+    }
+
+    // 2. Live UI Scene & ToggleSpellcheck check: wavy field_paints appear when ON and disappear when OFF
+    let s = PlasmaUiState.new_demo(.Dark)
+    assert s.prefs.spellcheck_enabled
+    s.composer.set_multiline("ntt speelled correct")
+    refresh_composer_spellcheck(mut s)
+    assert s.composer_spell_spans.len() == 2u64
+
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let wavy_on: u64 = 0u64
+    for fp in w.slab.shown.field_paints {
+        if fp.wavy { wavy_on += 1u64 }
+    }
+    assert wavy_on == 2u64
+
+    // Toggle spellcheck OFF -> saves UiPrefs and removes all wavy squiggles
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    s.actions.clear()
+    on(mut s, .ToggleSpellcheck, mut cmds)
+    assert !s.prefs.spellcheck_enabled
+    assert s.composer_spell_spans.is_empty()
+    let saved_off = for a in s.actions {
+        if a is .SaveUiPrefs { prefs } && !prefs.spellcheck_enabled { break true }
+    } else {
+        false
+    }
+    assert saved_off
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let wavy_off: u64 = 0u64
+    for fp in w.slab.shown.field_paints {
+        if fp.wavy { wavy_off += 1u64 }
+    }
+    assert wavy_off == 0u64
+
+    // Toggle spellcheck back ON -> restores both wavy squiggles
+    on(mut s, .ToggleSpellcheck, mut cmds)
+    assert s.prefs.spellcheck_enabled
+    assert s.composer_spell_spans.len() == 2u64
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let wavy_restored: u64 = 0u64
+    for fp in w.slab.shown.field_paints {
+        if fp.wavy { wavy_restored += 1u64 }
+    }
+    assert wavy_restored == 2u64
+}
