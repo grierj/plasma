@@ -1,4 +1,4 @@
-# Installing Plasma (`v0.5.3`)
+# Installing Plasma (`v0.5.4`)
 
 > **Runbook for AI coding agents & humans.**
 > This file is structured as a deterministic, step-by-step installation guide so an AI agent (Claude Code, Codex, Antigravity, Gemini CLI, Cursor, etc.) can safely install Plasma onto a local machine with minimal guesswork.
@@ -35,19 +35,19 @@ command -v curl tar sha256sum gh blood clang || true
 | Host Check Result | Path to Follow |
 | --- | --- |
 | Linux `x86_64` with **glibc >= 2.38** (Arch/Omarchy, Ubuntu 24.04+, Debian 13+, Fedora 39+, openSUSE Tumbleweed) | **Path A — Prebuilt GitHub Release** (~15 seconds, self-contained single binary with statically linked `bgpu-native`) |
-| Linux `x86_64` with glibc < 2.38, Linux `aarch64`, macOS, or user asked to build from source | **Path B — Build from Source** (Blood `0.0.26` + `bgpu-native` `v0.1.5` or `wgpu-native` v29) |
+| Linux `x86_64` with glibc < 2.38, Linux `aarch64`, macOS, or user asked to build from source | **Path B — Build from Source** (Blood `0.0.28` + `bgpu-native` `v0.1.5` or `wgpu-native` v29) |
 
-*(Note: `v0.5.3` prebuilt binaries are published for Linux `x86_64` only.)*
+*(Note: `v0.5.4` prebuilt binaries are published for Linux `x86_64` only.)*
 
 ---
 
-## Step 2A — Path A: Install Prebuilt Release (`v0.5.3` Linux `x86_64`)
+## Step 2A — Path A: Install Prebuilt Release (`v0.5.4` Linux `x86_64`)
 
 ### 1. Download & verify checksums
 
 ```bash
 set -euo pipefail
-VERSION="v0.5.3"
+VERSION="v0.5.4"
 ARCHIVE="plasma-${VERSION}-linux-x86_64.tar.gz"
 BASE_URL="https://github.com/grierj/plasma/releases/download/${VERSION}"
 TMPDIR_PLASMA="$(mktemp -d /tmp/plasma-install-XXXXXX)"
@@ -125,7 +125,7 @@ Use this path on older glibc, non-`x86_64` Linux, or when building from source i
 
 ### 1. Ensure build prerequisites are present
 
-- **Blood toolchain `0.0.26`** (`blood --version` should report `0.0.26`). Install or update following the official Blood toolchain instructions if missing.
+- **Blood toolchain `0.0.28`** (`blood --version` should report `0.0.28`). Install or update following the official Blood toolchain instructions if missing.
 - **C compiler:** `clang` (`command -v clang`).
 - **`bgpu-native` `v0.1.5`** (pure-Blood WebGPU/Vulkan library, statically linked by `scripts/wgpu-cc`) installed under `$HOME/.local/bgpu-native` (or export `WGPU_NATIVE_PREFIX` to a custom `bgpu-native` or `wgpu-native` v29 prefix):
 
@@ -145,7 +145,7 @@ rm -f /tmp/bgpu-native.zip
 ```bash
 git clone https://github.com/grierj/plasma.git
 cd plasma
-git checkout v0.5.3
+git checkout v0.5.4
 
 PLASMA_RELEASE=1 BLOOD_CC="$PWD/scripts/wgpu-cc" blood build plasma.main -o bin/plasma
 
@@ -202,9 +202,9 @@ If any library is missing or optional desktop features are absent, **ask the use
 Run **all 4 checks** and report their output to the user:
 
 ```bash
-# 1. Confirm binary executes and reports v0.5.3
+# 1. Confirm binary executes and reports v0.5.4
 "$HOME/.local/bin/plasma" --version
-# Expected: plasma 0.5.3 (blood 0.0.26)
+# Expected: plasma 0.5.4 (blood 0.0.28)
 
 # 2. Confirm zero missing shared libraries
 ! ldd "$HOME/.local/bin/plasma" | grep "not found"
