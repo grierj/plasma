@@ -1,0 +1,1256 @@
+namespace plasma.client
+
+priv const UNFURLED_HTML_MAX_BYTES: u64 = 384 * 1024
+priv const UNFURLED_JSON_MAX_BYTES: u64 = 512 * 1024
+priv const UNFURLED_IMAGE_MAX_BYTES: u64 = 2 * 1024 * 1024
+priv const UNFURLED_TIMEOUT_MS: u64 = 4000
+priv const UNFURLED_IMAGE_TIMEOUT_MS: u64 = 4500
+priv const UNFURLED_MAX_REDIRECTS: u64 = 3
+priv const UNFURLED_USER_AGENT: str = "Plasma-Matrix-Client/0.5 (+https://plasmahq.dev)"
+
+priv fn uf_lower(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn uf_url_encode(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let safe = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte(((b >> 4) & 0x0Fu8).to_u64()))
+            out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn uf_format_count(n: u64) -> str {
+    if n >= 1000000 {
+        let whole = n / 1000000
+        let tenths = (n % 1000000) / 100000
+        if tenths > 0 { "${whole}.${tenths}M" } else { "${whole}M" }
+    } else if n >= 1000 {
+        let whole = n / 1000
+        let tenths = (n % 1000) / 100
+        if tenths > 0 { "${whole}.${tenths}K" } else { "${whole}K" }
+    } else {
+        "$n"
+    }
+}
+
+/// Resolves a relative or protocol-relative URL against `base_url`.
+pub fn resolve_relative_url(base_url: str, loc: str) -> str {
+    let trimmed = loc.trim()
+    if trimmed.is_empty() { return "" }
+    let lo = uf_lower(trimmed)
+    if lo.starts_with("https://") || lo.starts_with("http://") {
+        return trimmed
+    }
+    let base_lo = uf_lower(base_url)
+    let scheme_end: u64 = if base_lo.starts_with("https://") {
+        8
+    } else if base_lo.starts_with("http://") {
+        7
+    } else {
+        return ""
+    }
+    let scheme = base_lo[0..scheme_end]
+    if trimmed.starts_with("//") {
+        let rest = trimmed[2..trimmed.len()]
+        return "$scheme$rest"
+    }
+    let auth_end = base_url.len()
+    for i in scheme_end..base_url.len() {
+        let b = base_url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let origin = base_url[0..auth_end]
+    if trimmed.starts_with("/") {
+        return "$origin$trimmed"
+    }
+    // Resolve relative to base directory
+    let path_end = base_url.len()
+    for i in auth_end..base_url.len() {
+        let b = base_url.byte(i)
+        if b == '?' || b == '#' {
+            path_end = i
+            break
+        }
+    }
+    let last_slash = auth_end
+    for i in auth_end..path_end {
+        if base_url.byte(i) == '/' {
+            last_slash = i
+        }
+    }
+    if last_slash > auth_end {
+        let dir = base_url[0..last_slash + 1]
+        "$dir$trimmed"
+    } else {
+        "$origin/$trimmed"
+    }
+}
+
+/// Decodes common HTML named and numeric entities (`&amp;`, `&quot;`, `&#39;`, `&#x1F600;`, etc.).
+pub fn decode_html_entities(raw: str) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw.byte(i) == '&' {
+            let semi: Option<u64> = .None
+            let limit = if i + 12 < n { i + 12 } else { n }
+            for j in (i + 1)..limit {
+                let b = raw.byte(j)
+                if b == ';' {
+                    semi = .Some(j)
+                    break
+                }
+                if b == '&' || b <= 0x20u8 { break }
+            }
+            if semi is .Some(end_pos) && end_pos > i + 1 {
+                let ent = raw[i + 1..end_pos]
+                let decoded: Option<str> = match ent {
+                    "amp" => .Some("&")
+                    "lt" => .Some("<")
+                    "gt" => .Some(">")
+                    "quot" => .Some("\"")
+                    "apos" => .Some("'")
+                    "nbsp" => .Some(" ")
+                    "mdash" => .Some("—")
+                    "ndash" => .Some("–")
+                    "hellip" => .Some("…")
+                    "laquo" => .Some("«")
+                    "raquo" => .Some("»")
+                    "copy" => .Some("©")
+                    "middot" => .Some("·")
+                    _ => {
+                        if ent.starts_with("#x") || ent.starts_with("#X") {
+                            let cp: u32 = 0
+                            let ok = ent.len() > 2
+                            for k in 2..ent.len() {
+                                let hb = ent.byte(k)
+                                let d: u32 = if hb >= '0' && hb <= '9' {
+                                    (hb - '0').to_u32()
+                                } else if hb >= 'a' && hb <= 'f' {
+                                    (hb - 'a' + 10).to_u32()
+                                } else if hb >= 'A' && hb <= 'F' {
+                                    (hb - 'A' + 10).to_u32()
+                                } else {
+                                    ok = false
+                                    break
+                                }
+                                cp = cp * 16 + d
+                                if cp > 0x10FFFFu32 { ok = false; break }
+                            }
+                            if ok && cp >= 0x20u32 { encode_utf8_cp(cp) } else { .None }
+                        } else if ent.starts_with("#") {
+                            let cp: u32 = 0
+                            let ok = ent.len() > 1
+                            for k in 1..ent.len() {
+                                let db = ent.byte(k)
+                                if db < '0' || db > '9' { ok = false; break }
+                                cp = cp * 10 + (db - '0').to_u32()
+                                if cp > 0x10FFFFu32 { ok = false; break }
+                            }
+                            if ok && cp >= 0x20u32 { encode_utf8_cp(cp) } else { .None }
+                        } else {
+                            .None
+                        }
+                    }
+                }
+                if decoded is .Some(rep) {
+                    out.push_str(rep)
+                    i = end_pos + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn encode_utf8_cp(cp: u32) -> Option<str> {
+    if cp >= 0xD800u32 && cp <= 0xDFFFu32 { return .None }
+    let buf = std.bytes.Bytes.new()
+    if cp < 0x80u32 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        buf.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        buf.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        buf.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        return .None
+    }
+    (try buf.to_str()).ok()
+}
+
+priv fn strip_html_tags(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw.byte(i) == '<' {
+            let end = i + 1
+            while end < n && raw.byte(end) != '>' {
+                end += 1
+            }
+            let tag = uf_lower(raw[i + 1..end].clone()).trim()
+            if tag.starts_with("br") || tag == "/p" || tag.starts_with("p ") || tag == "p" {
+                out.push_byte('\n')
+            }
+            i = if end < n { end + 1 } else { n }
+            continue
+        }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    decode_html_entities(out.to_str() ?? "").trim()
+}
+
+/// Sniffs image MIME type from raw file magic bytes (PNG, JPEG, GIF, WebP).
+pub fn sniff_image_mime(data: [u8]) -> Option<str> {
+    if data.len() < 12 { return .None }
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4Eu8 && data[3] == 0x47u8 {
+        return .Some("image/png")
+    }
+    // JPEG: FF D8 FF
+    if data[0] == 0xFFu8 && data[1] == 0xD8u8 && data[2] == 0xFFu8 {
+        return .Some("image/jpeg")
+    }
+    // GIF: GIF87a / GIF89a
+    if data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8' {
+        return .Some("image/gif")
+    }
+    // WebP: RIFF....WEBP
+    if data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
+        && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P'
+    {
+        return .Some("image/webp")
+    }
+    .None
+}
+
+// ── URL Route Extractors (Pure) ─────────────────────────────────────────────
+
+priv fn url_path_segments(url: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lo = uf_lower(url.trim())
+    let start: u64 = if lo.starts_with("https://") { 8 } else if lo.starts_with("http://") { 7 } else { return out }
+    let path_start = url.len()
+    for i in start..url.len() {
+        let b = url.byte(i)
+        if b == '/' {
+            path_start = i + 1
+            break
+        }
+        if b == '?' || b == '#' { return out }
+    }
+    if path_start >= url.len() { return out }
+    let path_end = url.len()
+    for i in path_start..url.len() {
+        let b = url.byte(i)
+        if b == '?' || b == '#' {
+            path_end = i
+            break
+        }
+    }
+    let seg_start = path_start
+    for i in path_start..path_end {
+        if url.byte(i) == '/' {
+            if i > seg_start {
+                out.push(url[seg_start..i].clone())
+            }
+            seg_start = i + 1
+        }
+    }
+    if path_end > seg_start {
+        out.push(url[seg_start..path_end].clone())
+    }
+    out
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Extracts `(screen_name, status_id)` from X/Twitter/FxTwitter/VxTwitter status URLs.
+pub fn parse_x_status_url(url: str) -> Option<(str, str)> {
+    let host = plasma.model.extract_url_host(url)
+    let is_x = host == "x.com" || host == "www.x.com" || host == "mobile.x.com"
+        || host == "twitter.com" || host == "www.twitter.com" || host == "mobile.twitter.com"
+        || host == "fxtwitter.com" || host == "www.fxtwitter.com"
+        || host == "vxtwitter.com" || host == "www.vxtwitter.com"
+        || host == "fixupx.com" || host == "www.fixupx.com"
+        || host == "fixvx.com" || host == "www.fixvx.com"
+    if !is_x { return .None }
+    let segs = url_path_segments(url)
+    // /<user>/status/<id> or /i/web/status/<id>
+    if segs.len() >= 3 && (uf_lower(segs[1]) == "status" || uf_lower(segs[1]) == "statuses") && is_ascii_digits(segs[2]) {
+        return .Some((segs[0].clone(), segs[2].clone()))
+    }
+    if segs.len() >= 4 && uf_lower(segs[0]) == "i" && uf_lower(segs[2]) == "status" && is_ascii_digits(segs[3]) {
+        return .Some(("i", segs[3].clone()))
+    }
+    .None
+}
+
+/// Extracts `(handle, rkey)` from Bluesky post URLs (`bsky.app/profile/<handle>/post/<rkey>`).
+pub fn parse_bluesky_post_url(url: str) -> Option<(str, str)> {
+    let host = plasma.model.extract_url_host(url)
+    if host != "bsky.app" && host != "www.bsky.app" { return .None }
+    let segs = url_path_segments(url)
+    if segs.len() >= 4 && segs[0] == "profile" && segs[2] == "post" && !segs[1].is_empty() && !segs[3].is_empty() {
+        return .Some((segs[1].clone(), segs[3].clone()))
+    }
+    .None
+}
+
+/// Returns true if `url` is a YouTube watch / short / youtu.be video URL.
+pub fn is_youtube_video_url(url: str) -> bool {
+    let host = plasma.model.extract_url_host(url)
+    if host == "youtu.be" || host == "www.youtu.be" {
+        let segs = url_path_segments(url)
+        return !segs.is_empty() && !segs[0].is_empty()
+    }
+    if host == "youtube.com" || host == "www.youtube.com" || host == "m.youtube.com" {
+        let segs = url_path_segments(url)
+        if !segs.is_empty() && (segs[0] == "watch" || segs[0] == "shorts" || segs[0] == "live") {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts `(owner, repo, issue_or_pr_num_opt)` from GitHub repository / issue / PR URLs.
+pub fn parse_github_url(url: str) -> Option<(str, str, Option<str>)> {
+    let host = plasma.model.extract_url_host(url)
+    if host != "github.com" && host != "www.github.com" { return .None }
+    let segs = url_path_segments(url)
+    if segs.len() < 2 { return .None }
+    let owner = segs[0]
+    let repo = segs[1]
+    if owner == "orgs" || owner == "settings" || owner == "notifications" || owner == "explore" || owner == "topics" {
+        return .None
+    }
+    if segs.len() == 2 {
+        return .Some((owner.clone(), repo.clone(), .None))
+    }
+    if segs.len() >= 4 && (segs[2] == "issues" || segs[2] == "pull") && is_ascii_digits(segs[3]) {
+        return .Some((owner.clone(), repo.clone(), .Some(segs[3].clone())))
+    }
+    .None
+}
+
+/// Returns true if `url` is a Reddit post URL (`/r/<sub>/comments/<id>/...`).
+pub fn is_reddit_post_url(url: str) -> bool {
+    let host = plasma.model.extract_url_host(url)
+    let is_rd = host == "reddit.com" || host == "www.reddit.com" || host == "old.reddit.com" || host == "np.reddit.com"
+    if !is_rd { return false }
+    let segs = url_path_segments(url)
+    segs.len() >= 4 && segs[0] == "r" && segs[2] == "comments"
+}
+
+// ── Pure JSON & HTML Parsers ────────────────────────────────────────────────
+
+priv fn j_str(n: std.json.DocNode, key: str) -> str {
+    match n.get(key) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn j_u64(n: std.json.DocNode, key: str) -> u64 {
+    match n.get(key) {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => 0u64
+    }
+}
+
+priv fn j_u32(n: std.json.DocNode, key: str) -> u32 {
+    let v = j_u64(n, key)
+    if v > 16384u64 { 16384u32 } else { v.to_u32() }
+}
+
+/// Parses an `api.fxtwitter.com` JSON response into a rich `LinkPreview`.
+pub fn parse_fxtwitter_json(orig_url: str, raw: str) -> Option<plasma.model.LinkPreview> {
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return .None }
+    let root = doc.root()
+    let tweet = root.get("tweet")?
+    if !tweet.is_object() { return .None }
+
+    let text = j_str(tweet, "text").trim()
+    let title = ""
+    if tweet.get("article") is .Some(art) && art.is_object() {
+        let art_title = j_str(art, "title").trim()
+        let art_prev = j_str(art, "preview_text").trim()
+        if !art_title.is_empty() { title = art_title }
+        if text.is_empty() && !art_prev.is_empty() { text = art_prev }
+    }
+
+    let author_name = ""
+    let author_handle = ""
+    if tweet.get("author") is .Some(au) && au.is_object() {
+        author_name = j_str(au, "name").trim()
+        let sn = j_str(au, "screen_name").trim()
+        if !sn.is_empty() { author_handle = "@$sn" }
+    }
+
+    let published = j_str(tweet, "created_at").trim()
+    // Trim verbose "+0000" suffix if present (e.g. "Mon Dec 29 14:22:01 +0000 2026" -> concise)
+    if published.len() > 20 {
+        published = plasma.model.truncate_utf8_chars(published, 26)
+    }
+
+    let likes = j_u64(tweet, "likes")
+    let retweets = j_u64(tweet, "retweets")
+    let replies = j_u64(tweet, "replies")
+    let mparts: Vec<str> = []
+    if likes > 0 { mparts.push("${uf_format_count(likes)} likes") }
+    if retweets > 0 { mparts.push("${uf_format_count(retweets)} reposts") }
+    if replies > 0 { mparts.push("${uf_format_count(replies)} replies") }
+    let metrics_label = std.text.join(mparts, " · ")
+
+    let media: Vec<plasma.model.LinkPreviewMedia> = []
+    if tweet.get("media") is .Some(mn) && mn.is_object() {
+        if mn.get("photos") is .Some(ph) && ph.is_array() {
+            let it = ph.elems()
+            while it.next(ph) is .Some(el) {
+                if media.len() >= plasma.model.MAX_PREVIEW_MEDIA { break }
+                let murl = j_str(el, "url").trim()
+                if plasma.model.is_public_unfurl_url(murl) {
+                    media.push(plasma.model.LinkPreviewMedia {
+                        url: murl,
+                        width: j_u32(el, "width"),
+                        height: j_u32(el, "height"),
+                        alt: plasma.model.truncate_utf8_chars(j_str(el, "altText").trim(), 200),
+                    })
+                }
+            }
+        }
+        if mn.get("videos") is .Some(vd) && vd.is_array() {
+            let it = vd.elems()
+            while it.next(vd) is .Some(el) {
+                if media.len() >= plasma.model.MAX_PREVIEW_MEDIA { break }
+                let turl = j_str(el, "thumbnail_url").trim()
+                if plasma.model.is_public_unfurl_url(turl) {
+                    media.push(plasma.model.LinkPreviewMedia {
+                        url: turl,
+                        width: j_u32(el, "width"),
+                        height: j_u32(el, "height"),
+                        is_video: true,
+                    })
+                }
+            }
+        }
+    }
+
+    let quote: Option<plasma.model.LinkPreviewQuote> = .None
+    if tweet.get("quote") is .Some(qn) && qn.is_object() {
+        let q_text = j_str(qn, "text").trim()
+        let q_name = ""
+        let q_handle = ""
+        if qn.get("author") is .Some(qau) && qau.is_object() {
+            q_name = j_str(qau, "name").trim()
+            let qsn = j_str(qau, "screen_name").trim()
+            if !qsn.is_empty() { q_handle = "@$qsn" }
+        }
+        let q_url = j_str(qn, "url").trim()
+        if !q_text.is_empty() || !q_name.is_empty() {
+            quote = .Some(plasma.model.LinkPreviewQuote {
+                author_name: plasma.model.truncate_utf8_chars(q_name, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+                author_handle: plasma.model.truncate_utf8_chars(q_handle, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+                body: plasma.model.truncate_utf8_chars(q_text, plasma.model.MAX_PREVIEW_QUOTE_CHARS),
+                url: if plasma.model.is_safe_http_url(q_url) { q_url } else { "" },
+            })
+        }
+    }
+
+    if text.is_empty() && title.is_empty() && media.is_empty() && quote.is_none() {
+        return .None
+    }
+
+    let canon = j_str(tweet, "url").trim()
+    .Some(plasma.model.LinkPreview {
+        url: orig_url.clone(),
+        canonical_url: if plasma.model.is_safe_http_url(canon) { canon } else { "" },
+        kind: .SocialPost,
+        source: .ClientUnfurl,
+        provider: "x",
+        site_name: "X",
+        title: plasma.model.truncate_utf8_chars(title, plasma.model.MAX_PREVIEW_TITLE_CHARS),
+        description: plasma.model.truncate_utf8_chars(text, plasma.model.MAX_PREVIEW_DESC_CHARS),
+        author_name: plasma.model.truncate_utf8_chars(author_name, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+        author_handle: plasma.model.truncate_utf8_chars(author_handle, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+        published_label: published,
+        metrics_label,
+        media: move media,
+        quote: move quote,
+    })
+}
+
+/// Parses an `api.vxtwitter.com` JSON response into a rich `LinkPreview`.
+pub fn parse_vxtwitter_json(orig_url: str, raw: str) -> Option<plasma.model.LinkPreview> {
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let text = j_str(root, "text").trim()
+    let author_name = j_str(root, "user_name").trim()
+    let sn = j_str(root, "user_screen_name").trim()
+    let author_handle = if sn.is_empty() { "" } else { "@$sn" }
+    let likes = j_u64(root, "likes")
+    let retweets = j_u64(root, "retweets")
+    let replies = j_u64(root, "replies")
+    let mparts: Vec<str> = []
+    if likes > 0 { mparts.push("${uf_format_count(likes)} likes") }
+    if retweets > 0 { mparts.push("${uf_format_count(retweets)} reposts") }
+    if replies > 0 { mparts.push("${uf_format_count(replies)} replies") }
+
+    let media: Vec<plasma.model.LinkPreviewMedia> = []
+    if root.get("media_extended") is .Some(marr) && marr.is_array() {
+        let it = marr.elems()
+        while it.next(marr) is .Some(el) {
+            if media.len() >= plasma.model.MAX_PREVIEW_MEDIA { break }
+            let mtype = uf_lower(j_str(el, "type"))
+            let is_vid = mtype == "video" || mtype == "gif"
+            let murl = if is_vid { j_str(el, "thumbnail_url").trim() } else { j_str(el, "url").trim() }
+            if murl.is_empty() { murl = j_str(el, "thumbnail_url").trim() }
+            if plasma.model.is_public_unfurl_url(murl) {
+                let w: u32 = 0
+                let h: u32 = 0
+                if el.get("size") is .Some(sz) && sz.is_object() {
+                    w = j_u32(sz, "width")
+                    h = j_u32(sz, "height")
+                }
+                media.push(plasma.model.LinkPreviewMedia {
+                    url: murl,
+                    width: w,
+                    height: h,
+                    is_video: is_vid,
+                    alt: plasma.model.truncate_utf8_chars(j_str(el, "altText").trim(), 200),
+                })
+            }
+        }
+    }
+
+    let quote: Option<plasma.model.LinkPreviewQuote> = .None
+    if root.get("qrt") is .Some(qn) && qn.is_object() {
+        let q_text = j_str(qn, "text").trim()
+        let q_name = j_str(qn, "user_name").trim()
+        let q_sn = j_str(qn, "user_screen_name").trim()
+        if !q_text.is_empty() || !q_name.is_empty() {
+            quote = .Some(plasma.model.LinkPreviewQuote {
+                author_name: plasma.model.truncate_utf8_chars(q_name, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+                author_handle: if q_sn.is_empty() { "" } else { "@$q_sn" },
+                body: plasma.model.truncate_utf8_chars(q_text, plasma.model.MAX_PREVIEW_QUOTE_CHARS),
+            })
+        }
+    }
+
+    if text.is_empty() && media.is_empty() && quote.is_none() { return .None }
+    .Some(plasma.model.LinkPreview {
+        url: orig_url.clone(),
+        kind: .SocialPost,
+        source: .ClientUnfurl,
+        provider: "x",
+        site_name: "X",
+        description: plasma.model.truncate_utf8_chars(text, plasma.model.MAX_PREVIEW_DESC_CHARS),
+        author_name: plasma.model.truncate_utf8_chars(author_name, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+        author_handle: plasma.model.truncate_utf8_chars(author_handle, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+        published_label: plasma.model.truncate_utf8_chars(j_str(root, "date").trim(), 26),
+        metrics_label: std.text.join(mparts, " · "),
+        media: move media,
+        quote: move quote,
+    })
+}
+
+/// Parses an official `publish.twitter.com/oembed` JSON response into a `LinkPreview`.
+pub fn parse_twitter_oembed_json(orig_url: str, raw: str) -> Option<plasma.model.LinkPreview> {
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let author_name = j_str(root, "author_name").trim()
+    let html = j_str(root, "html")
+    let text = strip_html_tags(html)
+    if text.is_empty() && author_name.is_empty() { return .None }
+    .Some(plasma.model.LinkPreview {
+        url: orig_url.clone(),
+        kind: .SocialPost,
+        source: .ClientUnfurl,
+        provider: "x",
+        site_name: "X",
+        description: plasma.model.truncate_utf8_chars(text, plasma.model.MAX_PREVIEW_DESC_CHARS),
+        author_name: plasma.model.truncate_utf8_chars(author_name, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+    })
+}
+
+/// Parses a Bluesky public ATProto `getPostThread` JSON response into a rich `LinkPreview`.
+pub fn parse_bluesky_thread_json(orig_url: str, raw: str) -> Option<plasma.model.LinkPreview> {
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return .None }
+    let root = doc.root()
+    let thread = root.get("thread")?
+    let post = thread.get("post")?
+    if !post.is_object() { return .None }
+
+    let text = ""
+    let created = ""
+    if post.get("record") is .Some(rec) && rec.is_object() {
+        text = j_str(rec, "text").trim()
+        created = j_str(rec, "createdAt").trim()
+        if created.len() >= 10 { created = created[0..10].clone() }
+    }
+    let author_name = ""
+    let author_handle = ""
+    if post.get("author") is .Some(au) && au.is_object() {
+        author_name = j_str(au, "displayName").trim()
+        let h = j_str(au, "handle").trim()
+        if !h.is_empty() { author_handle = "@$h" }
+        if author_name.is_empty() { author_name = h }
+    }
+
+    let likes = j_u64(post, "likeCount")
+    let reposts = j_u64(post, "repostCount")
+    let replies = j_u64(post, "replyCount")
+    let mparts: Vec<str> = []
+    if likes > 0 { mparts.push("${uf_format_count(likes)} likes") }
+    if reposts > 0 { mparts.push("${uf_format_count(reposts)} reposts") }
+    if replies > 0 { mparts.push("${uf_format_count(replies)} replies") }
+
+    let media: Vec<plasma.model.LinkPreviewMedia> = []
+    let quote: Option<plasma.model.LinkPreviewQuote> = .None
+    if post.get("embed") is .Some(emb) && emb.is_object() {
+        if emb.get("images") is .Some(imgs) && imgs.is_array() {
+            let it = imgs.elems()
+            while it.next(imgs) is .Some(el) {
+                if media.len() >= plasma.model.MAX_PREVIEW_MEDIA { break }
+                let murl = j_str(el, "fullsize").trim()
+                if murl.is_empty() { murl = j_str(el, "thumb").trim() }
+                if plasma.model.is_public_unfurl_url(murl) {
+                    let w: u32 = 0
+                    let h: u32 = 0
+                    if el.get("aspectRatio") is .Some(ar) && ar.is_object() {
+                        w = j_u32(ar, "width")
+                        h = j_u32(ar, "height")
+                    }
+                    media.push(plasma.model.LinkPreviewMedia {
+                        url: murl,
+                        width: w,
+                        height: h,
+                        alt: plasma.model.truncate_utf8_chars(j_str(el, "alt").trim(), 200),
+                    })
+                }
+            }
+        }
+        if emb.get("thumbnail") is .Some(th) {
+            let turl = (th.as_str() ?? "").trim()
+            if media.is_empty() && plasma.model.is_public_unfurl_url(turl) {
+                media.push(plasma.model.LinkPreviewMedia { url: turl, is_video: true })
+            }
+        }
+        if emb.get("external") is .Some(ext) && ext.is_object() && media.is_empty() {
+            let th = j_str(ext, "thumb").trim()
+            if plasma.model.is_public_unfurl_url(th) {
+                media.push(plasma.model.LinkPreviewMedia { url: th })
+            }
+        }
+        if emb.get("record") is .Some(qrec) && qrec.is_object() {
+            let inner = match qrec.get("record") {
+                .Some(rr) if rr.is_object() => rr
+                _ => qrec
+            }
+            let q_text = ""
+            if inner.get("value") is .Some(val) && val.is_object() {
+                q_text = j_str(val, "text").trim()
+            }
+            let q_name = ""
+            let q_handle = ""
+            if inner.get("author") is .Some(qau) && qau.is_object() {
+                q_name = j_str(qau, "displayName").trim()
+                let qh = j_str(qau, "handle").trim()
+                if !qh.is_empty() { q_handle = "@$qh" }
+            }
+            if !q_text.is_empty() || !q_name.is_empty() {
+                quote = .Some(plasma.model.LinkPreviewQuote {
+                    author_name: plasma.model.truncate_utf8_chars(q_name, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+                    author_handle: plasma.model.truncate_utf8_chars(q_handle, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+                    body: plasma.model.truncate_utf8_chars(q_text, plasma.model.MAX_PREVIEW_QUOTE_CHARS),
+                })
+            }
+        }
+    }
+
+    if text.is_empty() && media.is_empty() && quote.is_none() { return .None }
+    .Some(plasma.model.LinkPreview {
+        url: orig_url.clone(),
+        kind: .SocialPost,
+        source: .ClientUnfurl,
+        provider: "bluesky",
+        site_name: "Bluesky",
+        description: plasma.model.truncate_utf8_chars(text, plasma.model.MAX_PREVIEW_DESC_CHARS),
+        author_name: plasma.model.truncate_utf8_chars(author_name, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+        author_handle: plasma.model.truncate_utf8_chars(author_handle, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+        published_label: created,
+        metrics_label: std.text.join(mparts, " · "),
+        media: move media,
+        quote: move quote,
+    })
+}
+
+/// Parses a YouTube oEmbed JSON response into a rich `LinkPreview`.
+pub fn parse_youtube_oembed_json(orig_url: str, raw: str) -> Option<plasma.model.LinkPreview> {
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let title = j_str(root, "title").trim()
+    let author_name = j_str(root, "author_name").trim()
+    let thumb = j_str(root, "thumbnail_url").trim()
+    let media: Vec<plasma.model.LinkPreviewMedia> = []
+    if plasma.model.is_public_unfurl_url(thumb) {
+        media.push(plasma.model.LinkPreviewMedia {
+            url: thumb,
+            width: j_u32(root, "thumbnail_width"),
+            height: j_u32(root, "thumbnail_height"),
+            is_video: true,
+        })
+    }
+    if title.is_empty() && media.is_empty() { return .None }
+    .Some(plasma.model.LinkPreview {
+        url: orig_url.clone(),
+        kind: .Video,
+        source: .ClientUnfurl,
+        provider: "youtube",
+        site_name: "YouTube",
+        title: plasma.model.truncate_utf8_chars(title, plasma.model.MAX_PREVIEW_TITLE_CHARS),
+        author_name: plasma.model.truncate_utf8_chars(author_name, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+        media: move media,
+    })
+}
+
+/// Parses a GitHub REST API repo or issue/PR JSON response into a `LinkPreview`.
+pub fn parse_github_json(orig_url: str, raw: str, is_issue_or_pr: bool) -> Option<plasma.model.LinkPreview> {
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    if is_issue_or_pr {
+        let title = j_str(root, "title").trim()
+        if title.is_empty() { return .None }
+        let num = j_u64(root, "number")
+        let state = j_str(root, "state").trim()
+        let is_pr = root.get("pull_request").is_some()
+        let kind_lbl = if is_pr { "PR" } else { "Issue" }
+        let author = ""
+        if root.get("user") is .Some(u) && u.is_object() {
+            author = j_str(u, "login").trim()
+        }
+        let body = j_str(root, "body").trim()
+        let comments = j_u64(root, "comments")
+        let mparts: Vec<str> = ["$kind_lbl #$num"]
+        if !state.is_empty() { mparts.push(state) }
+        if comments > 0 { mparts.push("$comments comments") }
+        return .Some(plasma.model.LinkPreview {
+            url: orig_url.clone(),
+            kind: .Code,
+            source: .ClientUnfurl,
+            provider: "github",
+            site_name: "GitHub",
+            title: plasma.model.truncate_utf8_chars(title, plasma.model.MAX_PREVIEW_TITLE_CHARS),
+            description: plasma.model.truncate_utf8_chars(body, plasma.model.MAX_PREVIEW_DESC_CHARS),
+            author_name: if author.is_empty() { "" } else { "@$author" },
+            metrics_label: std.text.join(mparts, " · "),
+        })
+    }
+    let full_name = j_str(root, "full_name").trim()
+    if full_name.is_empty() { return .None }
+    let desc = j_str(root, "description").trim()
+    let stars = j_u64(root, "stargazers_count")
+    let forks = j_u64(root, "forks_count")
+    let lang = j_str(root, "language").trim()
+    let mparts: Vec<str> = []
+    if stars > 0 { mparts.push("★ ${uf_format_count(stars)}") }
+    if forks > 0 { mparts.push("${uf_format_count(forks)} forks") }
+    if !lang.is_empty() { mparts.push(lang) }
+    .Some(plasma.model.LinkPreview {
+        url: orig_url.clone(),
+        kind: .Code,
+        source: .ClientUnfurl,
+        provider: "github",
+        site_name: "GitHub",
+        title: plasma.model.truncate_utf8_chars(full_name, plasma.model.MAX_PREVIEW_TITLE_CHARS),
+        description: plasma.model.truncate_utf8_chars(desc, plasma.model.MAX_PREVIEW_DESC_CHARS),
+        metrics_label: std.text.join(mparts, " · "),
+    })
+}
+
+/// Parses a Reddit post `.json` array response into a `LinkPreview`.
+pub fn parse_reddit_json(orig_url: str, raw: str) -> Option<plasma.model.LinkPreview> {
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return .None }
+    let root = doc.root()
+    if !root.is_array() { return .None }
+    let it = root.elems()
+    let first = it.next(root)?
+    let data = first.get("data")?
+    let children = data.get("children")?
+    if !children.is_array() { return .None }
+    let cit = children.elems()
+    let post_wrap = cit.next(children)?
+    let post = post_wrap.get("data")?
+    let title = decode_html_entities(j_str(post, "title").trim())
+    if title.is_empty() { return .None }
+    let sub = j_str(post, "subreddit_name_prefixed").trim()
+    let author = j_str(post, "author").trim()
+    let selftext = decode_html_entities(j_str(post, "selftext").trim())
+    let score = j_u64(post, "score")
+    let comments = j_u64(post, "num_comments")
+    let mparts: Vec<str> = []
+    if score > 0 { mparts.push("${uf_format_count(score)} upvotes") }
+    if comments > 0 { mparts.push("${uf_format_count(comments)} comments") }
+
+    let media: Vec<plasma.model.LinkPreviewMedia> = []
+    let post_url = j_str(post, "url_overridden_by_dest").trim()
+    let post_lo = uf_lower(post_url)
+    if (post_lo.ends_with(".jpg") || post_lo.ends_with(".jpeg") || post_lo.ends_with(".png") || post_lo.ends_with(".webp"))
+        && plasma.model.is_public_unfurl_url(post_url)
+    {
+        media.push(plasma.model.LinkPreviewMedia { url: post_url })
+    } else {
+        let thumb = j_str(post, "thumbnail").trim()
+        if plasma.model.is_public_unfurl_url(thumb) {
+            media.push(plasma.model.LinkPreviewMedia { url: thumb })
+        }
+    }
+
+    .Some(plasma.model.LinkPreview {
+        url: orig_url.clone(),
+        kind: .SocialPost,
+        source: .ClientUnfurl,
+        provider: "reddit",
+        site_name: if sub.is_empty() { "Reddit" } else { sub },
+        title: plasma.model.truncate_utf8_chars(title, plasma.model.MAX_PREVIEW_TITLE_CHARS),
+        description: plasma.model.truncate_utf8_chars(selftext, plasma.model.MAX_PREVIEW_DESC_CHARS),
+        author_name: if author.is_empty() { "" } else { "u/$author" },
+        metrics_label: std.text.join(mparts, " · "),
+        media: move media,
+    })
+}
+
+priv fn parse_html_attr(tag_inner: str, target_attr: str) -> Option<str> {
+    let n = tag_inner.len()
+    let i: u64 = 0
+    while i < n {
+        // Skip whitespace
+        while i < n && tag_inner.byte(i) <= 0x20u8 { i += 1 }
+        if i >= n { break }
+        let name_start = i
+        while i < n {
+            let b = tag_inner.byte(i)
+            if b == '=' || b <= 0x20u8 || b == '/' { break }
+            i += 1
+        }
+        let attr_name = uf_lower(tag_inner[name_start..i].clone())
+        while i < n && tag_inner.byte(i) <= 0x20u8 { i += 1 }
+        let val = ""
+        let has_val = false
+        if i < n && tag_inner.byte(i) == '=' {
+            i += 1
+            while i < n && tag_inner.byte(i) <= 0x20u8 { i += 1 }
+            if i < n {
+                let qch = tag_inner.byte(i)
+                if qch == '"' || qch == '\'' {
+                    i += 1
+                    let vstart = i
+                    while i < n && tag_inner.byte(i) != qch { i += 1 }
+                    val = tag_inner[vstart..i].clone()
+                    if i < n { i += 1 }
+                    has_val = true
+                } else {
+                    let vstart = i
+                    while i < n && tag_inner.byte(i) > 0x20u8 { i += 1 }
+                    val = tag_inner[vstart..i].clone()
+                    has_val = true
+                }
+            }
+        }
+        if has_val && attr_name == target_attr {
+            return .Some(decode_html_entities(val).trim())
+        }
+    }
+    .None
+}
+
+/// Parses OpenGraph / Twitter Card meta tags and `<title>` from HTML bytes/string.
+/// Resolves relative `og:image` paths against `effective_url` (post-redirect) while preserving
+/// `orig_url` on the returned `LinkPreview.url` for message body matching.
+pub fn parse_html_opengraph_resolved(orig_url: str, effective_url: str, html: str) -> Option<plasma.model.LinkPreview> {
+    let base_for_rel = if !effective_url.is_empty() { effective_url } else { orig_url }
+    // Only scan up to 160 KiB to stay fast on massive documents
+    let scan_len = if html.len() > 163840 { 163840 } else { html.len() }
+    let og_title = ""
+    let tw_title = ""
+    let html_title = ""
+    let og_desc = ""
+    let tw_desc = ""
+    let meta_desc = ""
+    let og_site = ""
+    let og_image = ""
+    let tw_image = ""
+    let og_img_alt = ""
+    let og_img_w: u32 = 0
+    let og_img_h: u32 = 0
+    let author = ""
+
+    let i: u64 = 0
+    while i < scan_len {
+        if html.byte(i) == '<' {
+            // Stop scanning once we hit </head> (if we already found anything) or skip <script>/<style>
+            let end = i + 1
+            let in_q: u8 = 0u8
+            while end < scan_len {
+                let b = html.byte(end)
+                if in_q != 0u8 {
+                    if b == in_q { in_q = 0u8 }
+                } else if b == '"' || b == '\'' {
+                    in_q = b
+                } else if b == '>' {
+                    break
+                }
+                end += 1
+            }
+            if end >= scan_len { break }
+            let inner = html[i + 1..end]
+            let inner_trim = inner.trim()
+            let head_lo = uf_lower(if inner_trim.len() > 10 { inner_trim[0..10].clone() } else { inner_trim.clone() })
+            if head_lo.starts_with("/head") {
+                if !og_title.is_empty() || !tw_title.is_empty() || !html_title.is_empty() {
+                    break
+                }
+            } else if head_lo.starts_with("meta") && (inner_trim.len() == 4 || inner_trim.byte(4) <= 0x20u8) {
+                let attrs = if inner_trim.len() > 4 { inner_trim[4..inner_trim.len()].clone() } else { "" }
+                let key = uf_lower(parse_html_attr(attrs, "property") ?? (parse_html_attr(attrs, "name") ?? ""))
+                if !key.is_empty() {
+                    if parse_html_attr(attrs, "content") is .Some(cval) && !cval.is_empty() {
+                        match key {
+                            "og:title" => if og_title.is_empty() { og_title = cval }
+                            "twitter:title" => if tw_title.is_empty() { tw_title = cval }
+                            "og:description" => if og_desc.is_empty() { og_desc = cval }
+                            "twitter:description" => if tw_desc.is_empty() { tw_desc = cval }
+                            "description" => if meta_desc.is_empty() { meta_desc = cval }
+                            "og:site_name" => if og_site.is_empty() { og_site = cval }
+                            "og:image" | "og:image:secure_url" | "og:image:url" => {
+                                if og_image.is_empty() { og_image = resolve_relative_url(base_for_rel, cval) }
+                            }
+                            "twitter:image" | "twitter:image:src" => {
+                                if tw_image.is_empty() { tw_image = resolve_relative_url(base_for_rel, cval) }
+                            }
+                            "og:image:alt" | "twitter:image:alt" => {
+                                if og_img_alt.is_empty() { og_img_alt = cval }
+                            }
+                            "og:image:width" => {
+                                if og_img_w == 0 { og_img_w = parse_u32_simple(cval) }
+                            }
+                            "og:image:height" => {
+                                if og_img_h == 0 { og_img_h = parse_u32_simple(cval) }
+                            }
+                            "author" | "article:author" | "twitter:creator" => {
+                                if author.is_empty() { author = cval }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else if head_lo.starts_with("title") && (inner_trim.len() == 5 || inner_trim.byte(5) <= 0x20u8) && html_title.is_empty() {
+                // Scan until </title>
+                let tstart = end + 1
+                let tend = tstart
+                while tend + 7 < scan_len {
+                    if html.byte(tend) == '<' && html.byte(tend + 1) == '/'
+                        && uf_lower(html[tend + 2..tend + 7].clone()) == "title"
+                    {
+                        break
+                    }
+                    tend += 1
+                }
+                if tend > tstart && tend - tstart <= 600 {
+                    html_title = decode_html_entities(html[tstart..tend].clone()).trim()
+                }
+                i = tend
+                continue
+            }
+            i = end + 1
+            continue
+        }
+        i += 1
+    }
+
+    let final_title = if !og_title.is_empty() { og_title } else if !tw_title.is_empty() { tw_title } else { html_title }
+    let final_desc = if !og_desc.is_empty() { og_desc } else if !tw_desc.is_empty() { tw_desc } else { meta_desc }
+    let final_img = if !og_image.is_empty() { og_image } else { tw_image }
+    let host = plasma.model.extract_url_host(orig_url)
+    let final_site = if !og_site.is_empty() { og_site } else { host.clone() }
+
+    let media: Vec<plasma.model.LinkPreviewMedia> = []
+    if plasma.model.is_public_unfurl_url(final_img) {
+        media.push(plasma.model.LinkPreviewMedia {
+            url: final_img,
+            width: og_img_w,
+            height: og_img_h,
+            alt: plasma.model.truncate_utf8_chars(og_img_alt, 200),
+        })
+    }
+
+    if final_title.is_empty() && final_desc.is_empty() && media.is_empty() {
+        return .None
+    }
+
+    .Some(plasma.model.LinkPreview {
+        url: orig_url.clone(),
+        canonical_url: if effective_url != orig_url && plasma.model.is_safe_http_url(effective_url) { effective_url.clone() } else { "" },
+        kind: .Web,
+        source: .ClientUnfurl,
+        provider: "web",
+        site_name: plasma.model.truncate_utf8_chars(final_site, plasma.model.MAX_PREVIEW_SITE_CHARS),
+        title: plasma.model.truncate_utf8_chars(final_title, plasma.model.MAX_PREVIEW_TITLE_CHARS),
+        description: plasma.model.truncate_utf8_chars(final_desc, plasma.model.MAX_PREVIEW_DESC_CHARS),
+        author_name: plasma.model.truncate_utf8_chars(author, plasma.model.MAX_PREVIEW_AUTHOR_CHARS),
+        media: move media,
+    })
+}
+
+/// Convenience wrapper for `parse_html_opengraph_resolved` when no redirect occurred.
+pub fn parse_html_opengraph(page_url: str, html: str) -> Option<plasma.model.LinkPreview> {
+    parse_html_opengraph_resolved(page_url, page_url, html)
+}
+
+priv fn parse_u32_simple(raw: str) -> u32 {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 6 { return 0u32 }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return 0u32 }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    if acc > 16384u64 { 16384u32 } else { acc.to_u32() }
+}
+
+// ── SSRF-Safe Bounded HTTP Fetcher ──────────────────────────────────────────
+
+priv fn unfurl_http_get(
+    url: str,
+    accept: str,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Option<(str, str, Vec<u8>)> needs { http.Client } {
+    let cur_url = url.trim()
+    let hops: u64 = 0
+    while hops <= UNFURLED_MAX_REDIRECTS {
+        if !plasma.model.is_public_unfurl_url(cur_url) {
+            return .None
+        }
+        let req = http.ClientRequest.new(.Get, cur_url)
+        req.timeout = http.ClientTimeout {
+            connect_ms: 2500,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        }
+        req.max_response_bytes = max_bytes
+        let _ = try req.headers.set("User-Agent", UNFURLED_USER_AGENT)
+        if !accept.is_empty() {
+            let _ = try req.headers.set("Accept", accept)
+        }
+        let .Ok(res) = try http.Client.execute(req) else { return .None }
+        if res.status == 301 || res.status == 302 || res.status == 303 || res.status == 307 || res.status == 308 {
+            let .Some(loc) = res.headers.get("location") else { return .None }
+            let next = resolve_relative_url(cur_url, loc)
+            if !plasma.model.is_public_unfurl_url(next) { return .None }
+            cur_url = move next
+            hops += 1
+            continue
+        }
+        if res.status < 200 || res.status >= 300 {
+            return .None
+        }
+        let ct = res.headers.get("content-type") ?? ""
+        return .Some((cur_url, ct, res.body))
+    }
+    .None
+}
+
+/// Fetches a validated public image thumbnail for a link preview (capped at 2 MiB).
+/// Returns `(mime, bytes, width, height)`.
+pub fn fetch_preview_image_bytes(url: str) -> Option<(str, Vec<u8>, u32, u32)> needs { http.Client } {
+    if !plasma.model.is_public_unfurl_url(url) { return .None }
+    let (_, _, data) = unfurl_http_get(url, "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.5", UNFURLED_IMAGE_MAX_BYTES, UNFURLED_IMAGE_TIMEOUT_MS)?
+    let mime = sniff_image_mime(data.view_of())?
+    let w: u32 = 0
+    let h: u32 = 0
+    if (try image.decode(data.view_of(), image.Caps.default())) is .Ok(img) {
+        w = img.w
+        h = img.h
+    }
+    .Some((mime, move data, w, h))
+}
+
+/// Client-side rich link unfurler with site-aware adapters (X/Twitter, Bluesky, YouTube,
+/// GitHub, Reddit) and bounded OpenGraph HTML fallback. Zero Plasma server required.
+pub fn unfurl_url_rich(url: str) -> Option<plasma.model.LinkPreview> needs { http.Client } {
+    let trimmed = url.trim()
+    if !plasma.model.is_public_unfurl_url(trimmed) { return .None }
+
+    // 1. X / Twitter status posts
+    if parse_x_status_url(trimmed) is .Some((user, status_id)) {
+        let fx_url = "https://api.fxtwitter.com/${uf_url_encode(user)}/status/$status_id"
+        if unfurl_http_get(fx_url, "application/json", UNFURLED_JSON_MAX_BYTES, UNFURLED_TIMEOUT_MS) is .Some((_, _, body)) {
+            if (try body.to_str()).ok() is .Some(raw) {
+                if parse_fxtwitter_json(trimmed, raw) is .Some(lp) { return .Some(lp) }
+            }
+        }
+        let vx_url = "https://api.vxtwitter.com/${uf_url_encode(user)}/status/$status_id"
+        if unfurl_http_get(vx_url, "application/json", UNFURLED_JSON_MAX_BYTES, UNFURLED_TIMEOUT_MS) is .Some((_, _, body)) {
+            if (try body.to_str()).ok() is .Some(raw) {
+                if parse_vxtwitter_json(trimmed, raw) is .Some(lp) { return .Some(lp) }
+            }
+        }
+        let oe_url = "https://publish.twitter.com/oembed?url=${uf_url_encode(trimmed)}&omit_script=true"
+        if unfurl_http_get(oe_url, "application/json", UNFURLED_JSON_MAX_BYTES, UNFURLED_TIMEOUT_MS) is .Some((_, _, body)) {
+            if (try body.to_str()).ok() is .Some(raw) {
+                if parse_twitter_oembed_json(trimmed, raw) is .Some(lp) { return .Some(lp) }
+            }
+        }
+    }
+
+    // 2. Bluesky posts (public ATProto)
+    if parse_bluesky_post_url(trimmed) is .Some((handle, rkey)) {
+        let at_uri = "at://$handle/app.bsky.feed.post/$rkey"
+        let api_url = "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=${uf_url_encode(at_uri)}&depth=0&parentHeight=0"
+        if unfurl_http_get(api_url, "application/json", UNFURLED_JSON_MAX_BYTES, UNFURLED_TIMEOUT_MS) is .Some((_, _, body)) {
+            if (try body.to_str()).ok() is .Some(raw) {
+                if parse_bluesky_thread_json(trimmed, raw) is .Some(lp) { return .Some(lp) }
+            }
+        }
+    }
+
+    // 3. YouTube videos (public oEmbed)
+    if is_youtube_video_url(trimmed) {
+        let oe_url = "https://www.youtube.com/oembed?url=${uf_url_encode(trimmed)}&format=json"
+        if unfurl_http_get(oe_url, "application/json", UNFURLED_JSON_MAX_BYTES, UNFURLED_TIMEOUT_MS) is .Some((_, _, body)) {
+            if (try body.to_str()).ok() is .Some(raw) {
+                if parse_youtube_oembed_json(trimmed, raw) is .Some(lp) { return .Some(lp) }
+            }
+        }
+    }
+
+    // 4. GitHub repositories, issues, and PRs
+    if parse_github_url(trimmed) is .Some((owner, repo, issue_opt)) {
+        let api_url = match issue_opt {
+            .Some(num) => "https://api.github.com/repos/${uf_url_encode(owner)}/${uf_url_encode(repo)}/issues/$num"
+            .None => "https://api.github.com/repos/${uf_url_encode(owner)}/${uf_url_encode(repo)}"
+        }
+        if unfurl_http_get(api_url, "application/vnd.github+json", UNFURLED_JSON_MAX_BYTES, UNFURLED_TIMEOUT_MS) is .Some((_, _, body)) {
+            if (try body.to_str()).ok() is .Some(raw) {
+                if parse_github_json(trimmed, raw, issue_opt.is_some()) is .Some(lp) { return .Some(lp) }
+            }
+        }
+    }
+
+    // 5. Reddit posts
+    if is_reddit_post_url(trimmed) {
+        let clean_rd = trimmed.clone()
+        // Strip query/fragment before appending .json
+        let qpos = clean_rd.len()
+        for i in 0..clean_rd.len() {
+            if clean_rd.byte(i) == '?' || clean_rd.byte(i) == '#' { qpos = i; break }
+        }
+        clean_rd = clean_rd[0..qpos].clone()
+        while clean_rd.ends_with("/") {
+            clean_rd = clean_rd[0..clean_rd.len() - 1].clone()
+        }
+        let rd_json = "$clean_rd.json?raw_json=1"
+        if unfurl_http_get(rd_json, "application/json", UNFURLED_JSON_MAX_BYTES, UNFURLED_TIMEOUT_MS) is .Some((_, _, body)) {
+            if (try body.to_str()).ok() is .Some(raw) {
+                if parse_reddit_json(trimmed, raw) is .Some(lp) { return .Some(lp) }
+            }
+        }
+    }
+
+    // 6. General Web OpenGraph / Twitter Card HTML parser (resolves relative og:image against post-redirect URL)
+    if unfurl_http_get(trimmed, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1", UNFURLED_HTML_MAX_BYTES, UNFURLED_TIMEOUT_MS) is .Some((eff_url, ct, body)) {
+        let ct_lo = uf_lower(ct)
+        if ct_lo.is_empty() || ct_lo.contains("html") || ct_lo.contains("xhtml") || ct_lo.contains("xml") {
+            let html = (try body.to_str()).ok() ?? ""
+            if !html.is_empty() {
+                if parse_html_opengraph_resolved(trimmed, eff_url, html) is .Some(lp) {
+                    return .Some(lp)
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+/// Stateless client-side unfurl + thumbnail fetch suitable for running on a dedicated
+/// background task without blocking Matrix sync/send. Drops external media entries that
+/// fail to download so preview cards never stick on a permanent loading placeholder.
+pub fn unfurl_url_with_media(url: str) -> (Option<plasma.model.LinkPreview>, Vec<(str, Vec<u8>)>) needs { http.Client } {
+    let .Some(lp) = unfurl_url_rich(url) else { return (.None, []) }
+    let blobs: Vec<(str, Vec<u8>)> = []
+    let kept_media: Vec<plasma.model.LinkPreviewMedia> = []
+    for i in 0..lp.media.len() {
+        if kept_media.len() >= plasma.model.MAX_PREVIEW_MEDIA { break }
+        let m = lp.media[i]
+        if plasma.model.is_public_unfurl_url(m.url) {
+            if fetch_preview_image_bytes(m.url) is .Some((mime, data, w, h)) {
+                let m2 = m.clone()
+                if m2.mime.is_empty() { m2.mime = mime }
+                if m2.width == 0 && w > 0 { m2.width = w }
+                if m2.height == 0 && h > 0 { m2.height = h }
+                let ck = plasma.model.preview_media_cache_key(m2.url)
+                blobs.push((ck, data))
+                kept_media.push(m2)
+            }
+        }
+    }
+    lp.media = move kept_media
+    if lp.title.is_empty() && lp.description.is_empty() && lp.media.is_empty() && lp.quote.is_none() {
+        return (.None, [])
+    }
+    (.Some(move lp), move blobs)
+}

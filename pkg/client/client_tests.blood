@@ -1816,3 +1816,161 @@ test "phase 3 Events Hub: encrypted events survive past scrollback window with l
         }
     }
 }
+
+test "rich link unfurler parses X (FxTwitter/VxTwitter/oEmbed), Bluesky, YouTube, GitHub, Reddit, and OpenGraph HTML" {
+    // 1. X / FxTwitter with full post, photo, video, quote tweet, and metrics
+    assert parse_x_status_url("https://x.com/plasmahq/status/1900000000000000001") == .Some(("plasmahq", "1900000000000000001"))
+    assert parse_x_status_url("https://fixupx.com/dev/status/12345?s=20") == .Some(("dev", "12345"))
+    let fx_raw = r#"{"code":200,"tweet":{"url":"https://x.com/plasmahq/status/1900000000000000001","text":"Full multi-sentence X post with all details intact — no 110-char truncation!","created_at":"Mon Dec 29 14:22:01 +0000 2026","likes":1240,"retweets":340,"replies":52,"author":{"name":"Plasma HQ","screen_name":"plasmahq"},"media":{"photos":[{"url":"https://pbs.twimg.com/media/abc.jpg","width":1200,"height":675,"altText":"Obsidian UI"}]},"quote":{"text":"Original quoted post","url":"https://x.com/other/status/99","author":{"name":"Alice","screen_name":"alice"}}}}"#
+    let .Some(fx) = parse_fxtwitter_json("https://x.com/plasmahq/status/1900000000000000001", fx_raw) else { assert false; return }
+    assert fx.kind is .SocialPost
+    assert fx.provider == "x" && fx.site_name == "X"
+    assert fx.author_name == "Plasma HQ" && fx.author_handle == "@plasmahq"
+    assert fx.description.contains("no 110-char truncation")
+    assert fx.metrics_label.contains("1.2K likes") && fx.metrics_label.contains("340 reposts")
+    assert fx.media.len() == 1u64 && fx.media[0].width == 1200u32 && fx.media[0].height == 675u32
+    assert fx.quote is .Some(q) && q.author_handle == "@alice" && q.body == "Original quoted post"
+
+    // 2. X / VxTwitter fallback
+    let vx_raw = r#"{"text":"VxTwitter fallback post","user_name":"Bob","user_screen_name":"bobdev","likes":42,"retweets":5,"media_extended":[{"type":"video","thumbnail_url":"https://pbs.twimg.com/ext_tw_video_thumb/1.jpg","size":{"width":1280,"height":720}}]}"#
+    let .Some(vx) = parse_vxtwitter_json("https://x.com/bobdev/status/2", vx_raw) else { assert false; return }
+    assert vx.author_handle == "@bobdev" && vx.media.len() == 1u64 && vx.media[0].is_video
+
+    // 3. Twitter official oEmbed HTML stripping + entity decoding
+    let oe_raw = r#"{"author_name":"Carol","html":"<blockquote><p>Hello &amp; welcome!<br>Second line &#39;quoted&#39;</p></blockquote>"}"#
+    let .Some(oe) = parse_twitter_oembed_json("https://x.com/carol/status/3", oe_raw) else { assert false; return }
+    assert oe.author_name == "Carol" && oe.description.contains("Hello & welcome!") && oe.description.contains("'quoted'")
+
+    // 4. Bluesky ATProto thread JSON
+    assert parse_bluesky_post_url("https://bsky.app/profile/plasma.dev/post/3k9xyz") == .Some(("plasma.dev", "3k9xyz"))
+    let bsky_raw = r#"{"thread":{"post":{"author":{"displayName":"Plasma","handle":"plasma.dev"},"record":{"text":"Bluesky native unfurling!","createdAt":"2026-12-29T16:00:00Z"},"likeCount":88,"repostCount":12,"embed":{"images":[{"fullsize":"https://cdn.bsky.app/img/feed_fullsize/1.jpeg","alt":"Screenshot","aspectRatio":{"width":1600,"height":900}}]}}}}"#
+    let .Some(bs) = parse_bluesky_thread_json("https://bsky.app/profile/plasma.dev/post/3k9xyz", bsky_raw) else { assert false; return }
+    assert bs.provider == "bluesky" && bs.author_handle == "@plasma.dev" && bs.media.len() == 1u64
+
+    // 5. YouTube oEmbed
+    assert is_youtube_video_url("https://youtu.be/dQw4w9WgXcQ")
+    let yt_raw = r#"{"title":"Blood 0.0.26 Deep Dive","author_name":"Plasma Channel","thumbnail_url":"https://i.ytimg.com/vi/abc/hqdefault.jpg","thumbnail_width":480,"thumbnail_height":360}"#
+    let .Some(yt) = parse_youtube_oembed_json("https://youtu.be/dQw4w9WgXcQ", yt_raw) else { assert false; return }
+    assert yt.kind is .Video && yt.provider == "youtube" && yt.media.len() == 1u64 && yt.media[0].is_video
+
+    // 6. GitHub repo & PR
+    assert parse_github_url("https://github.com/grierj/plasma/pull/7") == .Some(("grierj", "plasma", .Some("7")))
+    let gh_raw = r#"{"full_name":"grierj/plasma","description":"Native GPU Matrix client","stargazers_count":1500,"forks_count":42,"language":"Blood"}"#
+    let .Some(gh) = parse_github_json("https://github.com/grierj/plasma", gh_raw, false) else { assert false; return }
+    assert gh.kind is .Code && gh.title == "grierj/plasma" && gh.metrics_label.contains("1.5K") && gh.metrics_label.contains("Blood")
+
+    // 7. General HTML OpenGraph with relative og:image & HTML entities + redirected effective URL resolution
+    let html = r#"<!doctype html><html><head><title>Fallback Title</title><meta property="og:site_name" content="Plasma Docs"><meta property="og:title" content="Encrypted &amp; Fast"><meta content="Zero-IP-leak previews &#x2728;" property="og:description"><meta property="og:image" content="/assets/hero.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"></head><body></body></html>"#
+    let .Some(og) = parse_html_opengraph_resolved("https://t.co/shortlink", "https://plasmahq.dev/docs/previews", html) else { assert false; return }
+    assert og.url == "https://t.co/shortlink"
+    assert og.canonical_url == "https://plasmahq.dev/docs/previews"
+    assert og.site_name == "Plasma Docs"
+    assert og.title == "Encrypted & Fast"
+    assert og.description.contains("Zero-IP-leak previews")
+    assert og.media.len() == 1u64 && og.media[0].url == "https://plasmahq.dev/assets/hero.png"
+    assert og.media[0].width == 1200u32 && og.media[0].height == 630u32
+
+    // 8. Image magic byte sniffer
+    let png_hdr: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0u8, 0u8, 0u8, 0u8]
+    assert sniff_image_mime(png_hdr.view_of()) == .Some("image/png")
+    let html_bytes: Vec<u8> = [0x3Cu8, 0x68u8, 0x74u8, 0x6Du8, 0x6Cu8, 0x3Eu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert sniff_image_mime(html_bytes.view_of()).is_none()
+}
+
+test "E2EE Option 3 round-trip: sender-embedded dev.plasmahq.link_preview encrypts over Megolm and cleans up on URL removal edit" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_e2ee_lp_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            let alice = PlasmaEngine.open(td.join("a.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(td.join("b.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let (_, room_id) = setup(mut alice, mut bob, HOME)?
+
+            // P0 Privacy Check: draft preview AND E2EE room preview MUST NEVER fall back to homeserver preview_url
+            // (MockHomeserver serves a preview for "https://plasma.chat" on /media/preview_url!)
+            let (draft_hs, _) = alice.fetch_link_preview_with_media(room_id, "https://plasma.chat", true)?
+            assert draft_hs.is_none()
+            let (e2ee_hs, _) = alice.fetch_link_preview_with_media(room_id, "https://plasma.chat", false)?
+            assert e2ee_hs.is_none()
+
+            // Seed room-scoped draft thumbnail PNG bytes so Option 3 uploads encrypted ciphertext to Matrix media!
+            let png_bytes: Vec<u8> = [
+                0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+                0x00u8, 0x00u8, 0x00u8, 0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+            ]
+            let img_ext_url = "https://pbs.twimg.com/media/obsidian_thumb.png"
+            alice.draft_preview_images.insert("$room_id\x00$img_ext_url", ("image/png", png_bytes.clone(), 640u32, 360u32))
+
+            let tweet_url = "https://x.com/plasmahq/status/1900000000000000001"
+            let draft_lp = plasma.model.LinkPreview {
+                url: tweet_url.clone(),
+                kind: .SocialPost,
+                source: .ClientUnfurl,
+                provider: "x",
+                site_name: "X",
+                description: "Full encrypted X post carried right inside Megolm!",
+                author_name: "Plasma HQ",
+                author_handle: "@plasmahq",
+                metrics_label: "99 likes",
+                media: [
+                    plasma.model.LinkPreviewMedia { url: img_ext_url.clone(), width: 640u32, height: 360u32 },
+                    // Uncached tracker URL that cannot be fetched must NOT leak into the E2EE payload!
+                    plasma.model.LinkPreviewMedia { url: "https://tracker.evil/pixel.png" },
+                ],
+            }
+            let ev_id = alice.send_message_with_preview(room_id, "Look at this post: $tweet_url", .None, .Some(draft_lp))?
+            bob.sync_once(0)?
+
+            let b_snap = bob.snapshot()?
+            let msgs = b_snap.messages_by_room.get_cloned(room_id) ?? []
+            let found_lp = false
+            for m in msgs {
+                if m.event_id == ev_id {
+                    assert m.encrypted
+                    if m.link_preview is .Some(lp) {
+                        assert lp.source is .EmbeddedE2ee
+                        assert lp.provider == "x"
+                        assert lp.author_handle == "@plasmahq"
+                        assert lp.description == "Full encrypted X post carried right inside Megolm!"
+                        // Exactly 1 uploaded encrypted thumbnail (tracker dropped!), byte-identical decryption by Bob!
+                        assert lp.media.len() == 1u64
+                        assert lp.media[0].url.starts_with("mxc://")
+                        assert lp.media[0].encrypted_file_json.is_some()
+                        let raw_ct = bob.fetch_media(lp.media[0].url)?
+                        assert raw_ct != png_bytes
+                        let dec_png = bob.fetch_decrypted_media(plasma.model.MediaInfo {
+                            url: lp.media[0].url.clone(),
+                            mime: lp.media[0].mime.clone(),
+                            w: lp.media[0].width,
+                            h: lp.media[0].height,
+                            filename: "preview",
+                            encrypted_file_json: lp.media[0].encrypted_file_json.clone(),
+                        })?
+                        assert dec_png == png_bytes
+                        found_lp = true
+                    }
+                }
+            }
+            assert found_lp
+
+            // Editing the message to remove the URL MUST clear the stale link preview!
+            let _ = alice.edit_message(room_id, ev_id, "Never mind, removed that link")?
+            bob.sync_once(0)?
+            let b_snap2 = bob.snapshot()?
+            let msgs2 = b_snap2.messages_by_room.get_cloned(room_id) ?? []
+            let found_edited = false
+            for m in msgs2 {
+                if m.event_id == ev_id {
+                    assert m.edited
+                    assert m.link_preview.is_none()
+                    found_edited = true
+                }
+            }
+            assert found_edited
+        }
+    }
+}

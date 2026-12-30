@@ -1,0 +1,757 @@
+namespace plasma.model
+
+/// Message content extension key for iMessage/Signal-style E2EE sender-embedded link previews.
+/// Carried inside `m.room.message` content (so it is encrypted inside Megolm in E2EE rooms).
+pub const LINK_PREVIEW_EXT_KEY: str = "dev.plasmahq.link_preview"
+
+pub const MAX_PREVIEW_URL_BYTES: u64 = 2048
+pub const MAX_PREVIEW_TITLE_CHARS: u64 = 300
+pub const MAX_PREVIEW_DESC_CHARS: u64 = 2000
+pub const MAX_PREVIEW_SITE_CHARS: u64 = 80
+pub const MAX_PREVIEW_AUTHOR_CHARS: u64 = 100
+pub const MAX_PREVIEW_META_CHARS: u64 = 120
+pub const MAX_PREVIEW_QUOTE_CHARS: u64 = 500
+pub const MAX_PREVIEW_MEDIA: u64 = 4
+pub const MAX_HIDDEN_LINK_PREVIEW_EVENTS: u64 = 500
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LinkPreviewKind {
+    Web
+    SocialPost
+    Video
+    Code
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LinkPreviewSource {
+    EmbeddedE2ee
+    ClientUnfurl
+    HomeserverProxy
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LinkPreviewRenderDecision {
+    Suppress
+    CollapsedButton
+    ShowCard
+    AutoFetchExternal
+    FetchExternalAndShow
+}
+
+@derive(Eq, Show)
+pub struct LinkPreviewMedia {
+    pub url: str = ""
+    pub encrypted_file_json: Option<str> = .None
+    pub mime: str = ""
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub is_video: bool = false
+    pub alt: str = ""
+}
+
+@derive(Eq, Show)
+pub struct LinkPreviewQuote {
+    pub author_name: str = ""
+    pub author_handle: str = ""
+    pub body: str = ""
+    pub url: str = ""
+}
+
+@derive(Eq, Show)
+pub struct LinkPreview {
+    pub url: str
+    pub canonical_url: str = ""
+    pub kind: LinkPreviewKind = .Web
+    pub source: LinkPreviewSource = .HomeserverProxy
+    pub provider: str = ""
+    pub site_name: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub author_name: str = ""
+    pub author_handle: str = ""
+    pub author_avatar_url: str = ""
+    pub published_label: str = ""
+    pub metrics_label: str = ""
+    pub media: Vec<LinkPreviewMedia> = []
+    pub quote: Option<LinkPreviewQuote> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RoomLinkPreviewOverride {
+    pub room_id: str
+    pub mode: str = "default"
+}
+
+pub fn link_preview_kind_to_str(k: LinkPreviewKind) -> str {
+    match k {
+        .Web => "web"
+        .SocialPost => "social_post"
+        .Video => "video"
+        .Code => "code"
+    }
+}
+
+pub fn parse_link_preview_kind(raw: str) -> LinkPreviewKind {
+    let lo = to_lower_ascii(raw.trim())
+    match lo {
+        "social_post" | "social" | "post" => .SocialPost
+        "video" => .Video
+        "code" | "repo" => .Code
+        _ => .Web
+    }
+}
+
+/// Normalizes a per-room link preview override mode.
+/// Valid values: "default", "always_ask", "auto", "off".
+pub fn normalize_room_link_preview_mode(raw: str) -> str {
+    let lo = to_lower_ascii(raw.trim())
+    if lo == "always_ask" || lo == "ask" {
+        "always_ask"
+    } else if lo == "auto" {
+        "auto"
+    } else if lo == "off" {
+        "off"
+    } else {
+        "default"
+    }
+}
+
+/// Returns the normalized per-room link preview override mode ("default" if unset).
+pub fn room_link_preview_mode(overrides: [RoomLinkPreviewOverride], room_id: str) -> str {
+    if room_id.is_empty() { return "default" }
+    for ov in overrides {
+        if ov.room_id == room_id {
+            return normalize_room_link_preview_mode(ov.mode)
+        }
+    }
+    "default"
+}
+
+/// Updates or clears a per-room link preview override in-place.
+/// Setting "default" removes the override entry so the room inherits global settings.
+pub fn set_room_link_preview_mode(mut overrides: Vec<RoomLinkPreviewOverride>, room_id: str, raw_mode: str) {
+    if room_id.is_empty() { return }
+    let mode = normalize_room_link_preview_mode(raw_mode)
+    let out: Vec<RoomLinkPreviewOverride> = []
+    for ov in overrides {
+        if ov.room_id != room_id && !ov.room_id.is_empty() {
+            let nm = normalize_room_link_preview_mode(ov.mode)
+            if nm != "default" {
+                out.push(RoomLinkPreviewOverride { room_id: ov.room_id.clone(), mode: nm })
+            }
+        }
+    }
+    if mode != "default" {
+        out.push(RoomLinkPreviewOverride { room_id: room_id.clone(), mode })
+    }
+    overrides = move out
+}
+
+/// Pure, provable rendering and fetching policy for a message containing a link.
+///
+/// Guarantees:
+/// 1. Global OFF or channel "off" always returns `.Suppress`.
+/// 2. Explicit user hide (`is_hidden_by_user`) always collapses to `.CollapsedButton` (never auto-fetches).
+/// 3. Channel "always_ask" never auto-displays or auto-fetches without explicit user reveal.
+/// 4. External IP-exposing auto-fetch only occurs when `has_embedded == false` and effective auto-fetch is enabled.
+/// 5. Embedded E2EE previews (`has_embedded == true`) display immediately with zero external fetch
+///    unless suppressed, hidden, or in an "always_ask" channel.
+pub fn resolve_link_preview_policy(
+    prefs: UiPrefs,
+    room_id: str,
+    has_embedded: bool,
+    is_hidden_by_user: bool,
+    is_revealed_by_user: bool,
+    has_cached: bool,
+) -> LinkPreviewRenderDecision {
+    if !prefs.link_previews_enabled {
+        return .Suppress
+    }
+    let room_mode = room_link_preview_mode(prefs.link_preview_room_overrides.view_of(), room_id)
+    if room_mode == "off" {
+        return .Suppress
+    }
+    if is_hidden_by_user {
+        return .CollapsedButton
+    }
+    if is_revealed_by_user {
+        if has_embedded || has_cached {
+            return .ShowCard
+        }
+        return .FetchExternalAndShow
+    }
+    if room_mode == "always_ask" {
+        return .CollapsedButton
+    }
+    if has_embedded {
+        return .ShowCard
+    }
+    let auto_ext = if room_mode == "auto" {
+        true
+    } else {
+        prefs.link_preview_auto_fetch_external
+    }
+    if auto_ext {
+        if has_cached {
+            return .ShowCard
+        }
+        return .AutoFetchExternal
+    }
+    .CollapsedButton
+}
+
+/// Cache key used in UI GPU texture maps for preview images.
+/// `mxc://` URIs keep their native key; external client-fetched preview images are prefixed
+/// so they never collide with Matrix media URIs.
+pub fn preview_media_cache_key(url: str) -> str {
+    if url.starts_with("mxc://") {
+        url.clone()
+    } else if url.is_empty() {
+        ""
+    } else {
+        "lp_ext:$url"
+    }
+}
+
+priv fn lp_is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+/// Truncates `raw` to at most `max_chars` Unicode scalar characters without splitting UTF-8 sequences.
+pub fn truncate_utf8_chars(raw: str, max_chars: u64) -> str {
+    if max_chars == 0 || raw.is_empty() { return "" }
+    let n = raw.len()
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < n {
+        if !lp_is_utf8_cont(raw.byte(i)) {
+            if count >= max_chars {
+                let v: view str = raw[0..i]
+                return v.to_owned()
+            }
+            count += 1
+        }
+        i += 1
+    }
+    raw.clone()
+}
+
+/// Validates that `raw` is a syntactically safe `http://` or `https://` URL without control
+/// characters, whitespace, or credentials (`user:pass@`).
+pub fn is_safe_http_url(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_PREVIEW_URL_BYTES { return false }
+    let rest_start: u64 = if trimmed.starts_with("https://") || trimmed.starts_with("HTTPS://") {
+        8
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("HTTP://") {
+        7
+    } else {
+        // Case-insensitive scheme check
+        if trimmed.len() >= 8 && to_lower_ascii(trimmed[0..8].clone()) == "https://" {
+            8
+        } else if trimmed.len() >= 7 && to_lower_ascii(trimmed[0..7].clone()) == "http://" {
+            7
+        } else {
+            return false
+        }
+    }
+    if rest_start >= trimmed.len() { return false }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 { return false }
+    }
+    // Extract authority slice up to first '/', '?', or '#'
+    let auth_end = trimmed.len()
+    for i in rest_start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+        // Reject userinfo (`@`) and backslashes (`\`) in authority
+        if b == '@' || b == '\\' { return false }
+    }
+    if auth_end <= rest_start { return false }
+    let auth = trimmed[rest_start..auth_end]
+    // Must have non-empty host
+    let host = extract_url_host(trimmed)
+    !host.is_empty() && !auth.starts_with(":")
+}
+
+/// Extracts the lowercase ASCII host (without port) from an `http(s)://` URL.
+/// Returns `""` on invalid URLs, userinfo, or empty host.
+pub fn extract_url_host(raw: str) -> str {
+    let trimmed = raw.trim()
+    let rest_start: u64 = if trimmed.len() >= 8 && to_lower_ascii(trimmed[0..8].clone()) == "https://" {
+        8
+    } else if trimmed.len() >= 7 && to_lower_ascii(trimmed[0..7].clone()) == "http://" {
+        7
+    } else {
+        return ""
+    }
+    if rest_start >= trimmed.len() { return "" }
+    let auth_end = trimmed.len()
+    for i in rest_start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '@' || b == '\\' { return "" }
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end <= rest_start { return "" }
+    let auth = trimmed[rest_start..auth_end].clone()
+    if auth.starts_with("[") {
+        // Bracketed IPv6 literal
+        let close_pos: Option<u64> = .None
+        for i in 1..auth.len() {
+            if auth.byte(i) == ']' {
+                close_pos = .Some(i)
+                break
+            }
+        }
+        let .Some(cp) = close_pos else { return "" }
+        if cp <= 1 { return "" }
+        return to_lower_ascii(auth[0..cp + 1].clone())
+    }
+    let host_end = auth.len()
+    for i in 0..auth.len() {
+        if auth.byte(i) == ':' {
+            host_end = i
+            break
+        }
+    }
+    if host_end == 0 { return "" }
+    let h = to_lower_ascii(auth[0..host_end].clone())
+    // Strip trailing DNS root dot if present
+    while h.ends_with(".") {
+        let v: view str = h[0..h.len() - 1]
+        h = v.to_owned()
+    }
+    h
+}
+
+priv fn parse_u8_strict(seg: str) -> Option<u64> {
+    if seg.is_empty() || seg.len() > 3 { return .None }
+    // Reject leading zeros (octal ambiguity like 0177)
+    if seg.len() > 1 && seg.byte(0) == '0' { return .None }
+    let acc: u64 = 0
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    if acc > 255 { return .None }
+    .Some(acc)
+}
+
+priv fn is_all_digits_or_hex_ip(host: str) -> bool {
+    if host.is_empty() { return false }
+    // Pure integer IP (e.g. 2130706433) or 0x... hex IP
+    if host.starts_with("0x") {
+        if host.len() <= 2 { return true }
+        for i in 2..host.len() {
+            let b = host.byte(i)
+            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            if !ok { return false }
+        }
+        return true
+    }
+    let all_digits = true
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b < '0' || b > '9' {
+            all_digits = false
+            break
+        }
+    }
+    all_digits
+}
+
+priv fn is_blocked_ipv4(host: str) -> bool {
+    // Split on '.' and inspect numeric segments.
+    // Also reject any host where every dot-separated label starts with a digit and contains only digits/hex/x
+    // (blocks octal/hex/short-form IPv4 like 127.1, 0177.0.0.1, 0x7f.0.0.1).
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..host.len() {
+        if host.byte(i) == '.' {
+            parts.push(host[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(host[start..host.len()].clone())
+
+    let all_numeric_like = true
+    for seg in parts {
+        if seg.is_empty() { return true }
+        let b0 = seg.byte(0)
+        if !(b0 >= '0' && b0 <= '9') {
+            all_numeric_like = false
+            break
+        }
+    }
+    if !all_numeric_like { return false }
+    // Any all-numeric-label host with != 4 parts (e.g. 127.1, 2130706433) is suspicious -> block!
+    if parts.len() != 4 { return true }
+    let .Some(a) = parse_u8_strict(parts[0]) else { return true }
+    let .Some(b) = parse_u8_strict(parts[1]) else { return true }
+    let .Some(_) = parse_u8_strict(parts[2]) else { return true }
+    let .Some(_) = parse_u8_strict(parts[3]) else { return true }
+
+    // 0.0.0.0/8 (this network)
+    if a == 0 { return true }
+    // 10.0.0.0/8 (RFC1918)
+    if a == 10 { return true }
+    // 100.64.0.0/10 (CGNAT / Tailscale)
+    if a == 100 && b >= 64 && b <= 127 { return true }
+    // 127.0.0.0/8 (loopback)
+    if a == 127 { return true }
+    // 169.254.0.0/16 (link-local / cloud metadata)
+    if a == 169 && b == 254 { return true }
+    // 172.16.0.0/12 (RFC1918)
+    if a == 172 && b >= 16 && b <= 31 { return true }
+    // 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16
+    if a == 192 && b == 168 { return true }
+    // 198.18.0.0/15 (benchmarking)
+    if a == 198 && (b == 18 || b == 19) { return true }
+    // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved/broadcast)
+    if a >= 224 { return true }
+    false
+}
+
+/// SSRF guard for client-side link unfurling and redirect targets.
+/// Rejects non-HTTP(S) schemes, credentials, localhost, single-label intranet hosts,
+/// local/internal TLDs, private/loopback/link-local/metadata IPv4 ranges,
+/// octal/hex/short IPv4 encodings, and raw IPv6 bracket literals.
+pub fn is_public_unfurl_url(raw: str) -> bool {
+    if !is_safe_http_url(raw) { return false }
+    let host = extract_url_host(raw)
+    if host.is_empty() { return false }
+    // Block all raw IPv6 literals (eliminates [::1], [fe80::], [fc00::], [::ffff:127.0.0.1])
+    if host.starts_with("[") || host.contains(":") { return false }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
+        || host.ends_with(".localdomain")
+    {
+        return false
+    }
+    if is_all_digits_or_hex_ip(host) { return false }
+    // Must contain at least one dot (blocks single-label intranet names like http://metadata/)
+    if !host.contains(".") { return false }
+    if host.starts_with(".") || host.contains("..") { return false }
+    if is_blocked_ipv4(host) { return false }
+    // Reject non-hostname characters
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn normalize_url_for_match(raw: str) -> str {
+    let trimmed = raw.trim()
+    let rest_start: u64 = if trimmed.len() >= 8 && to_lower_ascii(trimmed[0..8].clone()) == "https://" {
+        8
+    } else if trimmed.len() >= 7 && to_lower_ascii(trimmed[0..7].clone()) == "http://" {
+        7
+    } else {
+        return ""
+    }
+    let auth_end = trimmed.len()
+    for i in rest_start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let scheme = to_lower_ascii(trimmed[0..rest_start].clone())
+    let auth = to_lower_ascii(trimmed[rest_start..auth_end].clone())
+    let path = if auth_end < trimmed.len() { trimmed[auth_end..trimmed.len()].clone() } else { "" }
+    while path.ends_with("/") && path.len() > 1 {
+        let v: view str = path[0..path.len() - 1]
+        path = v.to_owned()
+    }
+    if path == "/" { path = "" }
+    "$scheme$auth$path"
+}
+
+priv fn is_url_body_char(b: u8) -> bool {
+    b > 0x20u8 && b != 0x7Fu8 && b != '<' && b != '>' && b != '"' && b != '\'' && b != ')' && b != ']'
+}
+
+/// Anti-spoofing check: verifies that `preview_url` actually appears as an HTTP(S) URL
+/// inside `body`, so a malicious sender cannot attach a fabricated preview to a message
+/// that does not link to that URL.
+pub fn url_matches_message_body(preview_url: str, body: str) -> bool {
+    let target = normalize_url_for_match(preview_url)
+    if target.is_empty() { return false }
+    let n = body.len()
+    let i: u64 = 0
+    while i + 7 < n {
+        let b = body.byte(i)
+        if b == 'h' || b == 'H' {
+            let is_http = (i + 8 <= n && to_lower_ascii(body[i..i + 8].clone()) == "https://")
+                || (i + 7 <= n && to_lower_ascii(body[i..i + 7].clone()) == "http://")
+            if is_http {
+                let end = i
+                while end < n && is_url_body_char(body.byte(end)) {
+                    end += 1
+                }
+                while end > i {
+                    let lb = body.byte(end - 1)
+                    if lb == '.' || lb == ',' || lb == ';' || lb == ':' || lb == '!' || lb == '?' {
+                        end -= 1
+                    } else {
+                        break
+                    }
+                }
+                let cand = body[i..end]
+                if normalize_url_for_match(cand) == target {
+                    return true
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Encodes a `LinkPreview` into canonical bounded JSON for `dev.plasmahq.link_preview`.
+/// SECURITY INVARIANT: Only `mxc://` media and avatar URIs are ever serialized into the wire
+/// payload, ensuring recipients never perform external third-party HTTP fetches for embedded previews.
+pub fn encode_link_preview_ext(lp: LinkPreview) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("url", truncate_utf8_chars(lp.url.trim(), MAX_PREVIEW_URL_BYTES))
+    if !lp.canonical_url.trim().is_empty() && is_safe_http_url(lp.canonical_url) {
+        w.field_str("canonical_url", truncate_utf8_chars(lp.canonical_url.trim(), MAX_PREVIEW_URL_BYTES))
+    }
+    w.field_str("kind", link_preview_kind_to_str(lp.kind))
+    if !lp.provider.trim().is_empty() {
+        w.field_str("provider", truncate_utf8_chars(to_lower_ascii(lp.provider.trim()), 32))
+    }
+    if !lp.site_name.trim().is_empty() {
+        w.field_str("site_name", truncate_utf8_chars(lp.site_name.trim(), MAX_PREVIEW_SITE_CHARS))
+    }
+    if !lp.title.trim().is_empty() {
+        w.field_str("title", truncate_utf8_chars(lp.title.trim(), MAX_PREVIEW_TITLE_CHARS))
+    }
+    if !lp.description.trim().is_empty() {
+        w.field_str("description", truncate_utf8_chars(lp.description.trim(), MAX_PREVIEW_DESC_CHARS))
+    }
+    if !lp.author_name.trim().is_empty() {
+        w.field_str("author_name", truncate_utf8_chars(lp.author_name.trim(), MAX_PREVIEW_AUTHOR_CHARS))
+    }
+    if !lp.author_handle.trim().is_empty() {
+        w.field_str("author_handle", truncate_utf8_chars(lp.author_handle.trim(), MAX_PREVIEW_AUTHOR_CHARS))
+    }
+    if lp.author_avatar_url.starts_with("mxc://") {
+        w.field_str("author_avatar_mxc", truncate_utf8_chars(lp.author_avatar_url, 256))
+    }
+    if !lp.published_label.trim().is_empty() {
+        w.field_str("published_label", truncate_utf8_chars(lp.published_label.trim(), MAX_PREVIEW_META_CHARS))
+    }
+    if !lp.metrics_label.trim().is_empty() {
+        w.field_str("metrics_label", truncate_utf8_chars(lp.metrics_label.trim(), MAX_PREVIEW_META_CHARS))
+    }
+
+    // Only emit mxc:// media entries (zero-click external tracker prevention).
+    let safe_media: Vec<LinkPreviewMedia> = []
+    for m in lp.media {
+        if m.url.starts_with("mxc://") {
+            safe_media.push(m.clone())
+            if safe_media.len() >= MAX_PREVIEW_MEDIA { break }
+        }
+    }
+    if !safe_media.is_empty() {
+        w.key("media")
+        w.begin_array()
+        for m in safe_media {
+            w.begin_object()
+            w.field_str("url", truncate_utf8_chars(m.url, 256))
+            if !m.mime.is_empty() {
+                w.field_str("mime", truncate_utf8_chars(m.mime, 64))
+            }
+            if m.width > 0 { w.field_u64("width", m.width.to_u64()) }
+            if m.height > 0 { w.field_u64("height", m.height.to_u64()) }
+            if m.is_video { w.field_bool("is_video", true) }
+            if !m.alt.trim().is_empty() {
+                w.field_str("alt", truncate_utf8_chars(m.alt.trim(), 200))
+            }
+            if m.encrypted_file_json is .Some(fj) && !fj.is_empty() {
+                if (try std.json.Doc.parse(fj)).is_ok() {
+                    w.key("file")
+                    let _ = try w.raw(fj)
+                }
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    if lp.quote is .Some(qt) && (!qt.body.trim().is_empty() || !qt.author_name.trim().is_empty()) {
+        w.key("quote")
+        w.begin_object()
+        if !qt.author_name.trim().is_empty() {
+            w.field_str("author_name", truncate_utf8_chars(qt.author_name.trim(), MAX_PREVIEW_AUTHOR_CHARS))
+        }
+        if !qt.author_handle.trim().is_empty() {
+            w.field_str("author_handle", truncate_utf8_chars(qt.author_handle.trim(), MAX_PREVIEW_AUTHOR_CHARS))
+        }
+        if !qt.body.trim().is_empty() {
+            w.field_str("body", truncate_utf8_chars(qt.body.trim(), MAX_PREVIEW_QUOTE_CHARS))
+        }
+        if !qt.url.trim().is_empty() && is_safe_http_url(qt.url) {
+            w.field_str("url", truncate_utf8_chars(qt.url.trim(), MAX_PREVIEW_URL_BYTES))
+        }
+        w.end_object()
+    }
+
+    w.end_object()
+    w.finish()
+}
+
+priv fn lp_json_str(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn lp_json_u32(node: std.json.DocNode, key: str) -> u32 {
+    match node.get(key) {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => if n > 16384u64 { 16384u32 } else { n.to_u32() }
+            .None => 0u32
+        }
+        .None => 0u32
+    }
+}
+
+priv fn lp_json_bool(node: std.json.DocNode, key: str) -> bool {
+    match node.get(key) {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+}
+
+/// Decodes and sanitizes `dev.plasmahq.link_preview` from an `m.room.message` content JSON object.
+///
+/// Security invariants enforced on decode:
+/// - Rejects invalid/unsafe URLs (`javascript:`, `file:`, credentials, etc.).
+/// - Rejects phantom previews whose URL does not match a URL present in `message_body`.
+/// - Strips any non-`mxc://` media or avatar URLs (prevents zero-click IP tracking).
+/// - Bounds all text fields and media counts.
+pub fn decode_link_preview_ext(content_json: str, message_body: str) -> Option<LinkPreview> {
+    let .Ok(doc) = try std.json.Doc.parse(content_json) else { return .None }
+    let root = doc.root()
+    let ext = root.get(LINK_PREVIEW_EXT_KEY)?
+    if !ext.is_object() { return .None }
+
+    let url = lp_json_str(ext, "url").trim()
+    if !is_safe_http_url(url) { return .None }
+    if !message_body.is_empty() && !url_matches_message_body(url, message_body) {
+        return .None
+    }
+
+    let raw_canon = lp_json_str(ext, "canonical_url").trim()
+    let canonical_url = if is_safe_http_url(raw_canon) {
+        truncate_utf8_chars(raw_canon, MAX_PREVIEW_URL_BYTES)
+    } else {
+        ""
+    }
+    let title = truncate_utf8_chars(lp_json_str(ext, "title").trim(), MAX_PREVIEW_TITLE_CHARS)
+    let description = truncate_utf8_chars(lp_json_str(ext, "description").trim(), MAX_PREVIEW_DESC_CHARS)
+    let site_name = truncate_utf8_chars(lp_json_str(ext, "site_name").trim(), MAX_PREVIEW_SITE_CHARS)
+    let author_name = truncate_utf8_chars(lp_json_str(ext, "author_name").trim(), MAX_PREVIEW_AUTHOR_CHARS)
+    let author_handle = truncate_utf8_chars(lp_json_str(ext, "author_handle").trim(), MAX_PREVIEW_AUTHOR_CHARS)
+    let raw_av = lp_json_str(ext, "author_avatar_mxc").trim()
+    let author_avatar_url = if raw_av.starts_with("mxc://") {
+        truncate_utf8_chars(raw_av, 256)
+    } else {
+        ""
+    }
+    let published_label = truncate_utf8_chars(lp_json_str(ext, "published_label").trim(), MAX_PREVIEW_META_CHARS)
+    let metrics_label = truncate_utf8_chars(lp_json_str(ext, "metrics_label").trim(), MAX_PREVIEW_META_CHARS)
+    let provider = truncate_utf8_chars(to_lower_ascii(lp_json_str(ext, "provider").trim()), 32)
+    let kind = parse_link_preview_kind(lp_json_str(ext, "kind"))
+
+    let media: Vec<LinkPreviewMedia> = []
+    if ext.get("media") is .Some(marr) && marr.is_array() {
+        let it = marr.elems()
+        while it.next(marr) is .Some(el) {
+            if media.len() >= MAX_PREVIEW_MEDIA { break }
+            if !el.is_object() { continue }
+            let murl = lp_json_str(el, "url").trim()
+            let enc_json: Option<str> = .None
+            if el.get("file") is .Some(fnode) && fnode.is_object() {
+                let furl = lp_json_str(fnode, "url").trim()
+                if furl.starts_with("mxc://") {
+                    if murl.is_empty() { murl = furl.clone() }
+                    enc_json = .Some(fnode.encode())
+                }
+            }
+            // SECURITY: Only mxc:// media URLs are ever accepted in embedded previews!
+            if !murl.starts_with("mxc://") { continue }
+            media.push(LinkPreviewMedia {
+                url: truncate_utf8_chars(murl, 256),
+                encrypted_file_json: move enc_json,
+                mime: truncate_utf8_chars(lp_json_str(el, "mime").trim(), 64),
+                width: lp_json_u32(el, "width"),
+                height: lp_json_u32(el, "height"),
+                is_video: lp_json_bool(el, "is_video"),
+                alt: truncate_utf8_chars(lp_json_str(el, "alt").trim(), 200),
+            })
+        }
+    }
+
+    let quote: Option<LinkPreviewQuote> = .None
+    if ext.get("quote") is .Some(qn) && qn.is_object() {
+        let q_author = truncate_utf8_chars(lp_json_str(qn, "author_name").trim(), MAX_PREVIEW_AUTHOR_CHARS)
+        let q_handle = truncate_utf8_chars(lp_json_str(qn, "author_handle").trim(), MAX_PREVIEW_AUTHOR_CHARS)
+        let q_body = truncate_utf8_chars(lp_json_str(qn, "body").trim(), MAX_PREVIEW_QUOTE_CHARS)
+        let q_raw_url = lp_json_str(qn, "url").trim()
+        let q_url = if is_safe_http_url(q_raw_url) { truncate_utf8_chars(q_raw_url, MAX_PREVIEW_URL_BYTES) } else { "" }
+        if !q_body.is_empty() || !q_author.is_empty() {
+            quote = .Some(LinkPreviewQuote {
+                author_name: move q_author,
+                author_handle: move q_handle,
+                body: move q_body,
+                url: move q_url,
+            })
+        }
+    }
+
+    // Must have at least some meaningful content (title, description, media, or quote)
+    if title.is_empty() && description.is_empty() && media.is_empty() && quote.is_none() {
+        return .None
+    }
+
+    .Some(LinkPreview {
+        url: truncate_utf8_chars(url, MAX_PREVIEW_URL_BYTES),
+        canonical_url,
+        kind,
+        source: .EmbeddedE2ee,
+        provider,
+        site_name,
+        title,
+        description,
+        author_name,
+        author_handle,
+        author_avatar_url,
+        published_label,
+        metrics_label,
+        media: move media,
+        quote: move quote,
+    })
+}

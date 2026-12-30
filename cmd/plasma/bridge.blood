@@ -92,8 +92,8 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .Login { homeserver, username, password } =>
             .Some(.Login { homeserver, username, password })
         .Logout => .Some(.Logout)
-        .SendMessage { local_id, room_id, body, reply_to_event_id } =>
-            .Some(.SendMessage { local_id, room_id, body, reply_to: reply_to_event_id })
+        .SendMessage { local_id, room_id, body, reply_to_event_id, link_preview } =>
+            .Some(.SendMessage { local_id, room_id, body, reply_to: reply_to_event_id, link_preview })
         .EditMessage { room_id, event_id, new_body } =>
             .Some(.EditMessage { room_id, event_id, new_body })
         .ToggleReaction { room_id, event_id, key, reacted_by_me, my_event_id } =>
@@ -165,6 +165,7 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .StartDirectChat { user_id } => .Some(.StartDirectChat { user_id })
         .PickAttachmentFile { .. } => .None
         .FetchLinkPreview { room_id, event_id, url } => .Some(.FetchLinkPreview { room_id, event_id, url })
+        .FetchDraftLinkPreview { room_id, url } => .Some(.FetchDraftLinkPreview { room_id, url })
         .LoadEventContext { room_id, event_id } => .Some(.LoadEventContext { room_id, event_id })
         .CreatePoll { room_id, question, options, max_selections, disclosed, reveal, include_text_fallback, closes_at } =>
             .Some(.CreatePoll { room_id, question, options, max_selections, disclosed, reveal, include_text_fallback, closes_at })
@@ -448,6 +449,10 @@ pub fn apply_engine_event(
             s.apply_link_preview(room_id, event_id, preview)
             true
         }
+        .DraftLinkPreviewReady { room_id, url, preview } => {
+            s.apply_draft_link_preview(room_id, url, preview)
+            true
+        }
         .EventContextResult { room_id, event_id, found, message } => {
             s.apply_event_context_result(room_id, event_id, found, message)
             true
@@ -511,6 +516,24 @@ pub fn active_room_inline_image_uris(s: plasma.ui.PlasmaUiState) -> Set<str> {
             let is_image = item.kind == .Image || media.mime.starts_with("image/")
             if is_image && !media.url.is_empty() {
                 let _ = out.insert(media.url.clone())
+            }
+        }
+        if plasma.ui.resolve_item_link_preview(s, rid, item) is .Some(lp) {
+            for m in lp.media {
+                let ck = plasma.model.preview_media_cache_key(m.url)
+                if !ck.is_empty() {
+                    let _ = out.insert(ck)
+                }
+            }
+        }
+    }
+    if s.draft_link_preview is .Some(dlp) && dlp.room_id == rid {
+        if dlp.preview is .Some(lp) {
+            for m in lp.media {
+                let ck = plasma.model.preview_media_cache_key(m.url)
+                if !ck.is_empty() {
+                    let _ = out.insert(ck)
+                }
             }
         }
     }
@@ -589,6 +612,69 @@ pub fn collect_missing_room_media_prioritized(
                     let _ = requested_uris.insert(media.url.clone())
                     out.push(.FetchDecryptedMedia { media: media.clone() })
                 }
+            }
+        }
+        // Also fetch encrypted/mxc:// thumbnails for visible rich link preview cards (zero external IP leak!).
+        let has_emb = item.link_preview is .Some(elp) && elp.source is .EmbeddedE2ee
+        let lp_hid = s.hidden_link_preview_set.contains(item.event_id)
+        let lp_rev = s.reveal_link_preview_events.contains(item.event_id)
+        if plasma.ui.resolve_item_link_preview(s, rid, item) is .Some(lp) {
+            let dec = plasma.model.resolve_link_preview_policy(s.prefs, rid, has_emb, lp_hid, lp_rev, true)
+            if dec is .ShowCard {
+                for pm in lp.media {
+                    if pm.url.starts_with("mxc://") && !s.image_ids.contains(pm.url) && !requested_uris.contains(pm.url) {
+                        let _ = requested_uris.insert(pm.url.clone())
+                        out.push(.FetchDecryptedMedia {
+                            media: plasma.model.MediaInfo {
+                                url: pm.url.clone(),
+                                mime: pm.mime.clone(),
+                                w: pm.width,
+                                h: pm.height,
+                                filename: "preview",
+                                encrypted_file_json: pm.encrypted_file_json.clone(),
+                            },
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collects up to `max_batch` external link previews to auto-fetch ONLY when
+/// `resolve_link_preview_policy` explicitly returns `.AutoFetchExternal`
+/// (i.e. global auto-fetch is ON or the channel override is `"auto"`, and not hidden/cached).
+pub fn collect_auto_link_previews(
+    mut s: plasma.ui.PlasmaUiState,
+    max_batch: u64,
+) -> Vec<plasma.client.EngineCmd> {
+    let out: Vec<plasma.client.EngineCmd> = []
+    if max_batch == 0 || !s.prefs.link_previews_enabled { return out }
+    let .Some(rid) = s.selected_room_id.clone() else { return out }
+    let .Some(msgs) = s.snapshot.messages_by_room.get_view(rid) else { return out }
+    let rev = msgs.len()
+    while rev > 0 && out.len() < max_batch {
+        rev -= 1
+        let item = msgs[rev]
+        if item.redacted || item.kind is .Redacted { continue }
+        if s.auto_fetched_link_preview_events.contains(item.event_id)
+            || s.loading_link_preview_events.contains(item.event_id)
+            || s.failed_link_preview_events.contains(item.event_id)
+        {
+            continue
+        }
+        let has_emb = item.link_preview is .Some(elp) && elp.source is .EmbeddedE2ee
+        let has_cached = item.link_preview.is_some()
+            || s.cached_link_previews.contains(plasma.ui.link_preview_cache_key(rid, item.event_id))
+        let is_hid = s.hidden_link_preview_set.contains(item.event_id)
+        let is_rev = s.reveal_link_preview_events.contains(item.event_id)
+        let dec = plasma.model.resolve_link_preview_policy(s.prefs, rid, has_emb, is_hid, is_rev, has_cached)
+        if dec is .AutoFetchExternal {
+            if plasma.ui.extract_first_message_url(item.body) is .Some(url) && plasma.model.is_public_unfurl_url(url) {
+                let _ = s.auto_fetched_link_preview_events.insert(item.event_id.clone())
+                let _ = s.loading_link_preview_events.insert(item.event_id.clone())
+                out.push(.FetchLinkPreview { room_id: rid.clone(), event_id: item.event_id.clone(), url })
             }
         }
     }

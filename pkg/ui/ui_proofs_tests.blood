@@ -3348,3 +3348,226 @@ test "formal proof (production): composer spellcheck spans, exclusions, toggleab
     }
     assert wavy_restored == 2u64
 }
+
+test "formal proof & layout audit: rich link previews hide/re-show, channel overrides, draft room isolation, and zero lint errors" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    let rid = "!hq_general:plasma.chat"
+    let other_rid = "!hq_design:plasma.chat"
+
+    // 1. Default prefs guarantee privacy-safe external auto-fetch OFF & composer E2EE preview ON
+    assert s.prefs.link_previews_enabled
+    assert !s.prefs.link_preview_auto_fetch_external
+    assert s.prefs.link_preview_composer_enabled
+
+    // 2. Hide -> Re-show round-trip persists in hidden_link_preview_events and re-shows local preview with ZERO network fetch!
+    s.actions.clear()
+    on(mut s, .HideLinkPreview { event_id: r"$ev_hq_2" }, mut cmds)
+    assert s.prefs.hidden_link_preview_events.contains(r"$ev_hq_2")
+    assert s.hidden_link_preview_set.contains(r"$ev_hq_2")
+    assert !s.reveal_link_preview_events.contains(r"$ev_hq_2")
+    s.actions.clear()
+    on(mut s, .ShowHiddenLinkPreview { event_id: r"$ev_hq_2", url: "https://plasma.chat/docs/obsidian-ui" }, mut cmds)
+    assert !s.prefs.hidden_link_preview_events.contains(r"$ev_hq_2")
+    assert !s.hidden_link_preview_set.contains(r"$ev_hq_2")
+    assert s.reveal_link_preview_events.contains(r"$ev_hq_2")
+    // Must NOT emit FetchLinkPreview because $ev_hq_2 already has an embedded preview locally!
+    let fetched_local = for a in s.actions {
+        if a is .FetchLinkPreview { .. } { break true }
+    } else {
+        false
+    }
+    assert !fetched_local
+
+    // 3. Channel-level overrides (Default -> Ask -> Auto -> Off -> Default) + real handler enforcement!
+    on(mut s, .SetRoomLinkPreviewMode { room_id: rid.clone(), mode: "always_ask" }, mut cmds)
+    assert plasma.model.room_link_preview_mode(s.prefs.link_preview_room_overrides.view_of(), rid) == "always_ask"
+    // In "always_ask" channel, pasting a URL in composer MUST NOT auto-fetch!
+    s.actions.clear()
+    on(mut s, .ComposerChanged(ui.FieldChange {
+        operation: .Type,
+        selection: ui.doc.Selection { anchor: 0u64, caret: 0u64 },
+        text: "https://x.com/a/status/1 ",
+    }), mut cmds)
+    assert s.draft_link_preview.is_none()
+    s.composer.set_multiline("")
+    // In "off" channel, ShowHiddenLinkPreview MUST be blocked at the dispatch boundary!
+    on(mut s, .SetRoomLinkPreviewMode { room_id: rid.clone(), mode: "off" }, mut cmds)
+    assert plasma.model.room_link_preview_mode(s.prefs.link_preview_room_overrides.view_of(), rid) == "off"
+    s.actions.clear()
+    on(mut s, .ShowHiddenLinkPreview { event_id: r"$ev_hq_3", url: "https://x.com/a/status/1" }, mut cmds)
+    assert s.actions.is_empty()
+    on(mut s, .SetRoomLinkPreviewMode { room_id: rid.clone(), mode: "default" }, mut cmds)
+    assert s.prefs.link_preview_room_overrides.is_empty()
+
+    // 3b. E2EE badge honesty: plaintext room embedded preview MUST NOT claim E2EE; encrypted media required
+    let plain_emb = plasma.model.LinkPreview {
+        url: "https://plasmahq.dev",
+        source: .EmbeddedE2ee,
+        title: "Docs",
+    }
+    assert !is_link_preview_e2ee_verified(false, plain_emb.clone())
+    assert is_link_preview_e2ee_verified(true, plain_emb.clone())
+    let unenc_media_emb = plasma.model.LinkPreview {
+        url: "https://plasmahq.dev",
+        source: .EmbeddedE2ee,
+        title: "Docs",
+        media: [plasma.model.LinkPreviewMedia { url: "mxc://x/1", encrypted_file_json: .None }],
+    }
+    assert !is_link_preview_e2ee_verified(true, unenc_media_emb)
+
+    // 3c. Stale cached preview is dropped when message body no longer contains URL,
+    //     and obsolete late apply_link_preview completions are rejected!
+    let stale_lp = plasma.model.LinkPreview { url: "https://old.example/page", title: "Old" }
+    s.apply_link_preview(rid, r"$ev_hq_3", .Some(stale_lp))
+    assert !s.cached_link_previews.contains(link_preview_cache_key(rid, r"$ev_hq_3"))
+
+    // 3d. Hide eviction beyond 500 entries keeps newest hidden IDs (never stops working at 500!)
+    let many_hid: Vec<str> = []
+    for hi in 0u64..505u64 {
+        let eid = r"$hid_"
+        std.text.push_u64(mut eid, hi)
+        many_hid.push(eid)
+    }
+    let big_prefs = s.prefs.normalized()
+    big_prefs.hidden_link_preview_events = move many_hid
+    s.apply_prefs(big_prefs)
+    assert s.prefs.hidden_link_preview_events.len() == plasma.model.MAX_HIDDEN_LINK_PREVIEW_EVENTS
+    assert !s.prefs.hidden_link_preview_events.contains(r"$hid_0")
+    assert s.prefs.hidden_link_preview_events.contains(r"$hid_504")
+    on(mut s, .HideLinkPreview { event_id: r"$hid_newest" }, mut cmds)
+    assert s.prefs.hidden_link_preview_events.len() == plasma.model.MAX_HIDDEN_LINK_PREVIEW_EVENTS
+    assert s.prefs.hidden_link_preview_events.contains(r"$hid_newest")
+    // Reset hidden list cleanly for layout audit
+    let clean_p = s.prefs.normalized()
+    clean_p.hidden_link_preview_events = []
+    s.apply_prefs(clean_p)
+
+    // 4. Draft link preview strict room isolation & dismissal
+    let tweet_url = "https://x.com/plasmahq/status/1900000000000000001"
+    s.actions.clear()
+    let paste_body = "Check this out $tweet_url"
+    on(mut s, .ComposerChanged(ui.FieldChange {
+        operation: .Type,
+        selection: ui.doc.Selection { anchor: 0u64, caret: 0u64 },
+        text: paste_body.clone(),
+    }), mut cmds)
+    assert s.draft_link_preview is .Some(dlp) && dlp.room_id == rid && dlp.url == tweet_url && dlp.loading
+    let emitted_draft_fetch = for a in s.actions {
+        if a is .FetchDraftLinkPreview { room_id, url } && room_id == rid && url == tweet_url { break true }
+    } else {
+        false
+    }
+    assert emitted_draft_fetch
+
+    // Stale DraftLinkPreviewReady for another room MUST be rejected!
+    let rich_x = plasma.model.LinkPreview {
+        url: tweet_url.clone(),
+        kind: .SocialPost,
+        source: .ClientUnfurl,
+        provider: "x",
+        site_name: "X",
+        description: "Full X post preview in Plasma — readable 13.5pt body, quote tweet, metrics, and E2EE embedded delivery!",
+        author_name: "Plasma HQ",
+        author_handle: "@plasmahq",
+        published_label: "Dec 29, 2026",
+        metrics_label: "1.4K likes · 320 reposts",
+        quote: .Some(plasma.model.LinkPreviewQuote {
+            author_name: "Devon",
+            author_handle: "@devon",
+            body: "No more tiny 110-char truncated previews!",
+        }),
+    }
+    s.apply_draft_link_preview(other_rid, tweet_url, .Some(rich_x.clone()))
+    assert s.draft_link_preview is .Some(still_loading) && still_loading.loading
+
+    // Matching DraftLinkPreviewReady populates the composer draft strip
+    s.apply_draft_link_preview(rid, tweet_url, .Some(rich_x.clone()))
+    assert s.draft_link_preview is .Some(ready_dlp) && !ready_dlp.loading && ready_dlp.preview.is_some()
+
+    // Dismissing with X clears the strip and blocks re-fetch for the same (room, url)
+    on(mut s, .DismissDraftLinkPreview, mut cmds)
+    assert s.draft_link_preview.is_none()
+    s.actions.clear()
+    let add_txt = " and more text"
+    on(mut s, .ComposerChanged(ui.FieldChange {
+        operation: .Type,
+        selection: ui.doc.Selection { anchor: s.composer.value.len(), caret: s.composer.value.len() },
+        text: add_txt,
+    }), mut cmds)
+    assert s.draft_link_preview.is_none()
+
+    // Re-stage draft preview and send -> SendMessage action carries link_preview!
+    s.draft_link_preview_dismissed = .None
+    s.draft_link_preview = .Some(DraftLinkPreviewState {
+        room_id: rid.clone(),
+        url: tweet_url.clone(),
+        loading: false,
+        preview: .Some(rich_x.clone()),
+    })
+    s.actions.clear()
+    on(mut s, .SendComposer, mut cmds)
+    let sent_with_lp = for a in s.actions {
+        if a is .SendMessage { link_preview, .. } && link_preview.is_some() { break true }
+    } else {
+        false
+    }
+    assert sent_with_lp
+    assert s.draft_link_preview.is_none()
+    // RetryPendingSend MUST preserve link_preview across failed-send retries!
+    let retry_lid: u64 = 0u64
+    for ps in s.pending_sends {
+        if ps.link_preview.is_some() {
+            retry_lid = ps.local_id
+            break
+        }
+    }
+    assert retry_lid != 0u64
+    s.apply_send_result(retry_lid, rid, .None, .Some("network timeout"))
+    s.actions.clear()
+    on(mut s, .RetryPendingSend { local_id: retry_lid }, mut cmds)
+    let retried_with_lp = for a in s.actions {
+        if a is .SendMessage { link_preview, .. } && link_preview.is_some() { break true }
+    } else {
+        false
+    }
+    assert retried_with_lp
+
+    // 5. Headless layout audit of rich X card + quote tweet + composer draft strip + Room Info + Settings
+    s.draft_link_preview = .Some(DraftLinkPreviewState {
+        room_id: rid.clone(),
+        url: tweet_url.clone(),
+        loading: false,
+        preview: .Some(rich_x.clone()),
+    })
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let cfg_dark = ui.LayoutLintConfig {
+        theme: .Dark,
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW,
+    }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let f_chat = ui.lint_layout(w, cfg_dark)
+    assert f_chat.is_empty()
+
+    // Also audit Settings (LINKS & PREVIEWS with channel override list)
+    on(mut s, .SetRoomLinkPreviewMode { room_id: rid, mode: "always_ask" }, mut cmds)
+    s.workspace_view = .Settings
+    s.settings_section = .Appearance
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let f_set = ui.lint_layout(w, cfg_dark)
+    assert f_set.is_empty()
+
+    // Also audit Account Switch reset wipes all new link preview state
+    s.loading_link_preview_events.insert(r"$loading_1")
+    s.failed_link_preview_events.insert(r"$failed_1")
+    reset_sensitive_state_for_account_switch(mut s)
+    assert s.draft_link_preview.is_none()
+    assert s.draft_link_preview_dismissed.is_none()
+    assert s.loading_link_preview_events.is_empty()
+    assert s.failed_link_preview_events.is_empty()
+    assert s.auto_fetched_link_preview_events.is_empty()
+}

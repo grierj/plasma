@@ -5,7 +5,7 @@ pub enum EngineCmd {
     RestoreSession
     Logout
     SyncNow
-    SendMessage { local_id: u64 = 0, room_id: str, body: str, reply_to: Option<str> }
+    SendMessage { local_id: u64 = 0, room_id: str, body: str, reply_to: Option<str>, link_preview: Option<plasma.model.LinkPreview> = .None }
     EditMessage { room_id: str, event_id: str, new_body: str }
     ToggleReaction { room_id: str, event_id: str, key: str, reacted_by_me: bool, my_event_id: Option<str> }
     RedactMessage { room_id: str, event_id: str }
@@ -62,6 +62,7 @@ pub enum EngineCmd {
     SetRoomTopic { room_id: str, topic: str }
     StartDirectChat { user_id: str }
     FetchLinkPreview { room_id: str, event_id: str, url: str }
+    FetchDraftLinkPreview { room_id: str, url: str }
     LoadEventContext { room_id: str, event_id: str }
     CreatePoll { room_id: str, question: str, options: Vec<str>, max_selections: u64, disclosed: bool, reveal: plasma.model.PollReveal, include_text_fallback: bool, closes_at: Option<i64> = .None }
     VotePoll { room_id: str, poll_event_id: str, answer_ids: Vec<str> }
@@ -103,6 +104,7 @@ pub enum EngineEvent {
     UiPrefsLoaded { prefs: plasma.model.UiPrefs }
     SendResult { local_id: u64, room_id: str, event_id: Option<str>, error: Option<str> }
     LinkPreviewReady { room_id: str, event_id: str, preview: Option<plasma.model.LinkPreview> }
+    DraftLinkPreviewReady { room_id: str, url: str, preview: Option<plasma.model.LinkPreview> }
     EventContextResult { room_id: str, event_id: str, found: bool, message: str }
     RoomOpened { room_id: str }
     LoggedOut
@@ -218,8 +220,8 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
             let now = now_ms()
             let _ = try e.store.set_meta("last_clock_ms", "$now")
         }
-        .SendMessage { local_id, room_id, body, reply_to } => {
-            let ev_id = e.send_message(room_id, body, reply_to)?
+        .SendMessage { local_id, room_id, body, reply_to, link_preview } => {
+            let ev_id = e.send_message_with_preview(room_id, body, reply_to, link_preview)?
             sent_ok = .Some((local_id, room_id.clone(), ev_id.clone()))
             extra_events.push(.SendResult { local_id, room_id: room_id.clone(), event_id: .Some(ev_id), error: .None })
         }
@@ -377,8 +379,22 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
             extra_events.push(.RoomOpened { room_id: dm_room_id })
         }
         .FetchLinkPreview { room_id, event_id, url } => {
-            let preview = (try e.fetch_link_preview(url)).ok() ?? .None
-            return [.LinkPreviewReady { room_id: room_id.clone(), event_id: event_id.clone(), preview }]
+            let (preview, blobs) = (try e.fetch_link_preview_with_media(room_id, url, false)).ok() ?? (.None, [])
+            let evs: Vec<EngineEvent> = []
+            for (uri, data) in move blobs {
+                evs.push(.MediaReady { mxc_uri: uri, data })
+            }
+            evs.push(.LinkPreviewReady { room_id: room_id.clone(), event_id: event_id.clone(), preview })
+            return evs
+        }
+        .FetchDraftLinkPreview { room_id, url } => {
+            let (preview, blobs) = (try e.fetch_link_preview_with_media(room_id, url, true)).ok() ?? (.None, [])
+            let evs: Vec<EngineEvent> = []
+            for (uri, data) in move blobs {
+                evs.push(.MediaReady { mxc_uri: uri, data })
+            }
+            evs.push(.DraftLinkPreviewReady { room_id: room_id.clone(), url: url.clone(), preview })
+            return evs
         }
         .LoadEventContext { room_id, event_id } => {
             let (found, msg) = e.load_event_context(room_id, event_id, 5)?

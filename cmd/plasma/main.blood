@@ -20,6 +20,24 @@ priv struct PickResult {
     path: Option<str>
 }
 
+priv struct UnfurlRequest {
+    session_gen: u64
+    is_draft: bool
+    room_id: str
+    event_id: str
+    url: str
+}
+
+priv struct UnfurlResult {
+    session_gen: u64
+    is_draft: bool
+    room_id: str
+    event_id: str
+    url: str
+    preview: Option<plasma.model.LinkPreview>
+    blobs: Vec<(str, Vec<u8>)>
+}
+
 priv linear struct WorkerStart {
     db_path: str
     homeserver: str
@@ -55,6 +73,8 @@ priv fn drop_evt(move _e: plasma.client.EngineEvent) {}
 priv fn drop_str(move _s: str) {}
 priv fn drop_pick_req(move _r: PickRequest) {}
 priv fn drop_pick_res(move _r: PickResult) {}
+priv fn drop_unfurl_req(move _u: UnfurlRequest) {}
+priv fn drop_unfurl_res(move _u: UnfurlResult) {}
 priv fn drop_notif(move _n: plasma.platform.NotificationRequest) {}
 priv fn drop_upd_cmd(move _c: UpdateCmd) {}
 priv fn drop_upd_evt(move _e: UpdateEvent) {}
@@ -142,7 +162,7 @@ priv fn run_headless_render(args: CliArgs, out_path: str) -> u8 needs { std.sys.
     0u8
 }
 
-priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ui.WindowHost, std.tasks.Tasks, http.Client } {
+priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ui.WindowHost, std.tasks.Tasks, http.HostLookup, http.Client, http.ClientFetchCtrl } {
     let data_dir = resolve_data_dir(args.data_dir)
     std.sys.Fs.make_dir_all(data_dir) catch {
         e => {
@@ -168,6 +188,10 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
     let pick_req_sink = pick_req_ch.sink()
     let pick_res_ch = std.sync.Channel.unbounded<PickResult>()
     let pick_res_sink = pick_res_ch.sink()
+    let unfurl_req_ch = std.sync.Channel.unbounded<UnfurlRequest>()
+    let unfurl_req_sink = unfurl_req_ch.sink()
+    let unfurl_res_ch = std.sync.Channel.unbounded<UnfurlResult>()
+    let unfurl_res_sink = unfurl_res_ch.sink()
 
     let self_exec = (try std.sys.Process.self_path()).ok() ?? ""
     let upd_exec = self_exec.clone()
@@ -193,12 +217,16 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
             std.sync.Sink.release(move upd_evt_sink)
             std.sync.Sink.release(move pick_req_sink)
             std.sync.Sink.release(move pick_res_sink)
+            std.sync.Sink.release(move unfurl_req_sink)
+            std.sync.Sink.release(move unfurl_res_sink)
             std.sync.Channel.close_drain(move url_ch, drop_str)
             std.sync.Channel.close_drain(move notif_ch, drop_notif)
             std.sync.Channel.close_drain(move upd_cmd_ch, drop_upd_cmd)
             std.sync.Channel.close_drain(move upd_evt_ch, drop_upd_evt)
             std.sync.Channel.close_drain(move pick_req_ch, drop_pick_req)
             std.sync.Channel.close_drain(move pick_res_ch, drop_pick_res)
+            std.sync.Channel.close_drain(move unfurl_req_ch, drop_unfurl_req)
+            std.sync.Channel.close_drain(move unfurl_res_ch, drop_unfurl_res)
             std.sync.Channel.close_drain(move evt_ch, drop_evt)
             std.sync.Channel.close_drain(move start_q, drop_worker_start)
             std.sys.Stdio.eprintln("plasma: failed to initialize worker queue")
@@ -300,6 +328,54 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                         })
                     }
                     .Err(_) => break
+                }
+            }
+        }
+        let unfurl_worker = fork {
+            // Dedicated non-blocking unfurl worker with OS-level private-IP blocking (DNS-rebind safe!).
+            provide {
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
+            } {
+                loop {
+                    match try unfurl_req_ch.recv() {
+                        .Ok(req) => {
+                            // Latest-wins draining for draft previews so obsolete drafts never waste HTTP fetches!
+                            let active = req
+                            if active.is_draft {
+                                loop {
+                                    match unfurl_req_ch.try_recv() {
+                                        .Ok(newer) if newer.is_draft => {
+                                            active = newer
+                                        }
+                                        .Ok(other) => {
+                                            let (opv, oblobs) = plasma.client.unfurl_url_with_media(other.url)
+                                            let _ = unfurl_res_sink.try_send(UnfurlResult {
+                                                session_gen: other.session_gen,
+                                                is_draft: false,
+                                                room_id: other.room_id,
+                                                event_id: other.event_id,
+                                                url: other.url,
+                                                preview: move opv,
+                                                blobs: move oblobs,
+                                            })
+                                        }
+                                        .Err(_) => break
+                                    }
+                                }
+                            }
+                            let (pv, blobs) = plasma.client.unfurl_url_with_media(active.url)
+                            let _ = unfurl_res_sink.try_send(UnfurlResult {
+                                session_gen: active.session_gen,
+                                is_draft: active.is_draft,
+                                room_id: active.room_id,
+                                event_id: active.event_id,
+                                url: active.url,
+                                preview: move pv,
+                                blobs: move blobs,
+                            })
+                        }
+                        .Err(_) => break
+                    }
                 }
             }
         }
@@ -422,6 +498,31 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                 }
             }
 
+            // Drain non-blocking background link unfurl results (strictly session-scoped).
+            loop {
+                match unfurl_res_ch.try_recv() {
+                    .Ok(ures) => {
+                        if ures.session_gen == session_gen && app.ui.logged_in {
+                            for (uri, data) in move ures.blobs {
+                                pending_media.push(PendingMedia {
+                                    mxc_uri: uri,
+                                    data,
+                                    is_avatar: false,
+                                    is_lightbox: false,
+                                })
+                            }
+                            if ures.is_draft {
+                                app.ui.apply_draft_link_preview(ures.room_id, ures.url, ures.preview)
+                            } else {
+                                app.ui.apply_link_preview(ures.room_id, ures.event_id, ures.preview)
+                            }
+                            dirty = true
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+
             // Drain Matrix worker events.
             loop {
                 match evt_ch.try_recv() {
@@ -493,6 +594,10 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                                 has_any_img = true
                                 break
                             }
+                            if plasma.ui.resolve_item_link_preview(app.ui, rid, it) is .Some(lp) && !lp.media.is_empty() {
+                                has_any_img = true
+                                break
+                            }
                         }
                         if has_any_img {
                             let scroll_id = plasma.ui.messages_scroll_id()
@@ -503,6 +608,7 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                                     let it = raw_msgs[mi]
                                     if it.thread_root_id.is_some() { continue }
                                     if !(it.redacted || it.kind is .Redacted) {
+                                        let row_vis: Option<bool> = .None
                                         if it.media is .Some(media) {
                                             let is_image = it.kind == .Image || media.mime.starts_with("image/")
                                             if is_image && !media.url.is_empty() {
@@ -510,9 +616,34 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                                                     .Some(rr) => .Some(rr)
                                                     .None => r.rect_of(MAIN_WIN_ID, scroll_id.child("msg_cont").index(main_idx))
                                                 }
-                                                if row_rect is .Some(rr) {
-                                                    if rr.y + rr.h >= vp.y - pad && rr.y <= vp.y + vp.h + pad {
-                                                        let _ = visible_inline_uris.insert(media.url.clone())
+                                                let is_v = match row_rect {
+                                                    .Some(rr) => rr.y + rr.h >= vp.y - pad && rr.y <= vp.y + vp.h + pad
+                                                    .None => false
+                                                }
+                                                row_vis = .Some(is_v)
+                                                if is_v {
+                                                    let _ = visible_inline_uris.insert(media.url.clone())
+                                                }
+                                            }
+                                        }
+                                        if plasma.ui.resolve_item_link_preview(app.ui, rid, it) is .Some(lp) && !lp.media.is_empty() {
+                                            let is_v = match row_vis {
+                                                .Some(v) => v
+                                                .None => {
+                                                    let row_rect: Option<ui.Rect> = match r.rect_of(MAIN_WIN_ID, scroll_id.child("msg_group").index(main_idx)) {
+                                                        .Some(rr) => .Some(rr)
+                                                        .None => r.rect_of(MAIN_WIN_ID, scroll_id.child("msg_cont").index(main_idx))
+                                                    }
+                                                    match row_rect {
+                                                        .Some(rr) => rr.y + rr.h >= vp.y - pad && rr.y <= vp.y + vp.h + pad
+                                                        .None => false
+                                                    }
+                                                }
+                                            }
+                                            if is_v {
+                                                for pm in lp.media {
+                                                    if pm.url.starts_with("mxc://") {
+                                                        let _ = visible_inline_uris.insert(pm.url.clone())
                                                     }
                                                 }
                                             }
@@ -567,6 +698,10 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                 for acmd in move avatar_cmds {
                     let _ = cmd_sink.try_send(move acmd)
                 }
+                let auto_lp_cmds = collect_auto_link_previews(mut app.ui, 3)
+                for lcmd in move auto_lp_cmds {
+                    let _ = cmd_sink.try_send(move lcmd)
+                }
                 if should_auto_load_older(app.ui, mut auto_loaded_rooms) is .Some(rid) {
                     let _ = cmd_sink.try_send(.LoadOlder { room_id: rid })
                 }
@@ -606,6 +741,40 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
                         if !pick_in_flight {
                             pick_in_flight = true
                             let _ = pick_req_sink.try_send(PickRequest { session_gen, room_id })
+                        }
+                    }
+                    .FetchDraftLinkPreview { room_id, url } => {
+                        if !app.ui.demo_mode {
+                            let _ = unfurl_req_sink.try_send(UnfurlRequest {
+                                session_gen,
+                                is_draft: true,
+                                room_id,
+                                event_id: "",
+                                url,
+                            })
+                        }
+                    }
+                    .FetchLinkPreview { room_id, event_id, url } => {
+                        if !app.ui.demo_mode {
+                            // Route E2EE rooms strictly to the off-worker client unfurler (never blocks send/sync, never hits homeserver!).
+                            let is_enc = true
+                            for rm in app.ui.snapshot.rooms {
+                                if rm.room_id == room_id {
+                                    is_enc = rm.is_encrypted
+                                    break
+                                }
+                            }
+                            if is_enc {
+                                let _ = unfurl_req_sink.try_send(UnfurlRequest {
+                                    session_gen,
+                                    is_draft: false,
+                                    room_id,
+                                    event_id,
+                                    url,
+                                })
+                            } else {
+                                let _ = cmd_sink.try_send(.FetchLinkPreview { room_id, event_id, url })
+                            }
                         }
                     }
                     .Logout => {
@@ -673,13 +842,17 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
         std.sync.Sink.release(move upd_cmd_sink)
         pick_req_sink.close()
         std.sync.Sink.release(move pick_req_sink)
+        unfurl_req_sink.close()
+        std.sync.Sink.release(move unfurl_req_sink)
         worker.join()
         url_opener.join()
         notif_sender.join()
         upd_worker.join()
         file_picker.join()
+        unfurl_worker.join()
         std.sync.Sink.release(move upd_evt_sink)
         std.sync.Sink.release(move pick_res_sink)
+        std.sync.Sink.release(move unfurl_res_sink)
     }
     std.sync.Channel.close_drain(move url_ch, drop_str)
     std.sync.Channel.close_drain(move notif_ch, drop_notif)
@@ -687,6 +860,8 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
     std.sync.Channel.close_drain(move upd_evt_ch, drop_upd_evt)
     std.sync.Channel.close_drain(move pick_req_ch, drop_pick_req)
     std.sync.Channel.close_drain(move pick_res_ch, drop_pick_res)
+    std.sync.Channel.close_drain(move unfurl_req_ch, drop_unfurl_req)
+    std.sync.Channel.close_drain(move unfurl_res_ch, drop_unfurl_res)
     std.sync.Channel.close_drain(move evt_ch, drop_evt)
     std.sync.Channel.close_drain(move start_q, drop_worker_start)
     0u8

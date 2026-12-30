@@ -347,6 +347,25 @@ priv fn draw_room_context_menu(s: PlasmaUiState, menu: RoomContextMenu, p: Plasm
                 v.on_click(.CopyText { text: menu.room_id.clone() })
                 v.text("lbl", "Copy room ID", item_txt_st)
             }
+            v.rect("ctx_div_lp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+            let cur_lp_mode = plasma.model.room_link_preview_mode(s.prefs.link_preview_room_overrides.view_of(), menu.room_id)
+            let lp_pill_on = v.style(pill_button_style(p.accent, p.accent_hover, p.on_accent, R_SM, SPACE_6, SPACE_2, TYPE_MICRO, ui.FACE_BOLD))
+            let lp_pill_off = v.style(ui.Style {
+                border_w: 1.0,
+                border: .Some(p.border),
+                ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_SM, SPACE_6, SPACE_2, TYPE_MICRO, ui.FACE_SEMIBOLD)
+            })
+            v.row("ctx_lp_hdr", ui.Box { w: .Fill, align: .Center, style: hdr_box_st }) { mut v =>
+                v.text("lbl", "Link previews", hdr_st)
+                v.space()
+                v.text("cur", room_link_preview_mode_label(cur_lp_mode), hdr_st)
+            }
+            v.row("ctx_lp_pills", ui.Box { w: .Fill, align: .Center, gap: SPACE_4, style: hdr_box_st }) { mut v =>
+                v.button_box("c_lp_def", "Def", .Fill, .Fixed { pt: 22.0 }, if cur_lp_mode == "default" { lp_pill_on } else { lp_pill_off }, .SetRoomLinkPreviewMode { room_id: menu.room_id.clone(), mode: "default" })
+                v.button_box("c_lp_ask", "Ask", .Fill, .Fixed { pt: 22.0 }, if cur_lp_mode == "always_ask" { lp_pill_on } else { lp_pill_off }, .SetRoomLinkPreviewMode { room_id: menu.room_id.clone(), mode: "always_ask" })
+                v.button_box("c_lp_auto", "Auto", .Fill, .Fixed { pt: 22.0 }, if cur_lp_mode == "auto" { lp_pill_on } else { lp_pill_off }, .SetRoomLinkPreviewMode { room_id: menu.room_id.clone(), mode: "auto" })
+                v.button_box("c_lp_off", "Off", .Fill, .Fixed { pt: 22.0 }, if cur_lp_mode == "off" { lp_pill_on } else { lp_pill_off }, .SetRoomLinkPreviewMode { room_id: menu.room_id.clone(), mode: "off" })
+            }
             v.rect("ctx_div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
             v.row("ctx_leave", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: danger_item_st }) { mut v =>
                 v.on_click(.ContextLeaveRoom { room_id: menu.room_id.clone() })
@@ -366,6 +385,8 @@ priv fn draw_message_context_menu(s: PlasmaUiState, menu: MessageContextMenu, p:
     let is_own = false
     let can_delete = false
     let sender_lbl = "Message"
+    let msg_lp_url: Option<str> = .None
+    let msg_lp_showing = false
     if s.snapshot.messages_by_room.get_view(room.room_id) is .Some(msgs) {
         for i in 0..msgs.len() {
             if msgs[i].event_id == menu.event_id {
@@ -376,6 +397,16 @@ priv fn draw_message_context_menu(s: PlasmaUiState, menu: MessageContextMenu, p:
                     && !(msgs[i].kind is .Poll | .CalendarEvent | .ScheduleGrid | .TaskItem | .Sticker)
                 can_delete = (msgs[i].sender == me_id || room.power_levels.can_redact(me_id)) && !is_redacted
                 sender_lbl = if msgs[i].sender_name.is_empty() { msgs[i].sender.clone() } else { msgs[i].sender_name.clone() }
+                let resolved_lp = resolve_item_link_preview(s, room.room_id, msgs[i])
+                msg_lp_url = match resolved_lp {
+                    .Some(lp) if is_valid_http_url(lp.url) => .Some(lp.url.clone())
+                    _ => extract_first_message_url(msgs[i].body)
+                }
+                let has_emb = msgs[i].link_preview is .Some(elp) && elp.source is .EmbeddedE2ee
+                let is_hid = s.hidden_link_preview_set.contains(menu.event_id)
+                let is_rev = s.reveal_link_preview_events.contains(menu.event_id)
+                let dec = plasma.model.resolve_link_preview_policy(s.prefs, room.room_id, has_emb, is_hid, is_rev, resolved_lp.is_some())
+                msg_lp_showing = (dec is .ShowCard) && resolved_lp.is_some()
                 break
             }
         }
@@ -466,6 +497,18 @@ priv fn draw_message_context_menu(s: PlasmaUiState, menu: MessageContextMenu, p:
             v.row("mctx_pin", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
                 v.on_click(.TogglePinEvent { event_id: menu.event_id.clone() })
                 v.text("lbl", if is_pinned { "Unpin message" } else { "Pin message" }, item_txt_st)
+            }
+            let room_lp_ov = plasma.model.room_link_preview_mode(s.prefs.link_preview_room_overrides.view_of(), room.room_id)
+            if msg_lp_url is .Some(lp_u) && s.prefs.link_previews_enabled && room_lp_ov != "off" {
+                v.row("mctx_lp", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
+                    if msg_lp_showing {
+                        v.on_click(.HideLinkPreview { event_id: menu.event_id.clone() })
+                        v.text("lbl", "Hide link preview", item_txt_st)
+                    } else {
+                        v.on_click(.ShowHiddenLinkPreview { event_id: menu.event_id.clone(), url: lp_u.clone() })
+                        v.text("lbl", "Show link preview", item_txt_st)
+                    }
+                }
             }
             if s.selected_room_id is .Some(cur_rid) {
                 v.row("mctx_task", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: item_st }) { mut v =>
@@ -923,8 +966,60 @@ priv fn restore_thread_draft(mut s: PlasmaUiState, room_id: str, root_id: str) {
     s.thread_composer.set_multiline(restored)
 }
 
+priv fn sync_draft_link_preview(mut s: PlasmaUiState, was_paste: bool) {
+    let .Some(rid) = s.selected_room_id.clone() else {
+        s.draft_link_preview = .None
+        return
+    }
+    if !s.prefs.link_previews_enabled
+        || !s.prefs.link_preview_composer_enabled
+        || s.editing_event_id.is_some()
+        || s.composer.value.trim().starts_with("/")
+    {
+        s.draft_link_preview = .None
+        return
+    }
+    let room_mode = plasma.model.room_link_preview_mode(s.prefs.link_preview_room_overrides.view_of(), rid)
+    if room_mode == "off" || room_mode == "always_ask" {
+        s.draft_link_preview = .None
+        return
+    }
+    let .Some(url) = extract_first_message_url(s.composer.value) else {
+        s.draft_link_preview = .None
+        return
+    }
+    if !plasma.model.is_public_unfurl_url(url) {
+        s.draft_link_preview = .None
+        return
+    }
+    if s.draft_link_preview_dismissed is .Some((d_rid, d_url)) && d_rid == rid && d_url == url {
+        s.draft_link_preview = .None
+        return
+    }
+    if s.draft_link_preview is .Some(cur) && cur.room_id == rid && cur.url == url {
+        return
+    }
+    // Avoid firing per-keystroke fetches while typing a URL; only unfurl on paste or after trailing whitespace/newline.
+    let val = s.composer.value
+    let ended_with_ws = !val.is_empty() && (val.ends_with(" ") || val.ends_with("\n") || val.ends_with("\t"))
+    if !was_paste && !ended_with_ws {
+        return
+    }
+    s.draft_link_preview = .Some(DraftLinkPreviewState {
+        room_id: rid.clone(),
+        url: url.clone(),
+        loading: true,
+        preview: .None,
+    })
+    s.actions.push(.FetchDraftLinkPreview { room_id: rid, url })
+}
+
 priv fn activate_room(mut s: PlasmaUiState, room_id: str, sync_space: bool, mut cmds: ui.Cmds<PlasmaMsg>) {
     let _ = switch_active_room(mut s, room_id.clone(), sync_space)
+    s.room_info_picking_link_preview = false
+    if s.draft_link_preview is .Some(dlp) && dlp.room_id != room_id {
+        s.draft_link_preview = .None
+    }
     s.workspace_view = .Chat
     s.compact_show_sidebar = false
     if s.search_scope_room_id is .Some(scope_rid) && scope_rid != room_id {
@@ -1684,6 +1779,8 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.autocomplete_items = move items
             s.autocomplete_selected_ix = 0
             refresh_composer_spellcheck(mut s)
+            let was_paste = new_len >= prev_len + 8u64
+            sync_draft_link_preview(mut s, was_paste)
         }
         .ComposerNewline => {
             let _ = s.composer.insert_newline(0)
@@ -1865,21 +1962,46 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 .None => .None
             }
 
+            let attached_lp: Option<plasma.model.LinkPreview> = match s.draft_link_preview.clone() {
+                .Some(dlp) if dlp.room_id == rid && !dlp.loading => match dlp.preview {
+                    .Some(lp) if plasma.model.url_matches_message_body(lp.url, body) => .Some(lp)
+                    _ => .None
+                }
+                _ => .None
+            }
+            s.draft_link_preview = .None
+            s.draft_link_preview_dismissed = .None
+
             let local_id = alloc_local_send_id(mut s)
             s.pending_sends.push(PendingSend {
                 local_id,
                 room_id: rid.clone(),
                 reply_to: rep.clone(),
                 body: body.clone(),
+                link_preview: attached_lp.clone(),
                 status: .Sending,
                 created_ts: s.now_ms,
             })
-            let _ = append_local_message(mut s, rid.clone(), .Text, body.clone(), move rep, .None, .None, local_id)
+            let local_ev_id = append_local_message(mut s, rid.clone(), .Text, body.clone(), move rep, .None, .None, local_id)
+            if attached_lp is .Some(opt_lp) {
+                let echo_lp = opt_lp.clone()
+                echo_lp.source = .EmbeddedE2ee
+                if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
+                    for i in 0..msgs.len() {
+                        if msgs[i].event_id == local_ev_id {
+                            msgs[i].link_preview = .Some(echo_lp)
+                            s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
+                            break
+                        }
+                    }
+                }
+            }
             s.actions.push(.SendMessage {
                 room_id: rid.clone(),
                 body,
                 reply_to_event_id: rep_id,
                 local_id,
+                link_preview: move attached_lp,
             })
             if take_staged_attachment_for(mut s, rid) is .Some(att) {
                 dispatch_attachment_path(mut s, rid, att.file_path)
@@ -3019,12 +3141,43 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
         .DownloadMedia { event_id } => {
             if s.selected_room_id is .Some(rid) {
+                let lightbox_mxc: Option<str> = match s.modal {
+                    .ImageLightbox { mxc_uri, .. } if mxc_uri.starts_with("mxc://") => .Some(mxc_uri.clone())
+                    _ => .None
+                }
                 if s.snapshot.messages_by_room.get_view(rid) is .Some(msgs) {
                     for i in 0..msgs.len() {
-                        if msgs[i].event_id == event_id && msgs[i].media is .Some(m) {
-                            let fname = if m.filename.is_empty() { "attachment" } else { m.filename.clone() }
-                            s.actions.push(.DownloadMedia { media: m.clone() })
-                            s.toast_text = .Some("Downloading ${ellipsize(fname, 36)}...")
+                        if msgs[i].event_id == event_id {
+                            // If Lightbox is displaying an embedded link-preview mxc:// image, download THAT media
+                            // instead of any unrelated attachment on the parent message.
+                            let handled_lp = false
+                            if lightbox_mxc is .Some(lmxc) {
+                                if resolve_item_link_preview(s, rid, msgs[i]) is .Some(lp) {
+                                    for pm in lp.media {
+                                        if pm.url == lmxc {
+                                            let fname = if pm.alt.is_empty() { "preview" } else { pm.alt.clone() }
+                                            s.actions.push(.DownloadMedia {
+                                                media: plasma.model.MediaInfo {
+                                                    url: pm.url.clone(),
+                                                    mime: pm.mime.clone(),
+                                                    w: pm.width,
+                                                    h: pm.height,
+                                                    filename: fname.clone(),
+                                                    encrypted_file_json: pm.encrypted_file_json.clone(),
+                                                },
+                                            })
+                                            s.toast_text = .Some("Downloading ${ellipsize(fname, 36)}...")
+                                            handled_lp = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            if !handled_lp && msgs[i].media is .Some(m) {
+                                let fname = if m.filename.is_empty() { "attachment" } else { m.filename.clone() }
+                                s.actions.push(.DownloadMedia { media: m.clone() })
+                                s.toast_text = .Some("Downloading ${ellipsize(fname, 36)}...")
+                            }
                             break
                         }
                     }
@@ -3365,7 +3518,41 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             let next = s.prefs.normalized()
             next.link_previews_enabled = !next.link_previews_enabled
             s.apply_prefs(next)
+            if !s.prefs.link_previews_enabled {
+                s.draft_link_preview = .None
+            }
             s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+        }
+        .ToggleLinkPreviewAutoFetch => {
+            let next = s.prefs.normalized()
+            next.link_preview_auto_fetch_external = !next.link_preview_auto_fetch_external
+            s.apply_prefs(next)
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+        }
+        .ToggleLinkPreviewComposer => {
+            let next = s.prefs.normalized()
+            next.link_preview_composer_enabled = !next.link_preview_composer_enabled
+            s.apply_prefs(next)
+            if !s.prefs.link_preview_composer_enabled {
+                s.draft_link_preview = .None
+            }
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+        }
+        .SetRoomLinkPreviewMode { room_id, mode } => {
+            s.room_context_menu = .None
+            s.room_info_picking_link_preview = false
+            let next = s.prefs.normalized()
+            plasma.model.set_room_link_preview_mode(mut next.link_preview_room_overrides, room_id.clone(), mode.clone())
+            s.apply_prefs(next)
+            let norm_m = plasma.model.normalize_room_link_preview_mode(mode)
+            if norm_m == "off" && s.draft_link_preview is .Some(dlp) && dlp.room_id == room_id {
+                s.draft_link_preview = .None
+            }
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+            s.toast_text = .Some("Channel link previews: ${room_link_preview_mode_label(norm_m)}")
+        }
+        .ToggleRoomInfoLinkPreviewPicker => {
+            s.room_info_picking_link_preview = !s.room_info_picking_link_preview
         }
         .RequestDeleteMessage { event_id } => {
             s.message_context_menu = .None
@@ -3429,7 +3616,13 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                         .Some(r) => .Some(r.event_id)
                         .None => .None
                     }
-                    s.actions.push(.SendMessage { room_id: ps.room_id, body: ps.body, reply_to_event_id: rep_id, local_id })
+                    s.actions.push(.SendMessage {
+                        room_id: ps.room_id,
+                        body: ps.body,
+                        reply_to_event_id: rep_id,
+                        local_id,
+                        link_preview: ps.link_preview,
+                    })
                 }
             }
         }
@@ -3548,10 +3741,102 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 }
             }
         }
-        .RequestLinkPreview { event_id, url } => {
+        .RequestLinkPreview { event_id, url } | .ShowHiddenLinkPreview { event_id, url } => {
+            s.message_context_menu = .None
             let .Some(rid) = s.selected_room_id.clone() else { return }
+            if !s.prefs.link_previews_enabled { return }
+            let room_mode = plasma.model.room_link_preview_mode(s.prefs.link_preview_room_overrides.view_of(), rid)
+            if room_mode == "off" { return }
+            let next_prefs = s.prefs.normalized()
+            if next_prefs.hidden_link_preview_events.contains(event_id) {
+                let kept: Vec<str> = []
+                for id in next_prefs.hidden_link_preview_events {
+                    if id != event_id { kept.push(id.clone()) }
+                }
+                next_prefs.hidden_link_preview_events = move kept
+                s.apply_prefs(next_prefs)
+                s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+            }
+            let _ = s.failed_link_preview_events.remove(event_id)
             let _ = s.reveal_link_preview_events.insert(event_id.clone())
-            s.actions.push(.FetchLinkPreview { room_id: rid, event_id, url })
+            // Only hit the network if we don't already have a valid embedded or cached preview locally!
+            let already_local = false
+            if s.snapshot.messages_by_room.get_view(rid) is .Some(msgs) {
+                for i in 0..msgs.len() {
+                    if msgs[i].event_id == event_id {
+                        already_local = resolve_item_link_preview(s, rid, msgs[i]).is_some()
+                        break
+                    }
+                }
+            }
+            if !already_local {
+                let _ = s.loading_link_preview_events.insert(event_id.clone())
+                s.actions.push(.FetchLinkPreview { room_id: rid, event_id, url })
+            }
+        }
+        .HideLinkPreview { event_id } => {
+            s.message_context_menu = .None
+            let _ = s.reveal_link_preview_events.remove(event_id)
+            let _ = s.loading_link_preview_events.remove(event_id)
+            let _ = s.failed_link_preview_events.remove(event_id)
+            let _ = s.expanded_link_preview_events.remove(event_id)
+            let next_prefs = s.prefs.normalized()
+            let kept: Vec<str> = []
+            for id in next_prefs.hidden_link_preview_events {
+                if id != event_id { kept.push(id.clone()) }
+            }
+            kept.push(event_id.clone())
+            next_prefs.hidden_link_preview_events = move kept
+            s.apply_prefs(next_prefs)
+            s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
+        }
+        .ToggleExpandLinkPreview { event_id } => {
+            if s.expanded_link_preview_events.contains(event_id) {
+                let _ = s.expanded_link_preview_events.remove(event_id)
+            } else {
+                let _ = s.expanded_link_preview_events.insert(event_id)
+            }
+        }
+        .OpenLinkPreviewLightbox { event_id, media_index } => {
+            if s.selected_room_id is .Some(rid) {
+                if s.snapshot.messages_by_room.get_view(rid) is .Some(msgs) {
+                    for i in 0..msgs.len() {
+                        if msgs[i].event_id == event_id {
+                            if resolve_item_link_preview(s, rid, msgs[i]) is .Some(lp) && media_index < lp.media.len() {
+                                let m = lp.media[media_index]
+                                let cache_key = plasma.model.preview_media_cache_key(m.url)
+                                if m.url.starts_with("mxc://") {
+                                    s.actions.push(.FetchLightboxMedia {
+                                        media: plasma.model.MediaInfo {
+                                            url: m.url.clone(),
+                                            mime: m.mime.clone(),
+                                            w: m.width,
+                                            h: m.height,
+                                            filename: if m.alt.is_empty() { "preview" } else { m.alt.clone() },
+                                            encrypted_file_json: m.encrypted_file_json.clone(),
+                                        },
+                                    })
+                                }
+                                let lb_ev_id = if m.url.starts_with("mxc://") { event_id.clone() } else { "" }
+                                s.modal = .ImageLightbox {
+                                    mxc_uri: cache_key,
+                                    filename: if m.alt.is_empty() { link_preview_display_site(lp) } else { m.alt.clone() },
+                                    w: if m.width > 0 { m.width } else { 800u32 },
+                                    h: if m.height > 0 { m.height } else { 600u32 },
+                                    event_id: lb_ev_id,
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        .DismissDraftLinkPreview => {
+            if s.draft_link_preview is .Some(dlp) {
+                s.draft_link_preview_dismissed = .Some((dlp.room_id.clone(), dlp.url.clone()))
+            }
+            s.draft_link_preview = .None
         }
         .PickAttachmentFile => {
             let .Some(rix) = active_room_index(s) else { return }
@@ -5723,6 +6008,15 @@ pub fn reset_sensitive_state_for_account_switch(mut s: PlasmaUiState) {
     s.staged_attachments_by_room.clear()
     s.pending_sends = []
     s.cached_link_previews.clear()
+    s.reveal_link_preview_events.clear()
+    s.hidden_link_preview_set.clear()
+    s.loading_link_preview_events.clear()
+    s.failed_link_preview_events.clear()
+    s.expanded_link_preview_events.clear()
+    s.auto_fetched_link_preview_events.clear()
+    s.draft_link_preview = .None
+    s.draft_link_preview_dismissed = .None
+    s.room_info_picking_link_preview = false
     s.image_ids.clear()
     s.lightbox_image_id = .None
     s.lightbox_image_mxc = .None

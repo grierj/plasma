@@ -295,18 +295,115 @@ pub fn PlasmaEngine.load_event_context(
 
 pub fn PlasmaEngine.fetch_link_preview(mut e: PlasmaEngine, url: str) -> Option<plasma.model.LinkPreview>
     needs { http.Client } fails { Error } {
+    e.fetch_link_preview_ex(url, true)?
+}
+
+/// Fetches a link preview using the client-side rich unfurler first.
+/// Only falls back to the homeserver Matrix `/media/preview_url` endpoint when
+/// `allow_homeserver_fallback` is true (MUST be false for unsent drafts and E2EE rooms
+/// so unsent or encrypted URLs are never disclosed to the homeserver).
+pub fn PlasmaEngine.fetch_link_preview_ex(
+    mut e: PlasmaEngine,
+    url: str,
+    allow_homeserver_fallback: bool,
+) -> Option<plasma.model.LinkPreview> needs { http.Client } fails { Error } {
     if e.e2ee.is_none() { fail .NotLoggedIn }
+    if unfurl_url_rich(url) is .Some(rich) {
+        return .Some(rich)
+    }
+    if !allow_homeserver_fallback {
+        return .None
+    }
     let info = plasma.matrix.fetch_url_preview(e.mc, url) catch {
         plasma.matrix.Error.Api { status, errcode, .. }
             if status == 404 || status == 400 || errcode == "M_NOT_FOUND" || errcode == "M_UNRECOGNIZED" || errcode == "M_UNKNOWN" => return .None
         err => fail Error.Matrix { err }
     }
+    let media: Vec<plasma.model.LinkPreviewMedia> = []
+    if info.image_url is .Some(mxc) && mxc.starts_with("mxc://") {
+        let w: u32 = if info.image_width > 0 {
+            if info.image_width > 16384 { 16384u32 } else { info.image_width.to_u32() }
+        } else { 0u32 }
+        let h: u32 = if info.image_height > 0 {
+            if info.image_height > 16384 { 16384u32 } else { info.image_height.to_u32() }
+        } else { 0u32 }
+        media.push(plasma.model.LinkPreviewMedia {
+            url: mxc,
+            width: w,
+            height: h,
+        })
+    }
+    let title = info.title ?? ""
+    let desc = info.description ?? ""
+    if title.is_empty() && desc.is_empty() && media.is_empty() {
+        return .None
+    }
     .Some(plasma.model.LinkPreview {
         url: url.clone(),
-        title: info.title ?? "",
-        description: info.description ?? "",
-        site_name: info.site_name ?? "",
+        kind: .Web,
+        source: .HomeserverProxy,
+        provider: "web",
+        site_name: info.site_name ?? plasma.model.extract_url_host(url),
+        title: plasma.model.truncate_utf8_chars(title, plasma.model.MAX_PREVIEW_TITLE_CHARS),
+        description: plasma.model.truncate_utf8_chars(desc, plasma.model.MAX_PREVIEW_DESC_CHARS),
+        media: move media,
     })
+}
+
+/// Fetches a rich link preview and pre-downloads up to `MAX_PREVIEW_MEDIA` thumbnails.
+/// - Never falls back to homeserver `/media/preview_url` for drafts or encrypted rooms.
+/// - Drops external media entries that fail to download so UI tiles never hang on Loading.
+/// - Scopes cached draft thumbnail bytes to `(room_id, media_url)`.
+pub fn PlasmaEngine.fetch_link_preview_with_media(
+    mut e: PlasmaEngine,
+    room_id: str,
+    url: str,
+    cache_for_draft: bool,
+) -> (Option<plasma.model.LinkPreview>, Vec<(str, Vec<u8>)>) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let allow_hs = if cache_for_draft {
+        false
+    } else {
+        match (try lookup_room(mut e.store, room_id)).ok() {
+            .Some(.Some(r)) => !r.is_encrypted
+            _ => false
+        }
+    }
+    let lp_opt = e.fetch_link_preview_ex(url, allow_hs)?
+    let .Some(lp) = lp_opt else { return (.None, []) }
+    let media_blobs: Vec<(str, Vec<u8>)> = []
+    let kept_media: Vec<plasma.model.LinkPreviewMedia> = []
+    for i in 0..lp.media.len() {
+        if kept_media.len() >= plasma.model.MAX_PREVIEW_MEDIA { break }
+        let m = lp.media[i]
+        let murl = m.url.clone()
+        if murl.starts_with("mxc://") {
+            if (try e.fetch_media(murl)) is .Ok(data) {
+                media_blobs.push((murl, data))
+            }
+            kept_media.push(m.clone())
+        } else if plasma.model.is_public_unfurl_url(murl) {
+            if fetch_preview_image_bytes(murl) is .Some((mime, data, w, h)) {
+                let m2 = m.clone()
+                if m2.mime.is_empty() { m2.mime = mime.clone() }
+                if m2.width == 0 && w > 0 { m2.width = w }
+                if m2.height == 0 && h > 0 { m2.height = h }
+                let cache_key = plasma.model.preview_media_cache_key(murl)
+                if cache_for_draft {
+                    if e.draft_preview_images.len() >= 12 {
+                        e.draft_preview_images.clear()
+                    }
+                    e.draft_preview_images.insert("$room_id\x00$murl", (mime, data.clone(), w, h))
+                }
+                media_blobs.push((cache_key, data))
+                kept_media.push(m2)
+            }
+        }
+    }
+    lp.media = move kept_media
+    if lp.title.is_empty() && lp.description.is_empty() && lp.media.is_empty() && lp.quote.is_none() {
+        return (.None, [])
+    }
+    (.Some(move lp), move media_blobs)
 }
 
 pub fn PlasmaEngine.save_custom_roles(mut e: PlasmaEngine, room_id: str, roles: [plasma.model.CustomRole])

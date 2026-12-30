@@ -1,0 +1,637 @@
+namespace plasma.ui
+
+priv const LINK_PREVIEW_COLLAPSE_CHARS: u64 = 420
+priv const LINK_PREVIEW_CARD_MAX_W: f32 = 520.0
+
+priv fn link_preview_accent_color(provider: str, p: PlasmaPalette) -> ui.Color {
+    match provider {
+        "x" => p.text_secondary
+        "bluesky" => color_hex(0x1185FE, 1.0)
+        "youtube" => p.coral
+        "github" => p.accent
+        "reddit" => p.amber
+        _ => p.accent
+    }
+}
+
+priv fn link_preview_display_site(lp: plasma.model.LinkPreview) -> str {
+    if !lp.site_name.trim().is_empty() {
+        return lp.site_name.trim()
+    }
+    let host = plasma.model.extract_url_host(lp.url)
+    if !host.is_empty() { host } else { "Link" }
+}
+
+priv fn paint_close_icon(ink: ui.Color, sz: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND }
+    let pad = sz * 0.22
+    c.line(ui.canvas.Pt.new(pad, pad), ui.canvas.Pt.new(sz - pad, sz - pad), st)
+    c.line(ui.canvas.Pt.new(sz - pad, pad), ui.canvas.Pt.new(pad, sz - pad), st)
+}
+
+priv fn paint_play_badge_icon(col: ui.Color, sz: f32, mut c: ui.canvas.Ctx) {
+    let cx = sz * 0.5
+    let cy = sz * 0.5
+    let lx = cx - sz * 0.14
+    let rx = cx + sz * 0.22
+    let ty = cy - sz * 0.22
+    let by = cy + sz * 0.22
+    c.tri_solid(ui.canvas.Pt.new(lx, ty), ui.canvas.Pt.new(rx, cy), ui.canvas.Pt.new(lx, by), col, 0u32)
+}
+
+/// Extracts the first valid HTTP(S) URL from `body`, if any.
+/// Fast-skips full Markdown scanning when `body` contains no `http://` / `https://`.
+pub fn extract_first_message_url(body: str) -> Option<str> {
+    if !body.contains("http://") && !body.contains("https://")
+        && !body.contains("HTTP://") && !body.contains("HTTPS://")
+    {
+        return .None
+    }
+    let links = extract_message_links(body)
+    if !links.is_empty() && plasma.model.is_safe_http_url(links[0].url) {
+        return .Some(links[0].url.clone())
+    }
+    .None
+}
+
+/// Resolves the effective `LinkPreview` (embedded on the item or cached on-demand) for `item`.
+/// Validates cached previews against `item.body` so URL-removing edits immediately drop stale previews.
+pub fn resolve_item_link_preview(
+    s: PlasmaUiState,
+    room_id: str,
+    item: plasma.model.TimelineItem,
+) -> Option<plasma.model.LinkPreview> {
+    if item.redacted || item.kind is .Redacted { return .None }
+    match item.link_preview {
+        .Some(lp) => {
+            if !item.body.is_empty() && !plasma.model.url_matches_message_body(lp.url, item.body) {
+                .None
+            } else {
+                .Some(lp.clone())
+            }
+        }
+        .None => match s.cached_link_previews.get_cloned(link_preview_cache_key(room_id, item.event_id)) {
+            .Some(lp) => {
+                if !item.body.is_empty() && !plasma.model.url_matches_message_body(lp.url, item.body) {
+                    .None
+                } else {
+                    .Some(lp)
+                }
+            }
+            .None => .None
+        }
+    }
+}
+
+/// Returns true ONLY when the message event itself is encrypted AND the preview came embedded
+/// inside the encrypted payload AND all attached preview media (if any) carry encrypted descriptors.
+pub fn is_link_preview_e2ee_verified(item_encrypted: bool, lp: plasma.model.LinkPreview) -> bool {
+    if !item_encrypted || !(lp.source is .EmbeddedE2ee) { return false }
+    for m in lp.media {
+        if m.encrypted_file_json.is_none() { return false }
+    }
+    true
+}
+
+/// Renders either the rich Link Preview card, a Loading/Error pill, or a collapsible "Show preview"
+/// pill according to `plasma.model.resolve_link_preview_policy`.
+pub fn draw_message_link_preview(
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
+    item: plasma.model.TimelineItem,
+    avail_w: f32,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    if item.redacted || item.kind is .Redacted { return }
+    let has_embedded = item.link_preview is .Some(elp) && elp.source is .EmbeddedE2ee
+    let cached_opt = s.cached_link_previews.get_cloned(link_preview_cache_key(room.room_id, item.event_id))
+    let has_cached = cached_opt.is_some() || item.link_preview.is_some()
+    let is_hidden = s.hidden_link_preview_set.contains(item.event_id)
+        || (s.hidden_link_preview_set.is_empty() && s.prefs.hidden_link_preview_events.contains(item.event_id))
+    let is_revealed = s.reveal_link_preview_events.contains(item.event_id)
+    let is_loading = s.loading_link_preview_events.contains(item.event_id)
+    let is_failed = s.failed_link_preview_events.contains(item.event_id)
+
+    let decision = plasma.model.resolve_link_preview_policy(
+        s.prefs,
+        room.room_id,
+        has_embedded,
+        is_hidden,
+        is_revealed,
+        has_cached,
+    )
+    if decision is .Suppress { return }
+
+    let resolved_lp = resolve_item_link_preview(s, room.room_id, item)
+    let target_url: Option<str> = match resolved_lp {
+        .Some(lp) if is_valid_http_url(lp.url) => .Some(lp.url.clone())
+        _ => extract_first_message_url(item.body)
+    }
+    let .Some(lp_url) = target_url else { return }
+    let domain = plasma.model.extract_url_host(lp_url)
+    let domain_lbl = if domain.is_empty() { "link" } else { ellipsize(domain, 28) }
+
+    // 1. Loading pill
+    if is_loading && !(decision is .ShowCard) {
+        draw_link_preview_status_pill(
+            item.event_id,
+            lp_url,
+            "Loading preview · $domain_lbl…",
+            false,
+            p,
+            mut v,
+        )
+        return
+    }
+
+    // 2. Failed pill (with Retry + X dismiss)
+    if is_failed && !is_hidden && !(decision is .ShowCard) {
+        draw_link_preview_status_pill(
+            item.event_id,
+            lp_url,
+            "Preview unavailable · $domain_lbl",
+            true,
+            p,
+            mut v,
+        )
+        return
+    }
+
+    // 3. Full Rich Card
+    if decision is .ShowCard && resolved_lp is .Some(lp) {
+        draw_rich_link_preview_card(s, item.event_id, item.encrypted, lp, avail_w, p, mut v)
+        return
+    }
+
+    // 4. Collapsed "Show preview" pill (privacy-safe default for external links & hidden cards)
+    let chip_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_0),
+    })
+    let chip_txt_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_SEMIBOLD),
+    })
+    let chip_dom_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_MICRO, ui.FACE_REGULAR),
+    })
+    let is_local_ready = has_embedded || has_cached
+    let is_e2ee_emb = item.encrypted && has_embedded
+    let btn_label = if is_e2ee_emb {
+        "Show encrypted preview"
+    } else if is_local_ready {
+        "Show preview"
+    } else {
+        "Show link preview"
+    }
+    v.row("lp_reveal_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+        v.row("show_lp_btn", ui.Box { w: .Hug, h: .Fixed { pt: CTRL_SM }, align: .Center, gap: SPACE_6, style: chip_st }) { mut v =>
+            v.on_click(.ShowHiddenLinkPreview { event_id: item.event_id.clone(), url: lp_url.clone() })
+            if is_e2ee_emb {
+                v.canvas_static("lp_lock", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
+                    paint_lock_icon(p.emerald, SPACE_12, mut c)
+                }
+            } else {
+                v.canvas_static("lp_ico", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
+                    paint_external_link_icon(p.text_muted, SPACE_12, mut c)
+                }
+            }
+            v.text("lbl", btn_label, chip_txt_st)
+            v.text("dom", "· $domain_lbl", chip_dom_st)
+        }
+    }
+}
+
+priv fn draw_link_preview_status_pill(
+    event_id: str,
+    url: str,
+    label: str,
+    show_retry: bool,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_4),
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_MEDIUM),
+    })
+    let retry_st = v.style(pill_button_style(
+        p.sidebar_bg, p.hover_bg, p.accent, R_SM, SPACE_8, SPACE_2, TYPE_MICRO, ui.FACE_BOLD
+    ))
+    let close_st = v.style(ui.Style {
+        bg: .None,
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: R_SM,
+    })
+    v.row("lp_status_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+        v.row("lp_status_pill", ui.Box { w: .Hug, align: .Center, gap: SPACE_8, style: pill_st }) { mut v =>
+            v.text("lbl", label, txt_st)
+            if show_retry {
+                v.button_box("lp_retry_btn", "Retry", .Hug, .Fixed { pt: 22.0 }, retry_st, .ShowHiddenLinkPreview { event_id: event_id.clone(), url: url.clone() })
+            }
+            v.row("lp_dismiss_btn", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: close_st }) { mut v =>
+                v.on_click(.HideLinkPreview { event_id: event_id.clone() })
+                v.canvas_static("x_ico", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+                    paint_close_icon(p.text_muted, 10.0, mut c)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_rich_link_preview_card(
+    s: PlasmaUiState,
+    event_id: str,
+    item_encrypted: bool,
+    lp: plasma.model.LinkPreview,
+    avail_w: f32,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let lp_clickable = s.prefs.clickable_urls && is_valid_http_url(lp.url)
+    let card_w = std.num.min<f32>(LINK_PREVIEW_CARD_MAX_W, std.num.max<f32>(220.0, avail_w - SPACE_8))
+    let rail_col = link_preview_accent_color(lp.provider, p)
+    let site_lbl = ellipsize(link_preview_display_site(lp), 28)
+    let host = plasma.model.extract_url_host(lp.url)
+    let show_host = !host.is_empty() && ascii_lower(host) != ascii_lower(site_lbl)
+    let is_e2ee = is_link_preview_e2ee_verified(item_encrypted, lp)
+    let is_social = lp.kind is .SocialPost
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_LG,
+        clip_children: true,
+    })
+    let rail_st = v.style(ui.Style {
+        bg: .Some(rail_col),
+    })
+    let inner_st = v.style(ui.Style {
+        pad: ui.Insets.xy(SPACE_12, SPACE_8),
+    })
+    let site_st = v.style(ui.Style {
+        color: .Some(if lp.provider == "x" { p.text_primary } else { rail_col }),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD),
+    })
+    let dom_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_MICRO, ui.FACE_REGULAR),
+    })
+    let e2ee_badge_st = v.style(ui.Style {
+        bg: .Some(p.emerald_tint),
+        border_w: 1.0,
+        border: .Some(p.emerald),
+        corners: .Capsule,
+        radius: R_PILL,
+        pad: ui.Insets.xy(SPACE_6, 1.0),
+    })
+    let e2ee_txt_st = v.style(ui.Style {
+        color: .Some(p.emerald),
+        font: ui.Font.sized(TYPE_MICRO, ui.FACE_SEMIBOLD),
+    })
+    let icon_btn_st = v.style(ui.Style {
+        bg: .None,
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        color: .Some(p.text_muted),
+        font: ui.Font.aligned(TYPE_CAPTION, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+        radius: R_SM,
+    })
+    let author_name_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_BOLD),
+    })
+    let author_meta_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(if lp_clickable { p.accent } else { p.text_primary }),
+        font: ui.Font.sized(TYPE_HEADER, ui.FACE_BOLD),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(if is_social { p.text_primary } else { p.text_secondary }),
+        font: ui.Font.sized(TYPE_BODY, ui.FACE_REGULAR),
+    })
+    let expand_btn_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_SEMIBOLD),
+    })
+    let quote_card_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_8),
+    })
+    let quote_author_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD),
+    })
+    let quote_body_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_REGULAR),
+    })
+    let metrics_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_MEDIUM),
+    })
+
+    v.row("link_preview", ui.Box { w: .Fill, max_w: card_w, min_w: 0.0, align: .Start, style: card_st }) { mut v =>
+        // Full-height site-branded left accent rail
+        v.rect("lp_rail", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: rail_st })
+        v.col("lp_inner", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_6, style: inner_st }) { mut v =>
+            // Header row: Site · real domain · E2EE badge · [Open] [X Hide]
+            v.row("lp_hdr", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                let hdr_lbl = if show_host && card_w >= 320.0 {
+                    "$site_lbl · ${ellipsize(host, 24)}"
+                } else {
+                    site_lbl
+                }
+                v.text("site", hdr_lbl, site_st)
+                if is_e2ee && card_w >= 340.0 {
+                    v.text("e2ee", "E2EE", e2ee_txt_st)
+                }
+                v.space()
+                if lp_clickable {
+                    v.row("lp_open_btn", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: icon_btn_st }) { mut v =>
+                        v.on_click(.OpenExternalUrl { url: lp.url.clone() })
+                        v.canvas_static("ext_ico", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
+                            paint_external_link_icon(p.text_secondary, SPACE_12, mut c)
+                        }
+                    }
+                }
+                v.button_box("lp_hide_btn", "X", .Fixed { pt: 24.0 }, .Fixed { pt: 24.0 }, icon_btn_st, .HideLinkPreview { event_id: event_id.clone() })
+            }
+
+            // Author row (for X, Bluesky, YouTube, GitHub, Reddit, authored articles)
+            if !lp.author_name.is_empty() || !lp.author_handle.is_empty() {
+                let disp_author = if !lp.author_name.is_empty() { lp.author_name } else { lp.author_handle }
+                let meta_tail = ""
+                if !lp.author_handle.is_empty() && lp.author_handle != disp_author {
+                    meta_tail.push(ellipsize(lp.author_handle, 26))
+                }
+                if !lp.published_label.is_empty() && card_w >= 380.0 {
+                    if !meta_tail.is_empty() { meta_tail.push(" · ") }
+                    meta_tail.push(ellipsize(lp.published_label, 18))
+                }
+                v.row("lp_author", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                    v.text("aname", ellipsize(disp_author, 32), author_name_st)
+                    if !meta_tail.is_empty() {
+                        v.text("ameta", meta_tail, author_meta_st)
+                    }
+                }
+            }
+
+            // Clickable title (articles, YouTube videos, GitHub repos/PRs, Reddit, X Articles)
+            if !lp.title.is_empty() {
+                v.row("lp_title_row", ui.Box { w: .Fill, min_w: 0.0 }) { mut v =>
+                    if lp_clickable {
+                        v.on_click(.OpenExternalUrl { url: lp.url.clone() })
+                    }
+                    v.text_box("title", lp.title, .Fill, .Hug, title_st)
+                }
+            }
+
+            // Full readable post / description text with Show more / Show less expander
+            if !lp.description.is_empty() {
+                let is_long = lp.description.len() > LINK_PREVIEW_COLLAPSE_CHARS
+                let is_expanded = s.expanded_link_preview_events.contains(event_id)
+                let shown_text = if is_long && !is_expanded {
+                    "${plasma.model.truncate_utf8_chars(lp.description, LINK_PREVIEW_COLLAPSE_CHARS)}…"
+                } else {
+                    lp.description.clone()
+                }
+                v.text_box("desc", shown_text, .Fill, .Hug, body_st)
+                if is_long {
+                    v.row("lp_expand_row", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                        v.on_click(.ToggleExpandLinkPreview { event_id: event_id.clone() })
+                        v.text("exp_lbl", if is_expanded { "Show less" } else { "Show more" }, expand_btn_st)
+                    }
+                }
+            }
+
+            // Nested Quoted Post card (X quote tweets / Bluesky quote posts)
+            if lp.quote is .Some(qt) {
+                v.col("lp_quote", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_4, style: quote_card_st }) { mut v =>
+                    if lp_clickable && !qt.url.is_empty() && is_valid_http_url(qt.url) {
+                        v.on_click(.OpenExternalUrl { url: qt.url.clone() })
+                    }
+                    if !qt.author_name.is_empty() || !qt.author_handle.is_empty() {
+                        v.row("q_hdr", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                            let qname = if !qt.author_name.is_empty() { qt.author_name } else { qt.author_handle }
+                            v.text("qn", ellipsize(qname, 28), quote_author_st)
+                            if !qt.author_handle.is_empty() && qt.author_handle != qname {
+                                v.text("qh", ellipsize(qt.author_handle, 24), dom_st)
+                            }
+                        }
+                    }
+                    if !qt.body.is_empty() {
+                        v.text_box("qb", qt.body, .Fill, .Hug, quote_body_st)
+                    }
+                }
+            }
+
+            // Media gallery (1 hero image or 2-column grid up to 4 images, with video play badge)
+            if !lp.media.is_empty() {
+                let media_max_w = std.num.max<f32>(140.0, card_w - SPACE_32)
+                if lp.media.len() == 1 {
+                    draw_link_preview_media_tile(s, event_id, lp.url, lp.media[0], 0u64, media_max_w, 280.0, lp_clickable, p, mut v)
+                } else {
+                    let tile_w = std.num.max<f32>(90.0, (media_max_w - SPACE_6) * 0.5)
+                    let tile_h: f32 = 160.0
+                    let cap = if lp.media.len() > 4 { 4u64 } else { lp.media.len() }
+                    v.row("lp_mgrid_0", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                        draw_link_preview_media_tile(s, event_id, lp.url, lp.media[0], 0u64, tile_w, tile_h, lp_clickable, p, mut v)
+                        draw_link_preview_media_tile(s, event_id, lp.url, lp.media[1], 1u64, tile_w, tile_h, lp_clickable, p, mut v)
+                    }
+                    if cap > 2 {
+                        v.row("lp_mgrid_1", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                            draw_link_preview_media_tile(s, event_id, lp.url, lp.media[2], 2u64, tile_w, tile_h, lp_clickable, p, mut v)
+                            if cap > 3 {
+                                draw_link_preview_media_tile(s, event_id, lp.url, lp.media[3], 3u64, tile_w, tile_h, lp_clickable, p, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Metrics footer (likes/reposts/stars/PR state)
+            if !lp.metrics_label.is_empty() {
+                v.text("metrics", ellipsize(lp.metrics_label, 64), metrics_st)
+            }
+        }
+    }
+}
+
+priv fn draw_link_preview_media_tile(
+    s: PlasmaUiState,
+    event_id: str,
+    target_url: str,
+    m: plasma.model.LinkPreviewMedia,
+    idx: u64,
+    max_w: f32,
+    max_h: f32,
+    lp_clickable: bool,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let cache_key = plasma.model.preview_media_cache_key(m.url)
+    let uploaded = lookup_image(s, if cache_key.is_empty() { .None } else { .Some(cache_key) })
+    let eff_w = if m.width > 0 { m.width } else { 16u32 }
+    let eff_h = if m.height > 0 { m.height } else { 9u32 }
+    let (iw, ih) = scaled_image_dims(eff_w, eff_h, max_w, max_h)
+    let frame_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+        clip_children: true,
+    })
+    let ph_txt_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
+
+    v.stack_at("lp_media_tile", idx, ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: ih }, align: .Center, justify: .Center, style: frame_st }) { mut v =>
+        if m.is_video && lp_clickable {
+            v.on_click(.OpenExternalUrl { url: target_url.clone() })
+        } else if uploaded.is_some() {
+            v.on_click(.OpenLinkPreviewLightbox { event_id: event_id.clone(), media_index: idx })
+        }
+        if uploaded is .Some(img_id) {
+            v.image("lp_img", ui.Size { w: iw, h: ih }, img_id)
+        } else {
+            v.text("lp_img_ph", if m.is_video { "Video preview" } else { "Loading image…" }, ph_txt_st)
+        }
+        if m.is_video {
+            let play_bg_st = v.style(ui.Style {
+                bg: .Some(color_hex(0x0D0F14, 0.76)),
+                border_w: 1.5,
+                border: .Some(color_hex(0xFFFFFF, 0.55)),
+                corners: .Circle,
+                radius: 22.0,
+            })
+            v.row("lp_play_wrap", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: play_bg_st }) { mut v =>
+                v.canvas_static("lp_play", ui.Size { w: 28.0, h: 28.0 }) { mut c =>
+                    paint_play_badge_icon(color_hex(0xFFFFFF, 1.0), 28.0, mut c)
+                }
+            }
+        }
+    }
+}
+
+/// Compact dismissible composer draft preview strip (Option 3: sender-embedded E2EE previews).
+/// Shown above the composer when a URL is detected in the active room's draft.
+pub fn draw_composer_draft_link_preview(
+    s: PlasmaUiState,
+    room: plasma.model.RoomSummary,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let .Some(draft) = s.draft_link_preview else { return }
+    if draft.room_id != room.room_id { return }
+
+    let strip_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_8),
+    })
+    let close_st = v.style(ui.Style {
+        bg: .None,
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: R_SM,
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(if room.is_encrypted { p.emerald } else { p.text_muted }),
+        font: ui.Font.sized(TYPE_MICRO, ui.FACE_SEMIBOLD),
+    })
+    let domain = plasma.model.extract_url_host(draft.url)
+    let dom_lbl = if domain.is_empty() { "link" } else { ellipsize(domain, 28) }
+
+    v.row("composer_draft_lp", ui.Box { w: .Fill, align: .Center, gap: SPACE_12, style: strip_st }) { mut v =>
+        if draft.loading {
+            v.canvas_static("dlp_lk", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                paint_lock_icon(if room.is_encrypted { p.emerald } else { p.accent }, 14.0, mut c)
+            }
+            v.col("dlp_txt", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                v.text("h", "Fetching preview for $dom_lbl…", hdr_st)
+                v.text("m", if room.is_encrypted { "Will attach encrypted inside your message (zero IP leak for recipients)" } else { "Will attach rich preview to your message" }, meta_st)
+            }
+        } else if draft.preview is .Some(lp) {
+            if !lp.media.is_empty() {
+                let ck = plasma.model.preview_media_cache_key(lp.media[0].url)
+                if lookup_image(s, .Some(ck)) is .Some(img_id) {
+                    let th_st = v.style(ui.Style { radius: R_SM, clip_children: true })
+                    v.col("dlp_th", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, style: th_st }) { mut v =>
+                        v.image("img", ui.Size { w: 48.0, h: 48.0 }, img_id)
+                    }
+                }
+            }
+            v.col("dlp_txt", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                let headline = if !lp.title.is_empty() {
+                    lp.title.clone()
+                } else if !lp.author_name.is_empty() {
+                    "${lp.author_name} (${link_preview_display_site(lp)})"
+                } else {
+                    link_preview_display_site(lp)
+                }
+                v.text("h", ellipsize(headline, 64), hdr_st)
+                if !lp.description.is_empty() {
+                    v.text("s", ellipsize(lp.description, 100), sub_st)
+                }
+                v.row("dlp_meta", ui.Box { w: .Fill, align: .Center, gap: SPACE_4 }) { mut v =>
+                    if room.is_encrypted {
+                        v.canvas_static("lk", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+                            paint_lock_icon(p.emerald, 10.0, mut c)
+                        }
+                    }
+                    v.text("m", if room.is_encrypted { "Encrypted preview attached · $dom_lbl" } else { "Rich preview attached · $dom_lbl" }, meta_st)
+                }
+            }
+        }
+        v.row("dlp_dismiss_btn", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: close_st }) { mut v =>
+            v.on_click(.DismissDraftLinkPreview)
+            v.canvas_static("x_ico", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
+                paint_close_icon(p.text_muted, SPACE_12, mut c)
+            }
+        }
+    }
+}
+
+/// Human-friendly short label for a channel's link preview override mode.
+pub fn room_link_preview_mode_label(mode: str) -> str {
+    match plasma.model.normalize_room_link_preview_mode(mode) {
+        "always_ask" => "Ask first"
+        "auto" => "Auto-load"
+        "off" => "Off"
+        _ => "Default"
+    }
+}

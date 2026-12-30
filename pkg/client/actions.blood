@@ -263,10 +263,105 @@ priv fn send_content(mut e: PlasmaEngine, room_id: str, kind: str, content: str)
     event
 }
 
+priv fn prepare_embedded_link_preview(
+    mut e: PlasmaEngine,
+    room_id: str,
+    room_is_encrypted: bool,
+    raw_lp: plasma.model.LinkPreview,
+) -> plasma.model.LinkPreview needs { http.Client, std.sys.Random } {
+    let uploaded_media: Vec<plasma.model.LinkPreviewMedia> = []
+    for i in 0..raw_lp.media.len() {
+        if uploaded_media.len() >= plasma.model.MAX_PREVIEW_MEDIA { break }
+        let m = raw_lp.media[i]
+        // Keep already-uploaded mxc:// media only when encryption mode matches (never leak plaintext mxc in E2EE room)
+        if m.url.starts_with("mxc://") {
+            if !room_is_encrypted || m.encrypted_file_json.is_some() {
+                uploaded_media.push(m.clone())
+            }
+            continue
+        }
+        if !plasma.model.is_public_unfurl_url(m.url) { continue }
+        let scoped_key = "$room_id\x00${m.url}"
+        let img_opt: Option<(str, Vec<u8>, u32, u32)> = match e.draft_preview_images.remove(scoped_key) {
+            .Some(cached) => .Some(cached)
+            .None => fetch_preview_image_bytes(m.url)
+        }
+        let .Some((mime, bytes, dw, dh)) = img_opt else { continue }
+        let w = if m.width > 0 { m.width } else { dw }
+        let h = if m.height > 0 { m.height } else { dh }
+        if room_is_encrypted {
+            let .Ok(key) = try secret() else { continue }
+            let .Ok(iv) = try iv16() else { continue }
+            let att = plasma.crypto.encrypt_attachment(bytes, key, iv)
+            let .Ok(mxc_uri) = try plasma.matrix.upload_media(mut e.mc, "application/octet-stream", "file", att.ciphertext) else { continue }
+            let file_json = plasma.crypto.encode_encrypted_file_json(mxc_uri, att)
+            uploaded_media.push(plasma.model.LinkPreviewMedia {
+                url: mxc_uri,
+                encrypted_file_json: .Some(file_json),
+                mime,
+                width: w,
+                height: h,
+                is_video: m.is_video,
+                alt: m.alt.clone(),
+            })
+        } else {
+            let .Ok(mxc_uri) = try plasma.matrix.upload_media(mut e.mc, mime, "preview", bytes) else { continue }
+            uploaded_media.push(plasma.model.LinkPreviewMedia {
+                url: mxc_uri,
+                encrypted_file_json: .None,
+                mime,
+                width: w,
+                height: h,
+                is_video: m.is_video,
+                alt: m.alt.clone(),
+            })
+        }
+    }
+    plasma.model.LinkPreview {
+        url: raw_lp.url.clone(),
+        canonical_url: raw_lp.canonical_url.clone(),
+        kind: raw_lp.kind,
+        source: .EmbeddedE2ee,
+        provider: raw_lp.provider.clone(),
+        site_name: raw_lp.site_name.clone(),
+        title: raw_lp.title.clone(),
+        description: raw_lp.description.clone(),
+        author_name: raw_lp.author_name.clone(),
+        author_handle: raw_lp.author_handle.clone(),
+        author_avatar_url: if raw_lp.author_avatar_url.starts_with("mxc://") { raw_lp.author_avatar_url.clone() } else { "" },
+        published_label: raw_lp.published_label.clone(),
+        metrics_label: raw_lp.metrics_label.clone(),
+        media: move uploaded_media,
+        quote: raw_lp.quote.clone(),
+    }
+}
+
 pub fn PlasmaEngine.send_message(mut e: PlasmaEngine, room_id: str, body: str, reply_to: Option<str>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    e.send_message_with_preview(room_id, body, reply_to, .None)?
+}
+
+pub fn PlasmaEngine.send_message_with_preview(
+    mut e: PlasmaEngine,
+    room_id: str,
+    body: str,
+    reply_to: Option<str>,
+    link_preview: Option<plasma.model.LinkPreview>,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
     let me_id = match e.e2ee { .Some(m) => m.user_id.clone(), .None => "" }
     let (members, can_room) = room_mention_context(mut e.store, room_id, me_id)
     let fields = text_fields_with_mentions(body, members.view_of(), can_room)
+    if link_preview is .Some(raw_lp)
+        && plasma.model.is_safe_http_url(raw_lp.url)
+        && plasma.model.url_matches_message_body(raw_lp.url, body)
+    {
+        let room_enc = match (try lookup_room(mut e.store, room_id)).ok() {
+            .Some(.Some(r)) => r.is_encrypted
+            _ => true
+        }
+        let prepared = prepare_embedded_link_preview(mut e, room_id, room_enc, raw_lp)
+        let ext_json = plasma.model.encode_link_preview_ext(prepared)
+        fields.push(",${q(plasma.model.LINK_PREVIEW_EXT_KEY)}:$ext_json")
+    }
     if reply_to is .Some(target) {
         fields.push(",\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":${q(target)}}}")
     }

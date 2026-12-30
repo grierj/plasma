@@ -50,6 +50,13 @@ pub enum ModalKind {
 
 /// Active floating right-click context menu for a room in the sidebar.
 @derive(Eq, Show)
+pub struct DraftLinkPreviewState {
+    pub room_id: str
+    pub url: str
+    pub loading: bool = true
+    pub preview: Option<plasma.model.LinkPreview> = .None
+}
+
 pub struct RoomContextMenu {
     pub room_id: str
     pub x: f32
@@ -148,6 +155,7 @@ pub struct PendingSend {
     pub reply_to: Option<plasma.model.ReplyRef> = .None
     pub body: str = ""
     pub attachment_path: Option<str> = .None
+    pub link_preview: Option<plasma.model.LinkPreview> = .None
     pub status: plasma.model.SendDeliveryStatus = .Sending
     pub error: Option<str> = .None
     pub created_ts: i64 = 0
@@ -195,7 +203,7 @@ pub enum RolesTab {
 pub enum UiAction {
     Login { homeserver: str, username: str, password: str }
     Logout
-    SendMessage { room_id: str, body: str, reply_to_event_id: Option<str>, local_id: u64 = 0 }
+    SendMessage { room_id: str, body: str, reply_to_event_id: Option<str>, local_id: u64 = 0, link_preview: Option<plasma.model.LinkPreview> = .None }
     EditMessage { room_id: str, event_id: str, new_body: str }
     ToggleReaction { room_id: str, event_id: str, key: str, reacted_by_me: bool, my_event_id: Option<str> }
     RedactMessage { room_id: str, event_id: str }
@@ -256,6 +264,7 @@ pub enum UiAction {
     StartDirectChat { user_id: str }
     PickAttachmentFile { room_id: str }
     FetchLinkPreview { room_id: str, event_id: str, url: str }
+    FetchDraftLinkPreview { room_id: str, url: str }
     LoadEventContext { room_id: str, event_id: str }
     CreatePoll { room_id: str, question: str, options: Vec<str>, max_selections: u64, disclosed: bool, reveal: plasma.model.PollReveal, include_text_fallback: bool, closes_at: Option<i64> = .None }
     VotePoll { room_id: str, poll_event_id: str, answer_ids: Vec<str> }
@@ -434,6 +443,10 @@ pub enum PlasmaMsg {
     SetThemePreset { preset: str }
     ToggleHideRoomPreviews
     ToggleLinkPreviews
+    ToggleLinkPreviewAutoFetch
+    ToggleLinkPreviewComposer
+    SetRoomLinkPreviewMode { room_id: str, mode: str }
+    ToggleRoomInfoLinkPreviewPicker
     ComposerNewline
     ThreadComposerNewline
     RequestDeleteMessage { event_id: str }
@@ -447,6 +460,11 @@ pub enum PlasmaMsg {
     DeclineInvite { room_id: str }
     ToggleFavourite { room_id: str }
     RequestLinkPreview { event_id: str, url: str }
+    HideLinkPreview { event_id: str }
+    ShowHiddenLinkPreview { event_id: str, url: str }
+    ToggleExpandLinkPreview { event_id: str }
+    OpenLinkPreviewLightbox { event_id: str, media_index: u64 }
+    DismissDraftLinkPreview
     PickAttachmentFile
     ClearStagedAttachment
     StageAttachmentPath { file_path: str }
@@ -724,8 +742,16 @@ pub struct PlasmaUiState {
     pub room_info_edit_field: ui.TextField = ui.TextField {}
     pub room_info_confirm_leave: bool = false
     pub room_info_picking_notify: bool = false
+    pub room_info_picking_link_preview: bool = false
     pub reveal_link_preview_events: Set<str> = Set.new()
+    pub hidden_link_preview_set: Set<str> = Set.new()
+    pub loading_link_preview_events: Set<str> = Set.new()
+    pub failed_link_preview_events: Set<str> = Set.new()
+    pub expanded_link_preview_events: Set<str> = Set.new()
+    pub auto_fetched_link_preview_events: Set<str> = Set.new()
     pub cached_link_previews: Map<str, plasma.model.LinkPreview> = Map.new()
+    pub draft_link_preview: Option<DraftLinkPreviewState> = .None
+    pub draft_link_preview_dismissed: Option<(str, str)> = .None
     pub verify_recovery_mode: bool = false
     pub verify_confirm_reset: bool = false
     pub compact_show_sidebar: bool = false
@@ -813,10 +839,19 @@ pub fn sync_hidden_image_set(mut s: PlasmaUiState) {
     }
 }
 
+/// Rebuilds the O(1) `hidden_link_preview_set` cache from `s.prefs.hidden_link_preview_events`.
+pub fn sync_hidden_link_preview_set(mut s: PlasmaUiState) {
+    s.hidden_link_preview_set.clear()
+    for ev_id in s.prefs.hidden_link_preview_events {
+        let _ = s.hidden_link_preview_set.insert(ev_id.clone())
+    }
+}
+
 /// Applies normalized UI preferences and synchronizes derived caches.
 pub fn PlasmaUiState.apply_prefs(mut s: PlasmaUiState, prefs: plasma.model.UiPrefs) {
     s.prefs = prefs.normalized()
     sync_hidden_image_set(mut s)
+    sync_hidden_link_preview_set(mut s)
 }
 
 /// Stable node `ui.Id` for the main message timeline scroll container.
@@ -1548,6 +1583,7 @@ pub fn apply_send_result(
 }
 
 /// Attaches a fetched `LinkPreview` to the matching event in `room_id` and caches it across snapshots.
+/// Rejects obsolete completions if the message was redacted or edited so its body no longer contains `lp.url`.
 pub fn PlasmaUiState.apply_link_preview(
     mut s: PlasmaUiState,
     room_id: str,
@@ -1555,23 +1591,61 @@ pub fn PlasmaUiState.apply_link_preview(
     preview: Option<plasma.model.LinkPreview>,
 ) {
     let ck = link_preview_cache_key(room_id, event_id)
+    let _ = s.loading_link_preview_events.remove(event_id)
     match preview {
         .Some(lp) => {
-            s.cached_link_previews.insert(ck, lp.clone())
             if s.snapshot.messages_by_room.get_cloned(room_id) is .Some(msgs) {
                 for i in 0..msgs.len() {
                     if msgs[i].event_id == event_id {
+                        if msgs[i].redacted || msgs[i].kind is .Redacted {
+                            let _ = s.cached_link_previews.remove(ck)
+                            return
+                        }
+                        if !msgs[i].body.is_empty() && !plasma.model.url_matches_message_body(lp.url, msgs[i].body) {
+                            let _ = s.cached_link_previews.remove(ck)
+                            return
+                        }
+                        let _ = s.failed_link_preview_events.remove(event_id)
+                        s.cached_link_previews.insert(ck, lp.clone())
                         msgs[i].link_preview = .Some(lp.clone())
                         s.snapshot.messages_by_room.insert(room_id.clone(), move msgs)
                         return
                     }
                 }
             }
+            let _ = s.failed_link_preview_events.remove(event_id)
+            s.cached_link_previews.insert(ck, lp.clone())
         }
         .None => {
             let _ = s.cached_link_previews.remove(ck)
             let _ = s.reveal_link_preview_events.remove(event_id)
-            s.toast_text = .Some("No link preview available")
+            let _ = s.failed_link_preview_events.insert(event_id.clone())
+        }
+    }
+}
+
+/// Applies an incoming composer draft link preview result only if it still matches
+/// the currently active room and pending draft URL (prevents cross-room or stale-URL leaks).
+pub fn PlasmaUiState.apply_draft_link_preview(
+    mut s: PlasmaUiState,
+    room_id: str,
+    url: str,
+    preview: Option<plasma.model.LinkPreview>,
+) {
+    if s.selected_room_id != .Some(room_id.clone()) { return }
+    let .Some(cur) = s.draft_link_preview.clone() else { return }
+    if cur.room_id != room_id || cur.url != url { return }
+    match preview {
+        .Some(lp) => {
+            s.draft_link_preview = .Some(DraftLinkPreviewState {
+                room_id: room_id.clone(),
+                url: url.clone(),
+                loading: false,
+                preview: .Some(lp.clone()),
+            })
+        }
+        .None => {
+            s.draft_link_preview = .None
         }
     }
 }

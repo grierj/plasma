@@ -1372,3 +1372,220 @@ test "formal proof: Events Hub filtering, chronological sorting, Space vs Home r
         true
     }
 }
+
+test "formal proof: link preview policy is exhaustive over all 256 states with zero unsolicited IP leaks" {
+    let bools: [bool; 2] = [false, true]
+    let modes: [str; 4] = ["default", "always_ask", "auto", "off"]
+    let checked: u64 = 0u64
+
+    for enabled in bools {
+        for auto_ext in bools {
+            for mode in modes {
+                for has_emb in bools {
+                    for is_hid in bools {
+                        for is_rev in bools {
+                            for has_cached in bools {
+                                let ovs: Vec<RoomLinkPreviewOverride> = []
+                                set_room_link_preview_mode(mut ovs, "!room:x", mode)
+                                let prefs = UiPrefs {
+                                    link_previews_enabled: enabled,
+                                    link_preview_auto_fetch_external: auto_ext,
+                                    link_preview_room_overrides: move ovs,
+                                }.normalized()
+                                let dec = resolve_link_preview_policy(
+                                    prefs, "!room:x", has_emb, is_hid, is_rev, has_cached
+                                )
+                                // Invariant 1: Master OFF or channel "off" ALWAYS suppresses
+                                if !enabled || mode == "off" {
+                                    assert dec is .Suppress
+                                } else {
+                                    assert !(dec is .Suppress)
+                                    // Invariant 2: Explicit Hide ALWAYS wins and NEVER fetches or displays
+                                    if is_hid {
+                                        assert dec is .CollapsedButton
+                                    } else if is_rev {
+                                        // Invariant 3: Re-reveal with local data NEVER hits external network
+                                        if has_emb || has_cached {
+                                            assert dec is .ShowCard
+                                        } else {
+                                            assert dec is .FetchExternalAndShow
+                                        }
+                                    } else if mode == "always_ask" {
+                                        // Invariant 4: Channel "always_ask" NEVER auto-displays or auto-fetches
+                                        assert dec is .CollapsedButton
+                                    } else if has_emb {
+                                        // Invariant 5: Embedded E2EE preview displays immediately with ZERO external fetch
+                                        assert dec is .ShowCard
+                                    } else {
+                                        // Invariant 6: External IP-exposing fetch ONLY happens when auto-fetch is explicitly allowed
+                                        let eff_auto = mode == "auto" || auto_ext
+                                        if !eff_auto {
+                                            assert dec is .CollapsedButton
+                                        } else if has_cached {
+                                            assert dec is .ShowCard
+                                        } else {
+                                            assert dec is .AutoFetchExternal
+                                        }
+                                    }
+                                }
+                                checked += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert checked == 256u64
+}
+
+test "formal proof: dev.plasmahq.link_preview enforces zero-tracker mxc media, body match, and strict bounds" {
+    verify.property(.{ name: "e2ee_link_preview_wire_invariants", seed: 404211, trials: 180 }) { mut t =>
+        let valid_urls: [str; 4] = [
+            "https://x.com/plasmahq/status/1900000000000000001",
+            "https://bsky.app/profile/plasma.dev/post/3abc123",
+            "https://github.com/grierj/plasma",
+            "https://plasmahq.dev/docs/security",
+        ]
+        let url = valid_urls[t.pick(4)].clone()
+        let kind: LinkPreviewKind = match t.pick(4) { 0 => .Web, 1 => .SocialPost, 2 => .Video, _ => .Code }
+
+        // Build oversized strings to prove strict clamping
+        let big_title = ""
+        let big_desc = ""
+        let n_rep = t.uint_span(1u64, 50u64)
+        for _ in 0..n_rep {
+            big_title.push("TitleChunk1234567890")
+            big_desc.push("Full tweet text body chunk with unicode ✨ and details. ")
+        }
+
+        // Mix legitimate mxc:// media + malicious external tracker URLs + >4 entries
+        let media: Vec<LinkPreviewMedia> = [
+            LinkPreviewMedia {
+                url: "https://tracker.evil/pixel.png",
+                mime: "image/png",
+                width: 1u32,
+                height: 1u32,
+            },
+            LinkPreviewMedia {
+                url: "mxc://plasmahq.dev/enc_thumb_1",
+                encrypted_file_json: .Some(r#"{"url":"mxc://plasmahq.dev/enc_thumb_1","v":"v2","iv":"aaaa","hashes":{"sha256":"bbbb"},"key":{"kty":"oct","k":"cccc"}}"#),
+                mime: "image/webp",
+                width: 1200u32,
+                height: 675u32,
+            },
+            LinkPreviewMedia { url: "mxc://plasmahq.dev/m2", mime: "image/jpeg", width: 800u32, height: 600u32 },
+            LinkPreviewMedia { url: "mxc://plasmahq.dev/m3", mime: "image/jpeg", width: 800u32, height: 600u32 },
+            LinkPreviewMedia { url: "mxc://plasmahq.dev/m4", mime: "image/jpeg", width: 800u32, height: 600u32 },
+            LinkPreviewMedia { url: "mxc://plasmahq.dev/m5_overflow", mime: "image/jpeg", width: 800u32, height: 600u32 },
+        ]
+
+        let raw_lp = LinkPreview {
+            url: url.clone(),
+            kind,
+            source: .ClientUnfurl,
+            provider: "x",
+            site_name: "X",
+            title: big_title,
+            description: big_desc,
+            author_name: "Plasma Team",
+            author_handle: "@plasmahq",
+            author_avatar_url: "https://tracker.evil/avatar.png",
+            published_label: "Dec 29, 2026",
+            metrics_label: "1.2K likes · 340 reposts",
+            media: move media,
+            quote: .Some(LinkPreviewQuote {
+                author_name: "Quoted User",
+                author_handle: "@quoted",
+                body: "Quoted text",
+                url: "javascript:alert(1)",
+            }),
+        }
+
+        let ext_json = encode_link_preview_ext(raw_lp)
+        // Encoder NEVER emits external tracker URLs or javascript: URLs
+        if ext_json.contains("tracker.evil") || ext_json.contains("javascript:") { return false }
+
+        let body_with_url = "Check this out: $url!"
+        let msg_content = "{\"msgtype\":\"m.text\",\"body\":${std.json.encode(body_with_url)},\"dev.plasmahq.link_preview\":$ext_json}"
+        let .Some(dec) = decode_link_preview_ext(msg_content, body_with_url) else { return false }
+
+        // Decoded invariants: EmbeddedE2ee source, strict bounds, <= 4 mxc-only media, empty unsafe quote URL
+        if !(dec.source is .EmbeddedE2ee) { return false }
+        if dec.media.len() != 4u64 { return false }
+        for m in dec.media {
+            if !m.url.starts_with("mxc://") { return false }
+        }
+        if !dec.author_avatar_url.is_empty() { return false }
+        if dec.title.len() > MAX_PREVIEW_TITLE_CHARS * 4u64 { return false }
+        if dec.quote is .Some(q) && !q.url.is_empty() { return false }
+
+        // Anti-spoofing: same wire payload MUST be rejected if message body does NOT contain the URL
+        if decode_link_preview_ext(msg_content, "Completely unrelated message with no link").is_some() {
+            return false
+        }
+        // Zero-click tracker injection bypass test: even raw crafted JSON with https:// media MUST be stripped on decode!
+        let crafted = "{\"msgtype\":\"m.text\",\"body\":\"see https://x.com/a/status/1\",\"dev.plasmahq.link_preview\":{\"url\":\"https://x.com/a/status/1\",\"title\":\"Hi\",\"author_avatar_mxc\":\"https://evil.test/a.png\",\"media\":[{\"url\":\"https://evil.test/t.png\"}]}}"
+        let .Some(cdec) = decode_link_preview_ext(crafted, "see https://x.com/a/status/1") else { return false }
+        if !cdec.media.is_empty() || !cdec.author_avatar_url.is_empty() { return false }
+
+        // Idempotent re-encode -> re-decode
+        let ext2 = encode_link_preview_ext(dec.clone())
+        let msg2 = "{\"msgtype\":\"m.text\",\"body\":${std.json.encode(body_with_url)},\"dev.plasmahq.link_preview\":$ext2}"
+        let .Some(dec2) = decode_link_preview_ext(msg2, body_with_url) else { return false }
+        dec2 == dec
+    }
+}
+
+test "formal proof: SSRF guard blocks all private/loopback/metadata/obfuscated URLs and accepts public HTTPS" {
+    verify.property(.{ name: "ssrf_unfurl_url_guard", seed: 404212, trials: 200 }) { mut t =>
+        let o1 = t.uint_span(0u64, 255u64)
+        let o2 = t.uint_span(0u64, 255u64)
+        let o3 = t.uint_span(0u64, 255u64)
+        let o4 = t.uint_span(0u64, 255u64)
+
+        // Private / loopback / link-local / CGNAT / multicast / reserved IPv4 MUST always fail
+        let is_priv = o1 == 0 || o1 == 10 || o1 == 127 || o1 >= 224
+            || (o1 == 100 && o2 >= 64 && o2 <= 127)
+            || (o1 == 169 && o2 == 254)
+            || (o1 == 172 && o2 >= 16 && o2 <= 31)
+            || (o1 == 192 && o2 == 168)
+            || (o1 == 198 && (o2 == 18 || o2 == 19))
+        let ip_url = "http://$o1.$o2.$o3.$o4/test"
+        if is_priv && is_public_unfurl_url(ip_url) { return false }
+
+        // Known SSRF bypass vectors MUST always fail
+        let bad: [str; 14] = [
+            "http://localhost/admin",
+            "http://sub.localhost:8080/x",
+            "http://metadata.internal/latest",
+            "http://printer.local/status",
+            "http://intranet/secret",
+            "http://127.1/a",
+            "http://0177.0.0.1/a",
+            "http://2130706433/a",
+            "http://0x7f000001/a",
+            "http://[::1]/a",
+            "http://[::ffff:127.0.0.1]/a",
+            "https://user:pass@x.com/a/status/1",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ]
+        for b in bad {
+            if is_public_unfurl_url(b) { return false }
+        }
+
+        // Public HTTPS domains MUST pass
+        let good: [str; 5] = [
+            "https://x.com/jack/status/20",
+            "https://bsky.app/profile/bsky.app/post/3abc",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://github.com/grierj/plasma/pull/42",
+            "https://plasmahq.dev/docs/",
+        ]
+        for g in good {
+            if !is_public_unfurl_url(g) { return false }
+        }
+        true
+    }
+}
