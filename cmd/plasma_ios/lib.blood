@@ -1,0 +1,1094 @@
+namespace plasma.ios
+
+priv const APP_VERSION: str = "0.6.0"
+priv const DEFAULT_HOMESERVER: str = "https://matrix.org"
+priv const IOS_EDITOR_MAX_BYTES: u32 = 16384u32
+
+priv struct UnfurlRequest {
+    session_gen: u64
+    is_draft: bool
+    room_id: str
+    event_id: str
+    url: str
+}
+
+priv struct UnfurlResult {
+    session_gen: u64
+    is_draft: bool
+    room_id: str
+    event_id: str
+    url: str
+    preview: Option<plasma.model.LinkPreview>
+    blobs: Vec<(str, Vec<u8>)>
+}
+
+priv linear struct IosWorkerStart {
+    session_handle: u64
+    db_path: str
+    homeserver: str
+    master_key: Option<[u8; 32]>
+    sliding_sync: bool
+    cmd_rx: std.sync.Channel<plasma.client.EngineCmd>
+    evt_tx: std.sync.Sink<plasma.client.EngineEvent>
+    unfurl_req_rx: std.sync.Channel<UnfurlRequest>
+    unfurl_res_tx: std.sync.Sink<UnfurlResult>
+}
+
+priv linear struct IosSession {
+    surface: ui.ios.Surface<IosMsg>
+    app: IosAppState
+    worker_box_id: u64
+    cmd_sink: std.sync.Sink<plasma.client.EngineCmd>
+    evt_ch: std.sync.Channel<plasma.client.EngineEvent>
+    unfurl_req_sink: std.sync.Sink<UnfurlRequest>
+    unfurl_res_ch: std.sync.Channel<UnfurlResult>
+    pending_media: Vec<plasma.ui_bridge.PendingMedia>
+    gpu_cache: plasma.ui_bridge.GpuImageCache
+    notif_tracker: plasma.ui_bridge.NotificationTracker
+    pending_notifs: Vec<plasma.platform.NotificationRequest>
+    requested_media: Set<str>
+    auto_loaded_rooms: Set<str>
+    downloads_dir: str
+    viewport_w: f32
+    viewport_h: f32
+    session_gen: u64
+    logging_out: bool
+    pending_memory_warning: bool
+    last_vis: plasma.ui_core.VisibilityReport
+    last_scan_room_id: Option<str>
+    needs_media_scan: bool
+    last_toast_seen: Option<str>
+    toast_shown_ms: i64
+    snapshot_dirty: bool
+    last_saved_homeserver: str
+    last_saved_demo: bool
+    last_saved_dark: bool
+}
+
+priv struct SnapshotHint {
+    homeserver: str = DEFAULT_HOMESERVER
+    demo_mode: bool = false
+    dark_mode: Option<bool> = .None
+}
+
+priv fn drop_cmd(move _c: plasma.client.EngineCmd) {}
+priv fn drop_evt(move _e: plasma.client.EngineEvent) {}
+priv fn drop_unfurl_req(move _r: UnfurlRequest) {}
+priv fn drop_unfurl_res(move _r: UnfurlResult) {}
+
+priv fn drop_worker_start(move ws: IosWorkerStart) {
+    let IosWorkerStart {
+        session_handle: _,
+        db_path: _,
+        homeserver: _,
+        master_key: _,
+        sliding_sync: _,
+        cmd_rx,
+        evt_tx,
+        unfurl_req_rx,
+        unfurl_res_tx,
+    } = ws
+    std.sync.Channel.close_drain(move cmd_rx, drop_cmd)
+    std.sync.Sink.release(move evt_tx)
+    std.sync.Channel.close_drain(move unfurl_req_rx, drop_unfurl_req)
+    std.sync.Sink.release(move unfurl_res_tx)
+}
+
+priv fn drop_session(move sess: IosSession) {
+    let IosSession {
+        surface: _,
+        app: _,
+        worker_box_id,
+        cmd_sink,
+        evt_ch,
+        unfurl_req_sink,
+        unfurl_res_ch,
+        pending_media: _,
+        gpu_cache: _,
+        notif_tracker: _,
+        pending_notifs: _,
+        requested_media: _,
+        auto_loaded_rooms: _,
+        downloads_dir: _,
+        viewport_w: _,
+        viewport_h: _,
+        session_gen: _,
+        logging_out: _,
+        pending_memory_warning: _,
+        last_vis: _,
+        last_scan_room_id: _,
+        needs_media_scan: _,
+        last_toast_seen: _,
+        toast_shown_ms: _,
+        snapshot_dirty: _,
+        last_saved_homeserver: _,
+        last_saved_demo: _,
+        last_saved_dark: _,
+    } = sess
+    let _ = cmd_sink.try_send(.Shutdown)
+    cmd_sink.close()
+    std.sync.Sink.release(move cmd_sink)
+    unfurl_req_sink.close()
+    std.sync.Sink.release(move unfurl_req_sink)
+    std.sync.Channel.close_drain(move evt_ch, drop_evt)
+    std.sync.Channel.close_drain(move unfurl_res_ch, drop_unfurl_res)
+    if worker_box_id != 0u64 {
+        if std.hot.try_box_into_inner<IosWorkerStart>(worker_box_id) is .Some(ws) {
+            drop_worker_start(move ws)
+        }
+    }
+}
+
+priv fn parse_snapshot_hint(bytes: [u8]) -> SnapshotHint {
+    let hint = SnapshotHint {}
+    if bytes.len == 0u64 { return hint }
+    let raw = std.bytes.Bytes.new()
+    for i in 0u64..bytes.len {
+        raw.push_byte(bytes[i])
+    }
+    let text = raw.into_str_lossy()
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("homeserver=") {
+            let v: view str = t[11u64..]
+            let hs = v.trim()
+            if !hs.is_empty() { hint.homeserver = hs }
+        } else if t == "demo=1" {
+            hint.demo_mode = true
+        } else if t == "demo=0" {
+            hint.demo_mode = false
+        } else if t == "dark=1" {
+            hint.dark_mode = .Some(true)
+        } else if t == "dark=0" {
+            hint.dark_mode = .Some(false)
+        }
+    }
+    hint
+}
+
+priv fn format_snapshot_hint(sess: IosSession) -> str {
+    let hs = sess.app.ui.login_homeserver.value.trim()
+    let hs_val = if hs.is_empty() { DEFAULT_HOMESERVER } else { hs }
+    let demo_v = if sess.app.ui.demo_mode { "1" } else { "0" }
+    let dark_v = if sess.app.ui.mode is .Light { "0" } else { "1" }
+    "plasma_ios_v1\nhomeserver=${hs_val}\ndemo=${demo_v}\ndark=${dark_v}\n"
+}
+
+priv fn open_session_with_host(snapshot: [u8]) -> u64 needs { PlatformBridge, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let hint = parse_snapshot_hint(snapshot)
+    let sys_dark = ios_system_is_dark()
+    let is_dark = match hint.dark_mode {
+        .Some(d) => d
+        .None => sys_dark
+    }
+    let mode: plasma.ui.ThemeMode = if is_dark { .Dark } else { .Light }
+    let initial_ui = if hint.demo_mode {
+        let ds = plasma.ui.PlasmaUiState.new_demo(mode)
+        ds.right_panel = .None
+        ds.show_members = false
+        ds.snapshot.active_call = .None
+        ds.snapshot.sas = .None
+        ds
+    } else {
+        let ls = plasma.ui.PlasmaUiState.new_login(hint.homeserver.clone())
+        ls.mode = mode
+        ls
+    }
+    initial_ui.system_is_dark = sys_dark
+    if hint.demo_mode || hint.dark_mode.is_none() {
+        initial_ui.prefs.theme_preset = "system"
+        initial_ui.mode = if sys_dark { .Dark } else { .Light }
+    }
+    initial_ui.mobile_mode = true
+    initial_ui.app_version = APP_VERSION
+
+    let data_dir = ios_data_dir()
+    let downloads_dir = ios_downloads_dir()
+    let _ = try { std.sys.Fs.make_dir_all(data_dir)? } catch { _ => () }
+    let db_path = std.path.join(data_dir, "plasma.db")
+    let kr = ios_load_or_create_master_key("default")
+
+    let cmd_ch = std.sync.Channel.unbounded<plasma.client.EngineCmd>()
+    let cmd_sink = cmd_ch.sink()
+    let evt_ch = std.sync.Channel.unbounded<plasma.client.EngineEvent>()
+    let evt_tx = evt_ch.sink()
+    let unfurl_req_ch = std.sync.Channel.unbounded<UnfurlRequest>()
+    let unfurl_req_sink = unfurl_req_ch.sink()
+    let unfurl_res_ch = std.sync.Channel.unbounded<UnfurlResult>()
+    let unfurl_res_tx = unfurl_res_ch.sink()
+
+    if !hint.demo_mode {
+        let _ = cmd_sink.try_send(.RestoreSession)
+    }
+
+    let kit_theme = plasma.ui.active_kit_theme(initial_ui)
+    let surface = ui.ios.Surface.new<IosMsg>(1024u64, kit_theme)
+    let saved_hs = initial_ui.login_homeserver.value.clone()
+    let saved_demo = initial_ui.demo_mode
+    let initial_nav = plasma.ui_mobile.MobileNavState.new(.Ios)
+    initial_nav.env.system_is_dark = sys_dark
+    plasma.ui_mobile.reconcile_mobile_nav(mut initial_nav, initial_ui.snapshot)
+    let app = IosAppState { nav: move initial_nav, ui: move initial_ui }
+
+    let sess = IosSession {
+        surface: move surface,
+        app: move app,
+        worker_box_id: 0u64,
+        cmd_sink: move cmd_sink,
+        evt_ch: move evt_ch,
+        unfurl_req_sink: move unfurl_req_sink,
+        unfurl_res_ch: move unfurl_res_ch,
+        pending_media: [],
+        gpu_cache: plasma.ui_bridge.GpuImageCache {},
+        notif_tracker: plasma.ui_bridge.NotificationTracker {},
+        pending_notifs: [],
+        requested_media: Set.new(),
+        auto_loaded_rooms: Set.new(),
+        downloads_dir: move downloads_dir,
+        viewport_w: 390.0,
+        viewport_h: 844.0,
+        session_gen: 1u64,
+        logging_out: false,
+        pending_memory_warning: false,
+        last_vis: plasma.ui_core.VisibilityReport {},
+        last_scan_room_id: .None,
+        needs_media_scan: true,
+        last_toast_seen: .None,
+        toast_shown_ms: 0,
+        snapshot_dirty: false,
+        last_saved_homeserver: move saved_hs,
+        last_saved_demo: saved_demo,
+        last_saved_dark: is_dark,
+    }
+
+    let handle = match std.hot.try_box_new<IosSession>(move sess) {
+        .Ok(h) => h
+        .Err(s) => {
+            drop_session(move s)
+            drop_worker_start(IosWorkerStart {
+                session_handle: 0u64,
+                db_path: "",
+                homeserver: "",
+                master_key: .None,
+                sliding_sync: false,
+                cmd_rx: move cmd_ch,
+                evt_tx: move evt_tx,
+                unfurl_req_rx: move unfurl_req_ch,
+                unfurl_res_tx: move unfurl_res_tx,
+            })
+            return 0u64
+        }
+    }
+
+    let ws = IosWorkerStart {
+        session_handle: handle,
+        db_path,
+        homeserver: hint.homeserver,
+        master_key: kr.key,
+        sliding_sync: false,
+        cmd_rx: move cmd_ch,
+        evt_tx: move evt_tx,
+        unfurl_req_rx: move unfurl_req_ch,
+        unfurl_res_tx: move unfurl_res_tx,
+    }
+    match std.hot.try_box_new_shared<IosWorkerStart>(move ws) {
+        .Ok(wid) => {
+            let _ = std.hot.try_with_box_mut<IosSession, ()>(handle) { mut s =>
+                s.worker_box_id = wid
+            }
+        }
+        .Err(dropped_ws) => {
+            drop_worker_start(move dropped_ws)
+        }
+    }
+    handle
+}
+
+priv fn step_session_event(
+    handle: u64,
+    mut sess: IosSession,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    t_ns: u64,
+    reduce_motion: u32,
+    text: [u8],
+) -> u32 needs { ui.WindowHost, PlatformBridge, std.sys.Clock } {
+    if kind == ui.engine.EV_RESIZE {
+        let w = a.to_f32() / 16.0
+        let h = b.to_f32() / 16.0
+        if w > 0.0 {
+            sess.viewport_w = w
+            sess.app.nav.env.viewport_w = w
+        }
+        if h > 0.0 {
+            sess.viewport_h = h
+            sess.app.nav.env.viewport_h = h
+        }
+    }
+    sess.app.nav.env.reduced_motion = reduce_motion != 0u32
+    if reduce_motion != 0u32 {
+        sess.surface.window.prefer(.Instant)
+    } else {
+        sess.surface.window.prefer(.Full)
+    }
+
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    sess.app.ui.now_ms = now_ms
+    let dirty = false
+
+    // Drain any deferred iOS memory warning inside an active `send:` borrow so Metal textures release cleanly.
+    if sess.pending_memory_warning {
+        sess.pending_memory_warning = false
+        release_all_gpu_images(mut sess.app.ui, sess.surface, handle, mut sess.gpu_cache)
+        sess.requested_media.clear()
+        sess.needs_media_scan = true
+        dirty = true
+    }
+
+    if sess.app.ui.flash_event_id.is_some() && sess.app.ui.flash_until_ms > 0 && now_ms >= sess.app.ui.flash_until_ms {
+        sess.app.ui.flash_event_id = .None
+        sess.app.ui.flash_until_ms = 0
+        dirty = true
+    }
+
+    if sess.app.ui.toast_text != sess.last_toast_seen {
+        sess.last_toast_seen = sess.app.ui.toast_text.clone()
+        sess.toast_shown_ms = now_ms
+    } else if sess.app.ui.toast_text.is_some() && now_ms - sess.toast_shown_ms >= 4500 {
+        sess.app.ui.toast_text = .None
+        sess.last_toast_seen = .None
+        dirty = true
+    }
+
+    // Drain non-blocking background link unfurl results.
+    loop {
+        match sess.unfurl_res_ch.try_recv() {
+            .Ok(ures) => {
+                if ures.session_gen == sess.session_gen && sess.app.ui.logged_in && !sess.logging_out {
+                    for (uri, data) in move ures.blobs {
+                        sess.pending_media.push(plasma.ui_bridge.PendingMedia {
+                            mxc_uri: uri,
+                            data,
+                            is_avatar: false,
+                            is_lightbox: false,
+                        })
+                    }
+                    if ures.is_draft {
+                        sess.app.ui.apply_draft_link_preview(ures.room_id, ures.url, ures.preview)
+                    } else {
+                        sess.app.ui.apply_link_preview(ures.room_id, ures.event_id, ures.preview)
+                    }
+                    dirty = true
+                }
+            }
+            .Err(_) => break
+        }
+    }
+
+    // Drain Matrix client worker events (guarded against stale pre-logout snapshots and visibility-aware notifications).
+    loop {
+        match sess.evt_ch.try_recv() {
+            .Ok(ev) => {
+                let is_logout = ev is .LoggedOut
+                let opened_room_id: Option<str> = match ev {
+                    .RoomOpened { room_id } => .Some(room_id.clone())
+                    _ => .None
+                }
+                if plasma.ui_bridge.apply_engine_event_guarded(
+                    mut sess.app.ui,
+                    mut sess.logging_out,
+                    move ev,
+                    sess.last_vis,
+                    mut sess.pending_media,
+                    mut sess.notif_tracker,
+                    mut sess.pending_notifs,
+                ) {
+                    if opened_room_id is .Some(rid) && !sess.logging_out {
+                        let tmp_c = ui.Cmds.new<plasma.ui_mobile.MobileMsg>()
+                        let _ = plasma.ui_mobile.on_mobile(mut sess.app.nav, sess.app.ui.snapshot, .OpenConversation { room_id: rid }, mut tmp_c)
+                    }
+                    plasma.ui_mobile.reconcile_mobile_nav(mut sess.app.nav, sess.app.ui.snapshot)
+                    sync_ui_selection_to_nav(mut sess.app)
+                    dirty = true
+                    sess.needs_media_scan = true
+                }
+                if is_logout {
+                    sess.session_gen += 1
+                    let prev_env = sess.app.nav.env
+                    sess.app.nav = plasma.ui_mobile.MobileNavState.new(.Ios)
+                    sess.app.nav.env = prev_env
+                    sess.last_vis = plasma.ui_core.VisibilityReport {}
+                    release_all_gpu_images(mut sess.app.ui, sess.surface, handle, mut sess.gpu_cache)
+                    sess.requested_media.clear()
+                    sess.auto_loaded_rooms.clear()
+                }
+            }
+            .Err(_) => break
+        }
+    }
+
+    // Deliver any newly queued local iOS notifications.
+    if !sess.pending_notifs.is_empty() {
+        let to_send = std.mem.replace(mut sess.pending_notifs, [])
+        for req in move to_send {
+            let _ = ios_send_notification(req)
+        }
+    }
+
+    // Route the UIKit wire event into ui.ios.Surface.
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns }
+    if kind == ui.engine.EV_COMMIT {
+        let utf8 = std.bytes.Bytes.new()
+        for i in 0u64..text.len { utf8.push_byte(text[i]) }
+        let s_text = utf8.into_str_lossy()
+        sess.surface.window.input_with(
+            mut sess.app,
+            ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods { cmd: true } },
+            ios_draw,
+            ios_on,
+        )
+        if s_text.is_empty() {
+            sess.surface.window.input_with(
+                mut sess.app,
+                ui.Input.Key { key: ui.KeyIn.Backspace, mods: ui.Mods {} },
+                ios_draw,
+                ios_on,
+            )
+        } else {
+            sess.surface.window.input_with(
+                mut sess.app,
+                ui.Input.Commit { text: s_text, composed: false },
+                ios_draw,
+                ios_on,
+            )
+        }
+    } else if kind == ui.engine.EV_PREEDIT {
+        let utf8 = std.bytes.Bytes.new()
+        for i in 0u64..text.len { utf8.push_byte(text[i]) }
+        let s_text = utf8.into_str_lossy()
+        let end_u32 = s_text.len().to_u32()
+        sess.surface.window.input_with(
+            mut sess.app,
+            ui.Input.Preedit { text: s_text, cursor_start: end_u32, cursor_end: end_u32 },
+            ios_draw,
+            ios_on,
+        )
+    } else {
+        ui.ios.route_with(mut sess.surface.window, mut sess.app, ev, ios_draw, ios_on)
+    }
+
+    // Release lightbox texture if lightbox closed.
+    if !(sess.app.ui.modal is .ImageLightbox { .. }) && (sess.app.ui.lightbox_image_id.is_some() || sess.gpu_cache.lightbox_id.is_some()) {
+        release_lightbox_image(mut sess.app.ui, sess.surface, handle, mut sess.gpu_cache)
+    }
+
+    // Upload decoded avatars/images directly to Metal via `handle`.
+    if !sess.pending_media.is_empty() {
+        if upload_pending_media(mut sess.app.ui, sess.surface, handle, mut sess.pending_media, mut sess.gpu_cache, mut sess.requested_media) {
+            dirty = true
+        }
+    }
+
+    // Queue missing media/avatars/history for the active room.
+    if sess.app.ui.logged_in && !sess.app.ui.demo_mode && (sess.needs_media_scan || sess.app.ui.selected_room_id != sess.last_scan_room_id) {
+        let room_switched = sess.app.ui.selected_room_id != sess.last_scan_room_id
+        sess.needs_media_scan = false
+        sess.last_scan_room_id = sess.app.ui.selected_room_id.clone()
+        if room_switched {
+            plasma.ui_bridge.prune_non_resident_requests(sess.app.ui, mut sess.requested_media)
+        }
+        let empty_vis: Set<str> = Set.new()
+        let media_cmds = plasma.ui_bridge.collect_missing_room_media_prioritized(sess.app.ui, empty_vis, mut sess.requested_media, 48u64)
+        for mcmd in move media_cmds {
+            let _ = sess.cmd_sink.try_send(move mcmd)
+        }
+        let avatar_cmds = plasma.ui_bridge.collect_missing_avatars(sess.app.ui, mut sess.requested_media, 10u64, 48u64)
+        for acmd in move avatar_cmds {
+            let _ = sess.cmd_sink.try_send(move acmd)
+        }
+        if plasma.ui_bridge.should_auto_load_older(sess.app.ui, mut sess.auto_loaded_rooms) is .Some(rid) {
+            let _ = sess.cmd_sink.try_send(.LoadOlder { room_id: rid })
+        }
+    }
+
+    // Keep kit theme synced to active Plasma palette.
+    sess.surface.set_theme(plasma.ui.active_kit_theme(sess.app.ui))
+
+    // Drain outbound UI actions.
+    let actions = sess.app.ui.drain_actions()
+    for act in move actions {
+        match move act {
+            .Login { homeserver, username, password } => {
+                sess.logging_out = false
+                let _ = sess.cmd_sink.try_send(.Login { homeserver, username, password })
+            }
+            .PickAttachmentFile { room_id } => {
+                let _ = ios_pick_file(handle, room_id)
+            }
+            .FetchDraftLinkPreview { room_id, url } => {
+                if !sess.app.ui.demo_mode {
+                    let _ = sess.unfurl_req_sink.try_send(UnfurlRequest {
+                        session_gen: sess.session_gen,
+                        is_draft: true,
+                        room_id,
+                        event_id: "",
+                        url,
+                    })
+                }
+            }
+            .FetchLinkPreview { room_id, event_id, url } => {
+                if !sess.app.ui.demo_mode {
+                    let _ = sess.unfurl_req_sink.try_send(UnfurlRequest {
+                        session_gen: sess.session_gen,
+                        is_draft: false,
+                        room_id,
+                        event_id,
+                        url,
+                    })
+                }
+            }
+            .Logout => {
+                // Only real Matrix sessions emit UiAction.Logout (demo logout is handled locally in mobile_adapter).
+                sess.session_gen += 1
+                sess.logging_out = true
+                sess.last_vis = plasma.ui_core.VisibilityReport {}
+                release_all_gpu_images(mut sess.app.ui, sess.surface, handle, mut sess.gpu_cache)
+                sess.requested_media.clear()
+                sess.auto_loaded_rooms.clear()
+                sess.pending_media.clear()
+                sess.pending_notifs.clear()
+                sess.notif_tracker = plasma.ui_bridge.NotificationTracker {}
+                let _ = sess.cmd_sink.try_send(.Logout)
+            }
+            .OpenExternalUrl { url } => {
+                let _ = ios_open_url(url)
+            }
+            .CopyToClipboard { text } => {
+                let _ = sess.surface.clipboard_write(handle, text)
+            }
+            other => {
+                if !sess.app.ui.demo_mode {
+                    if plasma.ui_bridge.action_to_cmd(move other, sess.downloads_dir.clone()) is .Some(cmd) {
+                        let _ = sess.cmd_sink.try_send(move cmd)
+                    }
+                }
+            }
+        }
+    }
+
+    if dirty {
+        sess.surface.window.invalidate()
+    }
+    sess.surface.frame_with(sess.app, handle, ios_draw)
+
+    // Reconcile bottom read receipt AFTER `frame_with` using the fail-closed breakpoint-aware `VisibilityReport`.
+    // Scope switches, Chats/Mentions/Search/You roots, overlays, backgrounded app, Threads, unobserved scroll layout,
+    // and scrolled-up views NEVER auto-read — while `timeline_scrolled_up` stays live for the Jump-to-Latest chevron!
+    if sess.app.ui.logged_in {
+        let scroll_id = plasma.ui_mobile.mobile_messages_scroll_id_for(sess.app.nav)
+        let layout_observed = sess.surface.rect_of(scroll_id).is_some()
+        let scrolled_up = if layout_observed { sess.surface.is_scrolled_up(scroll_id, 80.0) } else { true }
+        let overlay_open = !(sess.app.ui.modal is .None)
+            || sess.app.ui.mobile_composer_sheet
+            || sess.app.ui.message_context_menu.is_some()
+            || sess.app.ui.room_context_menu.is_some()
+        let latest_ev: Option<str> = match sess.app.ui.selected_room_id.clone() {
+            .Some(rid) => plasma.ui.latest_main_event_id_in_room(sess.app.ui.snapshot, rid)
+            .None => .None
+        }
+        let vis = plasma.ui_mobile.compute_visibility_report_full(
+            sess.app.nav,
+            sess.app.ui.snapshot,
+            sess.app.ui.selected_room_id.clone(),
+            sess.app.ui.scroll_req_gen,
+            layout_observed,
+            overlay_open,
+            !scrolled_up,
+            latest_ev,
+        )
+        sess.last_vis = vis.clone()
+
+        let prev_unread_below = sess.app.ui.unread_below_count
+        let prev_has_div = sess.app.ui.active_unread_divider_id.is_some()
+        let prev_scrolled = sess.app.ui.timeline_scrolled_up
+        let badge_changed = false
+        if plasma.ui_bridge.reconcile_visible_read_receipt(mut sess.app.ui, vis) is .Some((rid, ev_id)) {
+            if !sess.app.ui.demo_mode {
+                let _ = sess.cmd_sink.try_send(.SendReadReceipt { room_id: rid, event_id: ev_id })
+            }
+            badge_changed = true
+        }
+        if badge_changed
+            || sess.app.ui.unread_below_count != prev_unread_below
+            || sess.app.ui.active_unread_divider_id.is_some() != prev_has_div
+            || sess.app.ui.timeline_scrolled_up != prev_scrolled
+        {
+            sess.surface.window.invalidate()
+            sess.surface.frame_with(sess.app, handle, ios_draw)
+        }
+    } else {
+        sess.last_vis = plasma.ui_core.VisibilityReport {}
+    }
+
+    // Track snapshot hint changes (homeserver, demo mode, dark/light mode).
+    let cur_hs = sess.app.ui.login_homeserver.value.trim()
+    let cur_dark = !(sess.app.ui.mode is .Light)
+    let snap_changed = cur_hs != sess.last_saved_homeserver
+        || sess.app.ui.demo_mode != sess.last_saved_demo
+        || cur_dark != sess.last_saved_dark
+    if snap_changed {
+        sess.last_saved_homeserver = cur_hs
+        sess.last_saved_demo = sess.app.ui.demo_mode
+        sess.last_saved_dark = cur_dark
+        sess.snapshot_dirty = true
+    }
+    let want_snap = sess.snapshot_dirty
+    sess.snapshot_dirty = false
+    let editor_bytes = sess.surface.editor_bytes(IOS_EDITOR_MAX_BYTES)
+    sess.surface.requests(editor_bytes, want_snap)
+}
+
+/// Opens a new Plasma iOS session on the UIKit main thread.
+@export("blood_ios_open")
+pub fn blood_ios_open(snapshot: [u8]) -> u64 {
+    provide { std.sys.Host, IosHost, PlatformBridge.Live } {
+        open_session_with_host(snapshot)
+    }
+}
+
+/// Returns the opaque cross-thread worker handle for `session_handle` (pass to `plasma_ios_run_worker`
+/// on a dedicated background `NSThread` wrapped in `blood_thread_enter`/`blood_thread_leave`).
+@export("plasma_ios_worker_handle")
+pub fn plasma_ios_worker_handle(session_handle: u64) -> u64 {
+    let out: u64 = 0u64
+    let _ = std.hot.try_with_box_mut<IosSession, ()>(session_handle) { mut s =>
+        out = s.worker_box_id
+        s.worker_box_id = 0u64
+    }
+    out
+}
+
+/// Runs the Matrix sync + E2EE + link-unfurl workers on a background thread until shutdown.
+@export("plasma_ios_run_worker")
+pub fn plasma_ios_run_worker(worker_handle: u64) {
+    if worker_handle == 0u64 { return }
+    let .Some(ws) = std.hot.try_box_into_inner<IosWorkerStart>(worker_handle) else { return }
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        IosHost,
+        PlatformBridge.Live,
+    } {
+        provide {
+            IosTlsRoots,
+            tls.Unaudited,
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+        let IosWorkerStart {
+            session_handle,
+            db_path,
+            homeserver,
+            master_key,
+            sliding_sync,
+            cmd_rx,
+            evt_tx,
+            unfurl_req_rx,
+            unfurl_res_tx,
+        } = ws
+        let inner_evt_ch = std.sync.Channel.unbounded<plasma.client.EngineEvent>()
+        let inner_evt_tx = inner_evt_ch.sink()
+        scope {
+            let client_task = fork {
+                plasma.client.run_worker_with_key(
+                    db_path,
+                    homeserver,
+                    master_key,
+                    sliding_sync,
+                    cmd_rx,
+                    inner_evt_tx,
+                )
+            }
+            let relay_task = fork {
+                loop {
+                    match try inner_evt_ch.recv() {
+                        .Ok(ev) => {
+                            let _ = evt_tx.try_send(move ev)
+                            ios_wake_ui(session_handle)
+                        }
+                        .Err(_) => break
+                    }
+                }
+            }
+            let unfurl_task = fork {
+                provide {
+                    http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
+                } {
+                    loop {
+                        match try unfurl_req_rx.recv() {
+                            .Ok(req) => {
+                                let (pv, blobs) = plasma.client.unfurl_url_with_media(req.url)
+                                let _ = unfurl_res_tx.try_send(UnfurlResult {
+                                    session_gen: req.session_gen,
+                                    is_draft: req.is_draft,
+                                    room_id: req.room_id,
+                                    event_id: req.event_id,
+                                    url: req.url,
+                                    preview: move pv,
+                                    blobs: move blobs,
+                                })
+                                ios_wake_ui(session_handle)
+                            }
+                            .Err(_) => break
+                        }
+                    }
+                }
+            }
+            client_task.join()
+            std.sync.Channel.close(inner_evt_ch)
+            relay_task.join()
+            unfurl_task.join()
+        }
+        std.sync.Channel.close_drain(move cmd_rx, drop_cmd)
+        std.sync.Sink.release(move inner_evt_tx)
+        std.sync.Channel.close_drain(move inner_evt_ch, drop_evt)
+        std.sync.Sink.release(move evt_tx)
+        std.sync.Channel.close_drain(move unfurl_req_rx, drop_unfurl_req)
+        std.sync.Sink.release(move unfurl_res_tx)
+        }
+    }
+}
+
+/// Processes one UIKit input/resize/tick event and renders the updated Metal frame.
+@export("blood_ios_event")
+pub fn blood_ios_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    t_ns: u64,
+    reduce_motion: u32,
+    text: [u8],
+) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<IosSession>(handle) else { return 0u32 }
+    let req = provide { std.sys.Host, ui.WindowHost, IosHost, PlatformBridge.Live } {
+        step_session_event(handle, mut sess, kind, mods, a, b, t_ns, reduce_motion, text)
+    }
+    if std.hot.try_box_put<IosSession>(handle, move sess) is .Some(rejected) {
+        drop_session(move rejected)
+    }
+    req
+}
+
+/// Serializes the lightweight UI session hint snapshot into `out`. Returns required byte count.
+@export("blood_ios_snapshot")
+pub fn blood_ios_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let payload: str = ""
+    let found = false
+    let _ = std.hot.try_with_box<IosSession, ()>(handle) { s =>
+        payload = format_snapshot_hint(s)
+        found = true
+    }
+    if !found { return 0u64 }
+    let n = payload.len()
+    if n <= out.len {
+        for i in 0u64..n {
+            out[i] = payload.byte(i)
+        }
+    }
+    n
+}
+
+/// Returns the current monotonic session generation for immutable async picker binding.
+@export("plasma_ios_session_gen")
+pub fn plasma_ios_session_gen(handle: u64) -> u64 {
+    let gen: u64 = 0u64
+    let _ = std.hot.try_with_box<IosSession, ()>(handle) { s =>
+        gen = s.session_gen
+    }
+    gen
+}
+
+/// Syncs iOS scene foreground/background lifecycle state into `MobileEnvironment.app_foreground`
+/// so fail-closed `VisibilityReport` never sends read receipts or suppresses notifications while backgrounded.
+@export("plasma_ios_set_foreground")
+pub fn plasma_ios_set_foreground(handle: u64, is_foreground: u32) {
+    let _ = std.hot.try_with_box_mut<IosSession, ()>(handle) { mut s =>
+        let fg = is_foreground != 0u32
+        if s.app.nav.env.app_foreground != fg {
+            s.app.nav.env.app_foreground = fg
+            if !fg {
+                s.last_vis.app_foreground = false
+            }
+            s.surface.window.invalidate()
+        }
+    }
+}
+
+/// Delivers a photo or file path selected by the native iOS picker with strict `session_gen` validation.
+/// Returns 1 if accepted into the target room's composer, or 0 if rejected (caller should delete staged temp file).
+@export("plasma_ios_file_picked_gen")
+pub fn plasma_ios_file_picked_gen(handle: u64, expected_gen: u64, room_id: [u8], file_path: [u8]) -> u32 {
+    let rb = std.bytes.Bytes.new()
+    for i in 0u64..room_id.len { rb.push_byte(room_id[i]) }
+    let pb = std.bytes.Bytes.new()
+    for i in 0u64..file_path.len { pb.push_byte(file_path[i]) }
+    let rid = rb.into_str_lossy()
+    let path = pb.into_str_lossy()
+    if rid.is_empty() || path.is_empty() { return 0u32 }
+    let accepted: u32 = 0u32
+    let _ = std.hot.try_with_box_mut<IosSession, ()>(handle) { mut s =>
+        if s.app.ui.logged_in && !s.logging_out && s.session_gen == expected_gen {
+            s.app.ui.set_staged_attachment_path_for(rid, path)
+            s.surface.window.invalidate()
+            accepted = 1u32
+        }
+    }
+    accepted
+}
+
+/// Legacy compatibility entry point (delegates with current generation).
+@export("plasma_ios_file_picked")
+pub fn plasma_ios_file_picked(handle: u64, room_id: [u8], file_path: [u8]) {
+    let gen = plasma_ios_session_gen(handle)
+    let _ = plasma_ios_file_picked_gen(handle, gen, room_id, file_path)
+}
+
+/// Stages a pasted clipboard image file ONLY when an active conversation's composer has focus
+/// and no blocking modal/sheet is open. Returns 1 when staged, or 0 otherwise.
+@export("plasma_ios_stage_pasted_file")
+pub fn plasma_ios_stage_pasted_file(handle: u64, file_path: [u8]) -> u32 {
+    let pb = std.bytes.Bytes.new()
+    for i in 0u64..file_path.len { pb.push_byte(file_path[i]) }
+    let path = pb.into_str_lossy()
+    if path.is_empty() { return 0u32 }
+    let ok: u32 = 0u32
+    let _ = std.hot.try_with_box_mut<IosSession, ()>(handle) { mut s =>
+        if !s.app.ui.logged_in || s.logging_out { return }
+        if !(s.app.ui.modal is .None) || s.app.nav.active_sheet.is_some() { return }
+        if s.surface.editor_bytes(1u32) == 0u32 { return }
+        let target_room: Option<str> = match plasma.ui_mobile.current_route(s.app.nav) {
+            .Conversation { room_id } => .Some(room_id)
+            .Root => {
+                let bp = plasma.ui_mobile.classify_mobile_breakpoint(s.viewport_w)
+                if (bp is .TwoPane | .ThreePane) && (s.app.nav.active_tab is .Chats) {
+                    s.app.ui.selected_room_id.clone()
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        if target_room is .Some(rid) && !rid.is_empty() {
+            s.app.ui.set_staged_attachment_path_for(rid, path.clone())
+            s.surface.window.invalidate()
+            ok = 1u32
+        }
+    }
+    ok
+}
+
+/// Syncs iOS system Dark/Light appearance changes into Plasma when using System (Auto).
+@export("plasma_ios_set_appearance")
+pub fn plasma_ios_set_appearance(handle: u64, is_dark: u32) {
+    let _ = std.hot.try_with_box_mut<IosSession, ()>(handle) { mut s =>
+        let next_sys_dark = is_dark != 0u32
+        s.app.ui.system_is_dark = next_sys_dark
+        s.app.nav.env.system_is_dark = next_sys_dark
+        if !(s.app.ui.mode is .Slop) {
+            let preset = plasma.model.normalize_theme_preset(s.app.ui.prefs.theme_preset)
+            if preset == "system" {
+                s.app.ui.mode = if next_sys_dark { .Dark } else { .Light }
+                s.surface.window.invalidate()
+            }
+        }
+    }
+}
+
+/// Updates iOS safe-area top & bottom insets (in logical points) so Blood renders edge-to-edge
+/// behind Dynamic Island / status bar and Home Indicator without native letterbox bars.
+@export("plasma_ios_set_safe_insets")
+pub fn plasma_ios_set_safe_insets(handle: u64, top: f32, bottom: f32) {
+    let _ = std.hot.try_with_box_mut<IosSession, ()>(handle) { mut s =>
+        let clamped_top = if top > 0.0 { top } else { 0.0 }
+        let clamped_bot = if bottom > 0.0 { bottom } else { 0.0 }
+        if s.app.ui.safe_top_inset != clamped_top || s.app.ui.safe_bottom_inset != clamped_bot {
+            s.app.ui.safe_top_inset = clamped_top
+            s.app.ui.safe_bottom_inset = clamped_bot
+            s.app.nav.env.safe_top = clamped_top
+            s.app.nav.env.safe_bottom = clamped_bot
+            s.app.nav.env.keyboard_visible = clamped_bot == 0.0 && clamped_top > 0.0
+            s.surface.window.invalidate()
+        }
+    }
+}
+
+/// Flags a pending iOS memory warning so the next `blood_ios_event` tick evicts cached Metal textures
+/// inside an active `send:` surface borrow (avoiding a silent no-op outside a live borrow).
+@export("plasma_ios_memory_warning")
+pub fn plasma_ios_memory_warning(handle: u64) {
+    let _ = std.hot.try_with_box_mut<IosSession, ()>(handle) { mut s =>
+        s.pending_memory_warning = true
+        s.surface.window.invalidate()
+    }
+}
+
+/// Switches a running session directly into Demo Mode (useful for App Review / first-run preview).
+@export("plasma_ios_enter_demo")
+pub fn plasma_ios_enter_demo(handle: u64) {
+    let _ = std.hot.try_with_box_mut<IosSession, ()>(handle) { mut s =>
+        let mode = s.app.ui.mode
+        let sys_dark = s.app.ui.system_is_dark
+        let safe_top = s.app.ui.safe_top_inset
+        let safe_bot = s.app.ui.safe_bottom_inset
+        let demo = plasma.ui.PlasmaUiState.new_demo(mode)
+        demo.mobile_mode = true
+        demo.system_is_dark = sys_dark
+        demo.safe_top_inset = safe_top
+        demo.safe_bottom_inset = safe_bot
+        demo.prefs.theme_preset = "system"
+        demo.mode = if sys_dark { .Dark } else { .Light }
+        demo.right_panel = .None
+        demo.show_members = false
+        demo.snapshot.active_call = .None
+        demo.snapshot.sas = .None
+        demo.app_version = APP_VERSION
+        s.app.ui = move demo
+        s.app.nav.active_tab = .Chats
+        s.app.nav.chats_stack.clear()
+        s.app.nav.chat_scope = .AllChats
+        s.app.nav.chat_filter = .All
+        plasma.ui_mobile.reconcile_mobile_nav(mut s.app.nav, s.app.ui.snapshot)
+        s.snapshot_dirty = true
+        s.surface.window.invalidate()
+    }
+}
+
+/// Native UIKit login overlay geometry so iOS Password AutoFill (1Password / Apple Passwords)
+/// and native Paste work directly over Plasma's Homeserver, Username, and Password fields.
+@repr(C)
+pub struct IosLoginOverlay {
+    pub active: u32 = 0u32
+    pub is_dark: u32 = 1u32
+    pub pass_visible: u32 = 0u32
+    pub login_busy: u32 = 0u32
+    pub hs_x: f32 = 0.0
+    pub hs_y: f32 = 0.0
+    pub hs_w: f32 = 0.0
+    pub hs_h: f32 = 0.0
+    pub user_x: f32 = 0.0
+    pub user_y: f32 = 0.0
+    pub user_w: f32 = 0.0
+    pub user_h: f32 = 0.0
+    pub pass_x: f32 = 0.0
+    pub pass_y: f32 = 0.0
+    pub pass_w: f32 = 0.0
+    pub pass_h: f32 = 0.0
+}
+
+/// Queries the current login field layout rects for native UIKit AutoFill overlay positioning.
+/// Returns 1 when on the Login screen with valid field rects, 0 otherwise.
+@export("plasma_ios_login_overlay")
+pub fn plasma_ios_login_overlay(handle: u64, mut out: IosLoginOverlay) -> u32 {
+    out = IosLoginOverlay {}
+    let active_out: u32 = 0u32
+    let _ = std.hot.try_with_box<IosSession, ()>(handle) { s =>
+        out.is_dark = if s.app.ui.mode is .Light { 0u32 } else { 1u32 }
+        if !s.app.ui.logged_in && (s.app.ui.modal is .None) {
+            let card = ui.key("plasma_root").child("login_screen").child("login_card")
+            let hs_r = s.surface.rect_of(card.child("hs_group").child("hs_input"))
+            let user_r = s.surface.rect_of(card.child("user_group").child("user_input"))
+            let pass_r = s.surface.rect_of(card.child("pass_group").child("pass_input"))
+            if hs_r is .Some(hr) && user_r is .Some(ur) && pass_r is .Some(pr)
+                && hr.w > 1.0 && ur.w > 1.0 && pr.w > 1.0
+            {
+                out = IosLoginOverlay {
+                    active: 1u32,
+                    is_dark: if s.app.ui.mode is .Light { 0u32 } else { 1u32 },
+                    pass_visible: if s.app.ui.login_password_visible { 1u32 } else { 0u32 },
+                    login_busy: if s.app.ui.login_busy { 1u32 } else { 0u32 },
+                    hs_x: hr.x, hs_y: hr.y, hs_w: hr.w, hs_h: hr.h,
+                    user_x: ur.x, user_y: ur.y, user_w: ur.w, user_h: ur.h,
+                    pass_x: pr.x, pass_y: pr.y, pass_w: pr.w, pass_h: pr.h,
+                }
+                active_out = 1u32
+            }
+        }
+    }
+    active_out
+}
+
+/// Reads the current login homeserver URL into `out`. Returns byte length.
+@export("plasma_ios_get_login_homeserver")
+pub fn plasma_ios_get_login_homeserver(handle: u64, mut out: [u8]) -> u64 {
+    let val: str = ""
+    let _ = std.hot.try_with_box<IosSession, ()>(handle) { s =>
+        val = s.app.ui.login_homeserver.value.clone()
+    }
+    let n = val.len()
+    if n <= out.len {
+        for i in 0u64..n {
+            out[i] = val.byte(i)
+        }
+    }
+    n
+}
+
+/// Updates one login field directly from UIKit's native AutoFill-capable UITextField
+/// (`which`: 0 = homeserver, 1 = username, 2 = password in real cleartext UTF-8).
+@export("plasma_ios_set_login_field")
+pub fn plasma_ios_set_login_field(handle: u64, which: u32, text: [u8]) {
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..text.len { buf.push_byte(text[i]) }
+    let val = buf.into_str_lossy()
+    let _ = std.hot.try_with_box_mut<IosSession, ()>(handle) { mut s =>
+        if which == 0u32 {
+            s.app.ui.login_homeserver.set(val)
+        } else if which == 1u32 {
+            s.app.ui.login_username.set(val)
+        } else if which == 2u32 {
+            s.app.ui.login_password.set(val)
+        }
+        s.app.ui.login_error = .None
+        s.surface.window.invalidate()
+    }
+}
+
+/// Submits the login form directly from UIKit's native keyboard Go/Return button.
+@export("plasma_ios_submit_login")
+pub fn plasma_ios_submit_login(handle: u64) {
+    let _ = std.hot.try_with_box_mut<IosSession, ()>(handle) { mut s =>
+        if !s.app.ui.logged_in && !s.app.ui.login_busy {
+            let cmds = ui.Cmds.new<plasma.ui.PlasmaMsg>()
+            plasma.ui.on(mut s.app.ui, .SubmitLogin, mut cmds)
+            let actions = s.app.ui.drain_actions()
+            for act in move actions {
+                if !s.app.ui.demo_mode {
+                    if plasma.ui_bridge.action_to_cmd(move act, s.downloads_dir.clone()) is .Some(cmd) {
+                        let _ = s.cmd_sink.try_send(move cmd)
+                    }
+                }
+            }
+            s.surface.window.invalidate()
+        }
+    }
+}
+
+/// Shuts down the Matrix worker and frees all resources associated with `handle`.
+@export("blood_ios_close")
+pub fn blood_ios_close(handle: u64) {
+    let .Some(sess) = std.hot.try_box_take<IosSession>(handle) else { return }
+    provide { ui.WindowHost } {
+        release_all_gpu_images(mut sess.app.ui, sess.surface, handle, mut sess.gpu_cache)
+    }
+    if std.hot.try_box_put<IosSession>(handle, move sess) is .Some(rejected) {
+        drop_session(move rejected)
+        return
+    }
+    if std.hot.try_box_into_inner<IosSession>(handle) is .Some(owned) {
+        drop_session(move owned)
+    }
+}

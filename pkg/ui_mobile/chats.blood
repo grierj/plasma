@@ -1,0 +1,1633 @@
+namespace plasma.ui_mobile
+
+priv fn lookup_mobile_image(image_ids: Map<str, ui.ImageId>, mxc_opt: Option<str>) -> Option<ui.ImageId> {
+    let .Some(uri) = mxc_opt else { return .None }
+    if uri.is_empty() { return .None }
+    image_ids.get_cloned(uri)
+}
+
+pub fn draw_mobile_avatar(
+    key: str,
+    size: f32,
+    radius: f32,
+    circle: bool,
+    bg_col: ui.Color,
+    ink_col: ui.Color,
+    name: str,
+    img_opt: Option<ui.ImageId>,
+    mut v: ui.View<MobileMsg>,
+) {
+    let av_st = v.style(ui.Style {
+        bg: .Some(bg_col),
+        corners: if circle { .Circle } else { .Squircle },
+        radius,
+    })
+    let lbl_pt = std.num.max<f32>(11.0, size * 0.36)
+    let init_st = v.style(ui.Style {
+        color: .Some(ink_col),
+        font: ui.Font.aligned(lbl_pt, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: av_st }) { mut v =>
+        if img_opt is .Some(img_id) {
+            v.image("img", ui.Size { w: size, h: size }, img_id)
+        } else {
+            v.text("ini", mobile_initials(name), init_st)
+        }
+    }
+}
+
+priv fn space_name_for(snap: plasma.model.UiSnapshot, space_id: str) -> str {
+    for sp in snap.spaces {
+        if sp.space_id == space_id { return sp.name.clone() }
+    }
+    "Space"
+}
+
+priv fn chats_header_title(nav: MobileNavState, snap: plasma.model.UiSnapshot) -> str {
+    match nav.chat_scope.clone() {
+        .AllChats => "All chats"
+        .View { view_id } => {
+            for cv in snap.views_doc.views {
+                if cv.id == view_id { return cv.name.clone() }
+            }
+            "View"
+        }
+        .Space { space_id } => space_name_for(snap, space_id)
+    }
+}
+
+priv fn chip_style(active: bool, p: MobilePalette, mut v: ui.View<MobileMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(if active { p.accent_tint } else { p.elevated }),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(if active { p.accent } else { p.border }),
+        corners: .Capsule,
+        radius: 16.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+    })
+}
+
+priv fn draw_filter_chip(
+    key: str,
+    label: str,
+    active: bool,
+    has_highlight: bool,
+    has_unread: bool,
+    move msg: MobileMsg,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let st = chip_style(active, p, mut v)
+    let txt_st = v.style(ui.Style {
+        color: .Some(if active { p.accent } else { p.text_secondary }),
+        font: ui.Font.sized(13.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }),
+    })
+    let dot_st = v.style(ui.Style {
+        bg: .Some(if has_highlight { p.coral } else { p.accent }),
+        corners: .Circle,
+        radius: 3.5,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, gap: 5.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("lbl", label, txt_st)
+        if !active && (has_highlight || has_unread) {
+            v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+        }
+    }
+}
+
+priv fn draw_chats_chip_row(
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    avail_w: f32,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let row_st = v.style(ui.Style {
+        pad: ui.Insets.xy(nav.style.horiz_margin, 6.0),
+    })
+    let chip_font = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    let budget: f32 = std.num.max<f32>(200.0, avail_w - nav.style.horiz_margin * 2.0)
+
+    v.row("chats_chips", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+        match nav.chat_scope.clone() {
+            .AllChats => {
+                let used: f32 = 0.0
+                // 1. All chip
+                let all_w = v.measure_text("All", chip_font) + 28.0
+                draw_filter_chip("cf_0", "All", nav.chat_filter is .All, false, false, move .SetChatFilter { filter: .All }, p, mut v)
+                used += all_w + 8.0
+
+                // 2. Up to 3 named Views from `snap.resolved_views` (reserving `More` width when >3 Views)
+                let total_views = snap.resolved_views.len()
+                let max_views: u64 = if total_views <= 3u64 { total_views } else { 3u64 }
+                let more_w = v.measure_text("More", chip_font) + 28.0
+                let shown_views: u64 = 0
+                for vi in 0u64..max_views {
+                    let rv = snap.resolved_views[vi]
+                    let vlbl = mobile_ellipsize(rv.view.name, 11)
+                    let dot_extra: f32 = if rv.highlight_count > 0 || rv.unread_count > 0 { 12.0 } else { 0.0 }
+                    let vw = v.measure_text(vlbl, chip_font) + 28.0 + dot_extra
+                    let reserve: f32 = if total_views > vi + 1u64 { more_w + 8.0 } else { 0.0 }
+                    if used + vw + reserve > budget { break }
+                    draw_filter_chip(
+                        "vw_sc_${vi}",
+                        vlbl,
+                        false,
+                        rv.highlight_count > 0,
+                        rv.unread_count > 0,
+                        move .SetChatScope { scope: .View { view_id: rv.view.id.clone() } },
+                        p,
+                        mut v,
+                    )
+                    used += vw + 8.0
+                    shown_views += 1u64
+                }
+                if total_views > shown_views && used + more_w <= budget {
+                    draw_filter_chip("vw_more", "More", false, false, false, move .OpenSheet { sheet: .ScopePicker }, p, mut v)
+                    used += more_w + 8.0
+                }
+
+                // 3. Remaining budget: Unread / DMs / Starred quick filters
+                let extra_labels: [str; 3] = ["Unread", "DMs", "Starred"]
+                let extra_filters: [ChatFilter; 3] = [.Unread, .DirectMessages, .Favorites]
+                for i in 0u64..3u64 {
+                    let lbl = extra_labels[i]
+                    let w = v.measure_text(lbl, chip_font) + 28.0
+                    if used + w > budget { break }
+                    let active = nav.chat_filter == extra_filters[i]
+                    draw_filter_chip("cf_${i + 1u64}", lbl, active, false, false, move .SetChatFilter { filter: extra_filters[i] }, p, mut v)
+                    used += w + 8.0
+                }
+            }
+            .View { .. } => {
+                let used: f32 = 0.0
+                let back_w = v.measure_text("All chats", chip_font) + 28.0
+                draw_filter_chip("vw_all_chats", "All chats", false, false, false, move .SetChatScope { scope: .AllChats }, p, mut v)
+                used += back_w + 8.0
+
+                let base_labels: [str; 4] = ["All", "Unread", "DMs", "Starred"]
+                let base_filters: [ChatFilter; 4] = [.All, .Unread, .DirectMessages, .Favorites]
+                for i in 0u64..4u64 {
+                    let lbl = base_labels[i]
+                    let w = v.measure_text(lbl, chip_font) + 28.0
+                    if used + w > budget { break }
+                    let active = nav.chat_filter == base_filters[i]
+                    draw_filter_chip("vw_f_${i}", lbl, active, false, false, move .SetChatFilter { filter: base_filters[i] }, p, mut v)
+                    used += w + 8.0
+                }
+            }
+            .Space { space_id } => {
+                let used: f32 = 0.0
+                let all_lbl = "All chats"
+                let all_w = v.measure_text(all_lbl, chip_font) + 28.0
+                draw_filter_chip("sp_all", all_lbl, false, false, false, move .SetChatScope { scope: .AllChats }, p, mut v)
+                used += all_w + 8.0
+
+                let sp_labels: [str; 2] = ["All", "Unread"]
+                let sp_filters: [ChatFilter; 2] = [.All, .Unread]
+                for i in 0u64..2u64 {
+                    let lbl = sp_labels[i]
+                    let w = v.measure_text(lbl, chip_font) + 28.0
+                    if used + w > budget { break }
+                    let active = nav.chat_filter == sp_filters[i]
+                    draw_filter_chip("sp_f_${i}", lbl, active, false, false, move .SetChatFilter { filter: sp_filters[i] }, p, mut v)
+                    used += w + 8.0
+                }
+
+                // Compact Recommended Views entry when this Space publishes starter Views
+                if snap.recommended_views_by_space.get_view(space_id) is .Some(recs) && !recs.is_empty() {
+                    let rec_lbl = "Recommended"
+                    let rw = v.measure_text(rec_lbl, chip_font) + 28.0
+                    if used + rw <= budget {
+                        draw_filter_chip("sp_rec", rec_lbl, false, false, false, move .OpenSheet { sheet: .RecommendedViews { space_id } }, p, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws the unified Mobile `Chats` root screen (Header + single contextual chip row + full-width conversation list).
+pub fn draw_mobile_chats_root(
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    prefs: plasma.model.UiPrefs,
+    drafts: Map<str, str>,
+    image_ids: Map<str, ui.ImageId>,
+    meta: MobileFrameMeta,
+    pane_w: f32,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let st = nav.style
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg) })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(p.bg),
+        pad: ui.Insets.xy(st.horiz_margin, 6.0),
+    })
+    let scope_btn_st = v.style(ui.Style {
+        bg: .None,
+        pressed_bg: .Some(p.pressed_bg),
+        radius: 10.0,
+        pad: ui.Insets.xy(6.0, 4.0),
+    })
+    let hdr_title_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(st.header_title_pt, ui.FACE_BOLD),
+    })
+    let icon_btn_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        corners: .Circle,
+        radius: 18.0,
+    })
+    let info_pill_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        corners: .Capsule,
+        radius: 14.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let info_txt_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+    })
+
+    let title_str = chats_header_title(nav, snap)
+    let active_space_id: Option<str> = match nav.chat_scope.clone() {
+        .Space { space_id } => .Some(space_id)
+        _ => .None
+    }
+    let active_view_id: Option<str> = match nav.chat_scope.clone() {
+        .View { view_id } => .Some(view_id)
+        _ => .None
+    }
+
+    v.col("mobile_chats_root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        // 1. Top Header: `All chats ⌄` (opens Scope Picker) + optional View Edit / Space Info + `+` Compose
+        v.row("chats_hdr", ui.Box { w: .Fill, h: .Fixed { pt: st.top_bar_h }, align: .Center, gap: 8.0, style: hdr_st }) { mut v =>
+            v.row("scope_trigger", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, gap: 6.0, style: scope_btn_st }) { mut v =>
+                v.on_click(.OpenSheet { sheet: .ScopePicker })
+                v.text("ttl", mobile_ellipsize(title_str, 18), hdr_title_st)
+                v.canvas("chev", ui.Size.new(14.0, 14.0)) { mut c, _r =>
+                    paint_chevron_down_icon(p.text_secondary, 14.0, mut c)
+                }
+            }
+            v.space()
+            if active_view_id is .Some(vid) {
+                v.row("view_edit_btn", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: info_pill_st }) { mut v =>
+                    v.on_click(.OpenSheet { sheet: .EditView { view_id: vid } })
+                    v.text("lbl", "Edit", info_txt_st)
+                }
+            } else if active_space_id is .Some(sid) {
+                v.row("space_info_btn", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: info_pill_st }) { mut v =>
+                    v.on_click(.OpenSpaceDetails { space_id: sid })
+                    v.text("lbl", "Info", info_txt_st)
+                }
+            }
+            v.col("new_chat_btn", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: icon_btn_st }) { mut v =>
+                v.on_click(.OpenSheet { sheet: .NewChat })
+                v.canvas("ic", ui.Size.new(16.0, 16.0)) { mut c, _r =>
+                    paint_plus_icon(p.text_primary, 16.0, mut c)
+                }
+            }
+        }
+
+        // 2. Single Contextual Filter Chip Row (zero "Jump to room..." box — Search lives in Tab 3!)
+        draw_chats_chip_row(nav, snap, pane_w, p, mut v)
+        v.rect("chats_hdr_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        // 3. Full-Width Conversation List (zero RoomSummary clones — sorted index projection!)
+        let room_indices = project_mobile_conversation_indices(nav, snap)
+        let scroll_st = v.style(ui.Style {
+            bg: .Some(p.bg),
+            overscroll: .Stretch,
+        })
+        let row_st = v.style(ui.Style {
+            bg: .Some(p.bg),
+            pressed_bg: .Some(p.pressed_bg),
+            pad: ui.Insets.xy(st.horiz_margin, 10.0),
+        })
+        let row_div_st = v.style(ui.Style {
+            bg: .Some(p.border.with_alpha(0.55)),
+        })
+        let name_read_st = v.style(ui.Style {
+            color: .Some(p.text_primary),
+            font: ui.Font.sized(st.body_pt, ui.FACE_SEMIBOLD),
+        })
+        let name_unread_st = v.style(ui.Style {
+            color: .Some(p.text_primary),
+            font: ui.Font.sized(st.body_pt, ui.FACE_BOLD),
+        })
+        let preview_st = v.style(ui.Style {
+            color: .Some(p.text_muted),
+            font: ui.Font.sized(st.secondary_pt, ui.FACE_REGULAR),
+        })
+        let preview_unread_st = v.style(ui.Style {
+            color: .Some(p.text_secondary),
+            font: ui.Font.sized(st.secondary_pt, ui.FACE_MEDIUM),
+        })
+        let draft_st = v.style(ui.Style {
+            color: .Some(p.accent),
+            font: ui.Font.sized(st.secondary_pt, ui.FACE_MEDIUM),
+        })
+        let time_st = v.style(ui.Style {
+            color: .Some(p.text_muted),
+            font: ui.Font.sized(st.caption_pt, ui.FACE_REGULAR),
+        })
+        let time_unread_st = v.style(ui.Style {
+            color: .Some(p.accent),
+            font: ui.Font.sized(st.caption_pt, ui.FACE_SEMIBOLD),
+        })
+        let space_tag_st = v.style(ui.Style {
+            bg: .Some(p.elevated),
+            radius: 4.0,
+            pad: ui.Insets.xy(5.0, 1.0),
+        })
+        let space_tag_txt_st = v.style(ui.Style {
+            color: .Some(p.text_muted),
+            font: ui.Font.sized(10.5, ui.FACE_MEDIUM),
+        })
+        let badge_hl_st = v.style(ui.Style {
+            bg: .Some(p.coral),
+            corners: .Capsule,
+            radius: 10.0,
+            pad: ui.Insets.xy(7.0, 2.0),
+        })
+        let badge_un_st = v.style(ui.Style {
+            bg: .Some(p.accent),
+            corners: .Capsule,
+            radius: 10.0,
+            pad: ui.Insets.xy(7.0, 2.0),
+        })
+        let badge_txt_st = v.style(ui.Style {
+            color: .Some(hex_color(0xffffff, 1.0)),
+            font: ui.Font.aligned(11.5, ui.FACE_BOLD, .Center),
+            text_align: .Some(.Center),
+        })
+
+        let name_cap: u64 = if pane_w < 380.0 { 20u64 } else { 26u64 }
+        let prev_cap: u64 = if pane_w < 380.0 { 32u64 } else { 42u64 }
+
+        v.scroll("chats_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
+            v.col("chats_list_inner", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                // Collapsible Invites Banner
+                if !snap.invites.is_empty() && (nav.chat_scope is .AllChats) {
+                    let inv_card_st = v.style(ui.Style {
+                        bg: .Some(p.elevated),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        radius: 14.0,
+                        pad: ui.Insets.all(12.0),
+                    })
+                    let inv_hdr_st = v.style(ui.Style {
+                        color: .Some(p.accent),
+                        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+                    })
+                    let inv_acc_st = v.style(ui.Style {
+                        bg: .Some(p.accent),
+                        corners: .Capsule,
+                        radius: 14.0,
+                        pad: ui.Insets.xy(12.0, 5.0),
+                    })
+                    let inv_acc_txt = v.style(ui.Style {
+                        color: .Some(p.on_accent),
+                        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+                    })
+                    let inv_dec_st = v.style(ui.Style {
+                        bg: .Some(p.surface),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        corners: .Capsule,
+                        radius: 14.0,
+                        pad: ui.Insets.xy(10.0, 5.0),
+                    })
+                    let inv_dec_txt = v.style(ui.Style {
+                        color: .Some(p.text_secondary),
+                        font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
+                    })
+                    let inv_wrap_st = v.style(ui.Style { pad: ui.Insets.xy(st.horiz_margin, 8.0) })
+                    v.col("invites_wrap", ui.Box { w: .Fill, style: inv_wrap_st }) { mut v =>
+                        v.col("invites_card", ui.Box { w: .Fill, gap: 8.0, style: inv_card_st }) { mut v =>
+                            v.row("inv_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                                v.on_click(.ToggleInvitesExpanded)
+                                v.text("t", "INVITES (${snap.invites.len()})", inv_hdr_st)
+                                v.space()
+                                v.text("tog", if nav.invites_expanded { "Hide" } else { "Show" }, preview_st)
+                            }
+                            if nav.invites_expanded {
+                                for ii in 0u64..snap.invites.len() {
+                                    let inv = snap.invites[ii]
+                                    v.row_at("inv_row", ii, ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                        v.col("meta", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                                            v.text("nm", mobile_ellipsize(inv.name, 20), name_read_st)
+                                            v.text("by", "From ${mobile_ellipsize(inv.inviter_name, 18)}", preview_st)
+                                        }
+                                        v.row("acc", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: inv_acc_st }) { mut v =>
+                                            v.on_click(.AcceptInvite { room_id: inv.room_id.clone() })
+                                            v.text("l", "Join", inv_acc_txt)
+                                        }
+                                        v.row("dec", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: inv_dec_st }) { mut v =>
+                                            v.on_click(.DeclineInvite { room_id: inv.room_id.clone() })
+                                            v.text("l", "Ignore", inv_dec_txt)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if room_indices.is_empty() {
+                    let empty_wrap = v.style(ui.Style { pad: ui.Insets.all(32.0) })
+                    let empty_t_st = v.style(ui.Style {
+                        color: .Some(p.text_primary),
+                        font: ui.Font.aligned(17.0, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    let empty_s_st = v.style(ui.Style {
+                        color: .Some(p.text_muted),
+                        font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    let empty_btn_st = v.style(ui.Style {
+                        bg: .Some(p.accent),
+                        corners: .Capsule,
+                        radius: 20.0,
+                        pad: ui.Insets.xy(20.0, 10.0),
+                    })
+                    let empty_btn_txt = v.style(ui.Style {
+                        color: .Some(p.on_accent),
+                        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD),
+                    })
+                    v.col("chats_empty", ui.Box { w: .Fill, align: .Center, justify: .Center, gap: 10.0, style: empty_wrap }) { mut v =>
+                        let is_syncing = snap.rooms.is_empty()
+                        if is_syncing {
+                            v.text("t", "Syncing your chats…", empty_t_st)
+                            v.text_box("s", "Your spaces, channels, and direct messages will appear here as soon as sync completes.", .Fill, .Hug, empty_s_st)
+                        } else if (nav.chat_scope.clone() is .View { view_id }) && (nav.chat_filter is .All) {
+                            v.text("t", "No chats in this View yet", empty_t_st)
+                            v.text_box("s", "Add Spaces, channels, or direct messages to customize this View.", .Fill, .Hug, empty_s_st)
+                            v.row("edit_empty_view", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, style: empty_btn_st }) { mut v =>
+                                v.on_click(.OpenSheet { sheet: .EditView { view_id } })
+                                v.text("l", "Edit View", empty_btn_txt)
+                            }
+                        } else if !(nav.chat_filter is .All) {
+                            v.text("t", "Nothing here", empty_t_st)
+                            v.text_box("s", "No conversations match the current filter.", .Fill, .Hug, empty_s_st)
+                            v.row("reset_f", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, style: empty_btn_st }) { mut v =>
+                                v.on_click(.SetChatFilter { filter: .All })
+                                v.text("l", "Show all chats", empty_btn_txt)
+                            }
+                        } else {
+                            v.text("t", "No conversations yet", empty_t_st)
+                            v.text_box("s", "Start a new chat or explore public rooms.", .Fill, .Hug, empty_s_st)
+                            v.row("start_c", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, style: empty_btn_st }) { mut v =>
+                                v.on_click(.OpenSheet { sheet: .NewChat })
+                                v.text("l", "New Chat", empty_btn_txt)
+                            }
+                        }
+                    }
+                } else {
+                    for ri in 0u64..room_indices.len() {
+                        let r = snap.rooms[room_indices[ri]]
+                        let is_dm = r.kind is .DirectMessage
+                        let has_hl = r.highlight_count > 0
+                        let has_un = r.unread_count > 0
+                        let has_any_un = has_hl || has_un
+                        let room_img = lookup_mobile_image(image_ids, r.avatar_mxc.clone())
+                        let draft_opt = drafts.get_cloned(r.room_id)
+                        let has_draft = match draft_opt {
+                            .Some(d) => !d.trim().is_empty()
+                            .None => false
+                        }
+                        let ts_txt = mobile_format_time(r.last_activity_ts, meta.now_ms)
+                        let disp_name = if is_dm { r.name.clone() } else { "# ${r.name}" }
+                        let sp_attr: Option<str> = if (nav.chat_scope is .AllChats | .View { .. }) && !is_dm {
+                            match r.parent_space_id {
+                                .Some(ps) => {
+                                    let found_sn: Option<str> = .None
+                                    for sp in snap.spaces {
+                                        if sp.space_id == ps { found_sn = .Some(sp.name.clone()); break }
+                                    }
+                                    found_sn
+                                }
+                                .None => .None
+                            }
+                        } else {
+                            .None
+                        }
+
+                        v.col_at("conv_item", ri, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            v.row("row", ui.Box { w: .Fill, min_h: st.row_min_h, align: .Center, gap: 12.0, style: row_st }) { mut v =>
+                                v.on_click(.OpenConversation { room_id: r.room_id.clone() })
+                                v.on_right_click(.OpenSheet { sheet: .RoomActions { room_id: r.room_id.clone() } })
+
+                                draw_mobile_avatar(
+                                    "av",
+                                    46.0,
+                                    if is_dm { 23.0 } else { 13.0 },
+                                    is_dm,
+                                    mobile_avatar_color(r.room_id),
+                                    hex_color(0xffffff, 1.0),
+                                    r.name,
+                                    room_img,
+                                    mut v,
+                                )
+
+                                v.col("mid", ui.Box { w: .Fill, min_w: 0.0, gap: 3.0 }) { mut v =>
+                                    v.row("top", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 6.0 }) { mut v =>
+                                        v.text("nm", mobile_ellipsize(disp_name, name_cap), if has_any_un { name_unread_st } else { name_read_st })
+                                        if sp_attr is .Some(sp_nm) {
+                                            v.row("sp_tag", ui.Box { w: .Hug, h: .Hug, style: space_tag_st }) { mut v =>
+                                                v.text("t", mobile_ellipsize(sp_nm, 10), space_tag_txt_st)
+                                            }
+                                        }
+                                        v.space()
+                                        if !ts_txt.is_empty() {
+                                            v.text("ts", ts_txt, if has_any_un { time_unread_st } else { time_st })
+                                        }
+                                    }
+                                    v.row("bot", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 8.0 }) { mut v =>
+                                        if has_draft {
+                                            let dtxt = draft_opt ?? ""
+                                            v.text("pr", "Draft: ${mobile_ellipsize(dtxt, prev_cap)}", draft_st)
+                                        } else if prefs.hide_room_previews {
+                                            v.text("pr", if r.is_encrypted { "Encrypted conversation" } else { "Tap to open" }, preview_st)
+                                        } else if !r.last_message_preview.is_empty() {
+                                            v.text("pr", mobile_ellipsize(r.last_message_preview, prev_cap), if has_any_un { preview_unread_st } else { preview_st })
+                                        } else if !r.topic.is_empty() {
+                                            v.text("pr", mobile_ellipsize(r.topic, prev_cap), preview_st)
+                                        } else {
+                                            v.text("pr", "No messages yet", preview_st)
+                                        }
+                                        v.space()
+                                        if has_hl {
+                                            v.row("hl_b", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: badge_hl_st }) { mut v =>
+                                                v.text("n", mobile_format_badge(r.highlight_count), badge_txt_st)
+                                            }
+                                        } else if has_un {
+                                            v.row("un_b", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: badge_un_st }) { mut v =>
+                                                v.text("n", mobile_format_badge(r.unread_count), badge_txt_st)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Indented hairline separator (HIG + Material 3 list rhythm)
+                            if ri + 1u64 < room_indices.len() {
+                                let sep_pad = v.style(ui.Style { pad: ui.Insets { left: st.horiz_margin + 58.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } })
+                                v.col("sep_w", ui.Box { w: .Fill, style: sep_pad }) { mut v =>
+                                    v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: row_div_st })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws the active modal Bottom Sheet (`ScopePicker`, `NewChat`, `RoomActions`, `MessageActions`, or confirmations).
+pub fn draw_mobile_sheet(
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    image_ids: Map<str, ui.ImageId>,
+    sheet: MobileSheet,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let st = nav.style
+    let bot_pad = 16.0 + effective_bottom_inset(nav.env)
+    let scrim_st = v.style(ui.Style {
+        overlay: true,
+        bg: .Some(p.scrim),
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        bg: .Some(p.elevated),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: st.sheet_top_radius,
+        pad: ui.Insets { left: 16.0, right: 16.0, top: 10.0, bottom: bot_pad, specified: true },
+    })
+    let handle_st = v.style(ui.Style {
+        bg: .Some(p.text_muted.with_alpha(0.45)),
+        corners: .Capsule,
+        radius: 2.5,
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(17.0, ui.FACE_BOLD),
+    })
+    let sec_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(11.5, ui.FACE_BOLD),
+    })
+    let row_st = v.style(ui.Style {
+        bg: .None,
+        pressed_bg: .Some(p.pressed_bg),
+        radius: 12.0,
+        pad: ui.Insets.xy(10.0, 10.0),
+    })
+    let row_active_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        pressed_bg: .Some(p.pressed_bg),
+        radius: 12.0,
+        pad: ui.Insets.xy(10.0, 10.0),
+    })
+    let row_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(15.5, ui.FACE_MEDIUM),
+    })
+    let row_sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+    })
+    let danger_lbl_st = v.style(ui.Style {
+        color: .Some(p.coral),
+        font: ui.Font.sized(15.5, ui.FACE_SEMIBOLD),
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        pressed_bg: .Some(p.pressed_bg),
+        corners: .Capsule,
+        radius: 14.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+    })
+    let close_txt_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+    })
+
+    v.col("mobile_sheet_scrim", ui.Box { w: .Fill, h: .Fill, justify: .End, style: scrim_st }) { mut v =>
+        v.on_click(.DismissSheet)
+        v.col("mobile_sheet_card", ui.Box { w: .Fill, max_h: nav.env.viewport_h * 0.78, gap: 10.0, style: card_st }) { mut v =>
+            // Drag handle bar (interactive dismiss target)
+            v.row("handle_row", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                v.on_click(.DismissSheet)
+                v.rect("handle", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 4.5 }, style: handle_st })
+            }
+
+            match sheet {
+                .ScopePicker => {
+                    let total_scopes = snap.spaces.len() + snap.views_doc.views.len()
+                    v.row("sp_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text("t", "Switch scope", title_st)
+                        v.space()
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Done", close_txt_st)
+                        }
+                    }
+
+                    // Local filter box only when user has > 6 selectable scopes
+                    if total_scopes > 6u64 {
+                        let fin_st = v.style(ui.Style {
+                            bg: .Some(p.input_bg),
+                            border_w: 1.0,
+                            border: .Some(p.border),
+                            radius: 10.0,
+                            pad: ui.Insets.xy(12.0, 8.0),
+                            color: .Some(p.text_primary),
+                            caret_ink: .Some(p.accent),
+                            font: ui.Font.sized(14.5, ui.FACE_REGULAR),
+                        })
+                        let fspec = ui.FieldSpec {
+                            w: .Fill,
+                            h: .Fixed { pt: 38.0 },
+                            font: .Some(ui.Font.sized(14.5, ui.FACE_REGULAR)),
+                            style: fin_st,
+                        }
+                        v.text_field("scope_filter_in", "Filter views & spaces…", nav.scope_filter, fspec, on_scope_filter_change)
+                    }
+
+                    let q_low = std.text.ascii_lower_str(nav.scope_filter.value.trim())
+                    let (tot_un, tot_hl) = total_unread_counts(snap)
+                    let badge_hl_st = v.style(ui.Style { bg: .Some(p.coral), corners: .Capsule, radius: 10.0, pad: ui.Insets.xy(7.0, 2.0) })
+                    let badge_un_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule, radius: 10.0, pad: ui.Insets.xy(7.0, 2.0) })
+                    let badge_txt_st = v.style(ui.Style { color: .Some(hex_color(0xffffff, 1.0)), font: ui.Font.sized(11.5, ui.FACE_BOLD) })
+                    let pill_st = v.style(ui.Style {
+                        bg: .Some(p.surface),
+                        pressed_bg: .Some(p.pressed_bg),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        corners: .Capsule,
+                        radius: 12.0,
+                        pad: ui.Insets.xy(10.0, 4.0),
+                    })
+                    let pill_txt = v.style(ui.Style {
+                        color: .Some(p.text_secondary),
+                        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+                    })
+
+                    v.scroll("scope_scroll", ui.Box { w: .Fill, max_h: nav.env.viewport_h * 0.56 }) { mut v =>
+                        v.col("scope_items", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            // 1. All chats
+                            let is_all = nav.chat_scope is .AllChats
+                            v.row("sc_all", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 10.0, style: if is_all { row_active_st } else { row_st } }) { mut v =>
+                                v.on_click(.SetChatScope { scope: .AllChats })
+                                v.text("l", "All chats", row_lbl_st)
+                                v.space()
+                                if tot_hl > 0 {
+                                    v.row("b", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: badge_hl_st }) { mut v =>
+                                        v.text("n", mobile_format_badge(tot_hl), badge_txt_st)
+                                    }
+                                } else if tot_un > 0 {
+                                    v.row("b", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: badge_un_st }) { mut v =>
+                                        v.text("n", mobile_format_badge(tot_un), badge_txt_st)
+                                    }
+                                }
+                            }
+
+                            // 2. User-owned Views (`dev.plasmahq.views`)
+                            v.text("vw_sec", "VIEWS", sec_lbl_st)
+                            for vi in 0u64..snap.resolved_views.len() {
+                                let rv = snap.resolved_views[vi]
+                                let cv = rv.view
+                                if !q_low.is_empty() && !std.text.ascii_lower_str(cv.name).contains(q_low) { continue }
+                                let is_v_on = nav.chat_scope == .View { view_id: cv.id.clone() }
+                                let (v_av_mxc, v_glyph, v_rgb) = plasma.model.resolve_view_icon_display(cv, snap.spaces.view_of(), snap.rooms.view_of())
+                                let v_img = lookup_mobile_image(image_ids, v_av_mxc)
+                                v.row_at("sc_vw", vi, ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 8.0 }) { mut v =>
+                                    v.row("sel", ui.Box { w: .Fill, min_w: 0.0, min_h: st.min_touch_pt, align: .Center, gap: 10.0, style: if is_v_on { row_active_st } else { row_st } }) { mut v =>
+                                        v.on_click(.SetChatScope { scope: .View { view_id: cv.id.clone() } })
+                                        let vw_av_st = v.style(ui.Style {
+                                            bg: .Some(hex_color(v_rgb, 1.0)),
+                                            corners: .Squircle,
+                                            radius: 9.0,
+                                        })
+                                        let vw_gl_st = v.style(ui.Style {
+                                            color: .Some(hex_color(0xffffff, 1.0)),
+                                            font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center),
+                                            text_align: .Some(.Center),
+                                        })
+                                        v.col("av", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: vw_av_st }) { mut v =>
+                                            if v_img is .Some(img_id) {
+                                                v.image("img", ui.Size { w: 32.0, h: 32.0 }, img_id)
+                                            } else {
+                                                v.text("gl", v_glyph, vw_gl_st)
+                                            }
+                                        }
+                                        v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                                            v.text("l", mobile_ellipsize(cv.name, 20), row_lbl_st)
+                                            v.text("s", "${rv.room_ids.len()} chats", row_sub_st)
+                                        }
+                                        if rv.highlight_count > 0 {
+                                            v.row("b", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: badge_hl_st }) { mut v =>
+                                                v.text("n", mobile_format_badge(rv.highlight_count), badge_txt_st)
+                                            }
+                                        } else if rv.unread_count > 0 {
+                                            v.row("b", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: badge_un_st }) { mut v =>
+                                                v.text("n", mobile_format_badge(rv.unread_count), badge_txt_st)
+                                            }
+                                        }
+                                    }
+                                    v.row("ed", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: pill_st }) { mut v =>
+                                        v.on_click(.OpenSheet { sheet: .EditView { view_id: cv.id.clone() } })
+                                        v.text("t", "Edit", pill_txt)
+                                    }
+                                }
+                            }
+                            v.row("sc_new_vw", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                                v.on_click(.OpenSheet { sheet: .CreateView { initial_target_id: .None, initial_is_space: false } })
+                                v.text("l", "+ New View", row_lbl_st)
+                            }
+
+                            // 3. Joined Spaces
+                            if !snap.spaces.is_empty() {
+                                v.text("sp_sec", "SPACES", sec_lbl_st)
+                                for si in 0u64..snap.spaces.len() {
+                                    let sp = snap.spaces[si]
+                                    if !q_low.is_empty() && !std.text.ascii_lower_str(sp.name).contains(q_low) { continue }
+                                    let is_sp_on = nav.chat_scope == .Space { space_id: sp.space_id.clone() }
+                                    let sp_img = lookup_mobile_image(image_ids, sp.avatar_mxc.clone())
+                                    v.row_at("sc_sp", si, ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 8.0 }) { mut v =>
+                                        v.row("sel", ui.Box { w: .Fill, min_w: 0.0, min_h: st.min_touch_pt, align: .Center, gap: 10.0, style: if is_sp_on { row_active_st } else { row_st } }) { mut v =>
+                                            v.on_click(.SetChatScope { scope: .Space { space_id: sp.space_id.clone() } })
+                                            draw_mobile_avatar("av", 32.0, 9.0, false, hex_color(sp.accent_rgb, 1.0), hex_color(0xffffff, 1.0), sp.name, sp_img, mut v)
+                                            v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                                                v.text("l", mobile_ellipsize(sp.name, 18), row_lbl_st)
+                                                if !sp.topic.is_empty() {
+                                                    v.text("s", mobile_ellipsize(sp.topic, 22), row_sub_st)
+                                                }
+                                            }
+                                            if sp.highlight_count > 0 {
+                                                v.row("b", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: badge_hl_st }) { mut v =>
+                                                    v.text("n", mobile_format_badge(sp.highlight_count), badge_txt_st)
+                                                }
+                                            } else if sp.unread_count > 0 {
+                                                v.row("b", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: badge_un_st }) { mut v =>
+                                                    v.text("n", mobile_format_badge(sp.unread_count), badge_txt_st)
+                                                }
+                                            }
+                                        }
+                                        v.row("atv_sp", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: pill_st }) { mut v =>
+                                            v.on_click(.OpenSheet { sheet: .AddToView { target_id: sp.space_id.clone(), is_space: true } })
+                                            v.text("t", "+ View", pill_txt)
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 4. Create Space action
+                            v.row("sc_new_sp", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                                v.on_click(.TriggerCreateSpace)
+                                v.text("l", "+ Create Space", row_lbl_st)
+                            }
+                        }
+                    }
+                }
+                .NewChat => {
+                    let cur_sp: Option<str> = match nav.chat_scope.clone() {
+                        .Space { space_id, .. } => .Some(space_id)
+                        _ => .None
+                    }
+                    v.row("nc_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text("t", "New", title_st)
+                        v.space()
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Cancel", close_txt_st)
+                        }
+                    }
+                    v.row("nc_room", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.TriggerCreateRoom { space_id: cur_sp })
+                        v.col("m", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("l", "New Channel or Room", row_lbl_st)
+                            v.text("s", "Create an encrypted channel or direct chat", row_sub_st)
+                        }
+                    }
+                    v.row("nc_space", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.TriggerCreateSpace)
+                        v.col("m", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("l", "New Space", row_lbl_st)
+                            v.text("s", "Organize channels and groups for a community", row_sub_st)
+                        }
+                    }
+                    v.row("nc_explore", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.SelectTab { tab: .Search })
+                        v.col("m", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("l", "Browse Public Directory", row_lbl_st)
+                            v.text("s", "Find and join public Matrix rooms in Search → Explore", row_sub_st)
+                        }
+                    }
+                }
+                .RoomActions { room_id } => {
+                    let r_name = room_id.clone()
+                    let is_muted = false
+                    for r in snap.rooms {
+                        if r.room_id == room_id {
+                            r_name = r.name.clone()
+                            is_muted = r.push_level is .Muted
+                            break
+                        }
+                    }
+                    v.row("ra_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text("t", mobile_ellipsize(r_name, 26), title_st)
+                        v.space()
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Done", close_txt_st)
+                        }
+                    }
+                    let view_cnt: u64 = 0
+                    for rv in snap.resolved_views {
+                        if rv.room_ids.contains(room_id) { view_cnt += 1u64 }
+                    }
+                    v.row("ra_atv", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.OpenSheet { sheet: .AddToView { target_id: room_id.clone(), is_space: false } })
+                        v.col("m", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                            v.text("l", "Add to View…", row_lbl_st)
+                            if view_cnt > 0 {
+                                v.text("s", if view_cnt == 1 { "In 1 View" } else { "In ${view_cnt} Views" }, row_sub_st)
+                            }
+                        }
+                    }
+                    v.row("ra_read", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.MarkRoomRead { room_id: room_id.clone() })
+                        v.text("l", "Mark as Read", row_lbl_st)
+                    }
+                    v.row("ra_mute", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.ToggleRoomMute { room_id: room_id.clone() })
+                        v.text("l", if is_muted { "Unmute Notifications" } else { "Mute Notifications" }, row_lbl_st)
+                    }
+                    v.row("ra_info", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.OpenRoomInfo { room_id: room_id.clone() })
+                        v.text("l", "Room Info & Members", row_lbl_st)
+                    }
+                    v.row("ra_leave", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.OpenSheet { sheet: .ConfirmLeaveRoom { room_id: room_id.clone() } })
+                        v.text("l", "Leave Room", danger_lbl_st)
+                    }
+                }
+                .MessageActions { room_id, event_id, thread_root_id } => {
+                    let in_thread = thread_root_id.is_some()
+                    let item_opt: Option<plasma.model.TimelineItem> = .None
+                    if snap.messages_by_room.get_view(room_id) is .Some(msgs) {
+                        for i in 0..msgs.len() {
+                            if msgs[i].event_id == event_id {
+                                item_opt = .Some(msgs[i].clone())
+                                break
+                            }
+                        }
+                    }
+                    let me_id = match snap.session {
+                        .Some(sess) => sess.user_id.clone()
+                        .None => ""
+                    }
+                    let is_mine = match item_opt {
+                        .Some(it) => !me_id.is_empty() && it.sender == me_id
+                        .None => false
+                    }
+                    let is_pinned = match item_opt {
+                        .Some(it) => it.pinned
+                        .None => false
+                    }
+                    let body_txt = match item_opt {
+                        .Some(it) => it.body.clone()
+                        .None => ""
+                    }
+                    let sender_lbl = match item_opt {
+                        .Some(it) => if it.sender_name.is_empty() { it.sender.clone() } else { it.sender_name.clone() }
+                        .None => "Message"
+                    }
+                    let react_btn_st = v.style(ui.Style {
+                        bg: .Some(p.surface),
+                        pressed_bg: .Some(p.pressed_bg),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        corners: .Circle,
+                        radius: 22.0,
+                    })
+                    let react_txt_st = v.style(ui.Style {
+                        color: .Some(p.text_primary),
+                        font: ui.Font.aligned(19.0, ui.FACE_REGULAR, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    v.row("ma_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text("t", mobile_ellipsize(sender_lbl, 24), title_st)
+                        v.space()
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Done", close_txt_st)
+                        }
+                    }
+                    // 6-emoji quick reaction bar (Signal / iMessage standard)
+                    let quick_emojis: [str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🔥"]
+                    v.row("ma_reacts", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                        for ei in 0u64..6u64 {
+                            let em = quick_emojis[ei].clone()
+                            v.col_at("rq", ei, ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: react_btn_st }) { mut v =>
+                                v.on_click(.ToggleReaction { room_id: room_id.clone(), event_id: event_id.clone(), emoji: em.clone() })
+                                v.text("e", em, react_txt_st)
+                            }
+                        }
+                    }
+                    if !in_thread {
+                        v.row("ma_reply", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                            v.on_click(.StartReply { room_id: room_id.clone(), event_id: event_id.clone() })
+                            v.text("l", "Reply", row_lbl_st)
+                        }
+                        v.row("ma_thread", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                            v.on_click(.OpenThread { room_id: room_id.clone(), root_event_id: event_id.clone() })
+                            v.text("l", "Reply in Thread", row_lbl_st)
+                        }
+                    }
+                    if !body_txt.is_empty() {
+                        v.row("ma_copy", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                            v.on_click(.CopyMessage { body: body_txt })
+                            v.text("l", "Copy Text", row_lbl_st)
+                        }
+                    }
+                    v.row("ma_pin", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.TogglePinMessage { room_id: room_id.clone(), event_id: event_id.clone() })
+                        v.text("l", if is_pinned { "Unpin Message" } else { "Pin Message" }, row_lbl_st)
+                    }
+                    if is_mine {
+                        if !in_thread {
+                            v.row("ma_edit", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                                v.on_click(.StartEdit { room_id: room_id.clone(), event_id: event_id.clone() })
+                                v.text("l", "Edit Message", row_lbl_st)
+                            }
+                        }
+                        v.row("ma_del", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                            v.on_click(.OpenSheet { sheet: .ConfirmDeleteMessage { room_id: room_id.clone(), event_id: event_id.clone() } })
+                            v.text("l", "Delete Message", danger_lbl_st)
+                        }
+                    }
+                }
+                .ConfirmLeaveRoom { room_id } => {
+                    let r_name = room_id.clone()
+                    for r in snap.rooms {
+                        if r.room_id == room_id {
+                            r_name = r.name.clone()
+                            break
+                        }
+                    }
+                    let danger_btn_st = v.style(ui.Style {
+                        bg: .Some(p.coral_tint),
+                        pressed_bg: .Some(p.pressed_bg),
+                        border_w: 1.0,
+                        border: .Some(p.coral.with_alpha(0.55)),
+                        radius: 14.0,
+                        pad: ui.Insets.xy(14.0, 12.0),
+                    })
+                    let cancel_btn_st = v.style(ui.Style {
+                        bg: .Some(p.surface),
+                        pressed_bg: .Some(p.pressed_bg),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        radius: 14.0,
+                        pad: ui.Insets.xy(14.0, 12.0),
+                    })
+                    let cancel_txt_st = v.style(ui.Style {
+                        color: .Some(p.text_primary),
+                        font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    let danger_center_st = v.style(ui.Style {
+                        color: .Some(p.coral),
+                        font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    v.text("cl_ttl", "Leave ${mobile_ellipsize(r_name, 22)}?", title_st)
+                    v.text_box("cl_sub", "You won't receive new messages from this room unless you rejoin or are invited again.", .Fill, .Hug, row_sub_st)
+                    v.row("cl_confirm", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, justify: .Center, style: danger_btn_st }) { mut v =>
+                        v.on_click(.LeaveRoom { room_id: room_id.clone() })
+                        v.text("l", "Leave Room", danger_center_st)
+                    }
+                    v.row("cl_cancel", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, justify: .Center, style: cancel_btn_st }) { mut v =>
+                        v.on_click(.DismissSheet)
+                        v.text("l", "Cancel", cancel_txt_st)
+                    }
+                }
+                .ConfirmDeleteMessage { room_id, event_id } => {
+                    let danger_btn_st = v.style(ui.Style {
+                        bg: .Some(p.coral_tint),
+                        pressed_bg: .Some(p.pressed_bg),
+                        border_w: 1.0,
+                        border: .Some(p.coral.with_alpha(0.55)),
+                        radius: 14.0,
+                        pad: ui.Insets.xy(14.0, 12.0),
+                    })
+                    let cancel_btn_st = v.style(ui.Style {
+                        bg: .Some(p.surface),
+                        pressed_bg: .Some(p.pressed_bg),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        radius: 14.0,
+                        pad: ui.Insets.xy(14.0, 12.0),
+                    })
+                    let cancel_txt_st = v.style(ui.Style {
+                        color: .Some(p.text_primary),
+                        font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    let danger_center_st = v.style(ui.Style {
+                        color: .Some(p.coral),
+                        font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    v.text("cd_ttl", "Delete this message?", title_st)
+                    v.text_box("cd_sub", "This redacts the message for everyone in the conversation and cannot be undone.", .Fill, .Hug, row_sub_st)
+                    v.row("cd_confirm", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, justify: .Center, style: danger_btn_st }) { mut v =>
+                        v.on_click(.DeleteMessage { room_id: room_id.clone(), event_id: event_id.clone() })
+                        v.text("l", "Delete Message", danger_center_st)
+                    }
+                    v.row("cd_cancel", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, justify: .Center, style: cancel_btn_st }) { mut v =>
+                        v.on_click(.DismissSheet)
+                        v.text("l", "Cancel", cancel_txt_st)
+                    }
+                }
+                .ComposerAttach { room_id } => {
+                    v.row("ca_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text("t", "Share", title_st)
+                        v.space()
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Cancel", close_txt_st)
+                        }
+                    }
+                    v.row("ca_file", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.TriggerPickAttachment { room_id: room_id.clone() })
+                        v.col("m", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("l", "Photo or File", row_lbl_st)
+                            v.text("s", "Send an encrypted image or document", row_sub_st)
+                        }
+                    }
+                    v.row("ca_poll", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.TriggerCreatePoll { room_id: room_id.clone() })
+                        v.col("m", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("l", "Create Poll", row_lbl_st)
+                            v.text("s", "Ask the room to vote on options", row_sub_st)
+                        }
+                    }
+                    v.row("ca_event", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.TriggerCreateEvent { room_id: room_id.clone() })
+                        v.col("m", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("l", "Schedule Event", row_lbl_st)
+                            v.text("s", "Post a calendar event with RSVP buttons", row_sub_st)
+                        }
+                    }
+                }
+                .MemberActions { room_id: _rid, user_id } => {
+                    let disp = user_id.clone()
+                    if snap.members_by_room.get_view(_rid) is .Some(ms) {
+                        for i in 0..ms.len() {
+                            if ms[i].user_id == user_id && !ms[i].display_name.is_empty() {
+                                disp = ms[i].display_name.clone()
+                                break
+                            }
+                        }
+                    }
+                    v.row("mem_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                            v.text("t", mobile_ellipsize(disp, 24), title_st)
+                            v.text("s", mobile_ellipsize(user_id, 30), row_sub_st)
+                        }
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Done", close_txt_st)
+                        }
+                    }
+                    v.row("mem_dm", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.StartDirectMessage { user_id: user_id.clone() })
+                        v.text("l", "Start Direct Message", row_lbl_st)
+                    }
+                    v.row("mem_copy", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.CopyMessage { body: user_id.clone() })
+                        v.text("l", "Copy Matrix ID", row_lbl_st)
+                    }
+                }
+                .RoleMembers { room_id, role_id } => {
+                    let me_id = match snap.session {
+                        .Some(sess) => sess.user_id.clone()
+                        .None => ""
+                    }
+                    let role_opt: Option<plasma.model.CustomRole> = .None
+                    let roster: Vec<str> = []
+                    let can_edit_roles = false
+                    let can_edit_roster = false
+                    for r in snap.rooms {
+                        if r.room_id != room_id { continue }
+                        can_edit_roles = !me_id.is_empty() && r.power_levels.can_change_state(me_id, plasma.model.EVENT_CUSTOM_ROLES)
+                        can_edit_roster = !me_id.is_empty() && r.power_levels.can_change_state(me_id, plasma.model.EVENT_ROLE_MEMBERS)
+                        for cr in r.custom_roles {
+                            if cr.id == role_id {
+                                role_opt = .Some(cr.clone())
+                                break
+                            }
+                        }
+                        roster = r.role_members.get_cloned(role_id) ?? []
+                        break
+                    }
+                    let (r_title, r_handle, r_mentionable): (str, str, bool) = match role_opt {
+                        .Some(cr) => (cr.name.clone(), cr.handle.clone(), cr.mentionable)
+                        .None => ("Role", "", false)
+                    }
+                    v.row("rm_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                            v.text("t", if r_handle.is_empty() { mobile_ellipsize(r_title, 22) } else { "@${mobile_ellipsize(r_handle, 22)}" }, title_st)
+                            v.text("s", "${r_title} · ${roster.len()} assigned", row_sub_st)
+                        }
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Done", close_txt_st)
+                        }
+                    }
+                    v.row("rm_m_tog", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        if can_edit_roles {
+                            v.on_click(.ToggleRoleMentionable { room_id: room_id.clone(), role_id: role_id.clone() })
+                        }
+                        v.text("l", "Allow @${if r_handle.is_empty() { "role" } else { r_handle.clone() }} mentions", row_lbl_st)
+                        v.space()
+                        v.text("st", if r_mentionable { "On" } else { "Off" }, row_sub_st)
+                    }
+                    v.text_box("rm_note", if can_edit_roster {
+                        "Role rosters are stored in Matrix room state (visible to room readers & homeserver)."
+                    } else {
+                        "Read-only — you need state-change permission for dev.plasmahq.role_members to edit this roster."
+                    }, .Fill, .Hug, row_sub_st)
+
+                    v.scroll("rm_scroll", ui.Box { w: .Fill, max_h: nav.env.viewport_h * 0.44 }) { mut v =>
+                        v.col("rm_list", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            if snap.members_by_room.get_view(room_id) is .Some(ms) {
+                                for mi in 0u64..ms.len() {
+                                    let m = ms[mi]
+                                    if !(m.membership is .Join) { continue }
+                                    let assigned = roster.contains(m.user_id)
+                                    let disp = if m.display_name.is_empty() { m.user_id.clone() } else { m.display_name.clone() }
+                                    let m_img = lookup_mobile_image(image_ids, m.avatar_mxc.clone())
+                                    v.row_at("rm_mem", mi, ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 10.0, style: if assigned { row_active_st } else { row_st } }) { mut v =>
+                                        if can_edit_roster {
+                                            v.on_click(.ToggleRoleMember { room_id: room_id.clone(), role_id: role_id.clone(), user_id: m.user_id.clone() })
+                                        }
+                                        draw_mobile_avatar("av", 32.0, 16.0, true, mobile_avatar_color(m.user_id), hex_color(0xffffff, 1.0), disp, m_img, mut v)
+                                        v.col("info", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                                            v.text("nm", mobile_ellipsize(disp, 20), row_lbl_st)
+                                            v.text("id", mobile_ellipsize(m.user_id, 24), row_sub_st)
+                                        }
+                                        v.text("chk", if assigned { "Assigned" } else if can_edit_roster { "Add" } else { "" }, row_sub_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .CreateRole { room_id } => {
+                    let preview_h = plasma.model.normalize_role_handle(nav.role_name_input.value)
+                    let fin_st = v.style(ui.Style {
+                        bg: .Some(p.input_bg),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        radius: 12.0,
+                        pad: ui.Insets.xy(12.0, 10.0),
+                        color: .Some(p.text_primary),
+                        caret_ink: .Some(p.accent),
+                        font: ui.Font.sized(15.0, ui.FACE_REGULAR),
+                    })
+                    let fspec = ui.FieldSpec {
+                        w: .Fill,
+                        h: .Fixed { pt: 44.0 },
+                        font: .Some(ui.Font.sized(15.0, ui.FACE_REGULAR)),
+                        style: fin_st,
+                    }
+                    let create_btn_st = v.style(ui.Style {
+                        bg: .Some(if !preview_h.is_empty() { p.accent } else { p.surface }),
+                        pressed_bg: .Some(p.pressed_bg),
+                        radius: 14.0,
+                        pad: ui.Insets.xy(16.0, 12.0),
+                    })
+                    let create_txt_st = v.style(ui.Style {
+                        color: .Some(if !preview_h.is_empty() { p.on_accent } else { p.text_muted }),
+                        font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    v.row("cr_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text("t", "New Mentionable Role", title_st)
+                        v.space()
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Cancel", close_txt_st)
+                        }
+                    }
+                    v.text_field("role_name_in", "Role name (e.g. Helldivers)…", nav.role_name_input, fspec, on_role_name_change)
+                    v.text("cr_prev", if preview_h.is_empty() { "Handle: choose letters, numbers, or hyphens" } else { "Mention with @${preview_h}" }, row_sub_st)
+                    v.row("cr_go", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, justify: .Center, style: create_btn_st }) { mut v =>
+                        if !preview_h.is_empty() {
+                            v.on_click(.SubmitCreateRole { room_id: room_id.clone() })
+                        }
+                        v.text("l", if preview_h.is_empty() { "Create Role" } else { "Create @${preview_h}" }, create_txt_st)
+                    }
+                }
+                .AddToView { target_id, is_space } => {
+                    let target_nm = target_id.clone()
+                    if is_space {
+                        target_nm = space_name_for(snap, target_id)
+                    } else {
+                        for r in snap.rooms {
+                            if r.room_id == target_id {
+                                target_nm = if r.kind is .DirectMessage { r.name.clone() } else { "# ${r.name}" }
+                                break
+                            }
+                        }
+                    }
+                    let create_btn_st = v.style(ui.Style {
+                        bg: .Some(p.accent),
+                        pressed_bg: .Some(p.pressed_bg),
+                        radius: 14.0,
+                        pad: ui.Insets.xy(16.0, 12.0),
+                    })
+                    let create_txt_st = v.style(ui.Style {
+                        color: .Some(p.on_accent),
+                        font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    v.row("atv_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                            v.text("t", "Add to View", title_st)
+                            v.text("s", mobile_ellipsize(target_nm, 28), row_sub_st)
+                        }
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Done", close_txt_st)
+                        }
+                    }
+                    if snap.views_doc.views.is_empty() {
+                        v.text("atv_none", "No Views yet. Create one below.", row_sub_st)
+                    } else {
+                        v.scroll("atv_scroll", ui.Box { w: .Fill, max_h: nav.env.viewport_h * 0.42 }) { mut v =>
+                            v.col("atv_list", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                                for vi in 0u64..snap.views_doc.views.len() {
+                                    let cv = snap.views_doc.views[vi]
+                                    let included = if is_space {
+                                        cv.space_ids.contains(target_id)
+                                    } else {
+                                        let sup = plasma.model.view_space_supplier_name(cv, snap.spaces.view_of(), snap.rooms.view_of(), target_id)
+                                        cv.room_ids.contains(target_id) || (sup.is_some() && !cv.excluded_room_ids.contains(target_id))
+                                    }
+                                    let hint: str = if !is_space && !cv.room_ids.contains(target_id) {
+                                        match plasma.model.view_space_supplier_name(cv, snap.spaces.view_of(), snap.rooms.view_of(), target_id) {
+                                            .Some(sn) => if cv.excluded_room_ids.contains(target_id) { "Excluded" } else { "Via ${mobile_ellipsize(sn, 14)}" }
+                                            .None => ""
+                                        }
+                                    } else {
+                                        ""
+                                    }
+                                    v.row_at("atv_r", vi, ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 10.0, style: if included { row_active_st } else { row_st } }) { mut v =>
+                                        v.on_click(.ToggleTargetInView { view_id: cv.id.clone(), target_id: target_id.clone(), is_space })
+                                        v.text("nm", mobile_ellipsize(cv.name, 22), row_lbl_st)
+                                        v.space()
+                                        v.text("st", if !hint.is_empty() { hint } else if included { "Added" } else { "Add" }, row_sub_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    v.row("atv_new", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, justify: .Center, style: create_btn_st }) { mut v =>
+                        v.on_click(.OpenSheet { sheet: .CreateView { initial_target_id: .Some(target_id.clone()), initial_is_space: is_space } })
+                        v.text("l", "+ New View", create_txt_st)
+                    }
+                }
+                .CreateView { initial_target_id, initial_is_space } => {
+                    let trimmed_nm = nav.view_name_input.value.trim()
+                    let fin_st = v.style(ui.Style {
+                        bg: .Some(p.input_bg),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        radius: 12.0,
+                        pad: ui.Insets.xy(12.0, 10.0),
+                        color: .Some(p.text_primary),
+                        caret_ink: .Some(p.accent),
+                        font: ui.Font.sized(15.0, ui.FACE_REGULAR),
+                    })
+                    let fspec = ui.FieldSpec {
+                        w: .Fill,
+                        h: .Fixed { pt: 44.0 },
+                        font: .Some(ui.Font.sized(15.0, ui.FACE_REGULAR)),
+                        style: fin_st,
+                    }
+                    let create_btn_st = v.style(ui.Style {
+                        bg: .Some(if !trimmed_nm.is_empty() { p.accent } else { p.surface }),
+                        pressed_bg: .Some(p.pressed_bg),
+                        radius: 14.0,
+                        pad: ui.Insets.xy(16.0, 12.0),
+                    })
+                    let create_txt_st = v.style(ui.Style {
+                        color: .Some(if !trimmed_nm.is_empty() { p.on_accent } else { p.text_muted }),
+                        font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center),
+                        text_align: .Some(.Center),
+                    })
+                    v.row("cv_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text("t", "New View", title_st)
+                        v.space()
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Cancel", close_txt_st)
+                        }
+                    }
+                    v.text_field("view_name_in", "View name (e.g. Daily, Gaming)…", nav.view_name_input, fspec, on_view_name_change)
+                    v.text("ic_lbl", "ICON", sec_lbl_st)
+                    let presets: [str; 5] = ["⚡", "🎮", "💼", "🌱", "★"]
+                    v.row("cv_icons", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        if initial_target_id is .Some(tid) {
+                            let inh_on = nav.view_icon_draft is .Inherited { .. }
+                            draw_filter_chip("ic_inh", "Inherit", inh_on, false, false, move .SetMobileViewIcon { icon: .Inherited { target_id: tid.clone() } }, p, mut v)
+                        }
+                        for pi in 0u64..5u64 {
+                            let em = presets[pi].clone()
+                            let em_on = match nav.view_icon_draft {
+                                .Emoji { glyph, .. } => glyph == em
+                                _ => false
+                            }
+                            draw_filter_chip("ic_e_${pi}", em.clone(), em_on, false, false, move .SetMobileViewIcon { icon: .Emoji { glyph: move em, accent_rgb: 0x5865F2u32 } }, p, mut v)
+                        }
+                    }
+                    v.text("cv_note", "Custom encrypted image icons await Secret Storage (SSSS).", row_sub_st)
+                    v.row("cv_go", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, justify: .Center, style: create_btn_st }) { mut v =>
+                        if !trimmed_nm.is_empty() {
+                            v.on_click(.SubmitCreateView { initial_target_id: initial_target_id.clone(), initial_is_space })
+                        }
+                        v.text("l", "Create View", create_txt_st)
+                    }
+                }
+                .EditView { view_id } => {
+                    let cv_opt: Option<plasma.model.ConversationView> = .None
+                    for cv in snap.views_doc.views {
+                        if cv.id == view_id { cv_opt = .Some(cv.clone()); break }
+                    }
+                    let fin_st = v.style(ui.Style {
+                        bg: .Some(p.input_bg),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        radius: 12.0,
+                        pad: ui.Insets.xy(12.0, 10.0),
+                        color: .Some(p.text_primary),
+                        caret_ink: .Some(p.accent),
+                        font: ui.Font.sized(15.0, ui.FACE_REGULAR),
+                    })
+                    let fspec = ui.FieldSpec {
+                        w: .Fill,
+                        h: .Fixed { pt: 44.0 },
+                        font: .Some(ui.Font.sized(15.0, ui.FACE_REGULAR)),
+                        style: fin_st,
+                    }
+                    let save_btn_st = v.style(ui.Style {
+                        bg: .Some(p.accent),
+                        pressed_bg: .Some(p.pressed_bg),
+                        radius: 12.0,
+                        pad: ui.Insets.xy(14.0, 8.0),
+                    })
+                    let save_txt_st = v.style(ui.Style {
+                        color: .Some(p.on_accent),
+                        font: ui.Font.sized(13.5, ui.FACE_BOLD),
+                    })
+                    v.row("ev_hdr", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("t", "Edit View", title_st)
+                        v.space()
+                        v.row("save", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: save_btn_st }) { mut v =>
+                            v.on_click(.SubmitEditViewMeta { view_id: view_id.clone() })
+                            v.text("l", "Save", save_txt_st)
+                        }
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Done", close_txt_st)
+                        }
+                    }
+                    v.text_field("ev_name_in", "View name…", nav.view_name_input, fspec, on_view_name_change)
+                    v.row("ev_order", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                        draw_filter_chip("ev_up", "Move Up", false, false, false, move .ReorderView { view_id: view_id.clone(), delta: -1 }, p, mut v)
+                        draw_filter_chip("ev_dn", "Move Down", false, false, false, move .ReorderView { view_id: view_id.clone(), delta: 1 }, p, mut v)
+                        v.space()
+                        v.row("ev_del", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DeleteView { view_id: view_id.clone() })
+                            v.text("l", "Delete", danger_lbl_st)
+                        }
+                    }
+                    if cv_opt is .Some(cv) {
+                        v.scroll("ev_scroll", ui.Box { w: .Fill, max_h: nav.env.viewport_h * 0.42 }) { mut v =>
+                            v.col("ev_list", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                                if !snap.spaces.is_empty() {
+                                    v.text("sp_s", "SPACES", sec_lbl_st)
+                                    for si in 0u64..snap.spaces.len() {
+                                        let sp = snap.spaces[si]
+                                        let on = cv.space_ids.contains(sp.space_id)
+                                        v.row_at("ev_sp", si, ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 8.0, style: if on { row_active_st } else { row_st } }) { mut v =>
+                                            v.on_click(.ToggleTargetInView { view_id: view_id.clone(), target_id: sp.space_id.clone(), is_space: true })
+                                            v.text("nm", mobile_ellipsize(sp.name, 22), row_lbl_st)
+                                            v.space()
+                                            v.text("st", if on { "Included" } else { "Add" }, row_sub_st)
+                                        }
+                                    }
+                                }
+                                v.text("rm_s", "CHANNELS & DMS", sec_lbl_st)
+                                for ri in 0u64..snap.rooms.len() {
+                                    let r = snap.rooms[ri]
+                                    if r.kind is .Space { continue }
+                                    let sup = plasma.model.view_space_supplier_name(cv, snap.spaces.view_of(), snap.rooms.view_of(), r.room_id)
+                                    let expl = cv.room_ids.contains(r.room_id)
+                                    let excl = cv.excluded_room_ids.contains(r.room_id)
+                                    let on = expl || (sup.is_some() && !excl)
+                                    let st_lbl = if expl {
+                                        "Pinned"
+                                    } else if excl {
+                                        "Excluded"
+                                    } else if sup is .Some(sn) {
+                                        "Via ${mobile_ellipsize(sn, 12)}"
+                                    } else {
+                                        "Add"
+                                    }
+                                    let rnm = if r.kind is .DirectMessage { r.name.clone() } else { "# ${r.name}" }
+                                    v.row_at("ev_rm", ri, ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 8.0, style: if on { row_active_st } else { row_st } }) { mut v =>
+                                        v.on_click(.ToggleTargetInView { view_id: view_id.clone(), target_id: r.room_id.clone(), is_space: false })
+                                        v.text("nm", mobile_ellipsize(rnm, 20), row_lbl_st)
+                                        v.space()
+                                        v.text("st", st_lbl, row_sub_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .RecommendedViews { space_id } => {
+                    let sp_nm = space_name_for(snap, space_id)
+                    let recs = snap.recommended_views_by_space.get_cloned(space_id) ?? []
+                    let joined: Set<str> = Set.new()
+                    for r in snap.rooms { let _ = joined.insert(r.room_id.clone()) }
+                    let rec_card_st = v.style(ui.Style {
+                        bg: .Some(p.surface),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        radius: 14.0,
+                        pad: ui.Insets.all(12.0),
+                    })
+                    let adopt_btn_st = v.style(ui.Style {
+                        bg: .Some(p.accent),
+                        pressed_bg: .Some(p.pressed_bg),
+                        corners: .Capsule,
+                        radius: 14.0,
+                        pad: ui.Insets.xy(14.0, 7.0),
+                    })
+                    let adopt_txt_st = v.style(ui.Style {
+                        color: .Some(p.on_accent),
+                        font: ui.Font.sized(13.0, ui.FACE_BOLD),
+                    })
+                    v.row("rv_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                            v.text("t", "Recommended Views", title_st)
+                            v.text("s", "Starter Views from ${mobile_ellipsize(sp_nm, 22)}", row_sub_st)
+                        }
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Done", close_txt_st)
+                        }
+                    }
+                    if recs.is_empty() {
+                        v.text("rv_none", "This Space hasn't published any recommended Views yet.", row_sub_st)
+                    } else {
+                        v.scroll("rv_scroll", ui.Box { w: .Fill, max_h: nav.env.viewport_h * 0.50 }) { mut v =>
+                            v.col("rv_list", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                for ri in 0u64..recs.len() {
+                                    let rec = recs[ri]
+                                    let j_cnt: u64 = 0
+                                    for rid in rec.room_ids { if joined.contains(rid) { j_cnt += 1u64 } }
+                                    let rem = rec.room_ids.len() - j_cnt
+                                    v.col_at("rv_c", ri, ui.Box { w: .Fill, gap: 6.0, style: rec_card_st }) { mut v =>
+                                        v.row("top", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                                            v.text("nm", mobile_ellipsize(rec.name, 22), row_lbl_st)
+                                            v.space()
+                                            v.text("cnt", "${j_cnt}/${rec.room_ids.len()} joined", row_sub_st)
+                                        }
+                                        if !rec.description.is_empty() {
+                                            v.text_box("ds", rec.description.clone(), .Fill, .Hug, row_sub_st)
+                                        }
+                                        v.row("acts", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                            v.row("adopt", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: adopt_btn_st }) { mut v =>
+                                                v.on_click(.AdoptRecommendedView { space_id: space_id.clone(), rec_id: rec.id.clone() })
+                                                v.text("l", "Add to My Views", adopt_txt_st)
+                                            }
+                                            if rem > 0 {
+                                                v.row("jrem", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: close_st }) { mut v =>
+                                                    v.on_click(.JoinRecommendedRemaining { space_id: space_id.clone(), rec_id: rec.id.clone() })
+                                                    v.text("l", "Join ${rem} more", close_txt_st)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .ToastDetail { message } => {
+                    v.row("td_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text("t", "Details", title_st)
+                        v.space()
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Done", close_txt_st)
+                        }
+                    }
+                    let box_st = v.style(ui.Style {
+                        bg: .Some(p.surface),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        radius: 12.0,
+                        pad: ui.Insets.all(12.0),
+                    })
+                    v.scroll("td_scroll", ui.Box { w: .Fill, max_h: nav.env.viewport_h * 0.42 }) { mut v =>
+                        v.col("td_box", ui.Box { w: .Fill, style: box_st }) { mut v =>
+                            v.text_box("td_msg", message.clone(), .Fill, .Hug, row_lbl_st)
+                        }
+                    }
+                    v.row("td_copy", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.CopyMessage { body: message.clone() })
+                        v.text("l", "Copy Details", row_lbl_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn on_scope_filter_change(move ch: ui.FieldChange) -> MobileMsg {
+    .ScopeFilterChanged(move ch)
+}
+
+priv fn on_role_name_change(move ch: ui.FieldChange) -> MobileMsg {
+    .RoleNameInputChanged(move ch)
+}
+
+priv fn on_view_name_change(move ch: ui.FieldChange) -> MobileMsg {
+    .ViewNameInputChanged(move ch)
+}

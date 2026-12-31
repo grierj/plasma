@@ -1,0 +1,705 @@
+namespace plasma.ui_mobile
+
+priv fn on_mobile_search_change(move ch: ui.FieldChange) -> MobileMsg {
+    .SearchQueryChanged(move ch)
+}
+
+priv fn on_mobile_dir_change(move ch: ui.FieldChange) -> MobileMsg {
+    .DirectoryQueryChanged(move ch)
+}
+
+/// Draws a single tab destination inside either the bottom 4-tab bar or the tablet navigation rail.
+priv fn draw_nav_destination(
+    key: str,
+    label: str,
+    tab: MobileTab,
+    active: bool,
+    badge_count: u64,
+    badge_is_coral: bool,
+    show_warn_dot: bool,
+    in_rail: bool,
+    style: MobileStyle,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let ink = if active { p.accent } else { p.text_muted }
+    let item_st = v.style(ui.Style {
+        bg: if active && !style.use_active_pill_indicator { .Some(p.accent_tint) } else { .None },
+        pressed_bg: .Some(p.pressed_bg),
+        radius: 12.0,
+        pad: ui.Insets.xy(4.0, 4.0),
+    })
+    let pill_st = v.style(ui.Style {
+        bg: if active && style.use_active_pill_indicator { .Some(p.accent_tint) } else { .None },
+        corners: .Capsule,
+        radius: 16.0,
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(ink),
+        font: ui.Font.aligned(11.0, if active { ui.FACE_BOLD } else { ui.FACE_MEDIUM }, .Center),
+        text_align: .Some(.Center),
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(if badge_is_coral { p.coral } else { p.accent }),
+        corners: .Capsule,
+        radius: 8.0,
+        pad: ui.Insets.xy(5.0, 1.0),
+    })
+    let badge_txt_st = v.style(ui.Style {
+        color: .Some(hex_color(0xffffff, 1.0)),
+        font: ui.Font.aligned(9.5, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let warn_st = v.style(ui.Style {
+        bg: .Some(p.amber),
+        corners: .Circle,
+        radius: 4.0,
+    })
+
+    let box_w: ui.Sizing = if in_rail { .Fill } else { .Fill }
+    let box_h: ui.Sizing = if in_rail { .Fixed { pt: 56.0 } } else { .Fixed { pt: 48.0 } }
+
+    v.col(key, ui.Box { w: box_w, h: box_h, align: .Center, justify: .Center, gap: 2.0, style: item_st }) { mut v =>
+        v.on_click(.SelectTab { tab })
+        v.row("ic_row", ui.Box { w: .Fixed { pt: 56.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, gap: 3.0, style: pill_st }) { mut v =>
+            v.canvas("ic", ui.Size.new(20.0, 20.0)) { mut c, _r =>
+                match tab {
+                    .Chats => paint_chats_icon(ink, 20.0, active, mut c)
+                    .Mentions => paint_mentions_icon(ink, 20.0, active, mut c)
+                    .Search => paint_search_icon(ink, 20.0, active, mut c)
+                    .You => paint_you_icon(ink, 20.0, active, mut c)
+                }
+            }
+            if badge_count > 0 {
+                v.row("b", ui.Box { w: .Hug, h: .Fixed { pt: 15.0 }, align: .Center, justify: .Center, style: badge_st }) { mut v =>
+                    v.text("n", mobile_format_badge(badge_count), badge_txt_st)
+                }
+            } else if show_warn_dot {
+                v.rect("w", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: warn_st })
+            }
+        }
+        v.text("lbl", label, lbl_st)
+    }
+}
+
+/// Draws the 4-tab bottom navigation bar (`Chats`, `Mentions`, `Search`, `You`) with edge-to-edge bottom safe inset.
+pub fn draw_mobile_bottom_bar(
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let bot_pad = 4.0 + effective_bottom_inset(nav.env)
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.bar_bg),
+        pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0, bottom: bot_pad, specified: true },
+    })
+    let (tot_un, tot_hl) = total_unread_counts(snap)
+    let chats_badge = if tot_hl > 0 { tot_hl } else { tot_un }
+    let mentions_badge = unread_mentions_count(snap)
+    let you_warn = needs_security_attention(snap)
+
+    v.col("mobile_bottom_bar", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.rect("div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+        v.row("tabs", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0, style: bar_st }) { mut v =>
+            draw_nav_destination("tab_chats", "Chats", .Chats, nav.active_tab is .Chats, chats_badge, tot_hl > 0, false, false, nav.style, p, mut v)
+            draw_nav_destination("tab_mentions", "Mentions", .Mentions, nav.active_tab is .Mentions, mentions_badge, true, false, false, nav.style, p, mut v)
+            draw_nav_destination("tab_search", "Search", .Search, nav.active_tab is .Search, 0u64, false, false, false, nav.style, p, mut v)
+            draw_nav_destination("tab_you", "You", .You, nav.active_tab is .You, 0u64, false, you_warn, false, nav.style, p, mut v)
+        }
+    }
+}
+
+/// Draws the 4-item compact navigation rail for tablets & foldables (`>= 600pt/dp`).
+pub fn draw_mobile_nav_rail(
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let rail_st = v.style(ui.Style {
+        bg: .Some(p.bar_bg),
+        pad: ui.Insets.xy(4.0, 12.0),
+    })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let (tot_un, tot_hl) = total_unread_counts(snap)
+    let chats_badge = if tot_hl > 0 { tot_hl } else { tot_un }
+    let mentions_badge = unread_mentions_count(snap)
+    let you_warn = needs_security_attention(snap)
+
+    v.row("mobile_nav_rail_wrap", ui.Box { w: .Fixed { pt: nav.style.rail_w + 1.0 }, h: .Fill }) { mut v =>
+        v.col("mobile_nav_rail", ui.Box { w: .Fixed { pt: nav.style.rail_w }, h: .Fill, align: .Center, gap: 8.0, style: rail_st }) { mut v =>
+            draw_nav_destination("rail_chats", "Chats", .Chats, nav.active_tab is .Chats, chats_badge, tot_hl > 0, false, true, nav.style, p, mut v)
+            draw_nav_destination("rail_mentions", "Mentions", .Mentions, nav.active_tab is .Mentions, mentions_badge, true, false, true, nav.style, p, mut v)
+            draw_nav_destination("rail_search", "Search", .Search, nav.active_tab is .Search, 0u64, false, false, true, nav.style, p, mut v)
+            draw_nav_destination("rail_you", "You", .You, nav.active_tab is .You, 0u64, false, you_warn, true, nav.style, p, mut v)
+            v.space()
+        }
+        v.rect("rail_div", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+    }
+}
+
+/// Draws the dedicated Mobile `Mentions` root screen.
+pub fn draw_mobile_mentions_root(
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    meta: MobileFrameMeta,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let st = nav.style
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg) })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let hdr_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(st.horiz_margin, 6.0) })
+    let title_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(st.header_title_pt, ui.FACE_BOLD) })
+    let mark_btn_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        corners: .Capsule,
+        radius: 14.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let mark_txt_st = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) })
+    let chip_row_st = v.style(ui.Style { pad: ui.Insets.xy(st.horiz_margin, 6.0) })
+    let scroll_st = v.style(ui.Style { bg: .Some(p.bg), overscroll: .Stretch })
+    let list_pad_st = v.style(ui.Style { pad: ui.Insets.all(st.horiz_margin) })
+    let card_unread_st = v.style(ui.Style {
+        bg: .Some(p.amber_tint),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.amber.with_alpha(0.45)),
+        radius: 14.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let card_read_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 14.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let room_st = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(12.5, ui.FACE_BOLD) })
+    let sender_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD) })
+    let body_st = v.style(ui.Style { color: .Some(p.text_secondary), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let time_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+
+    v.col("mobile_mentions_root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        v.row("m_hdr", ui.Box { w: .Fill, h: .Fixed { pt: st.top_bar_h }, align: .Center, style: hdr_st }) { mut v =>
+            v.text("t", "Mentions", title_st)
+            v.space()
+            if unread_mentions_count(snap) > 0 {
+                v.row("mark_all", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: mark_btn_st }) { mut v =>
+                    v.on_click(.MarkAllMentionsRead)
+                    v.text("l", "Mark all read", mark_txt_st)
+                }
+            }
+        }
+        v.row("m_chips", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: chip_row_st }) { mut v =>
+            let all_st = v.style(ui.Style {
+                bg: .Some(if !nav.mentions_just_me { p.accent_tint } else { p.elevated }),
+                border_w: 1.0,
+                border: .Some(if !nav.mentions_just_me { p.accent } else { p.border }),
+                corners: .Capsule,
+                radius: 16.0,
+                pad: ui.Insets.xy(14.0, 6.0),
+            })
+            let me_st = v.style(ui.Style {
+                bg: .Some(if nav.mentions_just_me { p.accent_tint } else { p.elevated }),
+                border_w: 1.0,
+                border: .Some(if nav.mentions_just_me { p.accent } else { p.border }),
+                corners: .Capsule,
+                radius: 16.0,
+                pad: ui.Insets.xy(14.0, 6.0),
+            })
+            let a_txt = v.style(ui.Style { color: .Some(if !nav.mentions_just_me { p.accent } else { p.text_secondary }), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+            let m_txt = v.style(ui.Style { color: .Some(if nav.mentions_just_me { p.accent } else { p.text_secondary }), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+            v.row("f_all", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: all_st }) { mut v =>
+                v.on_click(.SetMentionsJustMe { just_me: false })
+                v.text("l", "All", a_txt)
+            }
+            v.row("f_me", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: me_st }) { mut v =>
+                v.on_click(.SetMentionsJustMe { just_me: true })
+                v.text("l", "Just me", m_txt)
+            }
+        }
+        v.rect("m_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        v.scroll("mentions_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
+            v.col("m_list", ui.Box { w: .Fill, gap: 10.0, style: list_pad_st }) { mut v =>
+                let shown: u64 = 0
+                for mi in 0u64..snap.mentions.len() {
+                    let m = snap.mentions[mi]
+                    if nav.mentions_just_me && (m.kind is .Room) { continue }
+                    shown += 1u64
+                    v.col_at("m_card", mi, ui.Box { w: .Fill, gap: 5.0, style: if m.is_read { card_read_st } else { card_unread_st } }) { mut v =>
+                        v.on_click(.JumpToMention {
+                            room_id: m.room_id.clone(),
+                            event_id: m.event_id.clone(),
+                            space_id: m.space_id.clone(),
+                            group_id: m.group_id.clone(),
+                        })
+                        v.row("top", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                            v.text("rm", "# ${mobile_ellipsize(m.room_name, 20)}", room_st)
+                            v.space()
+                            v.text("ts", mobile_format_time(m.ts, meta.now_ms), time_st)
+                        }
+                        v.text("snd", mobile_ellipsize(m.sender_name, 24), sender_st)
+                        v.text_box("bd", mobile_ellipsize(m.body, 140), .Fill, .Hug, body_st)
+                    }
+                }
+                if shown == 0u64 {
+                    let empty_t = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.aligned(16.0, ui.FACE_BOLD, .Center), text_align: .Some(.Center) })
+                    let empty_s = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center), text_align: .Some(.Center) })
+                    v.col("m_empty", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("t", "All caught up", empty_t)
+                        v.text("s", "Mentions and direct replies will appear here.", empty_s)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws the dedicated Mobile `Search` root screen with segmented `Messages` (fuzzy rooms + messages) and `Explore` (public directory).
+pub fn draw_mobile_search_root(
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    image_ids: Map<str, ui.ImageId>,
+    meta: MobileFrameMeta,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let st = nav.style
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg) })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let hdr_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(st.horiz_margin, 6.0) })
+    let title_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(st.header_title_pt, ui.FACE_BOLD) })
+    let seg_wrap_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        border_w: 1.0,
+        border: .Some(p.border),
+        corners: .Capsule,
+        radius: 18.0,
+        pad: ui.Insets.all(3.0),
+    })
+    let seg_on_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule, radius: 15.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let seg_off_st = v.style(ui.Style { bg: .None, corners: .Capsule, radius: 15.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let seg_on_txt = v.style(ui.Style { color: .Some(p.on_accent), font: ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, .Center), text_align: .Some(.Center) })
+    let seg_off_txt = v.style(ui.Style { color: .Some(p.text_secondary), font: ui.Font.aligned(13.5, ui.FACE_MEDIUM, .Center), text_align: .Some(.Center) })
+    let input_st = v.style(ui.Style {
+        bg: .Some(p.input_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 12.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+        color: .Some(p.text_primary),
+        caret_ink: .Some(p.accent),
+        font: ui.Font.sized(15.0, ui.FACE_REGULAR),
+    })
+    let go_btn_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        corners: .Capsule,
+        radius: 16.0,
+        pad: ui.Insets.xy(14.0, 8.0),
+    })
+    let go_txt_st = v.style(ui.Style { color: .Some(p.on_accent), font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD) })
+    let sec_lbl_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_BOLD) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 14.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let nm_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let pad_st = v.style(ui.Style { pad: ui.Insets.xy(st.horiz_margin, 8.0) })
+    let scroll_st = v.style(ui.Style { bg: .Some(p.bg), overscroll: .Stretch })
+
+    let is_msgs = nav.search_mode is .Messages
+
+    v.col("mobile_search_root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        v.row("s_hdr", ui.Box { w: .Fill, h: .Fixed { pt: st.top_bar_h }, align: .Center, style: hdr_st }) { mut v =>
+            v.text("t", "Search", title_st)
+        }
+        // Segmented toggle: Messages | Explore
+        v.col("seg_outer", ui.Box { w: .Fill, style: pad_st }) { mut v =>
+            v.row("seg", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, style: seg_wrap_st }) { mut v =>
+                v.row("seg_msgs", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: if is_msgs { seg_on_st } else { seg_off_st } }) { mut v =>
+                    v.on_click(.SetSearchMode { mode: .Messages })
+                    v.text("l", "Messages", if is_msgs { seg_on_txt } else { seg_off_txt })
+                }
+                v.row("seg_exp", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: if !is_msgs { seg_on_st } else { seg_off_st } }) { mut v =>
+                    v.on_click(.SetSearchMode { mode: .Explore })
+                    v.text("l", "Explore", if !is_msgs { seg_on_txt } else { seg_off_txt })
+                }
+            }
+        }
+
+        // Search input row (never auto-focused on tab switch!)
+        v.row("s_in_row", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: pad_st }) { mut v =>
+            let spec = ui.FieldSpec {
+                w: .Fill,
+                h: .Fixed { pt: 40.0 },
+                font: .Some(ui.Font.sized(15.0, ui.FACE_REGULAR)),
+                style: input_st,
+            }
+            if is_msgs {
+                v.text_field("mobile_search_in", "Jump to room or search messages…", nav.search_query, spec, on_mobile_search_change)
+                v.row("s_go", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, style: go_btn_st }) { mut v =>
+                    v.on_click(.SubmitSearch)
+                    v.text("l", "Go", go_txt_st)
+                }
+            } else {
+                v.text_field("mobile_dir_in", "Search public Matrix directory…", nav.directory_query, spec, on_mobile_dir_change)
+                v.row("d_go", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, style: go_btn_st }) { mut v =>
+                    v.on_click(.SubmitDirectorySearch)
+                    v.text("l", "Find", go_txt_st)
+                }
+            }
+        }
+        v.rect("s_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        v.scroll("search_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
+            v.col("s_body", ui.Box { w: .Fill, gap: 10.0, style: pad_st }) { mut v =>
+                if is_msgs {
+                    let q = nav.search_query.value.trim()
+                    // 1. Joined Rooms (fuzzy matched first — replaces desktop Ctrl+K Quick Switcher!)
+                    let non_space_indices: Vec<u64> = []
+                    for i in 0u64..snap.rooms.len() {
+                        if !(snap.rooms[i].kind is .Space) { non_space_indices.push(i) }
+                    }
+                    let matched_indices: Vec<u64> = []
+                    if q.is_empty() {
+                        let lim = if non_space_indices.len() < 6u64 { non_space_indices.len() } else { 6u64 }
+                        for i in 0u64..lim { matched_indices.push(non_space_indices[i]) }
+                    } else {
+                        let lines: Vec<str> = []
+                        for idx in non_space_indices {
+                            let r = snap.rooms[idx]
+                            let line = r.name.clone()
+                            if !r.topic.is_empty() {
+                                line.push(" ")
+                                line.push(r.topic)
+                            }
+                            lines.push(move line)
+                        }
+                        let matcher = fuzzy.Matcher.new(.Smart)
+                        let ranked = matcher.rank_lines(q, lines, 10, .Fuzzy)
+                        for hit in ranked {
+                            if hit.index < non_space_indices.len() {
+                                matched_indices.push(non_space_indices[hit.index])
+                            }
+                        }
+                    }
+                    if !matched_indices.is_empty() {
+                        v.text("rm_sec", if q.is_empty() { "QUICK JUMP" } else { "MATCHING ROOMS" }, sec_lbl_st)
+                        for ri in 0u64..matched_indices.len() {
+                            let r = snap.rooms[matched_indices[ri]]
+                            let is_dm = r.kind is .DirectMessage
+                            let img = lookup_mobile_image(image_ids, r.avatar_mxc.clone())
+                            v.row_at("sr_rm", ri, ui.Box { w: .Fill, min_h: 52.0, align: .Center, gap: 10.0, style: card_st }) { mut v =>
+                                v.on_click(.OpenConversation { room_id: r.room_id.clone() })
+                                draw_mobile_avatar("av", 34.0, if is_dm { 17.0 } else { 9.0 }, is_dm, mobile_avatar_color(r.room_id), hex_color(0xffffff, 1.0), r.name, img, mut v)
+                                v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                                    v.text("nm", mobile_ellipsize(if is_dm { r.name.clone() } else { "# ${r.name}" }, 26), nm_st)
+                                    if !r.topic.is_empty() {
+                                        v.text("tp", mobile_ellipsize(r.topic, 38), sub_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // 2. Message Search Hits (dispatches `.JumpToSearchHit` — never `.JumpToMention`!)
+                    if !q.is_empty() {
+                        v.text("msg_sec", if meta.search_loading { "SEARCHING MESSAGES…" } else { "MESSAGES (${snap.search_results.len()})" }, sec_lbl_st)
+                        for hi in 0u64..snap.search_results.len() {
+                            let hit = snap.search_results[hi]
+                            v.col_at("sr_hit", hi, ui.Box { w: .Fill, gap: 4.0, style: card_st }) { mut v =>
+                                v.on_click(.JumpToSearchHit {
+                                    room_id: hit.room_id.clone(),
+                                    event_id: hit.event_id.clone(),
+                                })
+                                v.row("t", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                                    v.text("rm", "# ${mobile_ellipsize(hit.room_name, 20)}", nm_st)
+                                    v.space()
+                                    v.text("sn", mobile_ellipsize(hit.sender_name, 16), sub_st)
+                                }
+                                v.text_box("bd", mobile_ellipsize(hit.snippet, 120), .Fill, .Hug, sub_st)
+                            }
+                        }
+                        if snap.search_results.is_empty() && !meta.search_loading {
+                            v.text("no_hits", "Tap Go to search messages for \"${mobile_ellipsize(q, 24)}\".", sub_st)
+                        }
+                    }
+                } else {
+                    // Explore Public Room Directory
+                    v.text("dir_sec", "PUBLIC ROOMS (${snap.directory_rooms.len()})", sec_lbl_st)
+                    let join_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule, radius: 14.0, pad: ui.Insets.xy(12.0, 6.0) })
+                    let join_txt = v.style(ui.Style { color: .Some(p.on_accent), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) })
+                    if snap.directory_rooms.is_empty() {
+                        v.text_box("dir_empty", "Enter a topic or room alias and tap Find to browse public Matrix rooms.", .Fill, .Hug, sub_st)
+                    } else {
+                        for di in 0u64..snap.directory_rooms.len() {
+                            let dr = snap.directory_rooms[di]
+                            let target = dr.canonical_alias.clone() ?? dr.room_id.clone()
+                            let is_knock = dr.join_rule == "knock"
+                            v.row_at("dir_r", di, ui.Box { w: .Fill, align: .Center, gap: 10.0, style: card_st }) { mut v =>
+                                v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 3.0 }) { mut v =>
+                                    v.text("nm", mobile_ellipsize(dr.name, 22), nm_st)
+                                    if !dr.topic.is_empty() {
+                                        v.text_box("tp", mobile_ellipsize(dr.topic, 72), .Fill, .Hug, sub_st)
+                                    }
+                                    v.text("mc", "${dr.num_joined_members} members", sub_st)
+                                }
+                                v.row("jn", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: join_st }) { mut v =>
+                                    v.on_click(.JoinPublicRoom { room_id_or_alias: target, join_rule: dr.join_rule.clone() })
+                                    v.text("l", if is_knock { "Request" } else { "Join" }, join_txt)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws the dedicated Mobile `You` root screen (Profile, Verification, Quick Appearance, Settings, Sign Out).
+pub fn draw_mobile_you_root(
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    prefs: plasma.model.UiPrefs,
+    image_ids: Map<str, ui.ImageId>,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let st = nav.style
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg) })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let hdr_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(st.horiz_margin, 6.0) })
+    let title_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(st.header_title_pt, ui.FACE_BOLD) })
+    let scroll_st = v.style(ui.Style { bg: .Some(p.bg), overscroll: .Stretch })
+    let pad_st = v.style(ui.Style { pad: ui.Insets.all(st.horiz_margin) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 16.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let warn_card_st = v.style(ui.Style {
+        bg: .Some(p.amber_tint),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.amber),
+        radius: 16.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let ok_card_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.emerald.with_alpha(0.55)),
+        radius: 16.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let sec_lbl_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_BOLD) })
+    let nm_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(16.5, ui.FACE_BOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let row_st = v.style(ui.Style {
+        bg: .None,
+        pressed_bg: .Some(p.pressed_bg),
+        radius: 10.0,
+        pad: ui.Insets.xy(8.0, 10.0),
+    })
+    let row_lbl_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(15.0, ui.FACE_MEDIUM) })
+    let danger_btn_st = v.style(ui.Style {
+        bg: .Some(p.coral_tint),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.coral.with_alpha(0.5)),
+        radius: 14.0,
+        pad: ui.Insets.xy(14.0, 12.0),
+    })
+    let danger_txt_st = v.style(ui.Style {
+        color: .Some(p.coral),
+        font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center),
+        text_align: .Some(.Center),
+    })
+
+    let (disp_name, uid, av_mxc): (str, str, Option<str>) = match snap.session {
+        .Some(sess) => (
+            if sess.display_name.is_empty() { sess.user_id.clone() } else { sess.display_name.clone() },
+            sess.user_id.clone(),
+            sess.avatar_mxc.clone(),
+        )
+        .None => ("Not signed in", "", .None)
+    }
+    let me_img = lookup_mobile_image(image_ids, av_mxc)
+    let needs_verify = needs_security_attention(snap)
+    let active_preset = plasma.model.normalize_theme_preset(prefs.theme_preset)
+
+    v.col("mobile_you_root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        v.row("y_hdr", ui.Box { w: .Fill, h: .Fixed { pt: st.top_bar_h }, align: .Center, style: hdr_st }) { mut v =>
+            v.text("t", "You", title_st)
+        }
+        v.rect("y_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        v.scroll("you_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
+            v.col("y_body", ui.Box { w: .Fill, gap: 14.0, style: pad_st }) { mut v =>
+                // 1. Profile Card
+                v.row("profile_card", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: card_st }) { mut v =>
+                    draw_mobile_avatar("av", 52.0, 26.0, true, mobile_avatar_color(uid), hex_color(0xffffff, 1.0), disp_name, me_img, mut v)
+                    v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                        v.text("nm", mobile_ellipsize(disp_name, 22), nm_st)
+                        v.text("id", mobile_ellipsize(uid, 28), sub_st)
+                    }
+                }
+
+                // 2. Security & Verification Card
+                v.row("verify_card", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: if needs_verify { warn_card_st } else { ok_card_st } }) { mut v =>
+                    v.on_click(.OpenVerification)
+                    v.canvas("sh", ui.Size.new(22.0, 22.0)) { mut c, _r =>
+                        paint_shield_icon(if needs_verify { p.amber } else { p.emerald }, 22.0, mut c)
+                    }
+                    v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                        v.text("t", if needs_verify { "Verify this device" } else { "Device verified" }, row_lbl_st)
+                        v.text("s", if needs_verify { "Tap to verify with emoji or recovery key" } else { "Cross-signing & E2EE backup active" }, sub_st)
+                    }
+                }
+
+                // 3. Quick Appearance Selector (System Auto / Dark / Light)
+                v.col("ap_card", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                    v.text("sec", "APPEARANCE", sec_lbl_st)
+                    v.row("ap_btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        let presets: [str; 3] = ["system", "obsidian", "alabaster"]
+                        let labels: [str; 3] = ["System", "Dark", "Light"]
+                        for pi in 0u64..3u64 {
+                            let on = active_preset == presets[pi]
+                            let pst = v.style(ui.Style {
+                                bg: .Some(if on { p.accent_tint } else { p.surface }),
+                                border_w: 1.0,
+                                border: .Some(if on { p.accent } else { p.border }),
+                                radius: 10.0,
+                                pad: ui.Insets.xy(8.0, 8.0),
+                            })
+                            let ptxt = v.style(ui.Style {
+                                color: .Some(if on { p.accent } else { p.text_secondary }),
+                                font: ui.Font.aligned(13.5, if on { ui.FACE_BOLD } else { ui.FACE_MEDIUM }, .Center),
+                                text_align: .Some(.Center),
+                            })
+                            v.row_at("ap_p", pi, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: pst }) { mut v =>
+                                v.on_click(.SetThemePreset { preset: presets[pi].clone() })
+                                v.text("l", labels[pi], ptxt)
+                            }
+                        }
+                    }
+                }
+
+                // 4. Settings List
+                v.col("set_card", ui.Box { w: .Fill, gap: 2.0, style: card_st }) { mut v =>
+                    v.text("sec", "SETTINGS", sec_lbl_st)
+                    let sections: [str; 5] = ["appearance", "notifications", "messages", "encryption", "about"]
+                    let sec_titles: [str; 5] = ["Themes & Typography", "Notifications", "Messages & Link Previews", "Encryption & Devices", "About Plasma"]
+                    for si in 0u64..5u64 {
+                        v.row_at("set_r", si, ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                            v.on_click(.OpenSettingsSection { section: sections[si].clone() })
+                            v.text("l", sec_titles[si], row_lbl_st)
+                            v.space()
+                            v.text("ar", ">", sub_st)
+                        }
+                    }
+                }
+
+                // 5. Sign Out
+                v.row("sign_out_btn", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, justify: .Center, style: danger_btn_st }) { mut v =>
+                    v.on_click(.Logout)
+                    v.text("l", "Sign Out", danger_txt_st)
+                }
+            }
+        }
+    }
+}
+
+/// Reusable Mobile Back Header for pushed screens (adapts `<` chevron + unread pill on iOS vs `←` arrow on Android).
+pub fn draw_mobile_pushed_header(
+    key: str,
+    title: str,
+    subtitle: str,
+    nav: MobileNavState,
+    unread_badge: u64,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let st = nav.style
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(p.bg),
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let back_st = v.style(ui.Style {
+        bg: .None,
+        pressed_bg: .Some(p.pressed_bg),
+        radius: 10.0,
+        pad: ui.Insets.xy(6.0, 6.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(16.5, ui.FACE_BOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let badge_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule, radius: 9.0, pad: ui.Insets.xy(6.0, 1.0) })
+    let badge_txt = v.style(ui.Style { color: .Some(p.on_accent), font: ui.Font.sized(11.0, ui.FACE_BOLD) })
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: st.top_bar_h }, align: .Center, gap: 6.0, style: hdr_st }) { mut v =>
+            v.row("back_btn", ui.Box { w: .Hug, h: .Fixed { pt: st.min_touch_pt }, align: .Center, gap: 4.0, style: back_st }) { mut v =>
+                v.on_click(.Back)
+                v.canvas("ic", ui.Size.new(18.0, 18.0)) { mut c, _r =>
+                    paint_back_icon(p.accent, 18.0, st.platform, mut c)
+                }
+                if (st.platform is .Ios) && unread_badge > 0 {
+                    v.row("ub", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, style: badge_st }) { mut v =>
+                        v.text("n", mobile_format_badge(unread_badge), badge_txt)
+                    }
+                }
+            }
+            v.col("titles", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                v.text("t", mobile_ellipsize(title, 26), title_st)
+                if !subtitle.is_empty() {
+                    v.text("s", mobile_ellipsize(subtitle, 34), sub_st)
+                }
+            }
+        }
+        v.rect("div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+    }
+}
+
+/// Renders the root screen for `nav.active_tab` (`Chats`, `Mentions`, `Search`, or `You`).
+pub fn draw_mobile_tab_root(
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    prefs: plasma.model.UiPrefs,
+    drafts: Map<str, str>,
+    image_ids: Map<str, ui.ImageId>,
+    meta: MobileFrameMeta,
+    pane_w: f32,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    match nav.active_tab {
+        .Chats => draw_mobile_chats_root(nav, snap, prefs, drafts, image_ids, meta, pane_w, p, mut v)
+        .Mentions => draw_mobile_mentions_root(nav, snap, meta, p, mut v)
+        .Search => draw_mobile_search_root(nav, snap, image_ids, meta, p, mut v)
+        .You => draw_mobile_you_root(nav, snap, prefs, image_ids, p, mut v)
+    }
+}

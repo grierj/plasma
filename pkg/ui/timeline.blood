@@ -233,6 +233,37 @@ priv fn split_text_with_mentions(
     }
 }
 
+/// Returns true when a timeline message directly mentions `me_id` (explicit `m.mentions`,
+/// MXID, matrix.to anchor, or bounded `@room`) and was not authored by `me_id`.
+/// 100% UTF-8 byte-safe (never slices inside multibyte characters).
+pub fn message_mentions_user(item: plasma.model.TimelineItem, me_id: str) -> bool {
+    if me_id.is_empty() || item.redacted || (item.kind is .Redacted) || item.sender == me_id { return false }
+    if item.has_explicit_mentions {
+        return item.mentions_room || item.mentioned_user_ids.contains(me_id)
+    }
+    if item.body.contains(me_id) { return true }
+    if item.formatted_html is .Some(html) {
+        let needle = "matrix.to/#/"
+        needle.push(me_id)
+        if html.contains(needle) { return true }
+    }
+    let n = item.body.len()
+    let i: u64 = 0
+    while i + 5 <= n {
+        if item.body.byte(i) == '@'
+            && item.body.byte(i + 1) == 'r'
+            && item.body.byte(i + 2) == 'o'
+            && item.body.byte(i + 3) == 'o'
+            && item.body.byte(i + 4) == 'm'
+            && (i == 0 || is_mention_boundary_byte(item.body.byte(i - 1)))
+            && (i + 5 == n || is_mention_boundary_byte(item.body.byte(i + 5))) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 /// Resolves `@user:server` mentions and `matrix.to` HTML mention anchors into atomic `TextSeg` pills.
 pub fn resolve_mentions_in_lines(
     raw_lines: Vec<Vec<TextSeg>>,
@@ -2067,6 +2098,10 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
     })
 
     let .Some(room_ix) = active_room_index(s) else {
+        let empty_wrap_st = v.style(ui.Style {
+            bg: .Some(p.canvas_bg),
+            pad: ui.Insets.all(SPACE_24),
+        })
         let empty_title_st = v.style(ui.Style {
             color: .Some(p.text_primary),
             font: ui.Font.aligned(TYPE_MODAL_TITLE, ui.FACE_BOLD, .Center),
@@ -2077,9 +2112,31 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             font: ui.Font.aligned(TYPE_UI, ui.FACE_REGULAR, .Center),
             text_align: .Some(.Center),
         })
-        v.col("timeline", ui.Box { w: .Fill, h: .Fill, min_w: 0.0, align: .Center, justify: .Center, gap: SPACE_8, style: canvas_st }) { mut v =>
-            v.text("empty_t", "No channel selected", empty_title_st)
-            v.text("empty_s", "Pick a channel from the sidebar or press Ctrl+K to jump anywhere.", empty_sub_st)
+        if s.mobile_mode {
+            let has_any_room = for r in s.snapshot.rooms {
+                if !(r.kind is .Space) { break true }
+            } else {
+                false
+            }
+            let empty_btn_st = v.style(pill_button_style(
+                p.accent, p.accent_hover, p.on_accent, R_PILL, SPACE_20, SPACE_8, TYPE_UI, ui.FACE_SEMIBOLD
+            ))
+            v.col("timeline", ui.Box { w: .Fill, h: .Fill, min_w: 0.0, align: .Center, justify: .Center, gap: SPACE_12, style: empty_wrap_st }) { mut v =>
+                if has_any_room {
+                    v.text("empty_t", "No chat selected", empty_title_st)
+                    v.text_box("empty_s", "Choose a channel or direct message to start chatting.", .Fill, .Hug, empty_sub_st)
+                    v.button_box("empty_open_chats", "Browse Chats", .Hug, .Fixed { pt: 40.0 }, empty_btn_st, .MobileOpenChatsTab)
+                } else {
+                    v.text("empty_t", "Syncing your chats…", empty_title_st)
+                    v.text_box("empty_s", "Your spaces, channels, and direct messages will appear here as soon as sync finishes.", .Fill, .Hug, empty_sub_st)
+                    v.button_box("empty_open_chats", "Open Chats", .Hug, .Fixed { pt: 40.0 }, empty_btn_st, .MobileOpenChatsTab)
+                }
+            }
+        } else {
+            v.col("timeline", ui.Box { w: .Fill, h: .Fill, min_w: 0.0, align: .Center, justify: .Center, gap: SPACE_8, style: canvas_st }) { mut v =>
+                v.text("empty_t", "No channel selected", empty_title_st)
+                v.text("empty_s", "Pick a channel from the sidebar or press Ctrl+K to jump anywhere.", empty_sub_st)
+            }
         }
         return
     }
@@ -2089,20 +2146,30 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
     let cm = chat_metrics(s.prefs)
     let thread_open = s.active_thread_root_id.is_some() || s.right_panel is .Thread { .. }
     let right_open = thread_open || s.right_panel is .RoomInfo || s.right_panel is .Polls || s.show_members
-    let lay = compute_workspace_layout_ex(
+    let lay = compute_workspace_layout_mobile(
         v.width(),
         s.workspace_view,
         right_open,
         s.compact_show_sidebar,
         s.prefs.sidebar_collapsed,
         s.prefs.sidebar_width,
+        s.mobile_mode,
     )
     let tl_w = if lay.timeline_w > 0.0 { lay.timeline_w } else { std.num.max<f32>(320.0, v.width()) }
-    let body_avail_w = std.num.max<f32>(180.0, tl_w - SPACE_32 - SPACE_24 - SPACE_40 - cm.avatar_gap - SPACE_12)
+    let is_phone_tl = s.mobile_mode && tl_w <= 440.0
+    let cm = ChatMetrics {
+        body_pt: if s.mobile_mode && cm.body_pt < 15.0 { 15.0 } else { cm.body_pt },
+        sender_pt: if s.mobile_mode && cm.sender_pt < 15.0 { 15.0 } else { cm.sender_pt },
+        avatar_gap: if is_phone_tl { SPACE_8 } else { cm.avatar_gap },
+        ..cm
+    }
+    let tl_av_sz: f32 = if is_phone_tl { 34.0 } else { SPACE_40 }
+    let feed_pad_x: f32 = if is_phone_tl { SPACE_12 } else { SPACE_16 }
+    let body_avail_w = std.num.max<f32>(180.0, tl_w - feed_pad_x * 2.0 - SPACE_24 - tl_av_sz - cm.avatar_gap - SPACE_12)
     let prose_avail_w = std.num.min<f32>(body_avail_w, READABLE_PROSE_MAX_W)
 
     let header_st = v.style(ui.Style {
-        pad: ui.Insets.xy(SPACE_16, SPACE_8),
+        pad: if is_phone_tl { ui.Insets.xy(SPACE_8, SPACE_6) } else { ui.Insets.xy(SPACE_16, SPACE_8) },
     })
     let emblem_box_st = v.style(ui.Style {
         bg: .Some(p.elevated_bg),
@@ -2193,13 +2260,23 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
     let show_polls_hdr_btn = tl_w >= 500.0
     let info_active = s.right_panel is .RoomInfo && s.active_thread_root_id.is_none()
     let is_compact_tier = lay.tier is .Narrow | .Compact
+    let is_phone_hdr = s.mobile_mode && tl_w <= 440.0
+    let other_unread_total: u64 = 0
+    if is_phone_hdr {
+        for r in s.snapshot.rooms {
+            if r.room_id != room.room_id {
+                other_unread_total += r.unread_count + r.highlight_count
+            }
+        }
+    }
     let extra_icons_w: f32 = (if room.is_encrypted { 18.0 } else { 0.0 })
         + (if room.favourite { 18.0 } else { 0.0 })
-        + (if !room.bridge_name.is_empty() { 78.0 } else { 0.0 })
-    let pins_w: f32 = if pin_count > 0 { 44.0 } else { CTRL_SM }
+        + (if !room.bridge_name.is_empty() && !is_phone_hdr { 78.0 } else { 0.0 })
+    let pins_w: f32 = if is_phone_hdr && pin_count == 0 { 0.0 } else if pin_count > 0 { 44.0 } else { CTRL_SM }
     let polls_w: f32 = if show_polls_hdr_btn { (if active_poll_count > 0 { 44.0 } else { CTRL_SM }) + SPACE_8 } else { 0.0 }
-    let lead_w: f32 = if is_compact_tier { 56.0 } else { CTRL_SM }
-    let hdr_avail = std.num.max<f32>(64.0, tl_w - SPACE_32 - lead_w - CTRL_MD - pins_w - polls_w - CTRL_SM * 3.0 - 54.0 - SPACE_8 * 7.0)
+    let lead_w: f32 = if is_phone_hdr { (if other_unread_total > 0 { 60.0 } else { 44.0 }) } else if is_compact_tier { 56.0 } else { CTRL_SM }
+    let right_ctrl_w: f32 = if is_phone_hdr { 44.0 + pins_w + SPACE_8 * 2.0 } else { pins_w + polls_w + CTRL_SM * 3.0 + 54.0 + SPACE_8 * 7.0 }
+    let hdr_avail = std.num.max<f32>(64.0, tl_w - (if is_phone_hdr { SPACE_16 } else { SPACE_32 }) - lead_w - CTRL_MD - right_ctrl_w)
     let name_avail = std.num.max<f32>(40.0, hdr_avail - extra_icons_w)
     let name_cap: u64 = std.num.clamp<f32>(name_avail / 8.8, 6.0, 28.0).to_u64()
     let topic_cap: u64 = std.num.clamp<f32>(hdr_avail / 6.5, 10.0, 58.0).to_u64()
@@ -2210,16 +2287,61 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         b.push(ellipsize(room.bridge_name, 16))
         b.push(" · encrypted to bridge")
         b
+    } else if is_phone_hdr {
+        "Tap for room info & members"
     } else if room.is_encrypted {
         "End-to-end encrypted"
     } else {
         "Not encrypted"
     }
 
+    let phone_back_st = v.style(ui.Style {
+        bg: .None,
+        hover_bg: .Some(p.hover_bg),
+        pressed_bg: .Some(p.active_bg),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_6, SPACE_0),
+    })
+    let phone_unread_pill_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        corners: .Capsule,
+        radius: R_PILL,
+        pad: ui.Insets.xy(SPACE_6, SPACE_2),
+    })
+    let phone_unread_txt_st = v.style(ui.Style {
+        color: .Some(p.on_accent),
+        font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let phone_title_tap_st = v.style(ui.Style {
+        bg: .None,
+        hover_bg: .Some(p.hover_bg.with_alpha(0.45)),
+        pressed_bg: .Some(p.active_bg.with_alpha(0.65)),
+    })
+
     v.col("timeline", ui.Box { w: .Fill, h: .Fill, min_w: 0.0, style: canvas_st }) { mut v =>
-        // Unified 56pt Top Room Header
-        v.row("tl_header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: SPACE_8, style: header_st }) { mut v =>
-            if is_compact_tier {
+        // Unified Top Room Header (56pt desktop / 56pt iOS nav header with 44pt back & tappable title)
+        v.row("tl_header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: if is_phone_hdr { SPACE_4 } else { SPACE_8 }, style: header_st }) { mut v =>
+            if is_phone_hdr {
+                v.row("hdr_rooms_btn", ui.Box {
+                    w: if other_unread_total > 0 { .Hug } else { .Fixed { pt: 44.0 } },
+                    h: .Fixed { pt: 44.0 },
+                    align: .Center,
+                    justify: .Center,
+                    gap: SPACE_4,
+                    style: phone_back_st,
+                }) { mut v =>
+                    v.on_click(.ToggleCompactSidebar)
+                    v.canvas_static("back_ico", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+                        paint_back_chevron_icon(p.accent, 18.0, mut c)
+                    }
+                    if other_unread_total > 0 {
+                        v.row("back_unr", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: phone_unread_pill_st }) { mut v =>
+                            v.text("n", format_unread(other_unread_total), phone_unread_txt_st)
+                        }
+                    }
+                }
+            } else if is_compact_tier {
                 v.button_box("hdr_rooms_btn", "Rooms", .Hug, .Fixed { pt: CTRL_SM }, hdr_pill_st, .ToggleCompactSidebar)
             } else {
                 let sb_open = lay.show_sidebar
@@ -2241,34 +2363,65 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                     }
                 }
             }
-            if lookup_image(s, room.avatar_mxc) is .Some(hdr_img) {
-                draw_clipped_avatar("hdr_room_av", CTRL_MD, avatar_radius(CTRL_MD), false, user_color(p, room.room_id), p.on_accent, room.name, TYPE_CAPTION, .Some(hdr_img), mut v)
+            if is_phone_hdr {
+                // Universal iOS pattern: tapping the room avatar or title opens Room Info & Members.
+                v.row("hdr_title_tap", ui.Box { w: .Fill, min_w: 0.0, h: .Fixed { pt: 44.0 }, align: .Center, gap: SPACE_8, style: phone_title_tap_st }) { mut v =>
+                    v.on_click(.ToggleRoomInfo)
+                    if lookup_image(s, room.avatar_mxc) is .Some(hdr_img) {
+                        draw_clipped_avatar("hdr_room_av", 34.0, avatar_radius(34.0), false, user_color(p, room.room_id), p.on_accent, room.name, TYPE_CAPTION, .Some(hdr_img), mut v)
+                    } else {
+                        let sigil = if room.kind is .DirectMessage { "@" } else { "#" }
+                        v.col("hdr_room_emblem", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: emblem_box_st }) { mut v =>
+                            v.text("sigil", sigil, sigil_st)
+                        }
+                    }
+                    v.col("hdr_title_col", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                        v.row("hdr_line1", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: SPACE_4 }) { mut v =>
+                            v.text("rname", ellipsize(room.name, name_cap), rname_st)
+                            if room.is_encrypted {
+                                v.canvas_static("hdr_lk", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
+                                    paint_lock_icon(p.emerald, SPACE_12, mut c)
+                                }
+                            }
+                            if room.favourite {
+                                v.canvas_static("hdr_fav", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
+                                    paint_star_icon(p.amber, SPACE_12, true, mut c)
+                                }
+                            }
+                        }
+                        v.text("rtopic", ellipsize(subtitle_raw, topic_cap), topic_st)
+                    }
+                }
             } else {
-                let sigil = if room.kind is .DirectMessage { "@" } else { "#" }
-                v.col("hdr_room_emblem", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: emblem_box_st }) { mut v =>
-                    v.text("sigil", sigil, sigil_st)
-                }
-            }
-            v.col("hdr_title_col", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
-                v.row("hdr_line1", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: SPACE_6 }) { mut v =>
-                    v.text("rname", ellipsize(room.name, name_cap), rname_st)
-                    if room.is_encrypted {
-                        v.canvas_static("hdr_lk", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
-                            paint_lock_icon(p.emerald, SPACE_12, mut c)
-                        }
-                    }
-                    if room.favourite {
-                        v.canvas_static("hdr_fav", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
-                            paint_star_icon(p.amber, SPACE_12, true, mut c)
-                        }
-                    }
-                    if !room.bridge_name.is_empty() {
-                        v.row("hdr_bridge_chip", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: via_chip_st }) { mut v =>
-                            v.text("via", "via ${ellipsize(room.bridge_name, 12)}", via_txt_st)
-                        }
+                if lookup_image(s, room.avatar_mxc) is .Some(hdr_img) {
+                    draw_clipped_avatar("hdr_room_av", CTRL_MD, avatar_radius(CTRL_MD), false, user_color(p, room.room_id), p.on_accent, room.name, TYPE_CAPTION, .Some(hdr_img), mut v)
+                } else {
+                    let sigil = if room.kind is .DirectMessage { "@" } else { "#" }
+                    v.col("hdr_room_emblem", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: emblem_box_st }) { mut v =>
+                        v.text("sigil", sigil, sigil_st)
                     }
                 }
-                v.text("rtopic", ellipsize(subtitle_raw, topic_cap), topic_st)
+                v.col("hdr_title_col", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                    v.row("hdr_line1", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: SPACE_6 }) { mut v =>
+                        v.text("rname", ellipsize(room.name, name_cap), rname_st)
+                        if room.is_encrypted {
+                            v.canvas_static("hdr_lk", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
+                                paint_lock_icon(p.emerald, SPACE_12, mut c)
+                            }
+                        }
+                        if room.favourite {
+                            v.canvas_static("hdr_fav", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
+                                paint_star_icon(p.amber, SPACE_12, true, mut c)
+                            }
+                        }
+                        if !room.bridge_name.is_empty() {
+                            v.row("hdr_bridge_chip", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: via_chip_st }) { mut v =>
+                                v.text("via", "via ${ellipsize(room.bridge_name, 12)}", via_txt_st)
+                            }
+                        }
+                    }
+                    v.text("rtopic", ellipsize(subtitle_raw, topic_cap), topic_st)
+                }
             }
 
             // Quiet Right Controls (no redundant Ctrl+K button)
@@ -2298,47 +2451,51 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                     }
                 }
             }
-            v.row("hdr_pins_btn", ui.Box {
-                w: if pin_count > 0 { .Hug } else { .Fixed { pt: CTRL_SM } },
-                h: .Fixed { pt: CTRL_SM },
-                align: .Center,
-                justify: .Center,
-                gap: SPACE_4,
-                style: if pin_count > 0 { hdr_pins_st } else { hdr_icon_st },
-            }) { mut v =>
-                v.on_click(.OpenPins)
-                v.canvas_static("pin_ico", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
-                    paint_pin_icon(if pin_count > 0 { p.amber } else { p.text_secondary }, SPACE_12, mut c)
-                }
-                if pin_count > 0 {
-                    let ps: str = ""
-                    std.text.push_u64(mut ps, pin_count)
-                    v.text("pcnt", ps, pins_cnt_st)
-                }
-            }
-            v.col("hdr_search_btn", ui.Box { w: .Fixed { pt: CTRL_SM }, h: .Fixed { pt: CTRL_SM }, align: .Center, justify: .Center, style: hdr_icon_st }) { mut v =>
-                v.on_click(.SetWorkspaceView { view: .Search })
-                v.canvas_static("srch_ico", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
-                    paint_search_icon(p.text_secondary, SPACE_12, mut c)
+            if !is_phone_hdr || pin_count > 0 {
+                v.row("hdr_pins_btn", ui.Box {
+                    w: if pin_count > 0 { .Hug } else { .Fixed { pt: CTRL_SM } },
+                    h: .Fixed { pt: if is_phone_hdr { 44.0 } else { CTRL_SM } },
+                    align: .Center,
+                    justify: .Center,
+                    gap: SPACE_4,
+                    style: if pin_count > 0 { hdr_pins_st } else { hdr_icon_st },
+                }) { mut v =>
+                    v.on_click(.OpenPins)
+                    v.canvas_static("pin_ico", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
+                        paint_pin_icon(if pin_count > 0 { p.amber } else { p.text_secondary }, SPACE_12, mut c)
+                    }
+                    if pin_count > 0 {
+                        let ps: str = ""
+                        std.text.push_u64(mut ps, pin_count)
+                        v.text("pcnt", ps, pins_cnt_st)
+                    }
                 }
             }
-            v.col("hdr_voice_btn", ui.Box { w: .Fixed { pt: CTRL_SM }, h: .Fixed { pt: CTRL_SM }, align: .Center, justify: .Center, style: hdr_voice_st }) { mut v =>
-                v.on_click(.JoinCall { room_id: room.room_id.clone(), with_video: false })
-                v.canvas_static("vc_ico", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
-                    paint_headset_icon(if call_in_room { p.emerald } else { p.text_secondary }, SPACE_12, mut c)
+            if !is_phone_hdr {
+                v.col("hdr_search_btn", ui.Box { w: .Fixed { pt: CTRL_SM }, h: .Fixed { pt: CTRL_SM }, align: .Center, justify: .Center, style: hdr_icon_st }) { mut v =>
+                    v.on_click(.SetWorkspaceView { view: .Search })
+                    v.canvas_static("srch_ico", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
+                        paint_search_icon(p.text_secondary, SPACE_12, mut c)
+                    }
                 }
+                v.col("hdr_voice_btn", ui.Box { w: .Fixed { pt: CTRL_SM }, h: .Fixed { pt: CTRL_SM }, align: .Center, justify: .Center, style: hdr_voice_st }) { mut v =>
+                    v.on_click(.JoinCall { room_id: room.room_id.clone(), with_video: false })
+                    v.canvas_static("vc_ico", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
+                        paint_headset_icon(if call_in_room { p.emerald } else { p.text_secondary }, SPACE_12, mut c)
+                    }
+                }
+                v.button_box("hdr_roles_btn", "Roles", .Hug, .Fixed { pt: CTRL_SM }, hdr_pill_st, .OpenPermissions)
             }
-            v.button_box("hdr_roles_btn", "Roles", .Hug, .Fixed { pt: CTRL_SM }, hdr_pill_st, .OpenPermissions)
             v.col("hdr_members_btn", ui.Box {
-                w: .Fixed { pt: CTRL_SM },
-                h: .Fixed { pt: CTRL_SM },
+                w: .Fixed { pt: if is_phone_hdr { 44.0 } else { CTRL_SM } },
+                h: .Fixed { pt: if is_phone_hdr { 44.0 } else { CTRL_SM } },
                 align: .Center,
                 justify: .Center,
-                style: if info_active { hdr_icon_active_st } else { hdr_icon_st },
+                style: if is_phone_hdr { phone_back_st } else if info_active { hdr_icon_active_st } else { hdr_icon_st },
             }) { mut v =>
                 v.on_click(.ToggleRoomInfo)
-                v.canvas_static("info_ico", ui.Size { w: SPACE_12, h: SPACE_12 }) { mut c =>
-                    paint_info_icon(if info_active { p.accent } else { p.text_secondary }, SPACE_12, mut c)
+                v.canvas_static("info_ico", ui.Size { w: if is_phone_hdr { 16.0 } else { SPACE_12 }, h: if is_phone_hdr { 16.0 } else { SPACE_12 } }) { mut c =>
+                    paint_info_icon(if info_active { p.accent } else { p.text_secondary }, if is_phone_hdr { 16.0 } else { SPACE_12 }, mut c)
                 }
             }
         }
@@ -2594,7 +2751,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         let is_announcement = room.view_config.view is .Announcement
         let msg_head_idle_st = v.style(ui.Style {
             bg: if is_announcement { .Some(p.elevated_bg) } else { .None },
-            hover_bg: .Some(p.hover_bg.with_alpha(0.45)),
+            hover_bg: if s.mobile_mode { .None } else { .Some(p.hover_bg.with_alpha(0.45)) },
             border_w: if is_announcement { 1.0 } else { 0.0 },
             border: if is_announcement { .Some(p.border) } else { .None },
             radius: if is_announcement { R_LG } else { R_SM },
@@ -2602,7 +2759,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         })
         let msg_head_sel_st = v.style(ui.Style {
             bg: .Some(p.hover_bg.with_alpha(0.75)),
-            hover_bg: .Some(p.hover_bg.with_alpha(0.85)),
+            hover_bg: if s.mobile_mode { .None } else { .Some(p.hover_bg.with_alpha(0.85)) },
             border_w: if is_announcement { 1.0 } else { 0.0 },
             border: if is_announcement { .Some(p.accent_border) } else { .None },
             radius: if is_announcement { R_LG } else { R_SM },
@@ -2610,26 +2767,40 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         })
         let msg_head_flash_st = v.style(ui.Style {
             bg: .Some(p.accent_tint),
-            hover_bg: .Some(p.accent_tint),
+            hover_bg: if s.mobile_mode { .None } else { .Some(p.accent_tint) },
             border_w: if is_announcement { 1.0 } else { 0.0 },
             border: if is_announcement { .Some(p.accent) } else { .None },
             radius: if is_announcement { R_LG } else { R_SM },
             pad: if is_announcement { ui.Insets.all(SPACE_16) } else { ui.Insets.xy(SPACE_12, cm.head_pad_y) },
         })
+        let msg_head_mention_st = v.style(ui.Style {
+            bg: .Some(p.amber.with_alpha(0.11)),
+            hover_bg: if s.mobile_mode { .None } else { .Some(p.amber.with_alpha(0.16)) },
+            border_w: if is_announcement { 1.0 } else { 0.0 },
+            border: if is_announcement { .Some(p.amber) } else { .None },
+            radius: if is_announcement { R_LG } else { R_SM },
+            pad: if is_announcement { ui.Insets.all(SPACE_16) } else { ui.Insets.xy(SPACE_12, cm.head_pad_y) },
+        })
         let msg_cont_idle_st = v.style(ui.Style {
-            hover_bg: .Some(p.hover_bg.with_alpha(0.45)),
+            hover_bg: if s.mobile_mode { .None } else { .Some(p.hover_bg.with_alpha(0.45)) },
             radius: R_SM,
             pad: ui.Insets.xy(SPACE_12, cm.cont_pad_y),
         })
         let msg_cont_sel_st = v.style(ui.Style {
             bg: .Some(p.hover_bg.with_alpha(0.75)),
-            hover_bg: .Some(p.hover_bg.with_alpha(0.85)),
+            hover_bg: if s.mobile_mode { .None } else { .Some(p.hover_bg.with_alpha(0.85)) },
             radius: R_SM,
             pad: ui.Insets.xy(SPACE_12, cm.cont_pad_y),
         })
         let msg_cont_flash_st = v.style(ui.Style {
             bg: .Some(p.accent_tint),
-            hover_bg: .Some(p.accent_tint),
+            hover_bg: if s.mobile_mode { .None } else { .Some(p.accent_tint) },
+            radius: R_SM,
+            pad: ui.Insets.xy(SPACE_12, cm.cont_pad_y),
+        })
+        let msg_cont_mention_st = v.style(ui.Style {
+            bg: .Some(p.amber.with_alpha(0.11)),
+            hover_bg: if s.mobile_mode { .None } else { .Some(p.amber.with_alpha(0.16)) },
             radius: R_SM,
             pad: ui.Insets.xy(SPACE_12, cm.cont_pad_y),
         })
@@ -2738,8 +2909,25 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
         let scrolled_up = v.is_scrolled_up(scroll_id, 80.0)
         let show_jump_latest = (scrolled_up || s.force_show_jump_latest) && s.modal is .None
 
+        let mobile_msg_act_st = v.style(ui.Style {
+            bg: .Some(p.elevated_bg),
+            hover_bg: .Some(p.hover_bg),
+            pressed_bg: .Some(p.active_bg),
+            border_w: 1.0,
+            border: .Some(p.border),
+            corners: .Capsule,
+            radius: R_PILL,
+            pad: ui.Insets.xy(SPACE_12, SPACE_4),
+        })
+        let mobile_msg_act_txt = v.style(ui.Style {
+            color: .Some(p.text_secondary),
+            font: ui.Font.sized(TYPE_CAPTION, ui.FACE_SEMIBOLD),
+        })
+        let feed_scroll_st = v.style(ui.Style {
+            overscroll: if s.mobile_mode { .Stretch } else { .None },
+        })
         v.stack("timeline_feed_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.scroll("messages_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(SPACE_16, SPACE_12), gap: cm.feed_gap }) { mut v =>
+            v.scroll("messages_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(feed_pad_x, SPACE_12), gap: cm.feed_gap, style: feed_scroll_st }) { mut v =>
                 if s.mode is .Slop {
                     draw_slop_hero_section(s, p, mut v)
                 }
@@ -2841,8 +3029,9 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                         .Some(fl_ev) => fl_ev == item.event_id
                         .None => false
                     }
+                    let mentions_me = message_mentions_user(item, me_id)
                     let row_id = v.id_at(if !cont { "msg_group" } else { "msg_cont" }, i)
-                    let is_hovered = v.hover_within(row_id)
+                    let is_hovered = if s.mobile_mode { false } else { v.hover_within(row_id) }
                     let is_sending = item.delivery_status is .Sending || (item.pending_local_echo && !(item.delivery_status is .Failed) && !item.send_failed)
                     let is_failed = item.delivery_status is .Failed || item.send_failed
                     let show_actions = (is_hovered || is_selected || quick_react_open)
@@ -2876,6 +3065,8 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                             msg_head_flash_st
                         } else if is_selected {
                             msg_head_sel_st
+                        } else if mentions_me {
+                            msg_head_mention_st
                         } else {
                             msg_head_idle_st
                         }
@@ -2898,7 +3089,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                 }
 
                                 v.row("head_row", ui.Box { w: .Fill, min_w: 0.0, align: .Start, gap: cm.avatar_gap }) { mut v =>
-                                    draw_clipped_avatar("avatar", SPACE_40, avatar_radius(SPACE_40), false, user_color(p, item.sender), p.on_accent, disp, TYPE_BODY, lookup_image(s, item.sender_avatar), mut v)
+                                    draw_clipped_avatar("avatar", tl_av_sz, avatar_radius(tl_av_sz), false, user_color(p, item.sender), p.on_accent, disp, TYPE_BODY, lookup_image(s, item.sender_avatar), mut v)
 
                                     v.col("body_col", ui.Box { w: .Fill, min_w: 0.0, max_w: READABLE_PROSE_MAX_W, gap: cm.body_gap }) { mut v =>
                                         v.row("meta_bar", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: SPACE_6 }) { mut v =>
@@ -2935,11 +3126,29 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                         }
 
                                         draw_message_body_and_extras(s, room, item, cm, prose_avail_w, true, true, p, mut v)
+                                        if is_selected && s.mobile_mode && !item.redacted && !is_failed {
+                                            v.row("mob_msg_bar", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                                                v.row("m_rep", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, gap: SPACE_4, style: mobile_msg_act_st }) { mut v =>
+                                                    v.on_click(.StartReply { event_id: item.event_id.clone() })
+                                                    v.canvas_static("ic", ui.Size { w: 12.0, h: 12.0 }) { mut c => paint_reply_icon(p.text_secondary, 12.0, mut c) }
+                                                    v.text("t", "Reply", mobile_msg_act_txt)
+                                                }
+                                                v.row("m_rx", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, gap: SPACE_4, style: mobile_msg_act_st }) { mut v =>
+                                                    v.on_click(.ToggleQuickReact { event_id: item.event_id.clone() })
+                                                    v.canvas_static("ic", ui.Size { w: 12.0, h: 12.0 }) { mut c => paint_smiley_icon(p.text_secondary, 12.0, mut c) }
+                                                    v.text("t", "React", mobile_msg_act_txt)
+                                                }
+                                                v.row("m_more", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: mobile_msg_act_st }) { mut v =>
+                                                    v.on_click(.OpenMessageContextMenu { event_id: item.event_id.clone(), x: 0.0, y: 0.0 })
+                                                    v.text("t", "More…", mobile_msg_act_txt)
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
 
-                            if show_actions {
+                            if show_actions && !s.mobile_mode {
                                 v.col("actions_overlay", ui.Box { w: .Fill, h: .Hug, align: .End, justify: .Start }) { mut v =>
                                     draw_message_actions(item, can_edit, can_delete, quick_react_open, p, mut v)
                                 }
@@ -2963,6 +3172,8 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                             msg_cont_flash_st
                         } else if is_selected {
                             msg_cont_sel_st
+                        } else if mentions_me {
+                            msg_cont_mention_st
                         } else {
                             msg_cont_idle_st
                         }
@@ -2970,7 +3181,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                             v.on_click(.SelectMessage { event_id: item.event_id.clone() })
 
                             v.row("cont_row", ui.Box { w: .Fill, min_w: 0.0, min_h: 24.0, align: .Start, gap: cm.avatar_gap }) { mut v =>
-                                v.col("gutter", ui.Box { w: .Fixed { pt: SPACE_40 }, align: .Center, justify: .Start, style: gutter_st }) { mut v =>
+                                v.col("gutter", ui.Box { w: .Fixed { pt: tl_av_sz }, align: .Center, justify: .Start, style: gutter_st }) { mut v =>
                                     if is_hovered || is_selected {
                                         v.text("ts", format_timestamp(item.origin_server_ts), ts_gutter_st)
                                     }
@@ -2995,10 +3206,28 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                         draw_quick_react_strip(item.event_id.clone(), p, mut v)
                                     }
                                     draw_message_body_and_extras(s, room, item, cm, prose_avail_w, true, true, p, mut v)
+                                    if is_selected && s.mobile_mode && !item.redacted && !is_failed {
+                                        v.row("mob_msg_bar", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                                            v.row("m_rep", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, gap: SPACE_4, style: mobile_msg_act_st }) { mut v =>
+                                                v.on_click(.StartReply { event_id: item.event_id.clone() })
+                                                v.canvas_static("ic", ui.Size { w: 12.0, h: 12.0 }) { mut c => paint_reply_icon(p.text_secondary, 12.0, mut c) }
+                                                v.text("t", "Reply", mobile_msg_act_txt)
+                                            }
+                                            v.row("m_rx", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, gap: SPACE_4, style: mobile_msg_act_st }) { mut v =>
+                                                v.on_click(.ToggleQuickReact { event_id: item.event_id.clone() })
+                                                v.canvas_static("ic", ui.Size { w: 12.0, h: 12.0 }) { mut c => paint_smiley_icon(p.text_secondary, 12.0, mut c) }
+                                                v.text("t", "React", mobile_msg_act_txt)
+                                            }
+                                            v.row("m_more", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: mobile_msg_act_st }) { mut v =>
+                                                v.on_click(.OpenMessageContextMenu { event_id: item.event_id.clone(), x: 0.0, y: 0.0 })
+                                                v.text("t", "More…", mobile_msg_act_txt)
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
-                            if show_actions {
+                            if show_actions && !s.mobile_mode {
                                 v.col("actions_overlay", ui.Box { w: .Fill, h: .Hug, align: .End, justify: .Start }) { mut v =>
                                     draw_message_actions(item, can_edit, can_delete, quick_react_open, p, mut v)
                                 }
@@ -3069,7 +3298,8 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                             font: ui.Font.aligned(TYPE_UI, ui.FACE_BOLD, .Center),
                             text_align: .Some(.Center),
                         })
-                        v.row("jump_latest_btn", ui.Box { w: .Hug, h: .Fixed { pt: CTRL_LG }, align: .Center, gap: SPACE_6, style: jump_btn_st }) { mut v =>
+                        let jump_sz: f32 = if s.mobile_mode { 44.0 } else { CTRL_LG }
+                        v.row("jump_latest_btn", ui.Box { w: .Hug, h: .Fixed { pt: jump_sz }, align: .Center, gap: SPACE_6, style: jump_btn_st }) { mut v =>
                             v.on_click(.JumpToLatest)
                             v.canvas_static("chev", ui.Size { w: SPACE_16, h: SPACE_16 }) { mut c =>
                                 paint_down_chevron_icon(p.on_accent, SPACE_16, mut c)
@@ -3077,6 +3307,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                             v.text("lbl", "${format_unread(s.unread_below_count)} new", jump_txt_st)
                         }
                     } else {
+                        let jump_sz: f32 = if s.mobile_mode { 44.0 } else { CTRL_LG }
                         let jump_btn_st = v.style(ui.Style {
                             overlay: true,
                             blocks_input: false,
@@ -3091,7 +3322,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                             shadow_dy: 4.0,
                             shadow_alpha: 0.32,
                         })
-                        v.row("jump_latest_btn", ui.Box { w: .Fixed { pt: CTRL_LG }, h: .Fixed { pt: CTRL_LG }, align: .Center, justify: .Center, style: jump_btn_st }) { mut v =>
+                        v.row("jump_latest_btn", ui.Box { w: .Fixed { pt: jump_sz }, h: .Fixed { pt: jump_sz }, align: .Center, justify: .Center, style: jump_btn_st }) { mut v =>
                             v.on_click(.JumpToLatest)
                             v.canvas_static("chev", ui.Size { w: SPACE_16, h: SPACE_16 }) { mut c =>
                                 paint_down_chevron_icon(p.text_primary, SPACE_16, mut c)

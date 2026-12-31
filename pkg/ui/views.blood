@@ -29,10 +29,11 @@ priv fn draw_palette_swatch_card(
     subtitle: str,
     active_preset: str,
     sys_colors: Option<SystemPaletteInput>,
+    system_is_dark: bool,
     p: PlasmaPalette,
     mut v: ui.View<PlasmaMsg>,
 ) {
-    let preview = palette_by_preset(preset_id, sys_colors)
+    let preview = palette_by_preset_for(preset_id, sys_colors, system_is_dark)
     let is_active = active_preset == preset_id
 
     let card_st = v.style(ui.Style {
@@ -136,8 +137,9 @@ priv fn settings_tab_item(
 /// and a scrollable right content column.
 pub fn draw_settings_view(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
     let vw = v.width()
+    let set_lay = compute_workspace_layout_mobile(vw, .Settings, false, s.compact_show_sidebar, s.prefs.sidebar_collapsed, s.prefs.sidebar_width, s.mobile_mode)
     let stacked = settings_nav_is_stacked(vw)
-    let view_w = if vw >= RAIL_W { vw - RAIL_W - 1.0 } else { vw }
+    let view_w = set_lay.timeline_w
     let outer_pad = if stacked { SPACE_16 } else { SPACE_24 }
     let scroll_w = if stacked { view_w } else { std.num.max<f32>(0.0, view_w - SETTINGS_NAV_W - 1.0) }
     let avail_w = std.num.min<f32>(SETTINGS_CONTENT_MAX_W, std.num.max<f32>(0.0, scroll_w - outer_pad * 2.0))
@@ -369,7 +371,7 @@ priv fn draw_settings_content(
                     let sys_sub = match s.system_theme_colors {
                         .Some(sc) if !sc.source.is_empty() => "From ${sc.source}"
                         .Some(_) => "Desktop theme detected"
-                        .None => "Follows desktop theme"
+                        .None => if s.system_is_dark { "Auto · Obsidian Dark" } else { "Auto · Alabaster Light" }
                     }
                     let preset_ids: [str; 7] = ["obsidian", "alabaster", "tokyonight", "catppuccin", "gruvbox", "matte", "system"]
                     let preset_titles: [str; 7] = [
@@ -379,7 +381,7 @@ priv fn draw_settings_content(
                         "Catppuccin Mocha",
                         "Gruvbox Dark",
                         "Matte Black",
-                        "Omarchy / System",
+                        "System (Auto)",
                     ]
                     let preset_subs: [str; 7] = [
                         "Default deep slate",
@@ -405,6 +407,7 @@ priv fn draw_settings_content(
                                             preset_subs[idx],
                                             active_preset,
                                             s.system_theme_colors,
+                                            s.system_is_dark,
                                             p,
                                             mut v,
                                         )
@@ -420,7 +423,7 @@ priv fn draw_settings_content(
                         v.text("l", "ACCESSIBILITY", lbl_st)
                         v.row("a11y_dots", ui.Box { w: .Fill, align: .Center, gap: SPACE_12 }) { mut v =>
                             v.col("t", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_4 }) { mut v =>
-                                v.text("h", "Shaped Status Dots (Colorblind Safe)", row_lbl_st)
+                                v.text_box("h", "Shaped Status Dots (Colorblind Safe)", .Fill, .Hug, row_lbl_st)
                                 v.text_box("s", "Distinguish Online (circle), Away (crescent), and Offline (ring) by shape", .Fill, .Hug, sec_sub_st)
                                 v.row("dots_preview", ui.Box { w: .Fill, align: .Center, gap: SPACE_16 }) { mut v =>
                                     v.row("dp_on", ui.Box { w: .Hug, align: .Center, gap: SPACE_6 }) { mut v =>
@@ -467,23 +470,50 @@ priv fn draw_settings_content(
                     v.col("shortcuts_card", ui.Box { w: .Fill, gap: SPACE_12, style: card_st }) { mut v =>
                         v.text("l", "KEYBOARD SHORTCUTS · FAVORITE GROUPS", lbl_st)
                         let cyc = prefs.shortcut_cycle_groups
+                        let stack_sc = avail_w < 460.0
                         v.col("sc_cycle", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
                             v.text("h", "Cycle Favorite Group Views", row_lbl_st)
-                            v.row("cyc_btns", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
-                                v.button_box("cy_tab", "Ctrl+Tab", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "ctrl+tab" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "ctrl+tab" })
-                                v.button_box("cy_cb", "Ctrl+[ / ]", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "ctrl+bracket" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "ctrl+bracket" })
-                                v.button_box("cy_ab", "Alt+[ / ]", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "alt+bracket" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "alt+bracket" })
-                                v.button_box("cy_off", "Off", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "off" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "off" })
+                            if stack_sc {
+                                v.col("cyc_btns", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                                    v.row("cyc_r0", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                                        v.button_box("cy_tab", "Ctrl+Tab", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "ctrl+tab" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "ctrl+tab" })
+                                        v.button_box("cy_cb", "Ctrl+[ / ]", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "ctrl+bracket" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "ctrl+bracket" })
+                                    }
+                                    v.row("cyc_r1", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                                        v.button_box("cy_ab", "Alt+[ / ]", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "alt+bracket" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "alt+bracket" })
+                                        v.button_box("cy_off", "Off", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "off" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "off" })
+                                    }
+                                }
+                            } else {
+                                v.row("cyc_btns", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                                    v.button_box("cy_tab", "Ctrl+Tab", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "ctrl+tab" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "ctrl+tab" })
+                                    v.button_box("cy_cb", "Ctrl+[ / ]", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "ctrl+bracket" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "ctrl+bracket" })
+                                    v.button_box("cy_ab", "Alt+[ / ]", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "alt+bracket" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "alt+bracket" })
+                                    v.button_box("cy_off", "Off", .Hug, .Fixed { pt: CTRL_SM }, if cyc == "off" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutCycle { preset: "off" })
+                                }
                             }
                         }
                         let unr = prefs.shortcut_next_unread_group
                         v.col("sc_unread", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
                             v.text("h", "Jump to Next Unread Group", row_lbl_st)
-                            v.row("unr_btns", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
-                                v.button_box("un_dn", "Ctrl+Shift+Down", .Hug, .Fixed { pt: CTRL_SM }, if unr == "ctrl+shift+down" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "ctrl+shift+down" })
-                                v.button_box("un_j", "Ctrl+J", .Hug, .Fixed { pt: CTRL_SM }, if unr == "ctrl+j" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "ctrl+j" })
-                                v.button_box("un_n", "Ctrl+Shift+N", .Hug, .Fixed { pt: CTRL_SM }, if unr == "ctrl+shift+n" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "ctrl+shift+n" })
-                                v.button_box("un_off", "Off", .Hug, .Fixed { pt: CTRL_SM }, if unr == "off" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "off" })
+                            if stack_sc {
+                                v.col("unr_btns", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                                    v.row("unr_r0", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                                        v.button_box("un_dn", "Ctrl+Shift+Down", .Hug, .Fixed { pt: CTRL_SM }, if unr == "ctrl+shift+down" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "ctrl+shift+down" })
+                                        v.button_box("un_j", "Ctrl+J", .Hug, .Fixed { pt: CTRL_SM }, if unr == "ctrl+j" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "ctrl+j" })
+                                    }
+                                    v.row("unr_r1", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                                        v.button_box("un_n", "Ctrl+Shift+N", .Hug, .Fixed { pt: CTRL_SM }, if unr == "ctrl+shift+n" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "ctrl+shift+n" })
+                                        v.button_box("un_off", "Off", .Hug, .Fixed { pt: CTRL_SM }, if unr == "off" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "off" })
+                                    }
+                                }
+                            } else {
+                                v.row("unr_btns", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                                    v.button_box("un_dn", "Ctrl+Shift+Down", .Hug, .Fixed { pt: CTRL_SM }, if unr == "ctrl+shift+down" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "ctrl+shift+down" })
+                                    v.button_box("un_j", "Ctrl+J", .Hug, .Fixed { pt: CTRL_SM }, if unr == "ctrl+j" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "ctrl+j" })
+                                    v.button_box("un_n", "Ctrl+Shift+N", .Hug, .Fixed { pt: CTRL_SM }, if unr == "ctrl+shift+n" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "ctrl+shift+n" })
+                                    v.button_box("un_off", "Off", .Hug, .Fixed { pt: CTRL_SM }, if unr == "off" { seg_active_st } else { seg_idle_st }, .SetGroupShortcutUnread { preset: "off" })
+                                }
                             }
                         }
                         v.row("sc_digits", ui.Box { w: .Fill, align: .Center, gap: SPACE_12 }) { mut v =>
@@ -882,43 +912,45 @@ priv fn draw_settings_content(
                         v.text_box("d", "Plasma's cryptography engine (Olm v3, Megolm v1, SSSS, SAS) is implemented in pure Blood and has not yet undergone an independent third-party security audit.", .Fill, .Hug, body_st)
                     }
 
-                    v.row("about_upd_card", ui.Box { w: .Fill, align: .Center, gap: SPACE_12, style: card_st }) { mut v =>
-                        v.col("u_txt", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
-                            v.text("l", "UPDATES · v${s.app_version}", lbl_st)
-                            let upd_sub = match s.update_status {
-                                .Idle => "Checks GitHub releases at startup & daily"
-                                .Checking => "Checking GitHub for a newer release..."
-                                .UpToDate { checked_version } => "Up to date (latest v${checked_version})"
-                                .Available { version, .. } => "Plasma v${version} is ready to download"
-                                .Downloading { version } => "Downloading & verifying v${version}..."
-                                .ReadyToRestart { version } => "Plasma v${version} installed — restart to apply"
-                                .Failed { message } => ellipsize(message, 52)
-                            }
-                            v.text_box("m", upd_sub, .Fill, .Hug, body_st)
-                        }
-                        match s.update_status {
-                            .Available { release_url, can_self_install, .. } => {
-                                if can_self_install {
-                                    v.button_box("ab_upd_install", "Download & Install", .Hug, .Fixed { pt: CTRL_MD }, primary_btn_st, .InstallUpdate)
-                                } else {
-                                    v.button_box("ab_upd_open", "Open Release", .Hug, .Fixed { pt: CTRL_MD }, primary_btn_st, .OpenExternalUrl { url: release_url.clone() })
+                    if !s.mobile_mode {
+                        v.row("about_upd_card", ui.Box { w: .Fill, align: .Center, gap: SPACE_12, style: card_st }) { mut v =>
+                            v.col("u_txt", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                                v.text("l", "UPDATES · v${s.app_version}", lbl_st)
+                                let upd_sub = match s.update_status {
+                                    .Idle => "Checks GitHub releases at startup & daily"
+                                    .Checking => "Checking GitHub for a newer release..."
+                                    .UpToDate { checked_version } => "Up to date (latest v${checked_version})"
+                                    .Available { version, .. } => "Plasma v${version} is ready to download"
+                                    .Downloading { version } => "Downloading & verifying v${version}..."
+                                    .ReadyToRestart { version } => "Plasma v${version} installed — restart to apply"
+                                    .Failed { message } => ellipsize(message, 52)
                                 }
+                                v.text_box("m", upd_sub, .Fill, .Hug, body_st)
                             }
-                            .ReadyToRestart { .. } => {
-                                v.button_box(
-                                    "ab_upd_restart",
-                                    "Restart Now",
-                                    .Hug,
-                                    .Fixed { pt: CTRL_MD },
-                                    v.style(pill_button_style(p.emerald, p.accent_hover, contrast_ink_for(p.emerald), R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_BOLD)),
-                                    .RestartForUpdate,
-                                )
-                            }
-                            .Checking | .Downloading { .. } => {
-                                v.text("busy", "Working...", sec_sub_st)
-                            }
-                            _ => {
-                                v.button_box("ab_upd_check", "Check Now", .Hug, .Fixed { pt: CTRL_MD }, seg_idle_st, .CheckForUpdate)
+                            match s.update_status {
+                                .Available { release_url, can_self_install, .. } => {
+                                    if can_self_install {
+                                        v.button_box("ab_upd_install", "Download & Install", .Hug, .Fixed { pt: CTRL_MD }, primary_btn_st, .InstallUpdate)
+                                    } else {
+                                        v.button_box("ab_upd_open", "Open Release", .Hug, .Fixed { pt: CTRL_MD }, primary_btn_st, .OpenExternalUrl { url: release_url.clone() })
+                                    }
+                                }
+                                .ReadyToRestart { .. } => {
+                                    v.button_box(
+                                        "ab_upd_restart",
+                                        "Restart Now",
+                                        .Hug,
+                                        .Fixed { pt: CTRL_MD },
+                                        v.style(pill_button_style(p.emerald, p.accent_hover, contrast_ink_for(p.emerald), R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_BOLD)),
+                                        .RestartForUpdate,
+                                    )
+                                }
+                                .Checking | .Downloading { .. } => {
+                                    v.text("busy", "Working...", sec_sub_st)
+                                }
+                                _ => {
+                                    v.button_box("ab_upd_check", "Check Now", .Hug, .Fixed { pt: CTRL_MD }, seg_idle_st, .CheckForUpdate)
+                                }
                             }
                         }
                     }
@@ -1072,13 +1104,14 @@ priv fn utf8_char_len(s: str) -> u64 {
 /// Full-canvas Search view (`WorkspaceView.Search`) with unified `HEADER_H` top bar,
 /// scope chips, transparent search-source statistics, and rich clickable hit cards.
 pub fn draw_search_view(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
-    let sb_lay_s = compute_workspace_layout_ex(
+    let sb_lay_s = compute_workspace_layout_mobile(
         v.width(),
         .Search,
         false,
         s.compact_show_sidebar,
         s.prefs.sidebar_collapsed,
         s.prefs.sidebar_width,
+        s.mobile_mode,
     )
     let search_w = sb_lay_s.timeline_w
     let outer_pad = if search_w < 640.0 { SPACE_16 } else { SPACE_24 }
@@ -1450,13 +1483,14 @@ pub fn draw_search_view(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plasm
 /// Full-canvas Explore Public Directory view (`WorkspaceView.Explore`) with unified `HEADER_H`
 /// top bar and M3 Feed / Ant Design responsive 1 -> 2 -> 3-column equal-height Card Grid.
 pub fn draw_explore_view(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
-    let sb_lay_e = compute_workspace_layout_ex(
+    let sb_lay_e = compute_workspace_layout_mobile(
         v.width(),
         .Explore,
         false,
         s.compact_show_sidebar,
         s.prefs.sidebar_collapsed,
         s.prefs.sidebar_width,
+        s.mobile_mode,
     )
     let explore_w = sb_lay_e.timeline_w
     let outer_pad = if explore_w < 640.0 { SPACE_16 } else { SPACE_24 }

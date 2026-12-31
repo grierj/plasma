@@ -1,0 +1,657 @@
+namespace plasma.ui_bridge
+
+pub struct PendingMedia {
+    pub mxc_uri: str
+    pub data: Vec<u8>
+    pub is_avatar: bool = false
+    pub is_lightbox: bool = false
+}
+
+pub struct NotificationTracker {
+    pub initialized: bool = false
+    pub unread_by_room: Map<str, u64> = Map.new()
+    pub highlight_by_room: Map<str, u64> = Map.new()
+    pub notified_event_reminders: Set<str> = Set.new()
+}
+
+pub struct GpuImageEntry {
+    pub mxc_uri: str
+    pub id: ui.ImageId
+    pub bytes: u64
+    pub is_avatar: bool
+}
+
+pub struct GpuImageCache {
+    pub entries: Vec<GpuImageEntry> = []
+    pub total_bytes: u64 = 0
+    pub lightbox_id: Option<ui.ImageId> = .None
+}
+
+/// Shared mapping from `UiAction` to Matrix worker `EngineCmd` (used by both Desktop & Mobile hosts).
+pub fn action_to_cmd(move act: plasma.ui.UiAction, downloads_dir: str) -> Option<plasma.client.EngineCmd> {
+    match move act {
+        .Login { homeserver, username, password } =>
+            .Some(.Login { homeserver, username, password })
+        .Logout => .Some(.Logout)
+        .SendMessage { local_id, room_id, body, reply_to_event_id, link_preview } =>
+            .Some(.SendMessage { local_id, room_id, body, reply_to: reply_to_event_id, link_preview })
+        .EditMessage { room_id, event_id, new_body } =>
+            .Some(.EditMessage { room_id, event_id, new_body })
+        .ToggleReaction { room_id, event_id, key, reacted_by_me, my_event_id } =>
+            .Some(.ToggleReaction { room_id, event_id, key, reacted_by_me, my_event_id })
+        .RedactMessage { room_id, event_id } =>
+            .Some(.RedactMessage { room_id, event_id })
+        .CreateRoom { name, topic, parent_space_id, is_encrypted, is_public } =>
+            .Some(.CreateRoom { name, topic, parent_space_id, is_encrypted, is_public })
+        .CreateSpace { name, topic } =>
+            .Some(.CreateSpace { name, topic })
+        .SelectRoom { .. } => .None
+        .LoadOlder { room_id } => .Some(.LoadOlder { room_id })
+        .UpdatePowerLevels { room_id, power_levels } =>
+            .Some(.UpdatePowerLevels { room_id, power_levels })
+        .KickMember { room_id, user_id } => .Some(.KickMember { room_id, user_id })
+        .BanMember { room_id, user_id } => .Some(.BanMember { room_id, user_id })
+        .InviteMember { room_id, user_id } => .Some(.InviteMember { room_id, user_id })
+        .StartVerification { user_id, device_id } =>
+            .Some(.StartVerification { user_id, device_id })
+        .StartSelfVerification => .Some(.StartSelfVerification)
+        .ConfirmSas => .Some(.ConfirmSas)
+        .CancelSas => .Some(.CancelSas)
+        .SendTyping { room_id, typing } => .Some(.SendTyping { room_id, typing })
+        .FetchMedia { mxc_uri } => .Some(.FetchMedia { mxc_uri })
+        .SendReadReceipt { room_id, event_id } => .Some(.SendReadReceipt { room_id, event_id })
+        .SendThreadReply { local_id, room_id, thread_root_id, body } =>
+            .Some(.SendThreadReply { local_id, room_id, thread_root_id, body })
+        .PinEvent { room_id, event_id } => .Some(.PinEvent { room_id, event_id })
+        .UnpinEvent { room_id, event_id } => .Some(.UnpinEvent { room_id, event_id })
+        .SearchMessages { query, room_id } => .Some(.SearchMessages { query, room_id })
+        .SendAttachment { local_id, room_id, file_path } =>
+            .Some(.SendAttachmentPath { local_id, room_id, file_path })
+        .SendTextAttachment { room_id, filename, body_text, local_id } =>
+            .Some(.SendTextAttachment { local_id, room_id, filename, body_text })
+        .FetchDecryptedMedia { media } => .Some(.FetchDecryptedMedia { media })
+        .FetchLightboxMedia { media } => .Some(.FetchLightboxMedia { media })
+        .BootstrapCrossSigning { password } => .Some(.BootstrapCrossSigning { password })
+        .BackupSessions => .Some(.BackupSessions)
+        .RestoreRecoveryKey { recovery_key } => .Some(.RestoreRecoveryKey { recovery_key })
+        .SaveCustomRoles { room_id, roles } => .Some(.SaveCustomRoles { room_id, roles })
+        .SaveRoleMembers { room_id, role_id, members } => .Some(.SaveRoleMembers { room_id, role_id, members })
+        .ApplyRoleTemplate { space_id, template, include_nested_groups, target_room_ids } =>
+            .Some(.ApplyRoleTemplate { space_id, template, include_nested_groups, target_room_ids })
+        .SetPushLevel { room_id, level } => .Some(.SetPushLevel { room_id, level })
+        .ApplyPushLevelToScope { scope, level } => .Some(.ApplyPushLevelToScope { scope, level })
+        .SearchDirectory { query } => .Some(.SearchDirectory { query })
+        .JoinRoom { room_id_or_alias } => .Some(.JoinRoom { room_id_or_alias })
+        .KnockRoom { room_id_or_alias, reason } => .Some(.KnockRoom { room_id_or_alias, reason })
+        .JoinCall { room_id, with_video } => .Some(.JoinCall { room_id, with_video })
+        .LeaveCall => .Some(.LeaveCall)
+        .ToggleCallMute => .Some(.ToggleCallMute)
+        .ToggleCallDeafen => .Some(.ToggleCallDeafen)
+        .ToggleCallVideo => .Some(.ToggleCallVideo)
+        .SetSlidingSync { enabled } => .Some(.SetSlidingSync { enabled })
+        .ExecuteSlash { room_id, command } => .Some(.ExecuteSlash { room_id, input: command })
+        .SetSlopMode { enabled } => .Some(.SetVibeSynergy { enabled })
+        .SaveUiPrefs { prefs } => .Some(.SaveUiPrefs { prefs })
+        .OpenExternalUrl { .. } => .None
+        .CopyToClipboard { .. } => .None
+        .DownloadMedia { media } => .Some(.DownloadMedia { media, dest_dir: downloads_dir.clone() })
+        .LeaveRoom { room_id } => .Some(.LeaveRoom { room_id })
+        .CheckForUpdate => .None
+        .DownloadAndInstallUpdate => .None
+        .RestartApp => .None
+        .AcceptInvite { room_id } => .Some(.AcceptInvite { room_id })
+        .DeclineInvite { room_id } => .Some(.DeclineInvite { room_id })
+        .SetFavourite { room_id, favourite } => .Some(.SetFavourite { room_id, favourite })
+        .SetRoomName { room_id, name } => .Some(.SetRoomName { room_id, name })
+        .SetRoomTopic { room_id, topic } => .Some(.SetRoomTopic { room_id, topic })
+        .StartDirectChat { user_id } => .Some(.StartDirectChat { user_id })
+        .PickAttachmentFile { .. } => .None
+        .FetchLinkPreview { room_id, event_id, url } => .Some(.FetchLinkPreview { room_id, event_id, url })
+        .FetchDraftLinkPreview { room_id, url } => .Some(.FetchDraftLinkPreview { room_id, url })
+        .LoadEventContext { room_id, event_id } => .Some(.LoadEventContext { room_id, event_id })
+        .CreatePoll { room_id, question, options, max_selections, disclosed, reveal, include_text_fallback, closes_at } =>
+            .Some(.CreatePoll { room_id, question, options, max_selections, disclosed, reveal, include_text_fallback, closes_at })
+        .VotePoll { room_id, poll_event_id, answer_ids } =>
+            .Some(.VotePoll { room_id, poll_event_id, answer_ids })
+        .EndPoll { room_id, poll_event_id } =>
+            .Some(.EndPoll { room_id, poll_event_id })
+        .FetchSpaceHierarchy { space_id } =>
+            .Some(.FetchSpaceHierarchy { space_id })
+        .FollowGroup { space_id, group_id, join_channel_ids } =>
+            .Some(.FollowGroup { space_id, group_id, join_channel_ids })
+        .UnfollowGroup { space_id, group_id, also_mute } =>
+            .Some(.UnfollowGroup { space_id, group_id, also_mute })
+        .SaveFavoriteGroups { favorite_groups } =>
+            .Some(.SaveFavoriteGroups { favorite_groups })
+        .CreateGroup { root_space_id, name, icon, description, policy } =>
+            .Some(.CreateGroup { root_space_id, name, icon, description, policy })
+        .UpdateGroup { root_space_id, group_id, policy, icon, description, archived, sort_order } =>
+            .Some(.UpdateGroup { root_space_id, group_id, policy, icon, description, archived, sort_order })
+        .DeleteGroup { root_space_id, group_id } =>
+            .Some(.DeleteGroup { root_space_id, group_id })
+        .MoveChannelToGroup { root_space_id, room_id, target_group_id } =>
+            .Some(.MoveChannelToGroup { root_space_id, room_id, target_group_id })
+        .SaveSpaceHome { space_id, config } =>
+            .Some(.SaveSpaceHome { space_id, config })
+        .SetRoomView { room_id, config } =>
+            .Some(.SetRoomView { room_id, config })
+        .CreateForumPost { room_id, title, body, tags } =>
+            .Some(.CreateForumPost { room_id, title, body, tags })
+        .CreateCalendarEvent { room_id, title, description, location, start_ts, end_ts, source_poll_id } =>
+            .Some(.CreateCalendarEvent { room_id, title, description, location, start_ts, end_ts, source_poll_id })
+        .RsvpCalendarEvent { room_id, event_id, status } =>
+            .Some(.RsvpCalendarEvent { room_id, event_id, status })
+        .CreateScheduleGrid { room_id, title, day_labels, slot_labels } =>
+            .Some(.CreateScheduleGrid { room_id, title, day_labels, slot_labels })
+        .SubmitScheduleAvail { room_id, schedule_event_id, bitmask } =>
+            .Some(.SubmitScheduleAvail { room_id, schedule_event_id, bitmask })
+        .CreateTask { room_id, title, description, column, assignee, tags, source_event_id } =>
+            .Some(.CreateTask { room_id, title, description, column, assignee, tags, source_event_id })
+        .UpdateTask { room_id, task_event_id, column, assignee } =>
+            .Some(.UpdateTask { room_id, task_event_id, column, assignee })
+        .SavePersonalGroups { groups } =>
+            .Some(.SavePersonalGroups { groups })
+        .SaveMobilePins { pins } =>
+            .Some(.SaveMobilePins { pins })
+        .SaveConversationViews { doc } =>
+            .Some(.SaveConversationViews { doc })
+        .SaveRecommendedView { space_id, rec } =>
+            .Some(.SaveRecommendedView { space_id, rec })
+        .DeleteRecommendedView { space_id, rec_id } =>
+            .Some(.DeleteRecommendedView { space_id, rec_id })
+        .SendSticker { room_id, body, mxc_uri } =>
+            .Some(.SendSticker { room_id, body, mxc_uri })
+        .SwitchAccountProfile { .. } => .None
+        .MarkMentionRead { room_id, event_id } =>
+            .Some(.MarkMentionRead { room_id, event_id })
+        .MarkAllMentionsRead => .Some(.MarkAllMentionsRead)
+    }
+}
+
+priv fn latest_notification_message(
+    snap: plasma.model.UiSnapshot,
+    room: plasma.model.RoomSummary,
+    own_user_id: str,
+) -> (str, str, str) {
+    if snap.messages_by_room.get_view(room.room_id) is .Some(msgs) && !msgs.is_empty() {
+        let idx = msgs.len()
+        while idx > 0 {
+            idx -= 1
+            let item = msgs[idx]
+            if !own_user_id.is_empty() && item.sender == own_user_id { continue }
+            let sender = if item.sender_name.is_empty() { item.sender.clone() } else { item.sender_name.clone() }
+            let body = if item.body.is_empty() {
+                if room.last_message_preview.is_empty() { "New message" } else { room.last_message_preview.clone() }
+            } else {
+                item.body.clone()
+            }
+            return (item.sender.clone(), sender, body)
+        }
+        let last = msgs[msgs.len() - 1]
+        let sender = if last.sender_name.is_empty() { last.sender.clone() } else { last.sender_name.clone() }
+        let body = if last.body.is_empty() {
+            if room.last_message_preview.is_empty() { "New message" } else { room.last_message_preview.clone() }
+        } else {
+            last.body.clone()
+        }
+        return (last.sender.clone(), sender, body)
+    }
+    let fallback = if room.last_message_preview.is_empty() { "New message" } else { room.last_message_preview.clone() }
+    ("", "", fallback)
+}
+
+priv fn room_suppressed_by_group_policy(snap: plasma.model.UiSnapshot, room: plasma.model.RoomSummary) -> bool {
+    let .Some(sid) = room.parent_space_id else { return false }
+    for sp in snap.spaces {
+        if sp.space_id != sid { continue }
+        if sp.groups.is_empty() { return false }
+        if sp.home_room_ids.contains(room.room_id) { return false }
+        let in_any_group = false
+        for g in sp.groups {
+            if g.channel_ids.contains(room.room_id) {
+                in_any_group = true
+                if !g.archived && (g.followed || g.policy is .Default) && !g.muted {
+                    return false
+                }
+            }
+        }
+        return in_any_group
+    }
+    false
+}
+
+/// Computes outbound local notifications using the authoritative `VisibilityReport` so hidden
+/// rooms (e.g., after returning to Chats or switching tabs) are NEVER erroneously suppressed.
+pub fn collect_snapshot_notifications_with_visibility(
+    mut tracker: NotificationTracker,
+    snap: plasma.model.UiSnapshot,
+    vis: plasma.ui_core.VisibilityReport,
+    mut out: Vec<plasma.platform.NotificationRequest>,
+    prefs: plasma.model.UiPrefs,
+    now_ms: i64,
+) {
+    let next_unread: Map<str, u64> = Map.new()
+    let next_highlight: Map<str, u64> = Map.new()
+    for room in snap.rooms {
+        next_unread.insert(room.room_id.clone(), room.unread_count)
+        next_highlight.insert(room.room_id.clone(), room.highlight_count)
+    }
+    if !tracker.initialized {
+        tracker.unread_by_room = move next_unread
+        tracker.highlight_by_room = move next_highlight
+        tracker.initialized = true
+        return
+    }
+    let own_user_id = if snap.session is .Some(sess) { sess.user_id.clone() } else { "" }
+    for room in snap.rooms {
+        if plasma.ui_core.visibility_suppresses_notification(vis, room.room_id) { continue }
+        let prev_unread = tracker.unread_by_room.get_cloned(room.room_id) ?? 0u64
+        let prev_highlight = tracker.highlight_by_room.get_cloned(room.room_id) ?? 0u64
+        let gained_unread = room.unread_count > prev_unread
+        let gained_highlight = room.highlight_count > prev_highlight
+        if !gained_unread && !gained_highlight { continue }
+        let is_mention = gained_highlight
+        if !is_mention && room_suppressed_by_group_policy(snap, room) { continue }
+        if !plasma.platform.should_notify(room.push_level, is_mention) { continue }
+        let (sender_mxid, sender_name, body) = latest_notification_message(snap, room, own_user_id)
+        if plasma.model.should_suppress_notification(prefs, room.room_id, sender_mxid, now_ms) { continue }
+        out.push(plasma.platform.NotificationRequest {
+            room_name: room.name.clone(),
+            sender_name,
+            body,
+            push_level: room.push_level,
+            is_mention,
+        })
+    }
+    tracker.unread_by_room = move next_unread
+    tracker.highlight_by_room = move next_highlight
+}
+
+/// Immediately wipes sensitive session state on logout so secrets, composers, and snapshots
+/// never linger while awaiting worker `.LoggedOut` acknowledgement.
+pub fn reset_ui_for_logout(mut s: plasma.ui.PlasmaUiState) {
+    let mode = s.mode
+    let pre_slop = s.pre_slop_mode
+    let prefs = s.prefs.clone()
+    let hs = s.login_homeserver.value.clone()
+    let ver = s.app_version.clone()
+    let mobile = s.mobile_mode
+    let sys_dark = s.system_is_dark
+    let safe_t = s.safe_top_inset
+    let safe_b = s.safe_bottom_inset
+    let fresh = plasma.ui.PlasmaUiState.new_login(hs)
+    fresh.mode = mode
+    fresh.pre_slop_mode = pre_slop
+    fresh.mobile_mode = mobile
+    fresh.system_is_dark = sys_dark
+    fresh.safe_top_inset = safe_t
+    fresh.safe_bottom_inset = safe_b
+    fresh.apply_prefs(prefs)
+    fresh.sliding_sync_active = fresh.prefs.sliding_sync_enabled
+    fresh.snapshot.sync_mode = if fresh.prefs.sliding_sync_enabled { "sliding" } else { "v3" }
+    fresh.app_version = move ver
+    s = move fresh
+}
+
+/// Applies one Matrix worker `EngineEvent` into shared UI state while guarding against stale
+/// pre-logout events (`logging_out == true` rejects everything except `.LoggedOut` / `.Stopped`).
+pub fn apply_engine_event_guarded(
+    mut s: plasma.ui.PlasmaUiState,
+    mut logging_out: bool,
+    move ev: plasma.client.EngineEvent,
+    vis: plasma.ui_core.VisibilityReport,
+    mut pending_media: Vec<PendingMedia>,
+    mut notif_tracker: NotificationTracker,
+    mut pending_notifs: Vec<plasma.platform.NotificationRequest>,
+) -> bool {
+    if logging_out && !(ev is .LoggedOut | .Stopped) {
+        return false
+    }
+    match move ev {
+        .Snapshot(snap) => {
+            if s.demo_mode { return false }
+            collect_snapshot_notifications_with_visibility(mut notif_tracker, snap, vis, mut pending_notifs, s.prefs, s.now_ms)
+            if snap.session.is_some() {
+                s.logged_in = true
+                s.login_busy = false
+                s.login_error = .None
+            }
+            s.apply_snapshot(move snap)
+            if s.snapshot.search_stats is .Some(stats) {
+                let submitted = s.search_submitted_query.trim()
+                if submitted.is_empty() || stats.query == s.search_submitted_query || stats.query.trim() == submitted {
+                    s.search_loading = false
+                    s.search_error = stats.server_error.clone()
+                }
+            }
+            true
+        }
+        .LoginFailed { message } => {
+            s.login_busy = false
+            s.login_error = .Some(message)
+            true
+        }
+        .Error { message } => {
+            s.login_busy = false
+            s.toast_text = .Some(message)
+            true
+        }
+        .Notice { message } => {
+            s.toast_text = .Some(message)
+            true
+        }
+        .MediaReady { mxc_uri, data } => {
+            pending_media.push(PendingMedia { mxc_uri, data, is_avatar: false, is_lightbox: false })
+            true
+        }
+        .LightboxMediaReady { mxc_uri, data } => {
+            pending_media.push(PendingMedia { mxc_uri, data, is_avatar: false, is_lightbox: true })
+            true
+        }
+        .AvatarReady { mxc_uri, data } => {
+            pending_media.push(PendingMedia { mxc_uri, data, is_avatar: true, is_lightbox: false })
+            true
+        }
+        .UiPrefsLoaded { prefs } => {
+            let had_sliding = s.sliding_sync_active && !s.prefs.sliding_sync_enabled && !prefs.sliding_sync_enabled
+            s.apply_prefs(prefs)
+            let eff_sliding = s.prefs.sliding_sync_enabled || had_sliding
+            s.sliding_sync_active = eff_sliding
+            s.snapshot.sync_mode = if eff_sliding { "sliding" } else { "v3" }
+            if !(s.mode is .Slop) {
+                let resolved = plasma.ui.palette_by_preset_for(s.prefs.theme_preset, s.system_theme_colors, s.system_is_dark)
+                s.mode = resolved.mode
+            }
+            true
+        }
+        .SendResult { local_id, room_id, event_id, error } => {
+            s.apply_send_result(local_id, room_id, event_id, error)
+            true
+        }
+        .LinkPreviewReady { room_id, event_id, preview } => {
+            s.apply_link_preview(room_id, event_id, preview)
+            true
+        }
+        .DraftLinkPreviewReady { room_id, url, preview } => {
+            s.apply_draft_link_preview(room_id, url, preview)
+            true
+        }
+        .EventContextResult { room_id, event_id, found, message } => {
+            s.apply_event_context_result(room_id, event_id, found, message)
+            true
+        }
+        .RoomOpened { room_id } => {
+            let _ = plasma.ui.switch_active_room(mut s, room_id, true)
+            s.workspace_view = .Chat
+            s.modal = .None
+            if s.mobile_mode { s.compact_show_sidebar = false }
+            true
+        }
+        .VibeSynergy { enabled } => {
+            if enabled && !(s.mode is .Slop) {
+                s.pre_slop_mode = s.mode
+                s.mode = .Slop
+            } else if !enabled && s.mode is .Slop {
+                s.mode = if s.pre_slop_mode is .Slop { .Dark } else { s.pre_slop_mode }
+            }
+            true
+        }
+        .LoggedOut => {
+            logging_out = false
+            reset_ui_for_logout(mut s)
+            notif_tracker = NotificationTracker {}
+            pending_notifs.clear()
+            pending_media.clear()
+            true
+        }
+        .Stopped => false
+    }
+}
+
+priv fn room_has_unreads(s: plasma.ui.PlasmaUiState, room_id: str) -> bool {
+    for r in s.snapshot.rooms {
+        if r.room_id == room_id {
+            return r.unread_count > 0 || r.highlight_count > 0
+        }
+    }
+    false
+}
+
+/// Sole automatic read-receipt producer backed by the fail-closed `VisibilityReport`.
+/// Updates `s.timeline_scrolled_up` whenever layout was observed, even if receipt conditions are false.
+pub fn reconcile_visible_read_receipt(
+    mut s: plasma.ui.PlasmaUiState,
+    vis: plasma.ui_core.VisibilityReport,
+) -> Option<(str, str)> {
+    if !s.logged_in { return .None }
+    if vis.layout_observed && (vis.visible_surface is .ConversationMain) {
+        s.timeline_scrolled_up = !vis.at_bottom
+    }
+    if !plasma.ui_core.visibility_allows_auto_read(vis) {
+        return .None
+    }
+    let .Some(rid) = vis.visible_room_id.clone() else { return .None }
+    let .Some(last_ev) = vis.latest_visible_event_id.clone() else { return .None }
+    if room_has_unreads(s, rid) || s.unread_below_count > 0 || s.active_unread_divider_id.is_some() || last_ev != s.last_receipt_event_id {
+        s.unread_below_count = 0
+        s.active_unread_divider_id = .None
+        plasma.ui.clear_room_unreads(mut s, rid)
+        if last_ev != s.last_receipt_event_id {
+            s.last_receipt_event_id = last_ev.clone()
+            return .Some((rid, last_ev))
+        }
+    }
+    .None
+}
+
+pub fn active_room_inline_image_uris(s: plasma.ui.PlasmaUiState) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if s.modal is .ImageLightbox { mxc_uri, .. } && !mxc_uri.is_empty() {
+        let _ = out.insert(mxc_uri.clone())
+    }
+    let .Some(rid) = s.selected_room_id else { return out }
+    let .Some(msgs) = s.snapshot.messages_by_room.get_view(rid) else { return out }
+    for i in 0..msgs.len() {
+        let item = msgs[i]
+        if item.redacted || item.kind is .Redacted { continue }
+        if s.hidden_image_set.contains(item.event_id) || s.prefs.hidden_image_events.contains(item.event_id) { continue }
+        if item.media is .Some(media) {
+            let is_image = item.kind == .Image || media.mime.starts_with("image/")
+            if is_image && !media.url.is_empty() {
+                let _ = out.insert(media.url.clone())
+            }
+        }
+        if plasma.ui.resolve_item_link_preview(s, rid, item) is .Some(lp) {
+            for m in lp.media {
+                let ck = plasma.model.preview_media_cache_key(m.url)
+                if !ck.is_empty() { let _ = out.insert(ck) }
+            }
+        }
+    }
+    out
+}
+
+pub fn prune_non_resident_requests(s: plasma.ui.PlasmaUiState, mut requested_uris: Set<str>) {
+    let keep: Set<str> = Set.new()
+    for uri in requested_uris.items_view() {
+        if s.image_ids.contains(uri) {
+            let _ = keep.insert(uri.clone())
+        }
+    }
+    requested_uris = move keep
+}
+
+pub fn collect_missing_room_media_prioritized(
+    s: plasma.ui.PlasmaUiState,
+    visible_inline_uris: Set<str>,
+    mut requested_uris: Set<str>,
+    max_active_inline: u64,
+) -> Vec<plasma.client.EngineCmd> {
+    let out: Vec<plasma.client.EngineCmd> = []
+    let .Some(rid) = s.selected_room_id else { return out }
+    let .Some(msgs) = s.snapshot.messages_by_room.get_view(rid) else { return out }
+
+    if !visible_inline_uris.is_empty() {
+        let rev_v = msgs.len()
+        while rev_v > 0 {
+            rev_v -= 1
+            let item = msgs[rev_v]
+            if item.redacted || item.kind is .Redacted { continue }
+            if s.hidden_image_set.contains(item.event_id) || s.prefs.hidden_image_events.contains(item.event_id) { continue }
+            if item.media is .Some(media) {
+                let is_image = item.kind == .Image || item.kind == .Sticker || media.mime.starts_with("image/")
+                if is_image && !media.url.is_empty() && visible_inline_uris.contains(media.url)
+                    && !s.image_ids.contains(media.url) && !requested_uris.contains(media.url)
+                {
+                    let _ = requested_uris.insert(media.url.clone())
+                    out.push(.FetchDecryptedMedia { media: media.clone() })
+                }
+            }
+        }
+    }
+
+    let seen_inline: u64 = 0
+    let seen_uris: Set<str> = Set.new()
+    let rev = msgs.len()
+    while rev > 0 {
+        rev -= 1
+        let item = msgs[rev]
+        if item.redacted || item.kind is .Redacted { continue }
+        if s.hidden_image_set.contains(item.event_id) || s.prefs.hidden_image_events.contains(item.event_id) { continue }
+        if item.media is .Some(media) {
+            let is_image = item.kind == .Image || media.mime.starts_with("image/")
+            if is_image && !media.url.is_empty() {
+                if !seen_uris.contains(media.url) {
+                    if seen_inline >= max_active_inline { break }
+                    let _ = seen_uris.insert(media.url.clone())
+                    seen_inline += 1
+                }
+                if !s.image_ids.contains(media.url) && !requested_uris.contains(media.url) {
+                    let _ = requested_uris.insert(media.url.clone())
+                    out.push(.FetchDecryptedMedia { media: media.clone() })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn maybe_queue_avatar(
+    s: plasma.ui.PlasmaUiState,
+    mxc_opt: Option<str>,
+    mut requested_uris: Set<str>,
+    max_batch: u64,
+    mut out: Vec<plasma.client.EngineCmd>,
+) {
+    if out.len() >= max_batch { return }
+    let .Some(uri) = mxc_opt else { return }
+    if !uri.starts_with("mxc://") { return }
+    if s.image_ids.contains(uri) || requested_uris.contains(uri) { return }
+    let _ = requested_uris.insert(uri.clone())
+    out.push(.FetchAvatar { mxc_uri: uri.clone() })
+}
+
+pub fn collect_missing_avatars(
+    s: plasma.ui.PlasmaUiState,
+    mut requested_uris: Set<str>,
+    max_batch: u64,
+    max_room_member_avatars: u64,
+) -> Vec<plasma.client.EngineCmd> {
+    let out: Vec<plasma.client.EngineCmd> = []
+    if max_batch == 0 { return out }
+    if s.snapshot.session is .Some(sess) {
+        maybe_queue_avatar(s, sess.avatar_mxc, mut requested_uris, max_batch, mut out)
+    }
+    for sp in s.snapshot.spaces {
+        if out.len() >= max_batch { return out }
+        maybe_queue_avatar(s, sp.avatar_mxc, mut requested_uris, max_batch, mut out)
+    }
+    if s.selected_room_id is .Some(rid) {
+        if s.snapshot.messages_by_room.get_view(rid) is .Some(msgs) {
+            let rev = msgs.len()
+            while rev > 0 {
+                rev -= 1
+                if out.len() >= max_batch { return out }
+                maybe_queue_avatar(s, msgs[rev].sender_avatar, mut requested_uris, max_batch, mut out)
+            }
+        }
+        if s.snapshot.members_by_room.get_view(rid) is .Some(members) {
+            let lim = std.num.min<u64>(members.len(), max_room_member_avatars)
+            for i in 0..lim {
+                if out.len() >= max_batch { return out }
+                maybe_queue_avatar(s, members[i].avatar_mxc, mut requested_uris, max_batch, mut out)
+            }
+        }
+    }
+    for r in s.snapshot.rooms {
+        if out.len() >= max_batch { return out }
+        maybe_queue_avatar(s, r.avatar_mxc, mut requested_uris, max_batch, mut out)
+    }
+    out
+}
+
+pub fn should_auto_load_older(s: plasma.ui.PlasmaUiState, mut auto_loaded_rooms: Set<str>) -> Option<str> {
+    if !s.logged_in || s.demo_mode { return .None }
+    let .Some(rid_ref) = s.selected_room_id else { return .None }
+    let rid = rid_ref.clone()
+    if auto_loaded_rooms.contains(rid) { return .None }
+    let is_valid = for r in s.snapshot.rooms {
+        if r.room_id == rid && !(r.kind is .Space) { break true }
+    } else {
+        false
+    }
+    if !is_valid { return .None }
+    let is_empty = match s.snapshot.messages_by_room.get_view(rid) {
+        .None => true
+        .Some(msgs) => msgs.is_empty()
+    }
+    if !is_empty { return .None }
+    let _ = auto_loaded_rooms.insert(rid.clone())
+    .Some(rid)
+}
+
+pub fn crop_square_rgba(pixels: [u8], w: u64, h: u64) -> (Vec<u8>, u64, u64) {
+    if w == 0 || h == 0 || w == h || pixels.len() < w * h * 4 {
+        let copy: Vec<u8> = []
+        for b in pixels { copy.push(b) }
+        return (copy, w, h)
+    }
+    let side = if w < h { w } else { h }
+    let x0 = (w - side) / 2
+    let y0 = (h - side) / 2
+    let out: Vec<u8> = Vec.with_capacity<u8>(side * side * 4)
+    for row in 0..side {
+        let src_start = ((y0 + row) * w + x0) * 4
+        let src_end = src_start + side * 4
+        for idx in src_start..src_end {
+            out.push(pixels[idx])
+        }
+    }
+    (out, side, side)
+}
+
+pub fn downsample_rgba_max_dim(pixels: [u8], w: u64, h: u64, max_dim: u64) -> (Vec<u8>, u64, u64) {
+    if w == 0 || h == 0 || (w <= max_dim && h <= max_dim) || max_dim == 0 || pixels.len() < w * h * 4 {
+        let copy: Vec<u8> = []
+        for b in pixels { copy.push(b) }
+        return (copy, w, h)
+    }
+    let (nw, nh): (u64, u64) = if w >= h {
+        (max_dim, std.num.max<u64>(1, (h * max_dim) / w))
+    } else {
+        (std.num.max<u64>(1, (w * max_dim) / h), max_dim)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(nw * nh * 4)
+    for dy in 0..nh {
+        let sy = (dy * h) / nh
+        for dx in 0..nw {
+            let sx = (dx * w) / nw
+            let off = (sy * w + sx) * 4
+            out.push(pixels[off])
+            out.push(pixels[off + 1])
+            out.push(pixels[off + 2])
+            out.push(pixels[off + 3])
+        }
+    }
+    (out, nw, nh)
+}

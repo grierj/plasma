@@ -1,0 +1,258 @@
+namespace plasma.ui_core
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 1. Formal Conformance Proof: Fail-Closed VisibilityReport & Notification Suppression
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct VisState {
+    fg: bool
+    layout_ok: bool
+    overlay: bool
+    surface: VisibleSurface
+    has_room: bool
+    at_bottom: bool
+    has_event: bool
+    allows_read: bool
+    suppresses_room: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum VisAct {
+    ToggleFg
+    ToggleLayout
+    ToggleOverlay
+    SetConv
+    SetThread
+    SetOther
+    ToggleRoom
+    ToggleBottom
+    ToggleEvent
+}
+
+@derive(Copy)
+priv struct VisModel {
+    bug_missing_layout_allows_read: bool = false
+    bug_overlay_allows_read: bool = false
+    bug_hidden_room_suppresses_notif: bool = false
+}
+
+priv fn compute_vis_model(m: VisModel, s: VisState) -> VisState {
+    let next = s
+    next.allows_read = next.fg
+        && (m.bug_missing_layout_allows_read || next.layout_ok)
+        && (m.bug_overlay_allows_read || !next.overlay)
+        && (next.surface is .ConversationMain)
+        && next.has_room
+        && next.at_bottom
+        && next.has_event
+    next.suppresses_room = if m.bug_hidden_room_suppresses_notif {
+        next.has_room
+    } else {
+        next.fg && !next.overlay && (next.surface is .ConversationMain | .Thread) && next.has_room
+    }
+    next
+}
+
+impl verify.Named<VisAct> for VisModel {
+    fn action_name(_m: Self, a: VisAct) -> str {
+        match a {
+            .ToggleFg => "toggle_fg"
+            .ToggleLayout => "toggle_layout"
+            .ToggleOverlay => "toggle_overlay"
+            .SetConv => "set_conv"
+            .SetThread => "set_thread"
+            .SetOther => "set_other"
+            .ToggleRoom => "toggle_room"
+            .ToggleBottom => "toggle_bottom"
+            .ToggleEvent => "toggle_event"
+        }
+    }
+}
+
+impl verify.Model<VisState, VisAct> for VisModel {
+    fn init(m: Self, mut out: Vec<VisState>) {
+        out.push(compute_vis_model(m, VisState {
+            fg: true,
+            layout_ok: false,
+            overlay: false,
+            surface: .Other,
+            has_room: false,
+            at_bottom: false,
+            has_event: false,
+            allows_read: false,
+            suppresses_room: false,
+        }))
+    }
+
+    fn actions(_m: Self, _s: VisState, mut out: Vec<VisAct>) {
+        out.push(.ToggleFg)
+        out.push(.ToggleLayout)
+        out.push(.ToggleOverlay)
+        out.push(.SetConv)
+        out.push(.SetThread)
+        out.push(.SetOther)
+        out.push(.ToggleRoom)
+        out.push(.ToggleBottom)
+        out.push(.ToggleEvent)
+    }
+
+    fn step(m: Self, s: VisState, a: VisAct) -> Option<VisState> {
+        let next = s
+        match a {
+            .ToggleFg => { next.fg = !s.fg }
+            .ToggleLayout => { next.layout_ok = !s.layout_ok }
+            .ToggleOverlay => { next.overlay = !s.overlay }
+            .SetConv => { next.surface = .ConversationMain }
+            .SetThread => { next.surface = .Thread }
+            .SetOther => { next.surface = .Other }
+            .ToggleRoom => { next.has_room = !s.has_room }
+            .ToggleBottom => { next.at_bottom = !s.at_bottom }
+            .ToggleEvent => { next.has_event = !s.has_event }
+        }
+        .Some(compute_vis_model(m, next))
+    }
+
+    fn check(_m: Self, s: VisState, mut broken: Vec<verify.FailureId>) {
+        if s.allows_read && !s.layout_ok {
+            broken.push(verify.FailureId.invariant("fail_closed_layout", .Custom("read_without_layout")))
+        }
+        if s.allows_read && s.overlay {
+            broken.push(verify.FailureId.invariant("fail_closed_overlay", .Custom("read_under_overlay")))
+        }
+        if s.allows_read && (!s.fg || !(s.surface is .ConversationMain) || !s.has_room || !s.at_bottom || !s.has_event) {
+            broken.push(verify.FailureId.invariant("read_requires_visible_bottom", .Custom("premature_read")))
+        }
+        if s.suppresses_room && (!s.fg || s.overlay || (s.surface is .Other) || !s.has_room) {
+            broken.push(verify.FailureId.invariant("notif_suppression_safety", .Custom("suppressed_hidden_room")))
+        }
+    }
+}
+
+priv struct VisSut {
+    rep: VisibilityReport
+}
+
+impl verify.Sut<VisState, VisAct> for VisSut {
+    fn reset(mut sut: Self) {
+        sut.rep = VisibilityReport {
+            app_foreground: true,
+            account_id: "@grier:plasma.chat",
+            visible_surface: .Other,
+            visible_room_id: .None,
+            presented_scroll_gen: 1u64,
+            layout_observed: false,
+            overlay_open: false,
+            at_bottom: false,
+            latest_visible_event_id: .None,
+        }
+    }
+
+    fn apply(mut sut: Self, a: VisAct) fails { verify.Refused } {
+        match a {
+            .ToggleFg => { sut.rep.app_foreground = !sut.rep.app_foreground }
+            .ToggleLayout => { sut.rep.layout_observed = !sut.rep.layout_observed }
+            .ToggleOverlay => { sut.rep.overlay_open = !sut.rep.overlay_open }
+            .SetConv => { sut.rep.visible_surface = .ConversationMain }
+            .SetThread => { sut.rep.visible_surface = .Thread }
+            .SetOther => { sut.rep.visible_surface = .Other }
+            .ToggleRoom => {
+                sut.rep.visible_room_id = if sut.rep.visible_room_id.is_some() { .None } else { .Some("!room:plasma.chat") }
+            }
+            .ToggleBottom => { sut.rep.at_bottom = !sut.rep.at_bottom }
+            .ToggleEvent => {
+                sut.rep.latest_visible_event_id = if sut.rep.latest_visible_event_id.is_some() { .None } else { .Some(r"$ev1") }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> VisState {
+        VisState {
+            fg: sut.rep.app_foreground,
+            layout_ok: sut.rep.layout_observed,
+            overlay: sut.rep.overlay_open,
+            surface: sut.rep.visible_surface,
+            has_room: sut.rep.visible_room_id.is_some(),
+            at_bottom: sut.rep.at_bottom,
+            has_event: sut.rep.latest_visible_event_id.is_some(),
+            allows_read: visibility_allows_auto_read(sut.rep),
+            suppresses_room: visibility_suppresses_notification(sut.rep, "!room:plasma.chat"),
+        }
+    }
+}
+
+test "formal proof (production conformance): fail-closed VisibilityReport and notification suppression" {
+    let sp = verify.spec<VisModel, VisState, VisAct>(VisModel {})
+    let space = sp.explore(.{ name: "ui_core_visibility", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 192
+
+    let sut = VisSut { rep: VisibilityReport {} }
+    sp.conform(space, mut sut, .{ name: "ui_core_vis_conform" })
+
+    let m_lay = verify.spec<VisModel, VisState, VisAct>(VisModel { bug_missing_layout_allows_read: true }).try_explore(.{ name: "mut_lay" }).verdict
+    let m_ov = verify.spec<VisModel, VisState, VisAct>(VisModel { bug_overlay_allows_read: true }).try_explore(.{ name: "mut_ov" }).verdict
+    let m_sup = verify.spec<VisModel, VisState, VisAct>(VisModel { bug_hidden_room_suppresses_notif: true }).try_explore(.{ name: "mut_sup" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("missing_layout_read", m_lay, op: .Some("fail_closed_layout"), kind: .Some(.Custom("read_without_layout"))),
+        verify.breaks("overlay_read", m_ov, op: .Some("fail_closed_overlay"), kind: .Some(.Custom("read_under_overlay"))),
+        verify.breaks("hidden_room_suppresses_notif", m_sup, op: .Some("notif_suppression_safety"), kind: .Some(.Custom("suppressed_hidden_room"))),
+    ])
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2. Shared Message Presentation Policy Verification (Trust, Polls, Previews, Desaturation)
+// ═════════════════════════════════════════════════════════════════════════════
+
+test "shared presentation policy enforces E2EE anomalies, undisclosed polls, link preview overrides, and desaturation" {
+    let enc_room = plasma.model.RoomSummary { room_id: "!sec:plasma.chat", name: "Secret", is_encrypted: true }
+    let plain_msg = plasma.model.TimelineItem {
+        event_id: r"$e1", room_id: "!sec:plasma.chat", sender: "@alice:plasma.chat", sender_name: "Alice",
+        origin_server_ts: 1000, body: "plaintext", encrypted: false,
+    }
+    assert message_trust_badge(enc_room, plain_msg) == .UnencryptedInEncryptedRoom
+
+    let bl_msg = plasma.model.TimelineItem {
+        event_id: r"$e2", room_id: "!sec:plasma.chat", sender: "@mallory:plasma.chat", sender_name: "Mallory",
+        origin_server_ts: 1001, body: "hi", encrypted: true, sender_trust: .Blacklisted,
+    }
+    assert message_trust_badge(enc_room, bl_msg) == .BlacklistedSender
+
+    let ok_msg = plasma.model.TimelineItem {
+        event_id: r"$e3", room_id: "!sec:plasma.chat", sender: "@bob:plasma.chat", sender_name: "Bob",
+        origin_server_ts: 1002, body: "ok", encrypted: true,
+    }
+    assert message_trust_badge(enc_room, ok_msg) == .None
+    assert !media_is_encrypted(plain_msg)
+    assert media_is_encrypted(ok_msg)
+
+    // Undisclosed poll never exposes counts while show_results == false
+    let hidden_poll = plasma.model.PollView {
+        poll_id: r"$p1", question: "Secret vote", kind: .Undisclosed, reveal: .AfterClose,
+        creator: "@alice:plasma.chat", show_results: false,
+    }
+    assert !poll_should_show_counts(hidden_poll)
+
+    // Per-room link preview overrides ("off" and "always_ask") and hidden events are respected
+    let prefs = plasma.model.UiPrefs {
+        link_previews_enabled: true,
+        link_preview_room_overrides: [
+            plasma.model.RoomLinkPreviewOverride { room_id: "!off:plasma.chat", mode: "off" },
+            plasma.model.RoomLinkPreviewOverride { room_id: "!ask:plasma.chat", mode: "always_ask" },
+        ],
+        hidden_link_preview_events: [r"$hid"],
+    }
+    let lp_item = plasma.model.TimelineItem {
+        event_id: r"$lp1", room_id: "!off:plasma.chat", sender: "@a:x", sender_name: "A", origin_server_ts: 1,
+        link_preview: .Some(plasma.model.LinkPreview { url: "https://example.com", title: "Example" }),
+    }
+    assert message_link_preview_decision(prefs, "!off:plasma.chat", lp_item, false, false, false) is .Suppress
+    assert message_link_preview_decision(prefs, "!ask:plasma.chat", lp_item, false, false, false) is .CollapsedButton
+    let hid_item = plasma.model.TimelineItem { event_id: r"$hid", ..lp_item }
+    assert message_link_preview_decision(prefs, "!sec:plasma.chat", hid_item, false, false, false) is .CollapsedButton
+
+    // Desaturation at 1.0 produces equal linear RGB channels
+    let vivid = ui.Color.from_rgb(0x7c6aff, 1.0)
+    let gray = desaturate_color(vivid, 1.0)
+    assert (gray.r - gray.g).abs() < 0.0001 && (gray.g - gray.b).abs() < 0.0001
+}

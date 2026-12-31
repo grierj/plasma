@@ -20,13 +20,14 @@ pub fn draw_shared_composer(
     let is_thread = thread_root.is_some()
     let thread_open = s.active_thread_root_id.is_some() || s.right_panel is .Thread { .. }
     let right_open = thread_open || s.right_panel is .RoomInfo || s.show_members
-    let lay = compute_workspace_layout_ex(
+    let lay = compute_workspace_layout_mobile(
         v.width(),
         s.workspace_view,
         right_open,
         s.compact_show_sidebar,
         s.prefs.sidebar_collapsed,
         s.prefs.sidebar_width,
+        s.mobile_mode,
     )
     let avail_w: f32 = if is_thread {
         if lay.drawer_replaces_timeline { lay.drawer_w } else { DRAWER_W }
@@ -35,7 +36,8 @@ pub fn draw_shared_composer(
     } else {
         v.width()
     }
-    let show_kbd_hints = !is_thread && avail_w >= 560.0
+    let is_phone_composer = s.mobile_mode && avail_w < 440.0
+    let show_kbd_hints = !s.mobile_mode && !is_thread && avail_w >= 560.0
     let cm = chat_metrics(s.prefs)
     let me_id = current_user_id(s)
     let can_post = room.power_levels.can_send_message(me_id)
@@ -50,16 +52,29 @@ pub fn draw_shared_composer(
     let outer_st = v.style(ui.Style {
         pad: if is_thread {
             ui.Insets.all(SPACE_12)
+        } else if is_phone_composer {
+            ui.Insets { left: SPACE_8, top: SPACE_6, right: SPACE_8, bottom: SPACE_8, specified: true }
         } else {
             ui.Insets { left: SPACE_16, top: SPACE_4, right: SPACE_16, bottom: SPACE_12, specified: true }
         },
     })
-    let card_st = v.style(ui.Style {
-        bg: .Some(p.elevated_bg),
-        border_w: 1.0,
-        border: .Some(if card_active { p.accent_border } else { p.border }),
-        radius: R_LG,
-        pad: ui.Insets.all(SPACE_8),
+    let card_st = if is_phone_composer {
+        // Flat edge-to-edge iOS bar container (no box-inside-box double border!)
+        v.style(ui.Style {
+            bg: .None,
+            pad: ui.Insets.all(SPACE_0),
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(p.elevated_bg),
+            border_w: 1.0,
+            border: .Some(if card_active { p.accent_border } else { p.border }),
+            radius: R_LG,
+            pad: ui.Insets.all(SPACE_8),
+        })
+    }
+    let phone_div_st = v.style(ui.Style {
+        bg: .Some(p.border),
     })
     let typing_st = v.style(ui.Style {
         color: .Some(p.text_muted),
@@ -123,25 +138,48 @@ pub fn draw_shared_composer(
     let cancel_btn_st = v.style(pill_button_style(
         p.sidebar_bg, p.hover_bg, p.text_muted, R_SM, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD
     ))
-    let attach_btn_st = v.style(ui.Style {
-        bg: .Some(p.sidebar_bg),
-        hover_bg: .Some(p.hover_bg),
-        pressed_bg: .Some(p.active_bg),
-        border_w: 1.0,
-        border: .Some(p.border),
-        radius: R_MD,
-    })
+    let attach_btn_st = if is_phone_composer {
+        v.style(ui.Style {
+            bg: .Some(p.elevated_bg),
+            hover_bg: .Some(p.hover_bg),
+            pressed_bg: .Some(p.active_bg),
+            border_w: 1.0,
+            border: .Some(p.border),
+            corners: .Circle,
+            radius: 20.0,
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(p.sidebar_bg),
+            hover_bg: .Some(p.hover_bg),
+            pressed_bg: .Some(p.active_bg),
+            border_w: 1.0,
+            border: .Some(p.border),
+            radius: R_MD,
+        })
+    }
+    let field_body_pt: f32 = if is_phone_composer && cm.body_pt < 15.0 { 15.0 } else { cm.body_pt }
     let field_st = v.style(ui.Style {
-        pad: ui.Insets.xy(SPACE_12, SPACE_6),
-        radius: R_MD,
+        pad: if is_phone_composer { ui.Insets.xy(SPACE_16, SPACE_8) } else { ui.Insets.xy(SPACE_12, SPACE_6) },
+        radius: if is_phone_composer { 20.0 } else { R_MD },
         bg: .Some(p.input_bg),
         border_w: 1.0,
-        border: .Some(p.border),
+        border: .Some(if is_phone_composer && card_active { p.accent_border } else { p.border }),
         hover_border: .Some(p.accent_border),
         pressed_border: .Some(p.accent),
         color: .Some(p.text_primary),
         caret_ink: .Some(p.accent),
-        font: ui.Font.sized(cm.body_pt, ui.FACE_REGULAR),
+        font: ui.Font.sized(field_body_pt, ui.FACE_REGULAR),
+    })
+    let phone_send_ready = can_post && (has_draft || has_staged || (!is_thread && s.editing_event_id is .Some(_)))
+    let phone_send_st = v.style(ui.Style {
+        bg: .Some(if phone_send_ready { p.accent } else { p.elevated_bg }),
+        hover_bg: .Some(if phone_send_ready { p.accent_hover } else { p.hover_bg }),
+        pressed_bg: .Some(if phone_send_ready { p.accent_hover } else { p.active_bg }),
+        border_w: if phone_send_ready { 0.0 } else { 1.0 },
+        border: if phone_send_ready { .None } else { .Some(p.border) },
+        corners: .Circle,
+        radius: 20.0,
     })
     let send_btn_disabled_st = v.style(pill_button_style(
         p.elevated_bg, p.elevated_bg, p.text_muted, R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_BOLD
@@ -206,6 +244,9 @@ pub fn draw_shared_composer(
     let input_key = if is_thread { "thread_input" } else { "composer_input" }
     let send_key = if is_thread { "thread_send_btn" } else { "send_btn" }
 
+    if is_phone_composer && !is_thread {
+        v.rect("phone_comp_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: phone_div_st })
+    }
     v.col(outer_key, ui.Box { w: .Fill, gap: SPACE_6, style: outer_st }) { mut v =>
         if !is_thread && s.show_autocomplete && !s.autocomplete_items.is_empty() {
             let show_ac_hint = avail_w >= 380.0
@@ -229,23 +270,51 @@ pub fn draw_shared_composer(
                     }) { mut v =>
                         v.on_click(.PickAutocomplete { item: item_str.clone() })
                         if is_user_item {
-                            let mem_opt = find_room_member(s, room.room_id, item_str)
-                            let disp_name = match mem_opt {
-                                .Some(m) if !m.display_name.trim().is_empty() => m.display_name.trim()
-                                _ => {
-                                    let empty_m: Vec<plasma.model.RoomMember> = []
-                                    resolve_member_display_name(empty_m.view_of(), item_str)
+                            let role_opt: Option<plasma.model.CustomRole> = .None
+                            let raw_tail: view str = item_str[1..]
+                            let h_cand = plasma.model.normalize_role_handle(raw_tail.to_owned())
+                            if !h_cand.is_empty() && !item_str.contains(":") {
+                                for cr in room.custom_roles {
+                                    if cr.mentionable && cr.handle == h_cand {
+                                        role_opt = .Some(cr.clone())
+                                        break
+                                    }
                                 }
                             }
-                            let av_mxc: Option<str> = match mem_opt {
-                                .Some(m) => m.avatar_mxc.clone()
-                                .None => .None
+                            if role_opt is .Some(role) {
+                                let r_cnt = match room.role_members.get_view(role.id) {
+                                    .Some(rm) => rm.len()
+                                    .None => 0u64
+                                }
+                                let r_col = color_hex(role.color_rgb, 1.0)
+                                let dot_st = v.style(ui.Style { bg: .Some(r_col), corners: .Circle, radius: 6.0 })
+                                v.rect("rdot", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: dot_st })
+                                v.text("t", ellipsize("@${role.handle}", if show_ac_hint { 20 } else { 14 }), ac_name_st)
+                                v.space()
+                                v.text(if is_sel { "hint" } else { "mxid" }, "${role.name} (${r_cnt})", ac_mxid_st)
+                            } else if item_str == "@room" {
+                                v.text("t", "@room", ac_name_st)
+                                v.space()
+                                v.text(if is_sel { "hint" } else { "mxid" }, "Notify room", ac_mxid_st)
+                            } else {
+                                let mem_opt = find_room_member(s, room.room_id, item_str)
+                                let disp_name = match mem_opt {
+                                    .Some(m) if !m.display_name.trim().is_empty() => m.display_name.trim()
+                                    _ => {
+                                        let empty_m: Vec<plasma.model.RoomMember> = []
+                                        resolve_member_display_name(empty_m.view_of(), item_str)
+                                    }
+                                }
+                                let av_mxc: Option<str> = match mem_opt {
+                                    .Some(m) => m.avatar_mxc.clone()
+                                    .None => .None
+                                }
+                                draw_clipped_avatar("av", SPACE_20, avatar_radius(SPACE_20), false, user_color(p, item_str), p.on_accent, disp_name, TYPE_MICRO, lookup_image(s, av_mxc), mut v)
+                                v.text("t", ellipsize(disp_name, if show_ac_hint { 20 } else { 14 }), ac_name_st)
+                                v.space()
+                                let mxid_cap: u64 = if !show_ac_hint { 18 } else if is_sel { 26 } else { 32 }
+                                v.text(if is_sel { "hint" } else { "mxid" }, ellipsize(item_str, mxid_cap), ac_mxid_st)
                             }
-                            draw_clipped_avatar("av", SPACE_20, avatar_radius(SPACE_20), false, user_color(p, item_str), p.on_accent, disp_name, TYPE_MICRO, lookup_image(s, av_mxc), mut v)
-                            v.text("t", ellipsize(disp_name, if show_ac_hint { 20 } else { 14 }), ac_name_st)
-                            v.space()
-                            let mxid_cap: u64 = if !show_ac_hint { 18 } else if is_sel { 26 } else { 32 }
-                            v.text(if is_sel { "hint" } else { "mxid" }, ellipsize(item_str, mxid_cap), ac_mxid_st)
                         } else {
                             let item_cap: u64 = if !show_ac_hint {
                                 28
@@ -387,10 +456,10 @@ pub fn draw_shared_composer(
             let spec = ui.FieldSpec {
                 w: .Fill,
                 h: .Hug,
-                font: .Some(ui.Font.sized(cm.body_pt, ui.FACE_REGULAR)),
+                font: .Some(ui.Font.sized(field_body_pt, ui.FACE_REGULAR)),
                 style: field_st,
-                min_h: 36.0,
-                max_h: 124.0,
+                min_h: if is_phone_composer { 40.0 } else { 36.0 },
+                max_h: if is_phone_composer { 112.0 } else { 124.0 },
             }
 
             let is_editing = !is_thread && s.editing_event_id is .Some(_)
@@ -408,28 +477,41 @@ pub fn draw_shared_composer(
 
             v.row(row_key, ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
                 if !is_thread {
-                    v.col("attach_btn", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: attach_btn_st }) { mut v =>
+                    let plus_sz: f32 = if is_phone_composer { 40.0 } else { CTRL_MD }
+                    v.col("attach_btn", ui.Box { w: .Fixed { pt: plus_sz }, h: .Fixed { pt: plus_sz }, align: .Center, justify: .Center, style: attach_btn_st }) { mut v =>
                         if can_post {
-                            v.on_click(.PickAttachmentFile)
+                            if is_phone_composer {
+                                v.on_click(.ToggleMobileComposerSheet)
+                            } else {
+                                v.on_click(.PickAttachmentFile)
+                            }
                         }
-                        v.canvas_static("clip_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
-                            paint_clip_icon(if can_post { p.text_secondary } else { p.text_muted }, 14.0, mut c)
+                        if is_phone_composer {
+                            v.canvas_static("plus_ico", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+                                paint_plus_icon(if can_post { p.text_primary } else { p.text_muted }, 18.0, mut c)
+                            }
+                        } else {
+                            v.canvas_static("clip_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                                paint_clip_icon(if can_post { p.text_secondary } else { p.text_muted }, 14.0, mut c)
+                            }
                         }
                     }
-                    v.col("poll_btn", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: attach_btn_st }) { mut v =>
-                        if can_post {
-                            v.on_click(.OpenCreatePoll)
+                    if !is_phone_composer {
+                        v.col("poll_btn", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: attach_btn_st }) { mut v =>
+                            if can_post {
+                                v.on_click(.OpenCreatePoll)
+                            }
+                            v.canvas_static("poll_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                                paint_poll_icon(if can_post { p.text_secondary } else { p.text_muted }, 14.0, mut c)
+                            }
                         }
-                        v.canvas_static("poll_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
-                            paint_poll_icon(if can_post { p.text_secondary } else { p.text_muted }, 14.0, mut c)
-                        }
-                    }
-                    v.col("event_btn", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: attach_btn_st }) { mut v =>
-                        if can_post {
-                            v.on_click(.OpenCreateEvent { room_id: room.room_id.clone() })
-                        }
-                        v.canvas_static("cal_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
-                            paint_calendar_icon(if can_post { p.text_secondary } else { p.text_muted }, 14.0, mut c)
+                        v.col("event_btn", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: attach_btn_st }) { mut v =>
+                            if can_post {
+                                v.on_click(.OpenCreateEvent { room_id: room.room_id.clone() })
+                            }
+                            v.canvas_static("cal_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                                paint_calendar_icon(if can_post { p.text_secondary } else { p.text_muted }, 14.0, mut c)
+                            }
                         }
                     }
                 }
@@ -532,35 +614,49 @@ pub fn draw_shared_composer(
                 } else {
                     "Send"
                 }
-                v.button_box(send_key, submit_lbl, .Hug, .Fixed { pt: CTRL_MD }, if can_post { send_btn_st } else { send_btn_disabled_st }, submit_msg)
+                if is_phone_composer {
+                    v.col(send_key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: phone_send_st }) { mut v =>
+                        if can_post {
+                            v.on_click(submit_msg)
+                        }
+                        v.canvas_static("send_up_ico", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+                            paint_send_up_icon(if phone_send_ready { p.on_accent } else { p.text_muted }, 18.0, mut c)
+                        }
+                    }
+                } else {
+                    v.button_box(send_key, submit_lbl, .Hug, .Fixed { pt: CTRL_MD }, if can_post { send_btn_st } else { send_btn_disabled_st }, submit_msg)
+                }
             }
         }
 
-        // Compact keyboard hints + encryption status strip
-        v.row("composer_foot", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
-            if show_kbd_hints {
-                v.text("kbd_hint", "Enter send · Shift+Enter newline · Up edit last", hint_txt_st)
-            }
-            v.space()
-            if !room.bridge_name.is_empty() && room.is_encrypted {
-                v.row("enc_note", ui.Box { w: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
-                    v.canvas_static("br_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
-                        paint_bridge_icon(p.amber, 12.0, mut c)
-                    }
-                    let bn = "Encrypted to "
-                    bn.push(ellipsize(room.bridge_name, 16))
-                    bn.push(" bridge")
-                    v.text("enc_txt", bn, enc_warn_st)
+        // Compact keyboard hints + encryption status strip (omitted on iPhone to preserve vertical chat height;
+        // room header lock icon + per-message warning shields communicate E2EE state cleanly).
+        if !is_phone_composer {
+            v.row("composer_foot", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                if show_kbd_hints {
+                    v.text("kbd_hint", "Enter send · Shift+Enter newline · Up edit last", hint_txt_st)
                 }
-            } else if room.is_encrypted {
-                v.row("enc_note", ui.Box { w: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
-                    v.canvas_static("lk_ico", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
-                        paint_lock_icon(p.emerald, 10.0, mut c)
+                v.space()
+                if !room.bridge_name.is_empty() && room.is_encrypted {
+                    v.row("enc_note", ui.Box { w: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                        v.canvas_static("br_ico", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                            paint_bridge_icon(p.amber, 12.0, mut c)
+                        }
+                        let bn = "Encrypted to "
+                        bn.push(ellipsize(room.bridge_name, 16))
+                        bn.push(" bridge")
+                        v.text("enc_txt", bn, enc_warn_st)
                     }
-                    v.text("enc_txt", "End-to-end encrypted", enc_ok_st)
+                } else if room.is_encrypted {
+                    v.row("enc_note", ui.Box { w: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                        v.canvas_static("lk_ico", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+                            paint_lock_icon(p.emerald, 10.0, mut c)
+                        }
+                        v.text("enc_txt", "End-to-end encrypted", enc_ok_st)
+                    }
+                } else {
+                    v.text("enc_txt", "Not encrypted", enc_warn_st)
                 }
-            } else {
-                v.text("enc_txt", "Not encrypted", enc_warn_st)
             }
         }
 

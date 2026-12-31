@@ -1,0 +1,55 @@
+namespace plasma.ui_core
+
+/// Authoritative surface visibility shared across Desktop, iOS, and Android.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum VisibleSurface {
+    ConversationMain
+    Thread
+    Other
+}
+
+/// Authoritative post-present visibility observation used by `pkg/ui_bridge` and hosts to govern
+/// automatic read receipts and active-room notification suppression.
+///
+/// Safety invariant (fail-closed):
+/// - Missing layout observation (`layout_observed == false`) NEVER permits automatic read receipts.
+/// - Any covering modal/sheet (`overlay_open == true`) NEVER permits automatic read receipts or suppression.
+/// - Backgrounded state (`app_foreground == false`) NEVER permits automatic read receipts or suppression.
+@derive(Eq, Show)
+pub struct VisibilityReport {
+    pub app_foreground: bool = true
+    pub account_id: str = ""
+    pub visible_surface: VisibleSurface = .Other
+    pub visible_room_id: Option<str> = .None
+    pub presented_scroll_gen: u64 = 0
+    pub layout_observed: bool = false
+    pub overlay_open: bool = false
+    pub at_bottom: bool = false
+    pub latest_visible_event_id: Option<str> = .None
+}
+
+/// Returns true iff automatic read receipts are permitted for `rep`.
+pub fn visibility_allows_auto_read(rep: VisibilityReport) -> bool {
+    rep.app_foreground
+        && rep.layout_observed
+        && !rep.overlay_open
+        && (rep.visible_surface is .ConversationMain)
+        && rep.visible_room_id.is_some()
+        && rep.at_bottom
+        && rep.latest_visible_event_id.is_some()
+}
+
+/// Returns true iff local notifications for `room_id` should be suppressed because the user is
+/// actively viewing that room in the foreground without an obscuring modal/sheet.
+pub fn visibility_suppresses_notification(rep: VisibilityReport, room_id: str) -> bool {
+    if !rep.app_foreground || rep.overlay_open || room_id.is_empty() {
+        return false
+    }
+    if !(rep.visible_surface is .ConversationMain | .Thread) {
+        return false
+    }
+    match rep.visible_room_id {
+        .Some(vrid) => vrid == room_id
+        .None => false
+    }
+}

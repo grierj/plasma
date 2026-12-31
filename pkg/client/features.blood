@@ -425,6 +425,35 @@ pub fn PlasmaEngine.save_custom_roles(mut e: PlasmaEngine, room_id: str, roles: 
     }) catch { err => fail Error.Store { err } }
 }
 
+pub fn PlasmaEngine.save_role_members(mut e: PlasmaEngine, room_id: str, role_id: str, members: [str])
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let .Some(mgr) = e.e2ee else { fail .NotLoggedIn }
+    let rid = role_id.trim()
+    if rid.is_empty() { fail Error.InvalidState { message: "Missing role_id" } }
+    let encoded = plasma.model.encode_role_members(members)
+    if encoded.len() > plasma.model.MAX_ROLE_MEMBERS_BYTES {
+        fail Error.InvalidState { message: "Role roster exceeds 32 KiB Matrix state limit" }
+    }
+    let ev_id = plasma.matrix.send_state_event(mut e.mc, room_id, plasma.model.EVENT_ROLE_MEMBERS, rid, encoded) catch {
+        err => fail Error.Matrix { err }
+    }
+    let parsed = plasma.model.decode_role_members(encoded)
+    if parsed.is_empty() {
+        e.store.delete_role_members(room_id, rid) catch { err => fail Error.Store { err } }
+    } else {
+        e.store.save_role_members(room_id, rid, ev_id, parsed.view_of()) catch { err => fail Error.Store { err } }
+    }
+    e.store.append_audit_entry(plasma.model.AuditLogEntry {
+        event_id: ev_id,
+        room_id: room_id.clone(),
+        actor: mgr.user_id.clone(),
+        action: "role_members",
+        target: rid,
+        detail: "Updated role roster (${parsed.len()} members)",
+        ts: now_ms(),
+    }) catch { err => fail Error.Store { err } }
+}
+
 pub fn PlasmaEngine.save_role_template(mut e: PlasmaEngine, template: plasma.model.SpaceRoleTemplate)
     needs { std.sys.Fs } fails { Error } {
     let roles_json = plasma.model.encode_custom_roles(template.roles)
@@ -1494,6 +1523,84 @@ pub fn PlasmaEngine.save_personal_groups(
     e.store.set_account_data("", plasma.model.ACCOUNT_DATA_PERSONAL_GROUPS, encoded) catch {
         err => fail Error.Store { err }
     }
+}
+
+pub fn PlasmaEngine.save_mobile_pins(
+    mut e: PlasmaEngine,
+    pins: plasma.model.MobilePins,
+) needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(_mgr) = e.e2ee else { fail .NotLoggedIn }
+    if pins.version > plasma.model.MOBILE_PINS_SCHEMA_VERSION {
+        fail Error.InvalidState { message: "Refusing to overwrite newer mobile_pins schema version" }
+    }
+    let encoded = plasma.model.encode_mobile_pins(pins)
+    plasma.matrix.set_account_data(mut e.mc, plasma.model.ACCOUNT_DATA_MOBILE_PINS, encoded) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.set_account_data("", plasma.model.ACCOUNT_DATA_MOBILE_PINS, encoded) catch {
+        err => fail Error.Store { err }
+    }
+}
+
+pub fn PlasmaEngine.save_conversation_views(
+    mut e: PlasmaEngine,
+    doc: plasma.model.ConversationViewDocument,
+) needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(_mgr) = e.e2ee else { fail .NotLoggedIn }
+    if doc.version > plasma.model.CONVERSATION_VIEWS_SCHEMA_VERSION {
+        fail Error.InvalidState { message: "Refusing to overwrite newer dev.plasmahq.views schema version" }
+    }
+    // Guard against stale queued writes clobbering a newer-schema document received from another device.
+    let stored_raw = e.store.get_account_data("", plasma.model.ACCOUNT_DATA_CONVERSATION_VIEWS) catch { err => fail Error.Store { err } }
+    if stored_raw is .Some(raw) {
+        let cur_doc = plasma.model.decode_conversation_views(raw)
+        if cur_doc.version > plasma.model.CONVERSATION_VIEWS_SCHEMA_VERSION {
+            fail Error.InvalidState { message: "Refusing to overwrite stored v${cur_doc.version} dev.plasmahq.views with v${doc.version}" }
+        }
+    }
+    let encoded = plasma.model.encode_conversation_views(doc)
+    plasma.matrix.set_account_data(mut e.mc, plasma.model.ACCOUNT_DATA_CONVERSATION_VIEWS, encoded) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.set_account_data("", plasma.model.ACCOUNT_DATA_CONVERSATION_VIEWS, encoded) catch {
+        err => fail Error.Store { err }
+    }
+}
+
+pub fn PlasmaEngine.save_recommended_view(
+    mut e: PlasmaEngine,
+    space_id: str,
+    rec: plasma.model.RecommendedView,
+) needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(_mgr) = e.e2ee else { fail .NotLoggedIn }
+    let rid = rec.id.trim()
+    if space_id.trim().is_empty() || rid.is_empty() {
+        fail Error.InvalidState { message: "Missing space_id or recommendation id" }
+    }
+    let encoded = plasma.model.encode_recommended_view(rec)
+    let ev_id = plasma.matrix.send_state_event(mut e.mc, space_id, plasma.model.EVENT_RECOMMENDED_VIEWS, rid, encoded) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.upsert_recommended_view(plasma.store.StoredRecommendedView {
+        space_id: space_id.clone(),
+        rec_id: rid,
+        event_id: ev_id,
+        content_json: encoded,
+    }) catch { err => fail Error.Store { err } }
+}
+
+pub fn PlasmaEngine.delete_recommended_view(
+    mut e: PlasmaEngine,
+    space_id: str,
+    rec_id: str,
+) needs { http.Client, std.sys.Fs } fails { Error } {
+    let .Some(_mgr) = e.e2ee else { fail .NotLoggedIn }
+    let rid = rec_id.trim()
+    if space_id.trim().is_empty() || rid.is_empty() { return }
+    let _ = plasma.matrix.send_state_event(mut e.mc, space_id, plasma.model.EVENT_RECOMMENDED_VIEWS, rid, "{}") catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.delete_recommended_view(space_id, rid) catch { err => fail Error.Store { err } }
 }
 
 pub fn PlasmaEngine.send_sticker(

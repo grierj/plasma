@@ -1,0 +1,967 @@
+namespace plasma.ui_mobile
+
+priv fn on_mobile_composer_change(move ch: ui.FieldChange) -> MobileMsg {
+    .ComposerChanged(move ch)
+}
+
+priv fn on_mobile_thread_composer_change(move ch: ui.FieldChange) -> MobileMsg {
+    .ThreadComposerChanged(move ch)
+}
+
+priv fn find_mobile_room_index(snap: plasma.model.UiSnapshot, room_id: str) -> Option<u64> {
+    for i in 0..snap.rooms.len() {
+        if snap.rooms[i].room_id == room_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mobile_me_id(snap: plasma.model.UiSnapshot) -> str {
+    match snap.session {
+        .Some(sess) => sess.user_id.clone()
+        .None => ""
+    }
+}
+
+priv fn mobile_body_pt(prefs: plasma.model.UiPrefs, st: MobileStyle) -> f32 {
+    let base = if prefs.message_font_size <= 0.0 { 15.0 } else { prefs.message_font_size }
+    if base < 15.0 { st.body_pt } else if base > 20.0 { 20.0 } else { base }
+}
+
+priv fn mobile_msg_row_pad_y(prefs: plasma.model.UiPrefs) -> f32 {
+    match prefs.density {
+        "compact" => 3.0
+        "cozy" => 8.0
+        _ => 5.0
+    }
+}
+
+/// Shared per-frame style table hoisted out of `draw_mobile_message_row` (cuts ~16 style allocations per row -> 1 per frame).
+@derive(Copy)
+priv struct MobileMsgStyles {
+    row_plain: ui.StyleId
+    row_plain_grouped: ui.StyleId
+    row_mention: ui.StyleId
+    row_mention_grouped: ui.StyleId
+    row_flash: ui.StyleId
+    row_flash_grouped: ui.StyleId
+    mention_rail: ui.StyleId
+    flash_rail: ui.StyleId
+    time: ui.StyleId
+    body: ui.StyleId
+    body_redacted: ui.StyleId
+    meta: ui.StyleId
+    warn_pill: ui.StyleId
+    warn_txt: ui.StyleId
+    err: ui.StyleId
+    more: ui.StyleId
+    more_txt: ui.StyleId
+    quote: ui.StyleId
+    quote_rail: ui.StyleId
+    quote_nm: ui.StyleId
+    quote_txt: ui.StyleId
+    card: ui.StyleId
+    card_title: ui.StyleId
+    thread_pill: ui.StyleId
+    thread_txt: ui.StyleId
+}
+
+priv fn make_mobile_msg_styles(p: MobilePalette, body_pt: f32, pad_y: f32, mut v: ui.View<MobileMsg>) -> MobileMsgStyles {
+    let gpad = pad_y * 0.65
+    MobileMsgStyles {
+        row_plain: v.style(ui.Style { bg: .None, pressed_bg: .Some(p.pressed_bg), radius: 10.0, pad: ui.Insets.xy(10.0, pad_y) }),
+        row_plain_grouped: v.style(ui.Style { bg: .None, pressed_bg: .Some(p.pressed_bg), radius: 10.0, pad: ui.Insets.xy(10.0, gpad) }),
+        row_mention: v.style(ui.Style { bg: .Some(p.amber_tint), pressed_bg: .Some(p.pressed_bg), radius: 10.0, pad: ui.Insets.xy(10.0, pad_y) }),
+        row_mention_grouped: v.style(ui.Style { bg: .Some(p.amber_tint), pressed_bg: .Some(p.pressed_bg), radius: 10.0, pad: ui.Insets.xy(10.0, gpad) }),
+        row_flash: v.style(ui.Style { bg: .Some(p.accent_tint), pressed_bg: .Some(p.pressed_bg), radius: 10.0, pad: ui.Insets.xy(10.0, pad_y) }),
+        row_flash_grouped: v.style(ui.Style { bg: .Some(p.accent_tint), pressed_bg: .Some(p.pressed_bg), radius: 10.0, pad: ui.Insets.xy(10.0, gpad) }),
+        mention_rail: v.style(ui.Style { bg: .Some(p.amber), corners: .Capsule, radius: 2.0 }),
+        flash_rail: v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule, radius: 2.0 }),
+        time: v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) }),
+        body: v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(body_pt, ui.FACE_REGULAR) }),
+        body_redacted: v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(body_pt, ui.FACE_REGULAR) }),
+        meta: v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }),
+        warn_pill: v.style(ui.Style { bg: .Some(p.coral_tint), border_w: 1.0, border: .Some(p.coral.with_alpha(0.6)), corners: .Capsule, radius: 8.0, pad: ui.Insets.xy(6.0, 2.0) }),
+        warn_txt: v.style(ui.Style { color: .Some(p.coral), font: ui.Font.sized(10.5, ui.FACE_BOLD) }),
+        err: v.style(ui.Style { color: .Some(p.coral), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) }),
+        more: v.style(ui.Style { bg: .None, pressed_bg: .Some(p.pressed_bg), radius: 8.0, pad: ui.Insets.xy(8.0, 4.0) }),
+        more_txt: v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(12.5, ui.FACE_BOLD) }),
+        quote: v.style(ui.Style { bg: .Some(p.surface), pressed_bg: .Some(p.pressed_bg), border_w: 1.0, border: .Some(p.border), radius: 10.0, pad: ui.Insets.xy(10.0, 6.0) }),
+        quote_rail: v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule, radius: 2.0 }),
+        quote_nm: v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(12.0, ui.FACE_BOLD) }),
+        quote_txt: v.style(ui.Style { color: .Some(p.text_secondary), font: ui.Font.sized(12.5, ui.FACE_REGULAR) }),
+        card: v.style(ui.Style { bg: .Some(p.elevated), pressed_bg: .Some(p.pressed_bg), border_w: 1.0, border: .Some(p.border), radius: 12.0, pad: ui.Insets.all(10.0) }),
+        card_title: v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }),
+        thread_pill: v.style(ui.Style { bg: .Some(p.accent_tint), pressed_bg: .Some(p.pressed_bg), border_w: 1.0, border: .Some(p.accent.with_alpha(0.35)), corners: .Capsule, radius: 12.0, pad: ui.Insets.xy(10.0, 4.0) }),
+        thread_txt: v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) }),
+    }
+}
+
+/// Shared zero-clone mobile message row used by Conversation and Thread screens.
+/// Enforces shared `plasma.ui_core` trust anomalies, poll disclosure, media encryption labels, and link preview privacy.
+priv fn draw_mobile_message_row(
+    key: str,
+    idx: u64,
+    room: plasma.model.RoomSummary,
+    item: plasma.model.TimelineItem,
+    grouped: bool,
+    thread_ctx_root: Option<str>,
+    me_id: str,
+    pane_w: f32,
+    prefs: plasma.model.UiPrefs,
+    image_ids: Map<str, ui.ImageId>,
+    meta: MobileFrameMeta,
+    p: MobilePalette,
+    ms: MobileMsgStyles,
+    mut v: ui.View<MobileMsg>,
+) {
+    let room_id = room.room_id
+    let in_thread = thread_ctx_root.is_some()
+    let is_mention = plasma.ui_core.item_mentions_user(item, me_id)
+    let is_flash = meta.flash_event_id == .Some(item.event_id.clone())
+    let trust_badge = plasma.ui_core.message_trust_badge(room, item)
+    let sender_name = if item.sender_name.is_empty() { item.sender.clone() } else { item.sender_name.clone() }
+    let av_img = lookup_mobile_image(image_ids, item.sender_avatar)
+    let ts_str = mobile_format_clock_time(item.origin_server_ts)
+    let max_chars_title: u64 = if pane_w < 380.0 { 16 } else { 22 }
+
+    let row_st = if is_flash {
+        if grouped { ms.row_flash_grouped } else { ms.row_flash }
+    } else if is_mention {
+        if grouped { ms.row_mention_grouped } else { ms.row_mention }
+    } else {
+        if grouped { ms.row_plain_grouped } else { ms.row_plain }
+    }
+    let mention_rail_st = if is_flash { ms.flash_rail } else { ms.mention_rail }
+    let sender_st = v.style(ui.Style {
+        color: .Some(mobile_avatar_color(item.sender)),
+        font: ui.Font.sized(14.0, ui.FACE_BOLD),
+    })
+    let time_st = ms.time
+    let body_st = if item.redacted { ms.body_redacted } else { ms.body }
+    let meta_st = ms.meta
+    let warn_pill_st = ms.warn_pill
+    let warn_txt_st = ms.warn_txt
+    let err_st = ms.err
+    let more_st = ms.more
+    let more_txt = ms.more_txt
+    let quote_st = ms.quote
+    let quote_rail_st = ms.quote_rail
+    let quote_nm_st = ms.quote_nm
+    let quote_txt_st = ms.quote_txt
+    let card_st = ms.card
+    let card_title_st = ms.card_title
+    let thread_pill_st = ms.thread_pill
+    let thread_txt_st = ms.thread_txt
+
+    v.row_at(key, idx, ui.Box { w: .Fill, align: .Start, gap: 8.0, style: row_st }) { mut v =>
+        if !item.redacted {
+            v.on_right_click(.OpenSheet {
+                sheet: .MessageActions {
+                    room_id: room_id.clone(),
+                    event_id: item.event_id.clone(),
+                    thread_root_id: thread_ctx_root.clone(),
+                },
+            })
+        }
+        if is_mention || is_flash {
+            v.rect("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 32.0 }, style: mention_rail_st })
+        }
+        if grouped {
+            v.spacer("av_sp", .Fixed { pt: 32.0 }, .Fixed { pt: 1.0 })
+        } else {
+            draw_mobile_avatar("av", 32.0, 16.0, true, mobile_avatar_color(item.sender), hex_color(0xffffff, 1.0), sender_name, av_img, mut v)
+        }
+
+        v.col("mc", ui.Box { w: .Fill, min_w: 0.0, gap: 4.0 }) { mut v =>
+            if !grouped {
+                v.row("mh", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("sn", mobile_ellipsize(sender_name, max_chars_title), sender_st)
+                    if !ts_str.is_empty() {
+                        v.text("ts", ts_str, time_st)
+                    }
+                    if item.edited {
+                        v.text("ed", "(edited)", time_st)
+                    }
+                    if item.pinned {
+                        v.canvas("pn", ui.Size.new(12.0, 12.0)) { mut c, _r =>
+                            paint_pin_icon(p.amber, 12.0, mut c)
+                        }
+                    }
+                    v.space()
+                    if !item.redacted {
+                        v.row("act", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: more_st }) { mut v =>
+                            v.on_click(.OpenSheet {
+                                sheet: .MessageActions {
+                                    room_id: room_id.clone(),
+                                    event_id: item.event_id.clone(),
+                                    thread_root_id: thread_ctx_root.clone(),
+                                },
+                            })
+                            v.text("d", "···", more_txt)
+                        }
+                    }
+                }
+            }
+
+            // Contextual E2EE anomaly warning (from shared `plasma.ui_core.message_trust_badge`)
+            match trust_badge {
+                .UnencryptedInEncryptedRoom => {
+                    v.row("tr_w", ui.Box { w: .Hug, h: .Hug, align: .Center, style: warn_pill_st }) { mut v =>
+                        v.text("t", "Sent unencrypted in encrypted room", warn_txt_st)
+                    }
+                }
+                .BlacklistedSender => {
+                    v.row("tr_w", ui.Box { w: .Hug, h: .Hug, align: .Center, style: warn_pill_st }) { mut v =>
+                        v.text("t", "Untrusted / blacklisted device", warn_txt_st)
+                    }
+                }
+                .None => {}
+            }
+
+            // Validated `@role` mention pills (colored by role definition, neutral fallback for deleted roles)
+            if !item.redacted && !item.role_mentions.is_empty() {
+                v.row("role_pills", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                    let cap_rm = if item.role_mentions.len() > 4u64 { 4u64 } else { item.role_mentions.len() }
+                    for rmi in 0u64..cap_rm {
+                        let rm = item.role_mentions[rmi]
+                        let col = p.accent
+                        for cr in room.custom_roles {
+                            if cr.id == rm.id {
+                                col = hex_color(cr.color_rgb, 1.0)
+                                break
+                            }
+                        }
+                        let pill_st = v.style(ui.Style {
+                            bg: .Some(col.with_alpha(0.16)),
+                            border_w: 1.0,
+                            border: .Some(col.with_alpha(0.55)),
+                            corners: .Capsule,
+                            radius: 10.0,
+                            pad: ui.Insets.xy(8.0, 2.0),
+                        })
+                        let pill_txt = v.style(ui.Style {
+                            color: .Some(col),
+                            font: ui.Font.sized(11.5, ui.FACE_BOLD),
+                        })
+                        v.row_at("rp", rmi, ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
+                            v.text("t", "@${mobile_ellipsize(rm.handle, 20)}", pill_txt)
+                        }
+                    }
+                }
+            }
+
+            // Reply quote bar
+            if item.reply_to is .Some(rep) {
+                v.row("rep", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: quote_st }) { mut v =>
+                    v.on_click(.JumpToEvent { room_id: room_id.clone(), event_id: rep.event_id.clone() })
+                    v.rect("qr", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 26.0 }, style: quote_rail_st })
+                    v.col("qm", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                        let rsn = if rep.sender_name.is_empty() { rep.sender.clone() } else { rep.sender_name.clone() }
+                        v.text("rn", mobile_ellipsize(rsn, 22), quote_nm_st)
+                        v.text("rp", mobile_ellipsize(rep.preview, 44), quote_txt_st)
+                    }
+                }
+            }
+
+            // Message content by kind
+            if item.redacted || (item.kind is .Redacted) {
+                v.text_box("bd", "Message deleted", .Fill, .Hug, meta_st)
+            } else if item.kind is .EncryptedPending {
+                v.text_box("bd", "Decrypting message…", .Fill, .Hug, meta_st)
+            } else if item.kind is .DecryptionFailed {
+                v.text_box("bd", "Unable to decrypt message (waiting for room key)", .Fill, .Hug, err_st)
+            } else if item.kind is .Image {
+                let m_opt = item.media
+                let fname = match m_opt {
+                    .Some(mi) if !mi.filename.is_empty() => mi.filename.clone()
+                    _ => if item.body.is_empty() { "Image" } else { item.body.clone() }
+                }
+                let mxc = match m_opt {
+                    .Some(mi) => mi.url.clone()
+                    .None => ""
+                }
+                let img_opt: Option<ui.ImageId> = if mxc.is_empty() { .None } else { image_ids.get_cloned(mxc) }
+                let max_img_w = std.num.min<f32>(260.0, std.num.max<f32>(160.0, pane_w - 86.0))
+                if img_opt is .Some(img_id) {
+                    let iw: f32 = match m_opt {
+                        .Some(mi) if mi.w > 0u32 && mi.h > 0u32 => {
+                            let ratio = mi.w.to_f32() / mi.h.to_f32()
+                            let h_cand = max_img_w / ratio
+                            if h_cand > 240.0 { 240.0 * ratio } else { max_img_w }
+                        }
+                        _ => max_img_w
+                    }
+                    let ih: f32 = match m_opt {
+                        .Some(mi) if mi.w > 0u32 && mi.h > 0u32 => {
+                            let ratio = mi.w.to_f32() / mi.h.to_f32()
+                            let h_cand = max_img_w / ratio
+                            if h_cand > 240.0 { 240.0 } else if h_cand < 96.0 { 96.0 } else { h_cand }
+                        }
+                        _ => 170.0
+                    }
+                    let img_wrap_st = v.style(ui.Style { bg: .Some(p.surface), radius: 12.0, border_w: 1.0, border: .Some(p.border) })
+                    v.col("img_card", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: ih }, style: img_wrap_st }) { mut v =>
+                        v.on_click(.OpenImageLightbox { mxc_uri: mxc, filename: fname })
+                        v.image("pic", ui.Size { w: iw, h: ih }, img_id)
+                    }
+                } else {
+                    let is_enc_img = plasma.ui_core.media_is_encrypted(item)
+                    v.row("img_ph", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: card_st }) { mut v =>
+                        if !mxc.is_empty() {
+                            v.on_click(.OpenImageLightbox { mxc_uri: mxc, filename: fname.clone() })
+                        }
+                        v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                            v.text("t", mobile_ellipsize(fname, 28), card_title_st)
+                            v.text("s", if is_enc_img { "Encrypted image · Tap to view" } else { "Image · Tap to view" }, meta_st)
+                        }
+                    }
+                }
+            } else if item.kind is .File | .Audio | .Video {
+                let fname = match item.media {
+                    .Some(mi) if !mi.filename.is_empty() => mi.filename.clone()
+                    _ => if item.body.is_empty() { "Attachment" } else { item.body.clone() }
+                }
+                let kind_lbl = match item.kind {
+                    .Audio => "Audio message"
+                    .Video => "Video attachment"
+                    _ => "File attachment"
+                }
+                v.row("file_c", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: card_st }) { mut v =>
+                    v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                        v.text("t", mobile_ellipsize(fname, 30), card_title_st)
+                        v.text("s", kind_lbl, meta_st)
+                    }
+                }
+            } else if item.poll is .Some(pv) {
+                let show_counts = plasma.ui_core.poll_should_show_counts(pv)
+                v.col("poll_c", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                    v.text("lbl", if show_counts { "POLL" } else { "POLL · RESULTS HIDDEN" }, quote_nm_st)
+                    v.text_box("q", pv.question, .Fill, .Hug, card_title_st)
+                    for oi in 0..pv.options.len() {
+                        let opt = pv.options[oi]
+                        v.row_at("po", oi, ui.Box { w: .Fill, align: .Center }) { mut v =>
+                            v.text("l", mobile_ellipsize(opt.text, 28), body_st)
+                            v.space()
+                            if show_counts {
+                                v.text("c", "${opt.voters.len()}", meta_st)
+                            }
+                        }
+                    }
+                }
+            } else if item.calendar_event is .Some(ev) {
+                v.col("ev_c", ui.Box { w: .Fill, gap: 4.0, style: card_st }) { mut v =>
+                    v.text("lbl", "EVENT", quote_nm_st)
+                    v.text_box("t", ev.title, .Fill, .Hug, card_title_st)
+                    if !ev.location.is_empty() {
+                        v.text("loc", mobile_ellipsize(ev.location, 34), meta_st)
+                    }
+                }
+            } else {
+                let display_body = if item.kind is .Emote {
+                    "* ${sender_name} ${item.body}"
+                } else {
+                    item.body.clone()
+                }
+                v.text_box("bd", display_body, .Fill, .Hug, body_st)
+            }
+
+            // Rich Link Preview card gated by shared `plasma.ui_core.message_link_preview_decision`
+            if item.link_preview is .Some(lp) && !lp.title.is_empty() {
+                let lp_dec = plasma.ui_core.message_link_preview_decision(prefs, room_id, item, false, false, true)
+                if lp_dec is .ShowCard {
+                    v.col("lp_c", ui.Box { w: .Fill, gap: 3.0, style: card_st }) { mut v =>
+                        if prefs.clickable_urls && !lp.url.is_empty() {
+                            v.on_click(.OpenUrl { url: lp.url.clone() })
+                        }
+                        if !lp.site_name.is_empty() {
+                            v.text("sn", mobile_ellipsize(lp.site_name, 26), quote_nm_st)
+                        }
+                        v.text_box("tt", mobile_ellipsize(lp.title, 72), .Fill, .Hug, card_title_st)
+                        if !lp.description.is_empty() {
+                            v.text_box("ds", mobile_ellipsize(lp.description, 100), .Fill, .Hug, meta_st)
+                        }
+                    }
+                }
+            }
+
+            // Reactions row (capped cleanly to 5 visible chips per row so zero horizontal clipping)
+            if !item.reactions.is_empty() {
+                let max_r = if item.reactions.len() > 5u64 { 5u64 } else { item.reactions.len() }
+                v.row("reacts", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                    for ri in 0u64..max_r {
+                        let rc = item.reactions[ri]
+                        let r_st = v.style(ui.Style {
+                            bg: .Some(if rc.reacted_by_me { p.accent_tint } else { p.surface }),
+                            pressed_bg: .Some(p.pressed_bg),
+                            border_w: 1.0,
+                            border: .Some(if rc.reacted_by_me { p.accent } else { p.border }),
+                            corners: .Capsule,
+                            radius: 12.0,
+                            pad: ui.Insets.xy(8.0, 3.0),
+                        })
+                        let r_txt = v.style(ui.Style {
+                            color: .Some(if rc.reacted_by_me { p.accent } else { p.text_secondary }),
+                            font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+                        })
+                        v.row_at("rx", ri, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, style: r_st }) { mut v =>
+                            v.on_click(.ToggleReaction { room_id: room_id.clone(), event_id: item.event_id.clone(), emoji: rc.key.clone() })
+                            v.text("t", "${rc.key} ${rc.count}", r_txt)
+                        }
+                    }
+                }
+            }
+
+            // Thread reply pill
+            if !in_thread && item.thread_reply_count > 0 {
+                let rep_lbl = if item.thread_reply_count == 1u64 { "1 reply →" } else { "${item.thread_reply_count} replies →" }
+                v.row("thr_pill", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 5.0, style: thread_pill_st }) { mut v =>
+                    v.on_click(.OpenThread { room_id: room_id.clone(), root_event_id: item.event_id.clone() })
+                    v.canvas("ri", ui.Size.new(12.0, 12.0)) { mut c, _r =>
+                        paint_reply_icon(p.accent, 12.0, mut c)
+                    }
+                    v.text("l", rep_lbl, thread_txt_st)
+                }
+            }
+
+            // Delivery status
+            if item.send_failed || (item.delivery_status is .Failed) {
+                v.text("st", "Failed to send", err_st)
+            } else if item.pending_local_echo || (item.delivery_status is .Sending) {
+                v.text("st", "Sending…", time_st)
+            }
+        }
+    }
+}
+
+/// Dedicated Mobile Composer Bar (44pt HIG / 48dp Material hit targets, `@role`/`@user` autocomplete, keyboard-dismissing Send).
+pub fn draw_mobile_composer(
+    room: plasma.model.RoomSummary,
+    is_thread: bool,
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    image_ids: Map<str, ui.ImageId>,
+    active_field: ui.TextField,
+    meta: MobileFrameMeta,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let st = nav.style
+    let me_id = mobile_me_id(snap)
+    let can_post = room.power_levels.can_send_message(me_id)
+    let has_draft = !active_field.value.trim().is_empty()
+    let has_staged = !is_thread && meta.staged_attachment_name.is_some()
+    let is_editing = !is_thread && meta.editing_event_id.is_some()
+    let can_send = can_post && (has_draft || has_staged || is_editing)
+
+    let outer_key = if is_thread { "m_tcomp_outer" } else { "m_comp_outer" }
+    let row_key = if is_thread { "m_tcomp_row" } else { "m_comp_row" }
+    let input_key = if is_thread { "m_thread_input" } else { "m_composer_input" }
+
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let outer_st = v.style(ui.Style {
+        bg: .Some(p.bg),
+        pad: ui.Insets { left: 10.0, right: 10.0, top: 8.0, bottom: 8.0, specified: true },
+    })
+    let ctx_bar_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let rail_st = v.style(ui.Style {
+        bg: .Some(if is_editing { p.amber } else { p.accent }),
+        corners: .Capsule,
+        radius: 2.0,
+    })
+    let ctx_lbl_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+    })
+    let cancel_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        pressed_bg: .Some(p.pressed_bg),
+        corners: .Capsule,
+        radius: 12.0,
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+    let cancel_txt = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(12.0, ui.FACE_BOLD),
+    })
+    let plus_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        corners: .Circle,
+        radius: st.min_touch_pt * 0.5,
+    })
+    let send_st = v.style(ui.Style {
+        bg: .Some(if can_send { p.accent } else { p.elevated }),
+        pressed_bg: .Some(if can_send { p.accent.with_alpha(0.82) } else { p.pressed_bg }),
+        border_w: if can_send { 0.0 } else { 1.0 },
+        border: if can_send { .None } else { .Some(p.border) },
+        corners: .Circle,
+        radius: st.min_touch_pt * 0.5,
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(p.input_bg),
+        border_w: 1.0,
+        border: .Some(if has_draft || is_editing { p.accent } else { p.border }),
+        radius: 22.0,
+        pad: ui.Insets.xy(14.0, 10.0),
+        color: .Some(p.text_primary),
+        caret_ink: .Some(p.accent),
+        font: ui.Font.sized(16.0, ui.FACE_REGULAR),
+    })
+    let typing_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+    })
+
+    let placeholder = if !can_post {
+        "Read-only room"
+    } else if is_thread {
+        "Reply in thread…"
+    } else if room.kind is .DirectMessage {
+        "Message ${mobile_ellipsize(room.name, 18)}"
+    } else {
+        "Message #${mobile_ellipsize(room.name, 18)}"
+    }
+
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Hug,
+        font: .Some(ui.Font.sized(16.0, ui.FACE_REGULAR)),
+        style: field_st,
+        min_h: st.min_touch_pt,
+        max_h: 116.0,
+    }
+
+    v.rect("m_comp_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+    v.col(outer_key, ui.Box { w: .Fill, gap: 6.0, style: outer_st }) { mut v =>
+        // Touch-friendly typed `@role`, `@user`, `@room`, `#channel`, and `/` autocomplete strip
+        if can_post {
+            let ac_opts = plasma.ui_core.compute_typed_autocomplete(snap, .Some(room.room_id.clone()), me_id, active_field.value, 5u64)
+            if !ac_opts.is_empty() {
+                let ac_card_st = v.style(ui.Style {
+                    bg: .Some(p.elevated),
+                    border_w: 1.0,
+                    border: .Some(p.border),
+                    radius: 14.0,
+                    pad: ui.Insets.all(6.0),
+                })
+                let ac_row_st = v.style(ui.Style {
+                    bg: .None,
+                    pressed_bg: .Some(p.pressed_bg),
+                    radius: 10.0,
+                    pad: ui.Insets.xy(10.0, 8.0),
+                })
+                let ac_title_st = v.style(ui.Style {
+                    color: .Some(p.text_primary),
+                    font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD),
+                })
+                let ac_sub_st = v.style(ui.Style {
+                    color: .Some(p.text_muted),
+                    font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+                })
+                let ac_badge_st = v.style(ui.Style {
+                    bg: .Some(p.accent_tint),
+                    corners: .Capsule,
+                    radius: 10.0,
+                    pad: ui.Insets.xy(7.0, 2.0),
+                })
+                let ac_badge_txt = v.style(ui.Style {
+                    color: .Some(p.accent),
+                    font: ui.Font.sized(11.0, ui.FACE_BOLD),
+                })
+                v.col("m_ac_popup", ui.Box { w: .Fill, gap: 2.0, style: ac_card_st }) { mut v =>
+                    for ai in 0u64..ac_opts.len() {
+                        let opt = ac_opts[ai]
+                        v.row_at("m_ac_item", ai, ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 10.0, style: ac_row_st }) { mut v =>
+                            v.on_click(.PickAutocomplete { is_thread, insert_text: opt.insert_text.clone() })
+                            match opt.kind {
+                                .Role { handle, name, color_rgb, member_count, .. } => {
+                                    let rcol = hex_color(color_rgb, 1.0)
+                                    let dot_st = v.style(ui.Style { bg: .Some(rcol), corners: .Circle, radius: 7.0 })
+                                    v.rect("rd", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: dot_st })
+                                    v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                                        v.text("h", "@${mobile_ellipsize(handle, 20)}", ac_title_st)
+                                        v.text("n", mobile_ellipsize(name, 24), ac_sub_st)
+                                    }
+                                    v.row("cnt", ui.Box { w: .Hug, h: .Hug, align: .Center, style: ac_badge_st }) { mut v =>
+                                        v.text("c", "${member_count} members", ac_badge_txt)
+                                    }
+                                }
+                                .User { user_id, display_name, avatar_mxc } => {
+                                    let uimg = lookup_mobile_image(image_ids, avatar_mxc)
+                                    draw_mobile_avatar("av", 28.0, 14.0, true, mobile_avatar_color(user_id), hex_color(0xffffff, 1.0), display_name, uimg, mut v)
+                                    v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                                        v.text("dn", mobile_ellipsize(display_name, 22), ac_title_st)
+                                        v.text("id", mobile_ellipsize(user_id, 28), ac_sub_st)
+                                    }
+                                }
+                                .RoomMention { member_count } => {
+                                    v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                                        v.text("h", "@room", ac_title_st)
+                                        v.text("n", "Notify everyone in this room (${member_count})", ac_sub_st)
+                                    }
+                                }
+                                .Channel { name } => {
+                                    v.text("ch", "# ${mobile_ellipsize(name, 28)}", ac_title_st)
+                                }
+                                .Slash { command } => {
+                                    v.text("cmd", command, ac_title_st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !is_thread && !room.typing_users.is_empty() {
+            let t_line = std.text.join(room.typing_users.clone(), ", ")
+            if room.typing_users.len() == 1 { t_line.push(" is typing…") } else { t_line.push(" are typing…") }
+            v.text("typing", mobile_ellipsize(t_line, 40), typing_st)
+        }
+
+        if is_editing {
+            v.row("edit_ctx", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: ctx_bar_st }) { mut v =>
+                v.rect("r", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: rail_st })
+                v.text("l", "Editing message", ctx_lbl_st)
+                v.space()
+                v.row("x", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, style: cancel_st }) { mut v =>
+                    v.on_click(.CancelComposeContext)
+                    v.text("t", "Cancel", cancel_txt)
+                }
+            }
+        } else if !is_thread && meta.reply_to is .Some(rep) {
+            let rsn = if rep.sender_name.is_empty() { rep.sender.clone() } else { rep.sender_name.clone() }
+            v.row("rep_ctx", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: ctx_bar_st }) { mut v =>
+                v.rect("r", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: rail_st })
+                v.text("l", "Replying to ${mobile_ellipsize(rsn, 16)}", ctx_lbl_st)
+                v.space()
+                v.row("x", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, style: cancel_st }) { mut v =>
+                    v.on_click(.CancelComposeContext)
+                    v.text("t", "Cancel", cancel_txt)
+                }
+            }
+        }
+
+        if !is_thread && meta.staged_attachment_name is .Some(att_nm) {
+            v.row("att_ctx", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: ctx_bar_st }) { mut v =>
+                v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                    v.text("n", mobile_ellipsize(att_nm, 26), ctx_lbl_st)
+                    if !meta.staged_attachment_meta.is_empty() {
+                        v.text("mt", mobile_ellipsize(meta.staged_attachment_meta, 34), typing_st)
+                    }
+                }
+                v.row("rm", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, style: cancel_st }) { mut v =>
+                    v.on_click(.ClearStagedAttachment)
+                    v.text("t", "Remove", cancel_txt)
+                }
+            }
+        }
+
+        v.row(row_key, ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            if !is_thread {
+                v.col("m_plus_btn", ui.Box { w: .Fixed { pt: st.min_touch_pt }, h: .Fixed { pt: st.min_touch_pt }, align: .Center, justify: .Center, style: plus_st }) { mut v =>
+                    if can_post {
+                        v.on_click(.OpenSheet { sheet: .ComposerAttach { room_id: room.room_id.clone() } })
+                    }
+                    v.canvas("ic", ui.Size.new(18.0, 18.0)) { mut c, _r =>
+                        paint_plus_icon(if can_post { p.text_primary } else { p.text_muted }, 18.0, mut c)
+                    }
+                }
+            }
+
+            if is_thread {
+                v.multiline_field(input_key, placeholder, active_field, spec, on_mobile_thread_composer_change)
+                if can_post {
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendThreadReply)
+                }
+            } else {
+                v.multiline_field(input_key, placeholder, active_field, spec, on_mobile_composer_change)
+                if can_post {
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendComposer)
+                }
+            }
+
+            v.col("m_send_btn", ui.Box { w: .Fixed { pt: st.min_touch_pt }, h: .Fixed { pt: st.min_touch_pt }, align: .Center, justify: .Center, style: send_st }) { mut v =>
+                if can_send {
+                    v.on_click(if is_thread { .SendThreadReply } else { .SendComposer })
+                }
+                v.canvas("ic", ui.Size.new(18.0, 18.0)) { mut c, _r =>
+                    paint_send_up_icon(if can_send { p.on_accent } else { p.text_muted }, 18.0, mut c)
+                }
+            }
+        }
+    }
+}
+
+/// Phase 2/3 Zero-Clone Native Mobile Conversation Screen.
+pub fn draw_mobile_conversation(
+    room_id: str,
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    prefs: plasma.model.UiPrefs,
+    image_ids: Map<str, ui.ImageId>,
+    composer: ui.TextField,
+    meta: MobileFrameMeta,
+    pane_w: f32,
+    back_badge: u64,
+    show_back: bool,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let st = nav.style
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg) })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let hdr_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(8.0, 4.0) })
+    let btn_st = v.style(ui.Style {
+        bg: .None,
+        pressed_bg: .Some(p.pressed_bg),
+        radius: 10.0,
+        pad: ui.Insets.xy(6.0, 6.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(16.0, ui.FACE_BOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let badge_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule, radius: 9.0, pad: ui.Insets.xy(6.0, 1.0) })
+    let badge_txt = v.style(ui.Style { color: .Some(p.on_accent), font: ui.Font.sized(11.0, ui.FACE_BOLD) })
+    let scroll_st = v.style(ui.Style { bg: .Some(p.bg), overscroll: .Stretch })
+    let feed_pad = v.style(ui.Style { pad: ui.Insets.xy(6.0, 10.0) })
+    let unread_bar_st = v.style(ui.Style {
+        bg: .Some(p.coral_tint),
+        border_w: 1.0,
+        border: .Some(p.coral),
+        corners: .Capsule,
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 3.0),
+    })
+    let unread_txt_st = v.style(ui.Style { color: .Some(p.coral), font: ui.Font.sized(11.0, ui.FACE_BOLD) })
+    let load_btn_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        corners: .Capsule,
+        radius: 16.0,
+        pad: ui.Insets.xy(14.0, 6.0),
+    })
+    let load_txt = v.style(ui.Style { color: .Some(p.text_secondary), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) })
+    let jump_overlay_st = v.style(ui.Style {
+        blocks_input: false,
+        pad: ui.Insets.all(12.0),
+    })
+    let jump_btn_st = v.style(ui.Style {
+        overlay: true,
+        bg: .Some(p.elevated),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        corners: .Circle,
+        radius: 19.0,
+    })
+    let jump_badge_st = v.style(ui.Style {
+        overlay: true,
+        bg: .Some(p.accent),
+        corners: .Capsule,
+        radius: 9.0,
+        pad: ui.Insets.xy(6.0, 1.0),
+    })
+    let jump_badge_txt = v.style(ui.Style { color: .Some(p.on_accent), font: ui.Font.sized(11.0, ui.FACE_BOLD) })
+
+    let .Some(room_ix) = find_mobile_room_index(snap, room_id) else {
+        v.col("m_conv_screen", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+            draw_mobile_pushed_header("mc_empty_hdr", "Chat", "", nav, back_badge, p, mut v)
+            v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("t", "Select a conversation", sub_st)
+            }
+        }
+        return
+    }
+
+    let room = snap.rooms[room_ix]
+    let me_id = mobile_me_id(snap)
+    let is_dm = room.kind is .DirectMessage
+    let room_img = lookup_mobile_image(image_ids, room.avatar_mxc)
+    let title_cap: u64 = if pane_w < 380.0 { 16 } else { 22 }
+    let disp_title = if is_dm { room.name.clone() } else { "# ${room.name}" }
+    let sub_txt = if !room.topic.is_empty() {
+        mobile_ellipsize(room.topic, 30)
+    } else if room.is_encrypted {
+        if room.member_count > 0 { "Encrypted · ${room.member_count} members" } else { "End-to-end encrypted" }
+    } else if room.member_count > 0 {
+        "${room.member_count} members"
+    } else {
+        ""
+    }
+    let pin_cnt = room.pinned_event_ids.len()
+
+    // Index non-thread messages with u64 indices (zero TimelineItem cloning!).
+    let main_indices: Vec<u64> = []
+    if snap.messages_by_room.get_view(room_id) is .Some(all_msgs) {
+        for i in 0..all_msgs.len() {
+            if all_msgs[i].thread_root_id.is_none() {
+                main_indices.push(i)
+            }
+        }
+    }
+
+    v.col("m_conv_screen", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        // 1. Mobile Chat Header
+        v.row("mc_hdr", ui.Box { w: .Fill, h: .Fixed { pt: st.top_bar_h }, align: .Center, gap: 6.0, style: hdr_st }) { mut v =>
+            if show_back {
+                v.row("back_btn", ui.Box { w: .Hug, h: .Fixed { pt: st.min_touch_pt }, align: .Center, gap: 4.0, style: btn_st }) { mut v =>
+                    v.on_click(.Back)
+                    v.canvas("ic", ui.Size.new(18.0, 18.0)) { mut c, _r =>
+                        paint_back_icon(p.accent, 18.0, st.platform, mut c)
+                    }
+                    if (st.platform is .Ios) && back_badge > 0 {
+                        v.row("ub", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, style: badge_st }) { mut v =>
+                            v.text("n", mobile_format_badge(back_badge), badge_txt)
+                        }
+                    }
+                }
+            }
+
+            v.row("room_tap", ui.Box { w: .Fill, min_w: 0.0, h: .Fixed { pt: st.min_touch_pt }, align: .Center, gap: 8.0, style: btn_st }) { mut v =>
+                v.on_click(.OpenRoomInfo { room_id: room_id.clone() })
+                draw_mobile_avatar("rav", 34.0, if is_dm { 17.0 } else { 9.0 }, is_dm, mobile_avatar_color(room_id), hex_color(0xffffff, 1.0), room.name, room_img, mut v)
+                v.col("rt", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                    v.row("tn", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 4.0 }) { mut v =>
+                        v.text("nm", mobile_ellipsize(disp_title, title_cap), title_st)
+                        if room.is_encrypted {
+                            v.canvas("lk", ui.Size.new(12.0, 12.0)) { mut c, _r =>
+                                paint_lock_icon(p.emerald, 12.0, mut c)
+                            }
+                        }
+                    }
+                    if !sub_txt.is_empty() {
+                        v.text("sb", sub_txt, sub_st)
+                    }
+                }
+            }
+
+            if pin_cnt > 0 {
+                v.row("pins_btn", ui.Box { w: .Hug, h: .Fixed { pt: st.min_touch_pt }, align: .Center, gap: 3.0, style: btn_st }) { mut v =>
+                    v.on_click(.OpenPins { room_id: room_id.clone() })
+                    v.canvas("ic", ui.Size.new(16.0, 16.0)) { mut c, _r =>
+                        paint_pin_icon(p.text_secondary, 16.0, mut c)
+                    }
+                    v.text("pc", "${pin_cnt}", sub_st)
+                }
+            }
+
+            v.col("info_btn", ui.Box { w: .Fixed { pt: st.min_touch_pt }, h: .Fixed { pt: st.min_touch_pt }, align: .Center, justify: .Center, style: btn_st }) { mut v =>
+                v.on_click(.OpenRoomInfo { room_id: room_id.clone() })
+                v.canvas("ic", ui.Size.new(18.0, 18.0)) { mut c, _r =>
+                    paint_info_icon(p.text_secondary, 18.0, mut c)
+                }
+            }
+        }
+        v.rect("mc_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        // 2. Scrollable Message Timeline (exact breakpoint scroll ID + preserved UnreadOrBottom / AnchorBottom / ToEvent!)
+        let scroll_id = mobile_messages_scroll_id_for(nav)
+        let scroll_target: ui.ScrollTarget = match meta.scroll_mode.clone() {
+            .Bottom => ui.ScrollTarget.Bottom
+            .AnchorBottom => ui.ScrollTarget.AnchorBottom
+            .UnreadOrBottom => if meta.unread_divider_id.is_some() {
+                ui.ScrollTarget.NodeTop { node: mobile_unread_divider_id_for(nav), margin_top: 20.0, fallback_bottom: true }
+            } else {
+                ui.ScrollTarget.Bottom
+            }
+            .ToEvent { event_id } => {
+                let target_node: Option<ui.Id> = .None
+                if snap.messages_by_room.get_view(room_id) is .Some(all_msgs) {
+                    for mi in 0u64..main_indices.len() {
+                        if all_msgs[main_indices[mi]].event_id == event_id {
+                            target_node = .Some(scroll_id.child("m_feed").child("msg").index(mi))
+                            break
+                        }
+                    }
+                }
+                match target_node {
+                    .Some(node) => ui.ScrollTarget.NodeTop { node, margin_top: 24.0, fallback_bottom: true }
+                    .None => ui.ScrollTarget.Bottom
+                }
+            }
+        }
+        v.scroll_request(scroll_id, meta.scroll_req_gen, scroll_target)
+        v.scroll_sticky_bottom(scroll_id, 64.0)
+        let live_scrolled_up = v.is_scrolled_up(scroll_id, 80.0)
+
+        v.stack("m_feed_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("m_messages_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
+                v.col("m_feed", ui.Box { w: .Fill, gap: 2.0, style: feed_pad }) { mut v =>
+                    if room.prev_batch_token.is_some() {
+                        v.row("load_older_wrap", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                            v.row("load_older_btn", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: load_btn_st }) { mut v =>
+                                v.on_click(.LoadOlder { room_id: room_id.clone() })
+                                v.text("l", "Load earlier messages", load_txt)
+                            }
+                        }
+                    }
+
+                    if main_indices.is_empty() {
+                        let emp_pad = v.style(ui.Style { pad: ui.Insets.all(28.0) })
+                        v.col("no_msgs", ui.Box { w: .Fill, align: .Center, gap: 6.0, style: emp_pad }) { mut v =>
+                            v.text("t", "Start of ${disp_title}", title_st)
+                            v.text("s", if room.is_encrypted { "Messages are end-to-end encrypted." } else { "Send the first message below." }, sub_st)
+                        }
+                    } else if snap.messages_by_room.get_view(room_id) is .Some(all_msgs) {
+                        let msg_styles = make_mobile_msg_styles(p, mobile_body_pt(prefs, st), mobile_msg_row_pad_y(prefs), mut v)
+                        for mi in 0u64..main_indices.len() {
+                            let idx = main_indices[mi]
+                            let item = all_msgs[idx]
+                            let is_unread_start = meta.unread_divider_id == .Some(item.event_id.clone())
+                            if is_unread_start {
+                                v.row("unread_div", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                    v.rect("l", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                                    v.row("p", ui.Box { w: .Hug, h: .Fixed { pt: 22.0 }, align: .Center, style: unread_bar_st }) { mut v =>
+                                        v.text("t", "NEW MESSAGES", unread_txt_st)
+                                    }
+                                    v.rect("r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                                }
+                            }
+                            let grouped = if mi == 0u64 || is_unread_start || item.reply_to.is_some() {
+                                false
+                            } else {
+                                let prev = all_msgs[main_indices[mi - 1u64]]
+                                prev.sender == item.sender
+                                    && !prev.redacted
+                                    && !item.redacted
+                                    && (item.origin_server_ts - prev.origin_server_ts) >= 0i64
+                                    && (item.origin_server_ts - prev.origin_server_ts) < 300_000i64
+                            }
+                            draw_mobile_message_row("msg", mi, room, item, grouped, .None, me_id, pane_w, prefs, image_ids, meta, p, msg_styles, mut v)
+                        }
+                    }
+                }
+            }
+
+            // 3. Compact floating circular chevron overlay in bottom-right
+            if live_scrolled_up || meta.timeline_scrolled_up || meta.unread_below_count > 0 {
+                v.col("jump_latest_overlay", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, gap: 4.0, style: jump_overlay_st }) { mut v =>
+                    if meta.unread_below_count > 0 {
+                        v.row("jump_unread_badge", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, style: jump_badge_st }) { mut v =>
+                            v.text("n", mobile_format_badge(meta.unread_below_count), jump_badge_txt)
+                        }
+                    }
+                    v.col("jump_latest_btn", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: jump_btn_st }) { mut v =>
+                        v.on_click(.JumpToLatest)
+                        v.canvas("chv", ui.Size.new(18.0, 18.0)) { mut c, _r =>
+                            paint_chevron_down_icon(p.text_primary, 18.0, mut c)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Dedicated Mobile Composer
+        draw_mobile_composer(room, false, nav, snap, image_ids, composer, meta, p, mut v)
+    }
+}

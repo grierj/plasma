@@ -1,0 +1,1225 @@
+namespace plasma.ui_mobile
+
+/// The 4 permanent top-level mobile destinations (Apple HIG + Material 3 Expressive).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MobileTab {
+    Chats
+    Mentions
+    Search
+    You
+}
+
+pub fn tab_index(t: MobileTab) -> u64 {
+    match t {
+        .Chats => 0u64
+        .Mentions => 1u64
+        .Search => 2u64
+        .You => 3u64
+    }
+}
+
+/// Active conversation-list scope on the `Chats` root screen.
+@derive(Eq, Hash, Show)
+pub enum ChatScope {
+    AllChats
+    View { view_id: str }
+    Space { space_id: str }
+}
+
+/// Filter chips shown on `AllChats` global view.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ChatFilter {
+    All
+    Unread
+    DirectMessages
+    Favorites
+}
+
+/// Sub-mode inside the `Search` tab (Messages fuzzy-matches joined rooms first; Explore queries public directory).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SearchMode {
+    Messages
+    Explore
+}
+
+/// Route pushed onto a tab's navigation stack. Carries stable Matrix IDs only.
+@derive(Eq, Hash, Show)
+pub enum MobileRoute {
+    Root
+    Conversation { room_id: str }
+    Thread { room_id: str, root_event_id: str }
+    RoomInfo { room_id: str }
+    Pins { room_id: str }
+    SpaceDetails { space_id: str }
+    SettingsSection { section: str }
+    Verification
+}
+
+/// Transient modal bottom sheets presented over the active mobile route.
+@derive(Eq, Hash, Show)
+pub enum MobileSheet {
+    ScopePicker
+    NewChat
+    RoomActions { room_id: str }
+    MessageActions { room_id: str, event_id: str, thread_root_id: Option<str> }
+    ComposerAttach { room_id: str }
+    MemberActions { room_id: str, user_id: str }
+    ConfirmLeaveRoom { room_id: str }
+    ConfirmDeleteMessage { room_id: str, event_id: str }
+    RoleMembers { room_id: str, role_id: str }
+    CreateRole { room_id: str }
+    AddToView { target_id: str, is_space: bool }
+    CreateView { initial_target_id: Option<str>, initial_is_space: bool }
+    EditView { view_id: str }
+    RecommendedViews { space_id: str }
+    ToastDetail { message: str }
+}
+
+/// Scroll targeting intent preserved across conversation rebuilds (never silently collapses UnreadOrBottom).
+@derive(Eq, Show)
+pub enum MobileScrollMode {
+    Bottom
+    UnreadOrBottom
+    AnchorBottom
+    ToEvent { event_id: str }
+}
+
+/// Lightweight per-frame metadata passed alongside borrowed `UiSnapshot`/`UiPrefs`/`Map` collections
+/// (eliminating per-frame deep clones of workspace state).
+pub struct MobileFrameMeta {
+    pub now_ms: i64 = 0
+    pub app_version: str = "0.6.0"
+    pub search_loading: bool = false
+    pub reply_to: Option<plasma.model.ReplyRef> = .None
+    pub editing_event_id: Option<str> = .None
+    pub staged_attachment_name: Option<str> = .None
+    pub staged_attachment_meta: str = ""
+    pub unread_divider_id: Option<str> = .None
+    pub unread_below_count: u64 = 0
+    pub timeline_scrolled_up: bool = false
+    pub flash_event_id: Option<str> = .None
+    pub scroll_req_gen: u64 = 0
+    pub scroll_mode: MobileScrollMode = .Bottom
+}
+
+/// Re-exported fail-closed visibility helper backed by `plasma.ui_core`.
+pub fn visibility_allows_auto_read(rep: plasma.ui_core.VisibilityReport) -> bool {
+    plasma.ui_core.visibility_allows_auto_read(rep)
+}
+
+/// Authoritative mobile navigation state (completely independent of desktop pane flags).
+pub struct MobileNavState {
+    pub style: MobileStyle = MobileStyle.ios()
+    pub env: MobileEnvironment = MobileEnvironment {}
+    pub active_tab: MobileTab = .Chats
+    pub chats_stack: Vec<MobileRoute> = []
+    pub mentions_stack: Vec<MobileRoute> = []
+    pub search_stack: Vec<MobileRoute> = []
+    pub you_stack: Vec<MobileRoute> = []
+    pub chat_scope: ChatScope = .AllChats
+    pub chat_filter: ChatFilter = .All
+    pub collapsed_categories: Set<str> = Set.new()
+    pub invites_expanded: bool = true
+    pub mentions_just_me: bool = false
+    pub search_mode: SearchMode = .Messages
+    pub search_query: ui.TextField = ui.TextField {}
+    pub directory_query: ui.TextField = ui.TextField {}
+    pub scope_filter: ui.TextField = ui.TextField {}
+    pub role_name_input: ui.TextField = ui.TextField {}
+    pub view_name_input: ui.TextField = ui.TextField {}
+    pub view_icon_draft: plasma.model.ViewIcon = .Emoji { glyph: "⚡", accent_rgb: 0x5865F2u32 }
+    pub active_sheet: Option<MobileSheet> = .None
+}
+
+pub fn MobileNavState.new(platform: MobilePlatform) -> MobileNavState {
+    MobileNavState {
+        style: match platform {
+            .Ios => MobileStyle.ios()
+            .Android => MobileStyle.android()
+        },
+    }
+}
+
+/// Returns the active route on top of `tab`'s stack (`.Root` when the stack is empty).
+pub fn active_route_for_tab(nav: MobileNavState, tab: MobileTab) -> MobileRoute {
+    let stack = match tab {
+        .Chats => nav.chats_stack
+        .Mentions => nav.mentions_stack
+        .Search => nav.search_stack
+        .You => nav.you_stack
+    }
+    if stack.is_empty() {
+        .Root
+    } else {
+        stack[stack.len() - 1].clone()
+    }
+}
+
+/// Returns the active route on top of the currently selected tab.
+pub fn current_route(nav: MobileNavState) -> MobileRoute {
+    active_route_for_tab(nav, nav.active_tab)
+}
+
+/// Returns true when the bottom 4-tab bar (on phones) should be shown.
+/// Hidden inside pushed conversations & full-screen tasks on `< 600pt` phones so the composer gets 100% height.
+pub fn should_show_bottom_bar(nav: MobileNavState) -> bool {
+    let bp = classify_mobile_breakpoint(nav.env.viewport_w)
+    if !(bp is .Phone) { return false }
+    current_route(nav) is .Root
+}
+
+/// Returns true when a compact 4-item side navigation rail should be shown (tablets & foldables >= 600pt).
+pub fn should_show_nav_rail(nav: MobileNavState) -> bool {
+    let bp = classify_mobile_breakpoint(nav.env.viewport_w)
+    !(bp is .Phone)
+}
+
+/// Outbound intents emitted by `on_mobile` for the host/adapter to forward to shared Matrix state or engine.
+pub enum MobileEffect {
+    SelectRoom { room_id: str }
+    OpenThread { room_id: str, root_event_id: str }
+    CloseThread
+    OpenRoomInfo { room_id: str }
+    OpenPins { room_id: str }
+    OpenCreateRoom { space_id: Option<str> }
+    OpenCreateSpace
+    MarkRoomRead { room_id: str }
+    ToggleRoomMute { room_id: str }
+    LeaveRoom { room_id: str }
+    AcceptInvite { room_id: str }
+    DeclineInvite { room_id: str }
+    JumpToMention { room_id: str, event_id: str, space_id: Option<str>, group_id: Option<str> }
+    JumpToSearchHit { room_id: str, event_id: str }
+    MarkAllMentionsRead
+    SearchMessages { query: str }
+    SearchDirectory { query: str }
+    JoinPublicRoom { room_id_or_alias: str, join_rule: str }
+    SetThemePreset { preset: str }
+    OpenSettingsSection { section: str }
+    OpenVerification
+    Logout
+    // Phase 2 Settings effects
+    AdjustFontSize { delta: f32 }
+    SetTextDensity { density: str }
+    ResetTextPrefs
+    ToggleShapedStatusDots
+    SetDesaturation { amount: f32 }
+    SetDefaultPushLevel { scope: plasma.model.NotificationScope, level: plasma.model.PushLevel }
+    ApplyDefaultPushLevel { scope: plasma.model.NotificationScope }
+    ToggleDnd
+    ToggleSpellcheck
+    ToggleClickableUrls
+    ToggleLinkPreviews
+    ToggleLinkPreviewComposer
+    ToggleLinkPreviewAutoFetch
+    ToggleHideRoomPreviews
+    // Phase 2 Conversation, Composer, Thread, Room Info & Pins effects
+    ComposerChanged(ui.FieldChange)
+    SendComposer
+    ThreadComposerChanged(ui.FieldChange)
+    SendThreadReply
+    CancelComposeContext
+    ClearStagedAttachment
+    TriggerPickAttachment { room_id: str }
+    TriggerCreatePoll { room_id: str }
+    TriggerCreateEvent { room_id: str }
+    StartReply { room_id: str, event_id: str }
+    StartEdit { room_id: str, event_id: str }
+    ToggleReaction { room_id: str, event_id: str, emoji: str }
+    CopyMessage { body: str }
+    TogglePinMessage { room_id: str, event_id: str }
+    DeleteMessage { room_id: str, event_id: str }
+    OpenImageLightbox { mxc_uri: str, filename: str }
+    OpenUrl { url: str }
+    JumpToEvent { room_id: str, event_id: str }
+    JumpToLatest
+    LoadOlder { room_id: str }
+    SetRoomPushLevel { room_id: str, level: plasma.model.PushLevel }
+    TriggerInviteMember { room_id: str }
+    StartDirectMessage { user_id: str }
+    ToggleTargetInView { view_id: str, target_id: str, is_space: bool }
+    CreateView { name: str, icon: plasma.model.ViewIcon, initial_target_id: Option<str>, initial_is_space: bool }
+    UpdateViewMeta { view_id: str, name: str, icon: plasma.model.ViewIcon }
+    DeleteView { view_id: str }
+    ReorderView { view_id: str, delta: i64 }
+    AdoptRecommendedView { space_id: str, rec_id: str }
+    JoinRecommendedRemaining { space_id: str, rec_id: str }
+    PickAutocomplete { is_thread: bool, insert_text: str }
+    ToggleRoleMentionable { room_id: str, role_id: str }
+    ToggleRoleMember { room_id: str, role_id: str, user_id: str }
+    CreateMentionableRole { room_id: str, name: str }
+}
+
+/// Messages handled exclusively by `pkg/ui_mobile`.
+pub enum MobileMsg {
+    SelectTab { tab: MobileTab }
+    Back
+    OpenSheet { sheet: MobileSheet }
+    DismissSheet
+    SetChatScope { scope: ChatScope }
+    SetChatFilter { filter: ChatFilter }
+    ToggleCategory { category_key: str }
+    ToggleInvitesExpanded
+    OpenConversation { room_id: str }
+    OpenThread { room_id: str, root_event_id: str }
+    OpenRoomInfo { room_id: str }
+    OpenPins { room_id: str }
+    OpenSpaceDetails { space_id: str }
+    OpenSettingsSection { section: str }
+    OpenVerification
+    SetMentionsJustMe { just_me: bool }
+    JumpToMention { room_id: str, event_id: str, space_id: Option<str>, group_id: Option<str> }
+    JumpToSearchHit { room_id: str, event_id: str }
+    MarkAllMentionsRead
+    SetSearchMode { mode: SearchMode }
+    SearchQueryChanged(ui.FieldChange)
+    SubmitSearch
+    DirectoryQueryChanged(ui.FieldChange)
+    SubmitDirectorySearch
+    ScopeFilterChanged(ui.FieldChange)
+    JoinPublicRoom { room_id_or_alias: str, join_rule: str }
+    TriggerCreateRoom { space_id: Option<str> }
+    TriggerCreateSpace
+    MarkRoomRead { room_id: str }
+    ToggleRoomMute { room_id: str }
+    LeaveRoom { room_id: str }
+    AcceptInvite { room_id: str }
+    DeclineInvite { room_id: str }
+    SetThemePreset { preset: str }
+    Logout
+    // Phase 2 Settings messages
+    AdjustFontSize { delta: f32 }
+    SetTextDensity { density: str }
+    ResetTextPrefs
+    ToggleShapedStatusDots
+    SetDesaturation { amount: f32 }
+    SetDefaultPushLevel { scope: plasma.model.NotificationScope, level: plasma.model.PushLevel }
+    ApplyDefaultPushLevel { scope: plasma.model.NotificationScope }
+    ToggleDnd
+    ToggleSpellcheck
+    ToggleClickableUrls
+    ToggleLinkPreviews
+    ToggleLinkPreviewComposer
+    ToggleLinkPreviewAutoFetch
+    ToggleHideRoomPreviews
+    // Phase 2 Conversation, Composer, Thread, Room Info & Pins messages
+    ComposerChanged(ui.FieldChange)
+    SendComposer
+    ThreadComposerChanged(ui.FieldChange)
+    SendThreadReply
+    CancelComposeContext
+    ClearStagedAttachment
+    TriggerPickAttachment { room_id: str }
+    TriggerCreatePoll { room_id: str }
+    TriggerCreateEvent { room_id: str }
+    StartReply { room_id: str, event_id: str }
+    StartEdit { room_id: str, event_id: str }
+    ToggleReaction { room_id: str, event_id: str, emoji: str }
+    CopyMessage { body: str }
+    TogglePinMessage { room_id: str, event_id: str }
+    DeleteMessage { room_id: str, event_id: str }
+    OpenImageLightbox { mxc_uri: str, filename: str }
+    OpenUrl { url: str }
+    JumpToEvent { room_id: str, event_id: str }
+    JumpToLatest
+    LoadOlder { room_id: str }
+    SetRoomPushLevel { room_id: str, level: plasma.model.PushLevel }
+    TriggerInviteMember { room_id: str }
+    StartDirectMessage { user_id: str }
+    ToggleTargetInView { view_id: str, target_id: str, is_space: bool }
+    ViewNameInputChanged(ui.FieldChange)
+    SetMobileViewIcon { icon: plasma.model.ViewIcon }
+    SubmitCreateView { initial_target_id: Option<str>, initial_is_space: bool }
+    SubmitEditViewMeta { view_id: str }
+    DeleteView { view_id: str }
+    ReorderView { view_id: str, delta: i64 }
+    AdoptRecommendedView { space_id: str, rec_id: str }
+    JoinRecommendedRemaining { space_id: str, rec_id: str }
+    PickAutocomplete { is_thread: bool, insert_text: str }
+    ToggleRoleMentionable { room_id: str, role_id: str }
+    ToggleRoleMember { room_id: str, role_id: str, user_id: str }
+    RoleNameInputChanged(ui.FieldChange)
+    SubmitCreateRole { room_id: str }
+    FocusComposer { is_thread: bool }
+}
+
+priv fn push_route_on_active_tab(mut nav: MobileNavState, move route: MobileRoute) {
+    match nav.active_tab {
+        .Chats => {
+            if !nav.chats_stack.is_empty() && nav.chats_stack[nav.chats_stack.len() - 1] == route { return }
+            nav.chats_stack.push(move route)
+        }
+        .Mentions => {
+            if !nav.mentions_stack.is_empty() && nav.mentions_stack[nav.mentions_stack.len() - 1] == route { return }
+            nav.mentions_stack.push(move route)
+        }
+        .Search => {
+            if !nav.search_stack.is_empty() && nav.search_stack[nav.search_stack.len() - 1] == route { return }
+            nav.search_stack.push(move route)
+        }
+        .You => {
+            if !nav.you_stack.is_empty() && nav.you_stack[nav.you_stack.len() - 1] == route { return }
+            nav.you_stack.push(move route)
+        }
+    }
+}
+
+priv fn pop_route_on_active_tab(mut nav: MobileNavState) -> Option<MobileRoute> {
+    match nav.active_tab {
+        .Chats => try { .Some(nav.chats_stack.pop()?) } catch { NotFound {} => .None }
+        .Mentions => try { .Some(nav.mentions_stack.pop()?) } catch { NotFound {} => .None }
+        .Search => try { .Some(nav.search_stack.pop()?) } catch { NotFound {} => .None }
+        .You => try { .Some(nav.you_stack.pop()?) } catch { NotFound {} => .None }
+    }
+}
+
+priv fn clear_stack_for_tab(mut nav: MobileNavState, tab: MobileTab) {
+    match tab {
+        .Chats => nav.chats_stack.clear()
+        .Mentions => nav.mentions_stack.clear()
+        .Search => nav.search_stack.clear()
+        .You => nav.you_stack.clear()
+    }
+}
+
+/// Pure mobile navigation reducer.
+/// Invariant: NO navigation, tab switch, scope switch, sheet open/dismiss, or back action ever focuses an input field;
+/// all such transitions explicitly clear focus (`ui.Id.none()`).
+pub fn on_mobile(
+    mut nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    move msg: MobileMsg,
+    mut cmds: ui.Cmds<MobileMsg>,
+) -> Vec<MobileEffect> {
+    let effects: Vec<MobileEffect> = []
+    match move msg {
+        .SelectTab { tab } => {
+            nav.active_sheet = .None
+            if nav.active_tab == tab {
+                // Tapping the active tab pops its stack cleanly back to Root (HIG + Material 3).
+                clear_stack_for_tab(mut nav, tab)
+            } else {
+                nav.active_tab = tab
+            }
+            cmds.focus(ui.Id.none())
+        }
+        .Back => {
+            cmds.focus(ui.Id.none())
+            if nav.active_sheet.is_some() {
+                nav.active_sheet = .None
+                return effects
+            }
+            if pop_route_on_active_tab(mut nav) is .Some(popped) {
+                if popped is .Thread { .. } {
+                    effects.push(.CloseThread)
+                }
+            }
+        }
+        .OpenSheet { sheet } => {
+            nav.scope_filter.set("")
+            match sheet.clone() {
+                .CreateRole { .. } => {
+                    nav.role_name_input.set("")
+                }
+                .CreateView { initial_target_id, .. } => {
+                    nav.view_name_input.set("")
+                    nav.view_icon_draft = match initial_target_id {
+                        .Some(tid) => .Inherited { target_id: tid }
+                        .None => .Emoji { glyph: "⚡", accent_rgb: 0x5865F2u32 }
+                    }
+                }
+                .EditView { view_id } => {
+                    for cv in snap.views_doc.views {
+                        if cv.id == view_id {
+                            nav.view_name_input.set(cv.name.clone())
+                            nav.view_icon_draft = cv.icon.clone()
+                            break
+                        }
+                    }
+                }
+                _ => {}
+            }
+            nav.active_sheet = .Some(move sheet)
+            cmds.focus(ui.Id.none())
+        }
+        .DismissSheet => {
+            nav.active_sheet = .None
+            cmds.focus(ui.Id.none())
+        }
+        .SetChatScope { scope } => {
+            nav.active_sheet = .None
+            // Never opens an arbitrary room — stays on the Chats list and resets filter cleanly to All!
+            nav.chat_scope = move scope
+            nav.chat_filter = .All
+            nav.active_tab = .Chats
+            nav.chats_stack.clear()
+            cmds.focus(ui.Id.none())
+        }
+        .SetChatFilter { filter } => {
+            nav.chat_filter = filter
+            nav.active_sheet = .None
+            cmds.focus(ui.Id.none())
+        }
+        .ToggleCategory { category_key } => {
+            if nav.collapsed_categories.contains(category_key) {
+                let _ = nav.collapsed_categories.remove(category_key)
+            } else {
+                let _ = nav.collapsed_categories.insert(category_key)
+            }
+        }
+        .ToggleInvitesExpanded => {
+            nav.invites_expanded = !nav.invites_expanded
+        }
+        .OpenConversation { room_id } => {
+            nav.active_sheet = .None
+            // On tablet 2-pane/3-pane Chats, selecting a room replaces the current detail conversation
+            // instead of stacking sibling conversations indefinitely.
+            let bp = classify_mobile_breakpoint(nav.env.viewport_w)
+            if (bp is .TwoPane | .ThreePane) && (nav.active_tab is .Chats) {
+                nav.chats_stack.clear()
+            }
+            push_route_on_active_tab(mut nav, .Conversation { room_id: room_id.clone() })
+            effects.push(.SelectRoom { room_id })
+            cmds.focus(ui.Id.none())
+        }
+        .OpenThread { room_id, root_event_id } => {
+            nav.active_sheet = .None
+            push_route_on_active_tab(mut nav, .Thread { room_id: room_id.clone(), root_event_id: root_event_id.clone() })
+            effects.push(.OpenThread { room_id, root_event_id })
+            cmds.focus(ui.Id.none())
+        }
+        .OpenRoomInfo { room_id } => {
+            nav.active_sheet = .None
+            push_route_on_active_tab(mut nav, .RoomInfo { room_id: room_id.clone() })
+            effects.push(.OpenRoomInfo { room_id })
+            cmds.focus(ui.Id.none())
+        }
+        .OpenPins { room_id } => {
+            nav.active_sheet = .None
+            push_route_on_active_tab(mut nav, .Pins { room_id: room_id.clone() })
+            effects.push(.OpenPins { room_id })
+            cmds.focus(ui.Id.none())
+        }
+        .OpenSpaceDetails { space_id } => {
+            nav.active_sheet = .None
+            push_route_on_active_tab(mut nav, .SpaceDetails { space_id })
+            cmds.focus(ui.Id.none())
+        }
+        .OpenSettingsSection { section } => {
+            nav.active_sheet = .None
+            push_route_on_active_tab(mut nav, .SettingsSection { section: section.clone() })
+            effects.push(.OpenSettingsSection { section })
+            cmds.focus(ui.Id.none())
+        }
+        .OpenVerification => {
+            nav.active_sheet = .None
+            push_route_on_active_tab(mut nav, .Verification)
+            effects.push(.OpenVerification)
+            cmds.focus(ui.Id.none())
+        }
+        .SetMentionsJustMe { just_me } => {
+            nav.mentions_just_me = just_me
+            cmds.focus(ui.Id.none())
+        }
+        .JumpToMention { room_id, event_id, space_id, group_id } => {
+            nav.active_sheet = .None
+            // Determine if event is a thread reply so Back returns to conversation, then back to Mentions!
+            let thread_root: Option<str> = .None
+            if snap.messages_by_room.get_view(room_id) is .Some(msgs) {
+                for i in 0..msgs.len() {
+                    if msgs[i].event_id == event_id {
+                        thread_root = msgs[i].thread_root_id.clone()
+                        break
+                    }
+                }
+            }
+            push_route_on_active_tab(mut nav, .Conversation { room_id: room_id.clone() })
+            if thread_root is .Some(tr) && !tr.is_empty() {
+                push_route_on_active_tab(mut nav, .Thread { room_id: room_id.clone(), root_event_id: tr })
+            }
+            effects.push(.JumpToMention { room_id, event_id, space_id, group_id })
+            cmds.focus(ui.Id.none())
+        }
+        .JumpToSearchHit { room_id, event_id } => {
+            nav.active_sheet = .None
+            let thread_root: Option<str> = .None
+            if snap.messages_by_room.get_view(room_id) is .Some(msgs) {
+                for i in 0..msgs.len() {
+                    if msgs[i].event_id == event_id {
+                        thread_root = msgs[i].thread_root_id.clone()
+                        break
+                    }
+                }
+            }
+            push_route_on_active_tab(mut nav, .Conversation { room_id: room_id.clone() })
+            if thread_root is .Some(tr) && !tr.is_empty() {
+                push_route_on_active_tab(mut nav, .Thread { room_id: room_id.clone(), root_event_id: tr })
+            }
+            effects.push(.JumpToSearchHit { room_id, event_id })
+            cmds.focus(ui.Id.none())
+        }
+        .MarkAllMentionsRead => {
+            effects.push(.MarkAllMentionsRead)
+            cmds.focus(ui.Id.none())
+        }
+        .SetSearchMode { mode } => {
+            nav.search_mode = mode
+            cmds.focus(ui.Id.none())
+        }
+        .SearchQueryChanged(ch) => {
+            let _ = nav.search_query.apply_change(ch)
+        }
+        .SubmitSearch => {
+            let q = nav.search_query.value.trim()
+            effects.push(.SearchMessages { query: q })
+            cmds.focus(ui.Id.none())
+        }
+        .DirectoryQueryChanged(ch) => {
+            let _ = nav.directory_query.apply_change(ch)
+        }
+        .SubmitDirectorySearch => {
+            let q = nav.directory_query.value.trim()
+            effects.push(.SearchDirectory { query: q })
+            cmds.focus(ui.Id.none())
+        }
+        .ScopeFilterChanged(ch) => {
+            let _ = nav.scope_filter.apply_change(ch)
+        }
+        .JoinPublicRoom { room_id_or_alias, join_rule } => {
+            effects.push(.JoinPublicRoom { room_id_or_alias, join_rule })
+            cmds.focus(ui.Id.none())
+        }
+        .TriggerCreateRoom { space_id } => {
+            nav.active_sheet = .None
+            effects.push(.OpenCreateRoom { space_id })
+            cmds.focus(ui.Id.none())
+        }
+        .TriggerCreateSpace => {
+            nav.active_sheet = .None
+            effects.push(.OpenCreateSpace)
+            cmds.focus(ui.Id.none())
+        }
+        .MarkRoomRead { room_id } => {
+            nav.active_sheet = .None
+            effects.push(.MarkRoomRead { room_id })
+            cmds.focus(ui.Id.none())
+        }
+        .ToggleRoomMute { room_id } => {
+            nav.active_sheet = .None
+            effects.push(.ToggleRoomMute { room_id })
+            cmds.focus(ui.Id.none())
+        }
+        .LeaveRoom { room_id } => {
+            nav.active_sheet = .None
+            effects.push(.LeaveRoom { room_id })
+            cmds.focus(ui.Id.none())
+        }
+        .AcceptInvite { room_id } => {
+            effects.push(.AcceptInvite { room_id })
+            cmds.focus(ui.Id.none())
+        }
+        .DeclineInvite { room_id } => {
+            effects.push(.DeclineInvite { room_id })
+            cmds.focus(ui.Id.none())
+        }
+        .SetThemePreset { preset } => {
+            effects.push(.SetThemePreset { preset })
+            cmds.focus(ui.Id.none())
+        }
+        .Logout => {
+            nav.active_sheet = .None
+            nav.chats_stack.clear()
+            nav.mentions_stack.clear()
+            nav.search_stack.clear()
+            nav.you_stack.clear()
+            nav.chat_scope = .AllChats
+            nav.chat_filter = .All
+            nav.active_tab = .Chats
+            effects.push(.Logout)
+            cmds.focus(ui.Id.none())
+        }
+        // Phase 2 Settings
+        .AdjustFontSize { delta } => {
+            effects.push(.AdjustFontSize { delta })
+            cmds.focus(ui.Id.none())
+        }
+        .SetTextDensity { density } => {
+            effects.push(.SetTextDensity { density })
+            cmds.focus(ui.Id.none())
+        }
+        .ResetTextPrefs => {
+            effects.push(.ResetTextPrefs)
+            cmds.focus(ui.Id.none())
+        }
+        .ToggleShapedStatusDots => {
+            effects.push(.ToggleShapedStatusDots)
+            cmds.focus(ui.Id.none())
+        }
+        .SetDesaturation { amount } => {
+            effects.push(.SetDesaturation { amount })
+            cmds.focus(ui.Id.none())
+        }
+        .SetDefaultPushLevel { scope, level } => {
+            effects.push(.SetDefaultPushLevel { scope, level })
+            cmds.focus(ui.Id.none())
+        }
+        .ApplyDefaultPushLevel { scope } => {
+            effects.push(.ApplyDefaultPushLevel { scope })
+            cmds.focus(ui.Id.none())
+        }
+        .ToggleDnd => {
+            effects.push(.ToggleDnd)
+            cmds.focus(ui.Id.none())
+        }
+        .ToggleSpellcheck => {
+            effects.push(.ToggleSpellcheck)
+            cmds.focus(ui.Id.none())
+        }
+        .ToggleClickableUrls => {
+            effects.push(.ToggleClickableUrls)
+            cmds.focus(ui.Id.none())
+        }
+        .ToggleLinkPreviews => {
+            effects.push(.ToggleLinkPreviews)
+            cmds.focus(ui.Id.none())
+        }
+        .ToggleLinkPreviewComposer => {
+            effects.push(.ToggleLinkPreviewComposer)
+            cmds.focus(ui.Id.none())
+        }
+        .ToggleLinkPreviewAutoFetch => {
+            effects.push(.ToggleLinkPreviewAutoFetch)
+            cmds.focus(ui.Id.none())
+        }
+        .ToggleHideRoomPreviews => {
+            effects.push(.ToggleHideRoomPreviews)
+            cmds.focus(ui.Id.none())
+        }
+        // Phase 2 Conversation, Composer, Thread, Room Info & Pins
+        .ComposerChanged(ch) => {
+            effects.push(.ComposerChanged(move ch))
+        }
+        .SendComposer => {
+            effects.push(.SendComposer)
+            cmds.focus(ui.Id.none())
+        }
+        .ThreadComposerChanged(ch) => {
+            effects.push(.ThreadComposerChanged(move ch))
+        }
+        .SendThreadReply => {
+            effects.push(.SendThreadReply)
+            cmds.focus(ui.Id.none())
+        }
+        .CancelComposeContext => {
+            effects.push(.CancelComposeContext)
+            cmds.focus(ui.Id.none())
+        }
+        .ClearStagedAttachment => {
+            effects.push(.ClearStagedAttachment)
+            cmds.focus(ui.Id.none())
+        }
+        .TriggerPickAttachment { room_id } => {
+            nav.active_sheet = .None
+            effects.push(.TriggerPickAttachment { room_id })
+            cmds.focus(ui.Id.none())
+        }
+        .TriggerCreatePoll { room_id } => {
+            nav.active_sheet = .None
+            effects.push(.TriggerCreatePoll { room_id })
+            cmds.focus(ui.Id.none())
+        }
+        .TriggerCreateEvent { room_id } => {
+            nav.active_sheet = .None
+            effects.push(.TriggerCreateEvent { room_id })
+            cmds.focus(ui.Id.none())
+        }
+        .StartReply { room_id, event_id } => {
+            nav.active_sheet = .None
+            effects.push(.StartReply { room_id, event_id })
+            cmds.focus(mobile_composer_input_id_for(nav))
+        }
+        .StartEdit { room_id, event_id } => {
+            nav.active_sheet = .None
+            effects.push(.StartEdit { room_id, event_id })
+            cmds.focus(mobile_composer_input_id_for(nav))
+        }
+        .ToggleReaction { room_id, event_id, emoji } => {
+            nav.active_sheet = .None
+            effects.push(.ToggleReaction { room_id, event_id, emoji })
+            cmds.focus(ui.Id.none())
+        }
+        .CopyMessage { body } => {
+            nav.active_sheet = .None
+            effects.push(.CopyMessage { body })
+            cmds.focus(ui.Id.none())
+        }
+        .TogglePinMessage { room_id, event_id } => {
+            nav.active_sheet = .None
+            effects.push(.TogglePinMessage { room_id, event_id })
+            cmds.focus(ui.Id.none())
+        }
+        .DeleteMessage { room_id, event_id } => {
+            nav.active_sheet = .None
+            effects.push(.DeleteMessage { room_id, event_id })
+            cmds.focus(ui.Id.none())
+        }
+        .OpenImageLightbox { mxc_uri, filename } => {
+            nav.active_sheet = .None
+            effects.push(.OpenImageLightbox { mxc_uri, filename })
+            cmds.focus(ui.Id.none())
+        }
+        .OpenUrl { url } => {
+            nav.active_sheet = .None
+            effects.push(.OpenUrl { url })
+            cmds.focus(ui.Id.none())
+        }
+        .JumpToEvent { room_id, event_id } => {
+            nav.active_sheet = .None
+            // Unwind nested Pins / RoomInfo / Thread detail routes cleanly back to the matching Conversation!
+            while current_route(nav) is .Pins { .. } | .RoomInfo { .. } | .Thread { .. } {
+                let _ = pop_route_on_active_tab(mut nav)
+            }
+            if current_route(nav) != (MobileRoute.Conversation { room_id: room_id.clone() }) {
+                push_route_on_active_tab(mut nav, .Conversation { room_id: room_id.clone() })
+            }
+            effects.push(.JumpToEvent { room_id, event_id })
+            cmds.focus(ui.Id.none())
+        }
+        .JumpToLatest => {
+            effects.push(.JumpToLatest)
+            cmds.focus(ui.Id.none())
+        }
+        .LoadOlder { room_id } => {
+            effects.push(.LoadOlder { room_id })
+        }
+        .SetRoomPushLevel { room_id, level } => {
+            effects.push(.SetRoomPushLevel { room_id, level })
+            cmds.focus(ui.Id.none())
+        }
+        .TriggerInviteMember { room_id } => {
+            nav.active_sheet = .None
+            effects.push(.TriggerInviteMember { room_id })
+            cmds.focus(ui.Id.none())
+        }
+        .StartDirectMessage { user_id } => {
+            nav.active_sheet = .None
+            effects.push(.StartDirectMessage { user_id })
+            cmds.focus(ui.Id.none())
+        }
+        .ToggleTargetInView { view_id, target_id, is_space } => {
+            effects.push(.ToggleTargetInView { view_id, target_id, is_space })
+            cmds.focus(ui.Id.none())
+        }
+        .ViewNameInputChanged(ch) => {
+            let _ = nav.view_name_input.apply_change(ch)
+        }
+        .SetMobileViewIcon { icon } => {
+            nav.view_icon_draft = move icon
+        }
+        .SubmitCreateView { initial_target_id, initial_is_space } => {
+            let nm = nav.view_name_input.value.trim()
+            if !nm.is_empty() {
+                nav.view_name_input.set("")
+                nav.active_sheet = .None
+                effects.push(.CreateView {
+                    name: nm,
+                    icon: nav.view_icon_draft.clone(),
+                    initial_target_id,
+                    initial_is_space,
+                })
+                cmds.focus(ui.Id.none())
+            }
+        }
+        .SubmitEditViewMeta { view_id } => {
+            let nm = nav.view_name_input.value.trim()
+            if !nm.is_empty() {
+                nav.active_sheet = .None
+                effects.push(.UpdateViewMeta {
+                    view_id,
+                    name: nm,
+                    icon: nav.view_icon_draft.clone(),
+                })
+                cmds.focus(ui.Id.none())
+            }
+        }
+        .DeleteView { view_id } => {
+            if nav.chat_scope == (ChatScope.View { view_id: view_id.clone() }) {
+                nav.chat_scope = .AllChats
+                nav.chat_filter = .All
+            }
+            nav.active_sheet = .None
+            effects.push(.DeleteView { view_id })
+            cmds.focus(ui.Id.none())
+        }
+        .ReorderView { view_id, delta } => {
+            effects.push(.ReorderView { view_id, delta })
+            cmds.focus(ui.Id.none())
+        }
+        .AdoptRecommendedView { space_id, rec_id } => {
+            nav.active_sheet = .None
+            effects.push(.AdoptRecommendedView { space_id, rec_id })
+            cmds.focus(ui.Id.none())
+        }
+        .JoinRecommendedRemaining { space_id, rec_id } => {
+            nav.active_sheet = .None
+            effects.push(.JoinRecommendedRemaining { space_id, rec_id })
+            cmds.focus(ui.Id.none())
+        }
+        .PickAutocomplete { is_thread, insert_text } => {
+            effects.push(.PickAutocomplete { is_thread, insert_text })
+            if is_thread {
+                cmds.focus(mobile_thread_input_id_for(nav))
+            } else {
+                cmds.focus(mobile_composer_input_id_for(nav))
+            }
+        }
+        .ToggleRoleMentionable { room_id, role_id } => {
+            effects.push(.ToggleRoleMentionable { room_id, role_id })
+        }
+        .ToggleRoleMember { room_id, role_id, user_id } => {
+            effects.push(.ToggleRoleMember { room_id, role_id, user_id })
+        }
+        .RoleNameInputChanged(ch) => {
+            let _ = nav.role_name_input.apply_change(ch)
+        }
+        .SubmitCreateRole { room_id } => {
+            let nm = nav.role_name_input.value.trim()
+            if !nm.is_empty() {
+                nav.role_name_input.set("")
+                nav.active_sheet = .None
+                effects.push(.CreateMentionableRole { room_id, name: nm })
+                cmds.focus(ui.Id.none())
+            }
+        }
+        .FocusComposer { is_thread } => {
+            if is_thread {
+                cmds.focus(mobile_thread_input_id_for(nav))
+            } else {
+                cmds.focus(mobile_composer_input_id_for(nav))
+            }
+        }
+    }
+    effects
+}
+
+priv fn snapshot_has_room(snap: plasma.model.UiSnapshot, room_id: str) -> bool {
+    for r in snap.rooms {
+        if r.room_id == room_id && !(r.kind is .Space) { return true }
+    }
+    false
+}
+
+priv fn snapshot_has_space(snap: plasma.model.UiSnapshot, space_id: str) -> bool {
+    for sp in snap.spaces {
+        if sp.space_id == space_id { return true }
+    }
+    false
+}
+
+priv fn snapshot_has_view(snap: plasma.model.UiSnapshot, view_id: str) -> bool {
+    for cv in snap.views_doc.views {
+        if cv.id == view_id { return true }
+    }
+    false
+}
+
+priv fn prune_stack_for_snapshot(mut stack: Vec<MobileRoute>, snap: plasma.model.UiSnapshot) {
+    let kept: Vec<MobileRoute> = []
+    for r in move std.mem.take(mut stack) {
+        let valid = match r {
+            .Root => false
+            .Conversation { room_id } | .Thread { room_id, .. } | .RoomInfo { room_id } | .Pins { room_id } =>
+                snapshot_has_room(snap, room_id)
+            .SpaceDetails { space_id } =>
+                snapshot_has_space(snap, space_id)
+            .SettingsSection { .. } | .Verification => true
+        }
+        if valid { kept.push(move r) }
+    }
+    stack = move kept
+}
+
+/// Reconciles `nav` against a refreshed `UiSnapshot`, deterministically recovering from deleted/left
+/// rooms, spaces, or deleted Views.
+pub fn reconcile_mobile_nav(mut nav: MobileNavState, snap: plasma.model.UiSnapshot) {
+    match nav.chat_scope.clone() {
+        .AllChats => {}
+        .View { view_id } => {
+            if !snapshot_has_view(snap, view_id) {
+                nav.chat_scope = .AllChats
+                nav.chat_filter = .All
+            }
+        }
+        .Space { space_id } => {
+            if !snapshot_has_space(snap, space_id) {
+                nav.chat_scope = .AllChats
+                nav.chat_filter = .All
+            }
+        }
+    }
+
+    prune_stack_for_snapshot(mut nav.chats_stack, snap)
+    prune_stack_for_snapshot(mut nav.mentions_stack, snap)
+    prune_stack_for_snapshot(mut nav.search_stack, snap)
+    prune_stack_for_snapshot(mut nav.you_stack, snap)
+    match nav.active_sheet.clone() {
+        .Some(.RoomActions { room_id })
+        | .Some(.MessageActions { room_id, .. })
+        | .Some(.ComposerAttach { room_id })
+        | .Some(.MemberActions { room_id, .. })
+        | .Some(.ConfirmLeaveRoom { room_id })
+        | .Some(.ConfirmDeleteMessage { room_id, .. }) => {
+            if !snapshot_has_room(snap, room_id) {
+                nav.active_sheet = .None
+            }
+        }
+        .Some(.EditView { view_id }) => {
+            if !snapshot_has_view(snap, view_id) {
+                nav.active_sheet = .None
+            }
+        }
+        .Some(.RecommendedViews { space_id }) => {
+            if !snapshot_has_space(snap, space_id) {
+                nav.active_sheet = .None
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Computes the authoritative, fail-closed `plasma.ui_core.VisibilityReport` directly from
+/// `MobileNavState`, `UiSnapshot`, presented scroll observation, and overlay state.
+pub fn compute_visibility_report_full(
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    selected_room_id: Option<str>,
+    presented_scroll_gen: u64,
+    layout_observed: bool,
+    overlay_open: bool,
+    at_bottom: bool,
+    latest_visible_event_id: Option<str>,
+) -> plasma.ui_core.VisibilityReport {
+    let acct = match snap.session {
+        .Some(sess) => sess.user_id.clone()
+        .None => ""
+    }
+    let any_overlay = overlay_open || nav.active_sheet.is_some()
+    let bp = classify_mobile_breakpoint(nav.env.viewport_w)
+    let route = current_route(nav)
+    match route {
+        .Conversation { room_id } => plasma.ui_core.VisibilityReport {
+            app_foreground: nav.env.app_foreground,
+            account_id: acct,
+            visible_surface: .ConversationMain,
+            visible_room_id: .Some(room_id),
+            presented_scroll_gen,
+            layout_observed,
+            overlay_open: any_overlay,
+            at_bottom: layout_observed && at_bottom,
+            latest_visible_event_id: latest_visible_event_id.clone(),
+        }
+        .Thread { room_id, .. } => plasma.ui_core.VisibilityReport {
+            app_foreground: nav.env.app_foreground,
+            account_id: acct,
+            visible_surface: .Thread,
+            visible_room_id: .Some(room_id),
+            presented_scroll_gen,
+            layout_observed,
+            overlay_open: any_overlay,
+            at_bottom: layout_observed && at_bottom,
+            latest_visible_event_id: latest_visible_event_id.clone(),
+        }
+        .Root if (bp is .TwoPane | .ThreePane) && (nav.active_tab is .Chats) && selected_room_id.is_some() => {
+            plasma.ui_core.VisibilityReport {
+                app_foreground: nav.env.app_foreground,
+                account_id: acct,
+                visible_surface: .ConversationMain,
+                visible_room_id: selected_room_id.clone(),
+                presented_scroll_gen,
+                layout_observed,
+                overlay_open: any_overlay,
+                at_bottom: layout_observed && at_bottom,
+                latest_visible_event_id: latest_visible_event_id.clone(),
+            }
+        }
+        _ => plasma.ui_core.VisibilityReport {
+            app_foreground: nav.env.app_foreground,
+            account_id: acct,
+            visible_surface: .Other,
+            visible_room_id: .None,
+            presented_scroll_gen,
+            layout_observed: false,
+            overlay_open: any_overlay,
+            at_bottom: false,
+            latest_visible_event_id: .None,
+        }
+    }
+}
+
+/// Convenience wrapper for tests/callers with layout observed and no external overlays.
+pub fn compute_visibility_report(
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    at_bottom: bool,
+    latest_visible_event_id: Option<str>,
+) -> plasma.ui_core.VisibilityReport {
+    compute_visibility_report_full(nav, snap, .None, 1u64, true, false, at_bottom, latest_visible_event_id)
+}
+
+/// Zero-clone index projection of visible rooms for the current `ChatScope` & `ChatFilter`,
+/// deduplicated by `room_id` and sorted by recent activity (`last_activity_ts` desc, `room_id` asc).
+pub fn project_mobile_conversation_indices(
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+) -> Vec<u64> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<u64> = []
+
+    match nav.chat_scope.clone() {
+        .AllChats => {
+            for ri in 0u64..snap.rooms.len() {
+                let r = snap.rooms[ri]
+                if r.kind is .Space || seen.contains(r.room_id) { continue }
+                let matches = match nav.chat_filter {
+                    .All => true
+                    .Unread => r.unread_count > 0 || r.highlight_count > 0
+                    .DirectMessages => r.kind is .DirectMessage
+                    .Favorites => r.favourite
+                }
+                if matches {
+                    let _ = seen.insert(r.room_id.clone())
+                    out.push(ri)
+                }
+            }
+        }
+        .View { view_id } => {
+            let view_ids: Set<str> = Set.new()
+            let found_resolved = false
+            for rv in snap.resolved_views {
+                if rv.view.id == view_id {
+                    found_resolved = true
+                    for rid in rv.room_ids { let _ = view_ids.insert(rid.clone()) }
+                    break
+                }
+            }
+            if !found_resolved {
+                for cv in snap.views_doc.views {
+                    if cv.id == view_id {
+                        view_ids = plasma.model.resolve_view_room_ids(cv, snap.spaces.view_of(), snap.rooms.view_of())
+                        break
+                    }
+                }
+            }
+            for ri in 0u64..snap.rooms.len() {
+                let r = snap.rooms[ri]
+                if r.kind is .Space || seen.contains(r.room_id) || !view_ids.contains(r.room_id) { continue }
+                let matches = match nav.chat_filter {
+                    .All => true
+                    .Unread => r.unread_count > 0 || r.highlight_count > 0
+                    .DirectMessages => r.kind is .DirectMessage
+                    .Favorites => r.favourite
+                }
+                if matches {
+                    let _ = seen.insert(r.room_id.clone())
+                    out.push(ri)
+                }
+            }
+        }
+        .Space { space_id } => {
+            let sp_opt: Option<plasma.model.SpaceSummary> = .None
+            for sp in snap.spaces {
+                if sp.space_id == space_id {
+                    sp_opt = .Some(sp.clone())
+                    break
+                }
+            }
+            if sp_opt is .Some(sp) {
+                let child_set: Set<str> = Set.new()
+                for cid in sp.child_room_ids { let _ = child_set.insert(cid.clone()) }
+                for hid in sp.home_room_ids { let _ = child_set.insert(hid.clone()) }
+                for g in sp.groups {
+                    for cid in g.channel_ids { let _ = child_set.insert(cid.clone()) }
+                }
+                for ri in 0u64..snap.rooms.len() {
+                    let r = snap.rooms[ri]
+                    if r.kind is .Space || (r.kind is .DirectMessage) || seen.contains(r.room_id) { continue }
+                    let in_sp = r.parent_space_id == .Some(space_id.clone()) || child_set.contains(r.room_id)
+                    if !in_sp { continue }
+                    let matches = match nav.chat_filter {
+                        .All => true
+                        .Unread => r.unread_count > 0 || r.highlight_count > 0
+                        .DirectMessages => false
+                        .Favorites => r.favourite
+                    }
+                    if matches {
+                        let _ = seen.insert(r.room_id.clone())
+                        out.push(ri)
+                    }
+                }
+            }
+        }
+    }
+
+    out.sort_by { ia, ib =>
+        let a = snap.rooms[ia]
+        let b = snap.rooms[ib]
+        if a.last_activity_ts > b.last_activity_ts { .Less }
+        else if a.last_activity_ts < b.last_activity_ts { .Greater }
+        else if a.room_id < b.room_id { .Less }
+        else if a.room_id > b.room_id { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+/// Projects the visible rooms for the current `ChatScope` & `ChatFilter`, deduplicated by `room_id`
+/// and sorted by recent activity (`last_activity_ts` descending, tie-broken by `room_id`).
+pub fn project_mobile_conversations(
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+) -> Vec<plasma.model.RoomSummary> {
+    let indices = project_mobile_conversation_indices(nav, snap)
+    let out: Vec<plasma.model.RoomSummary> = []
+    for ri in indices {
+        out.push(snap.rooms[ri].clone())
+    }
+    out
+}
+
+/// Returns pre-projected deduplicated `(unread_count, highlight_count)` for a `ConversationView`.
+pub fn view_unread_counts(snap: plasma.model.UiSnapshot, view_id: str) -> (u64, u64) {
+    for rv in snap.resolved_views {
+        if rv.view.id == view_id {
+            return (rv.unread_count, rv.highlight_count)
+        }
+    }
+    (0u64, 0u64)
+}
+
+/// Computes total unread & mention counts across joined non-space rooms (for Chats tab badge & back pill).
+pub fn total_unread_counts(snap: plasma.model.UiSnapshot) -> (u64, u64) {
+    let unreads: u64 = 0
+    let highlights: u64 = 0
+    for r in snap.rooms {
+        if r.kind is .Space { continue }
+        unreads += r.unread_count
+        highlights += r.highlight_count
+    }
+    (unreads, highlights)
+}
+
+/// Computes unread mention inbox item count (for Mentions tab badge).
+pub fn unread_mentions_count(snap: plasma.model.UiSnapshot) -> u64 {
+    let n: u64 = 0
+    for m in snap.mentions {
+        if !m.is_read { n += 1u64 }
+    }
+    n
+}
+
+/// Returns true when the current device needs E2EE verification or has an incoming SAS request (You tab amber dot).
+pub fn needs_security_attention(snap: plasma.model.UiSnapshot) -> bool {
+    if snap.sas.is_some() { return true }
+    if snap.session.is_some() && !snap.cross_signing.self_signed_device { return true }
+    false
+}

@@ -288,8 +288,17 @@ priv fn draw_roles_tab_custom(
                     font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
                     text_align: .Some(.Center),
                 })
-                let pl_lbl = "PL "
-                std.text.push_i64(mut pl_lbl, r.power_level)
+                let pl_lbl = if r.mentionable && !r.handle.is_empty() {
+                    let r_cnt = match room.role_members.get_view(r.id) {
+                        .Some(rm) => rm.len()
+                        .None => 0u64
+                    }
+                    "@${r.handle} (${r_cnt})"
+                } else {
+                    let pl_s = "PL "
+                    std.text.push_i64(mut pl_s, r.power_level)
+                    pl_s
+                }
 
                 v.row_at("crole_row", i, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_8, style: row_st }) { mut v =>
                     v.canvas_static("swatch", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
@@ -310,6 +319,14 @@ priv fn draw_roles_tab_custom(
                     }
                     v.text("pl", pl_lbl, pl_st)
                     if editable {
+                        v.button_box(
+                            "tog_m",
+                            if r.mentionable { "@On" } else { "@Off" },
+                            .Hug,
+                            .Fixed { pt: CTRL_SM },
+                            add_btn_st,
+                            .ToggleRoleMentionable { room_id: room.room_id.clone(), role_id: r.id.clone() },
+                        )
                         v.button_box("rm_role", "X", .Fixed { pt: CTRL_SM }, .Fixed { pt: CTRL_SM }, rm_btn_st, .RemoveCustomRole { role_id: r.id.clone() })
                     }
                 }
@@ -1434,6 +1451,8 @@ pub fn draw_pins_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plasma
 
     let row_st = v.style(ui.Style {
         bg: .Some(p.sidebar_bg),
+        hover_bg: if s.mobile_mode { .None } else { .Some(p.hover_bg) },
+        pressed_bg: .Some(p.active_bg),
         border_w: 1.0,
         border: .Some(p.border),
         radius: R_LG,
@@ -1451,6 +1470,9 @@ pub fn draw_pins_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plasma
         color: .Some(p.text_secondary),
         font: ui.Font.sized(TYPE_UI, ui.FACE_REGULAR),
     })
+    let jump_st = v.style(pill_button_style(
+        p.accent_tint, p.hover_bg, p.accent, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD
+    ))
     let unpin_st = v.style(pill_button_style(
         p.coral_tint, p.hover_bg, p.coral, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD
     ))
@@ -1459,26 +1481,32 @@ pub fn draw_pins_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<Plasma
         font: ui.Font.aligned(TYPE_UI, ui.FACE_REGULAR, .Center),
         text_align: .Some(.Center),
     })
+    let pins_scroll_st = v.style(ui.Style {
+        overscroll: if s.mobile_mode { .Stretch } else { .None },
+    })
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
         v.on_click(.Noop)
-        let sub = "Important messages pinned in #"
+        let sub = "Tap a pinned message to jump to it in #"
         sub.push(ellipsize(room.name, 20))
         draw_modal_header("Pinned Messages", sub, p, mut v)
 
-        v.scroll("pins_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 340.0 }, gap: SPACE_8 }) { mut v =>
+        v.scroll("pins_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 340.0 }, gap: SPACE_8, style: pins_scroll_st }) { mut v =>
             if pinned_indices.is_empty() {
                 v.text_box("no_pins", "No pinned messages in this channel yet.", .Fill, .Hug, empty_st)
             } else if s.snapshot.messages_by_room.get_view(room.room_id) is .Some(messages) {
                 for i in 0..pinned_indices.len() {
                     let m = messages[pinned_indices[i]]
                     let who = if m.sender_name.is_empty() { m.sender.clone() } else { m.sender_name.clone() }
+                    let act_h: f32 = if s.mobile_mode { 32.0 } else { CTRL_SM }
                     v.col_at("pin_card", i, ui.Box { w: .Fill, gap: SPACE_6, style: row_st }) { mut v =>
-                        v.row("p_head", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
-                            v.text("who", ellipsize(who, 20), who_st)
+                        v.on_click(.JumpToEvent { room_id: room.room_id.clone(), event_id: m.event_id.clone() })
+                        v.row("p_head", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                            v.text("who", ellipsize(who, 16), who_st)
                             v.text("ts", format_timestamp(m.origin_server_ts), ts_st)
                             v.space()
-                            v.button_box("unpin_btn", "Unpin", .Hug, .Fixed { pt: CTRL_SM }, unpin_st, .UnpinEvent { event_id: m.event_id.clone() })
+                            v.button_box("jump_btn", "Jump", .Hug, .Fixed { pt: act_h }, jump_st, .JumpToEvent { room_id: room.room_id.clone(), event_id: m.event_id.clone() })
+                            v.button_box("unpin_btn", "Unpin", .Hug, .Fixed { pt: act_h }, unpin_st, .UnpinEvent { event_id: m.event_id.clone() })
                         }
                         v.text_box("body", ellipsize(m.body, 140), .Fill, .Hug, body_st)
                     }

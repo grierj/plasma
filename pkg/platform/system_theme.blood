@@ -180,3 +180,39 @@ pub fn load_system_theme_colors() -> Option<SystemThemeColors> needs { std.sys.E
         source: "omarchy"
     })
 }
+
+/// Detects whether the desktop OS currently prefers dark appearance.
+/// Checks macOS (`defaults read -g AppleInterfaceStyle`) and GNOME/Freedesktop (`gsettings`),
+/// defaulting to `true` (Obsidian Dark) if neither probe is available.
+pub fn detect_system_is_dark() -> bool needs { std.sys.Process } {
+    // macOS: `defaults read -g AppleInterfaceStyle` prints "Dark" when Dark Mode is active,
+    // and exits nonzero (key does not exist) when Light Mode is active.
+    let mac_cmd = std.sys.command("defaults")
+    mac_cmd.args = ["read", "-g", "AppleInterfaceStyle"]
+    let mac_res: Option<bool> = try {
+        let out = std.sys.Process.run(mac_cmd)?
+        .Some(out.stdout.trim().contains("Dark"))
+    } catch {
+        std.sys.Nonzero { .. } => .Some(false)
+        _ => .None
+    }
+    if mac_res is .Some(d) { return d }
+
+    // Linux (GNOME / XDG): `gsettings get org.gnome.desktop.interface color-scheme`
+    let lin_cmd = std.sys.command("gsettings")
+    lin_cmd.args = ["get", "org.gnome.desktop.interface", "color-scheme"]
+    let lin_res: Option<bool> = try {
+        let out = std.sys.Process.run(lin_cmd)?
+        let low = std.text.ascii_lower_str(out.stdout)
+        if low.contains("prefer-light") || low.contains("'default'") {
+            .Some(false)
+        } else if low.contains("prefer-dark") {
+            .Some(true)
+        } else {
+            .None
+        }
+    } catch {
+        _ => .None
+    }
+    lin_res ?? true
+}

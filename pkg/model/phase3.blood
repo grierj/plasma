@@ -18,6 +18,8 @@ pub const EVENT_SCHEDULE_AVAIL: str = "dev.plasmahq.schedule.avail"
 pub const EVENT_TASK: str = "dev.plasmahq.task"
 pub const EVENT_TASK_UPDATE: str = "dev.plasmahq.task.update"
 pub const ACCOUNT_DATA_PERSONAL_GROUPS: str = "dev.plasmahq.personal_groups"
+pub const ACCOUNT_DATA_MOBILE_PINS: str = "dev.plasmahq.mobile_pins"
+pub const MOBILE_PINS_SCHEMA_VERSION: u64 = 1
 pub const EVENT_ROOM_EMOTES: str = "im.ponies.room_emotes"
 pub const ACCOUNT_DATA_USER_EMOTES: str = "im.ponies.user_emotes"
 pub const EVENT_STICKER: str = "m.sticker"
@@ -1143,6 +1145,234 @@ pub fn toggle_room_in_personal_group(groups: [PersonalGroup], group_id: str, roo
             }
         }
         out.push(next)
+    }
+    out
+}
+
+// ── 4b. Pinned for Mobile (`dev.plasmahq.mobile_pins`) ──────────────────────
+// Strictly independent of Matrix `m.favourite` room tags, group follow policy,
+// and Desktop Personal Collections: curates the user's unified mobile workspace.
+
+@derive(Eq, Show)
+pub struct MobilePins {
+    pub version: u64 = 1
+    pub space_ids: Vec<str> = []
+    pub room_ids: Vec<str> = []
+}
+
+pub fn MobilePins.is_empty(p: MobilePins) -> bool {
+    p.space_ids.is_empty() && p.room_ids.is_empty()
+}
+
+pub fn encode_mobile_pins(pins: MobilePins) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", if pins.version == 0 { MOBILE_PINS_SCHEMA_VERSION } else { pins.version })
+    w.key("space_ids")
+    w.begin_array()
+    let seen_s: Set<str> = Set.new()
+    for sid in pins.space_ids {
+        let st = sid.trim()
+        if !st.is_empty() && !seen_s.contains(st) {
+            let _ = seen_s.insert(st.clone())
+            w.str(st)
+        }
+    }
+    w.end_array()
+    w.key("room_ids")
+    w.begin_array()
+    let seen_r: Set<str> = Set.new()
+    for rid in pins.room_ids {
+        let rt = rid.trim()
+        if !rt.is_empty() && !seen_r.contains(rt) {
+            let _ = seen_r.insert(rt.clone())
+            w.str(rt)
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_mobile_pins(raw_json: str) -> MobilePins {
+    let out = MobilePins {}
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    if root.get("version") is .Some(v) {
+        if v.as_u64() is .Some(ver) && ver > 0 {
+            out.version = ver
+        }
+    }
+    let seen_s: Set<str> = Set.new()
+    if root.get("space_ids") is .Some(sarr) && sarr.is_array() {
+        let it = sarr.elems()
+        while it.next(sarr) is .Some(el) {
+            let st = (el.as_str() ?? "").trim()
+            if !st.is_empty() && !seen_s.contains(st) {
+                let _ = seen_s.insert(st.clone())
+                out.space_ids.push(st)
+            }
+        }
+    }
+    let seen_r: Set<str> = Set.new()
+    if root.get("room_ids") is .Some(rarr) && rarr.is_array() {
+        let it = rarr.elems()
+        while it.next(rarr) is .Some(el) {
+            let rt = (el.as_str() ?? "").trim()
+            if !rt.is_empty() && !seen_r.contains(rt) {
+                let _ = seen_r.insert(rt.clone())
+                out.room_ids.push(rt)
+            }
+        }
+    }
+    out
+}
+
+pub fn is_space_mobile_pinned(pins: MobilePins, space_id: str) -> bool {
+    let st = space_id.trim()
+    !st.is_empty() && pins.space_ids.contains(st)
+}
+
+pub fn is_room_explicitly_mobile_pinned(pins: MobilePins, room_id: str) -> bool {
+    let rt = room_id.trim()
+    !rt.is_empty() && pins.room_ids.contains(rt)
+}
+
+pub fn set_mobile_pin_space(pins: MobilePins, space_id: str, pinned: bool) -> MobilePins {
+    let st = space_id.trim()
+    if st.is_empty() || pins.version > MOBILE_PINS_SCHEMA_VERSION {
+        return pins.clone()
+    }
+    let next_spaces: Vec<str> = []
+    let found = false
+    for existing in pins.space_ids {
+        let et = existing.trim()
+        if et.is_empty() { continue }
+        if et == st {
+            found = true
+            if pinned && !next_spaces.contains(et) {
+                next_spaces.push(et)
+            }
+        } else if !next_spaces.contains(et) {
+            next_spaces.push(et)
+        }
+    }
+    if pinned && !found {
+        next_spaces.push(st)
+    }
+    MobilePins {
+        version: if pins.version == 0 { MOBILE_PINS_SCHEMA_VERSION } else { pins.version },
+        space_ids: move next_spaces,
+        room_ids: pins.room_ids.clone(),
+    }
+}
+
+pub fn set_mobile_pin_room(pins: MobilePins, room_id: str, pinned: bool) -> MobilePins {
+    let rt = room_id.trim()
+    if rt.is_empty() || pins.version > MOBILE_PINS_SCHEMA_VERSION {
+        return pins.clone()
+    }
+    let next_rooms: Vec<str> = []
+    let found = false
+    for existing in pins.room_ids {
+        let et = existing.trim()
+        if et.is_empty() { continue }
+        if et == rt {
+            found = true
+            if pinned && !next_rooms.contains(et) {
+                next_rooms.push(et)
+            }
+        } else if !next_rooms.contains(et) {
+            next_rooms.push(et)
+        }
+    }
+    if pinned && !found {
+        next_rooms.push(rt)
+    }
+    MobilePins {
+        version: if pins.version == 0 { MOBILE_PINS_SCHEMA_VERSION } else { pins.version },
+        space_ids: pins.space_ids.clone(),
+        room_ids: move next_rooms,
+    }
+}
+
+pub fn toggle_mobile_pin_space(pins: MobilePins, space_id: str) -> MobilePins {
+    set_mobile_pin_space(pins, space_id, !is_space_mobile_pinned(pins, space_id))
+}
+
+pub fn toggle_mobile_pin_room(pins: MobilePins, room_id: str) -> MobilePins {
+    set_mobile_pin_room(pins, room_id, !is_room_explicitly_mobile_pinned(pins, room_id))
+}
+
+/// Returns the name of the first pinned Space that includes `room_id`, if any.
+pub fn room_pinned_via_space_name(pins: MobilePins, spaces: [SpaceSummary], room_id: str) -> Option<str> {
+    if room_id.trim().is_empty() || pins.space_ids.is_empty() { return .None }
+    let pinned_sp: Set<str> = Set.new()
+    for sid in pins.space_ids { let _ = pinned_sp.insert(sid.clone()) }
+    for sp in spaces {
+        if !pinned_sp.contains(sp.space_id) { continue }
+        if sp.child_room_ids.contains(room_id) || sp.home_room_ids.contains(room_id) {
+            return .Some(sp.name.clone())
+        }
+        for g in sp.groups {
+            if g.channel_ids.contains(room_id) {
+                return .Some(sp.name.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves the deduplicated set of joined non-Space conversation IDs included in `pins`:
+///   (union of all channels under pinned Spaces, regardless of group follow/mute policy)
+///   ∪ (explicitly pinned channels & DMs)
+///   ∩ (current joined non-Space rooms).
+pub fn resolve_mobile_pinned_room_ids(
+    pins: MobilePins,
+    spaces: [SpaceSummary],
+    rooms: [RoomSummary],
+) -> Set<str> {
+    let joined_conv: Set<str> = Set.new()
+    for r in rooms {
+        if !(r.kind is .Space) {
+            let _ = joined_conv.insert(r.room_id.clone())
+        }
+    }
+    let out: Set<str> = Set.new()
+    if joined_conv.is_empty() { return out }
+
+    // 1. Expand pinned Spaces (all channels underneath, including nested groups & home rooms).
+    if !pins.space_ids.is_empty() {
+        let pinned_sp: Set<str> = Set.new()
+        for sid in pins.space_ids { let _ = pinned_sp.insert(sid.clone()) }
+        for sp in spaces {
+            if !pinned_sp.contains(sp.space_id) { continue }
+            for cid in sp.child_room_ids {
+                if joined_conv.contains(cid) { let _ = out.insert(cid.clone()) }
+            }
+            for hid in sp.home_room_ids {
+                if joined_conv.contains(hid) { let _ = out.insert(hid.clone()) }
+            }
+            for g in sp.groups {
+                for gid_room in g.channel_ids {
+                    if joined_conv.contains(gid_room) { let _ = out.insert(gid_room.clone()) }
+                }
+            }
+        }
+        // Fallback for channels whose parent_space_id points to a pinned Space.
+        for r in rooms {
+            if !(r.kind is .Space) && r.parent_space_id is .Some(ps) && pinned_sp.contains(ps) {
+                let _ = out.insert(r.room_id.clone())
+            }
+        }
+    }
+
+    // 2. Union explicit room & DM pins (survive unpinning their parent Space!).
+    for rid in pins.room_ids {
+        if joined_conv.contains(rid) {
+            let _ = out.insert(rid.clone())
+        }
     }
     out
 }

@@ -138,6 +138,57 @@ pub fn PlasmaStore.load_custom_roles(mut s: PlasmaStore, room_id: str) -> Vec<pl
     }
 }
 
+priv fn read_role_members_row(st: bsqlite.Statement) -> (str, str) fails { Error } {
+    (string(st, 0)?, string(st, 1)?)
+}
+
+pub fn PlasmaStore.save_role_members(
+    mut s: PlasmaStore,
+    room_id: str,
+    role_id: str,
+    event_id: str,
+    members: [str],
+) needs { std.sys.Fs } fails { Error } {
+    let encoded = plasma.model.encode_role_members(members)
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO role_members(room_id, role_id, event_id, members_json) VALUES (?,?,?,?)",
+        [text(room_id), text(role_id), text(event_id), text(encoded)],
+    )?
+}
+
+pub fn PlasmaStore.delete_role_members(
+    mut s: PlasmaStore,
+    room_id: str,
+    role_id: str,
+) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "DELETE FROM role_members WHERE room_id=? AND role_id=?",
+        [text(room_id), text(role_id)],
+    )?
+}
+
+pub fn PlasmaStore.load_role_members_for_room(
+    mut s: PlasmaStore,
+    room_id: str,
+) -> Map<str, Vec<str>> needs { std.sys.Fs } fails { Error } {
+    let rows = query<(str, str)>(
+        mut s,
+        "SELECT role_id, members_json FROM role_members WHERE room_id=?",
+        [text(room_id)],
+        { st => try read_role_members_row(st) },
+    )?
+    let out: Map<str, Vec<str>> = Map.new()
+    for (rid, raw) in rows {
+        let parsed = plasma.model.decode_role_members(raw)
+        if !parsed.is_empty() {
+            out.insert(rid.clone(), move parsed)
+        }
+    }
+    out
+}
+
 priv fn read_role_template(st: bsqlite.Statement) -> (str, str, str) fails { Error } {
     (string(st, 0)?, string(st, 1)?, string(st, 2)?)
 }
@@ -727,5 +778,46 @@ pub fn PlasmaStore.load_all_calendar_events(mut s: PlasmaStore) -> Vec<StoredCal
         "SELECT room_id, event_id, creator, created_ts, start_ts, end_ts, content_json, is_state FROM calendar_events ORDER BY start_ts ASC, event_id ASC",
         [],
         { st => try read_calendar_event(st) },
+    )?
+}
+
+pub struct StoredRecommendedView {
+    pub space_id: str
+    pub rec_id: str
+    pub event_id: str
+    pub content_json: str
+}
+
+priv fn read_recommended_view_row(st: bsqlite.Statement) -> StoredRecommendedView fails { Error } {
+    StoredRecommendedView {
+        space_id: string(st, 0)?,
+        rec_id: string(st, 1)?,
+        event_id: string(st, 2)?,
+        content_json: string(st, 3)?,
+    }
+}
+
+pub fn PlasmaStore.upsert_recommended_view(mut s: PlasmaStore, row: StoredRecommendedView) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "INSERT OR REPLACE INTO recommended_views(space_id, rec_id, event_id, content_json) VALUES (?,?,?,?)",
+        [text(row.space_id), text(row.rec_id), text(row.event_id), text(row.content_json)],
+    )?
+}
+
+pub fn PlasmaStore.delete_recommended_view(mut s: PlasmaStore, space_id: str, rec_id: str) needs { std.sys.Fs } fails { Error } {
+    write_v2(
+        mut s,
+        "DELETE FROM recommended_views WHERE space_id=? AND rec_id=?",
+        [text(space_id), text(rec_id)],
+    )?
+}
+
+pub fn PlasmaStore.load_all_recommended_views(mut s: PlasmaStore) -> Vec<StoredRecommendedView> needs { std.sys.Fs } fails { Error } {
+    query<StoredRecommendedView>(
+        mut s,
+        "SELECT space_id, rec_id, event_id, content_json FROM recommended_views ORDER BY space_id ASC, rec_id ASC",
+        [],
+        { st => try read_recommended_view_row(st) },
     )?
 }

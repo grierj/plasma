@@ -1,0 +1,460 @@
+namespace plasma.ui_mobile
+
+priv fn mobile_settings_title(section: str) -> str {
+    match section {
+        "appearance" => "Themes & Typography"
+        "notifications" => "Notifications"
+        "messages" => "Messages & Previews"
+        "encryption" => "Encryption & Devices"
+        "about" => "About Plasma"
+        _ => "Settings"
+    }
+}
+
+priv fn format_mobile_pt(pt: f32) -> str {
+    let tenths = (pt * 10.0 + 0.5).to_i64()
+    let whole = tenths / 10i64
+    let frac = tenths % 10i64
+    if frac == 0i64 { "${whole}pt" } else { "${whole}.${frac}pt" }
+}
+
+priv fn draw_mobile_toggle_row(
+    key: str,
+    title: str,
+    subtitle: str,
+    enabled: bool,
+    move msg: MobileMsg,
+    min_h: f32,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let row_lbl_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    let on_pill_st = v.style(ui.Style {
+        bg: .Some(p.emerald.with_alpha(0.18)),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.emerald),
+        corners: .Capsule,
+        radius: 15.0,
+        pad: ui.Insets.xy(12.0, 5.0),
+    })
+    let off_pill_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        corners: .Capsule,
+        radius: 15.0,
+        pad: ui.Insets.xy(12.0, 5.0),
+    })
+    let on_txt = v.style(ui.Style { color: .Some(p.emerald), font: ui.Font.sized(12.0, ui.FACE_BOLD) })
+    let off_txt = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(12.0, ui.FACE_BOLD) })
+
+    v.row(key, ui.Box { w: .Fill, min_h, align: .Center, gap: 12.0 }) { mut v =>
+        v.on_click(move msg)
+        v.col("t", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+            v.text_box("h", title, .Fill, .Hug, row_lbl_st)
+            if !subtitle.is_empty() {
+                v.text_box("s", subtitle, .Fill, .Hug, sub_st)
+            }
+        }
+        v.row("pill", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: if enabled { on_pill_st } else { off_pill_st } }) { mut v =>
+            v.text("v", if enabled { "ON" } else { "OFF" }, if enabled { on_txt } else { off_txt })
+        }
+    }
+}
+
+priv struct SwatchCardSpec {
+    preset_id: str
+    title: str
+    subtitle: str
+}
+
+priv fn draw_mobile_swatch_card(
+    spec: SwatchCardSpec,
+    active_preset: str,
+    system_is_dark: bool,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let preset_id = spec.preset_id
+    let title = spec.title
+    let subtitle = spec.subtitle
+    let preview = mobile_palette(preset_id, system_is_dark)
+    let is_active = active_preset == preset_id
+    let card_st = v.style(ui.Style {
+        bg: .Some(if is_active { p.accent_tint } else { p.elevated }),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(if is_active { p.accent } else { p.border }),
+        radius: 14.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let name_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(14.0, ui.FACE_BOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let act_st = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(11.0, ui.FACE_BOLD) })
+    let d0_st = v.style(ui.Style { bg: .Some(preview.bg), border_w: 1.0, border: .Some(p.border), corners: .Circle, radius: 6.0 })
+    let d1_st = v.style(ui.Style { bg: .Some(preview.elevated), border_w: 1.0, border: .Some(p.border), corners: .Circle, radius: 6.0 })
+    let d2_st = v.style(ui.Style { bg: .Some(preview.accent), corners: .Circle, radius: 6.0 })
+    let d3_st = v.style(ui.Style { bg: .Some(preview.emerald), corners: .Circle, radius: 6.0 })
+
+    v.col("sw_${preset_id}", ui.Box { w: .Fill, min_w: 0.0, gap: 6.0, style: card_st }) { mut v =>
+        v.on_click(.SetThemePreset { preset: preset_id.clone() })
+        v.row("dots", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+            v.rect("c0", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: d0_st })
+            v.rect("c1", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: d1_st })
+            v.rect("c2", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: d2_st })
+            v.rect("c3", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: d3_st })
+            v.space()
+            if is_active {
+                v.text("act", "Active", act_st)
+            }
+        }
+        v.text("nm", mobile_ellipsize(title, 18), name_st)
+        v.text("sb", mobile_ellipsize(subtitle, 22), sub_st)
+    }
+}
+
+/// Renders a dedicated, single-purpose Mobile Settings screen (eliminating the desktop 2x3 tab strip,
+/// settings search bar, keyboard shortcuts, and desktop GitHub updater on mobile).
+pub fn draw_mobile_settings_section(
+    section: str,
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    raw_prefs: plasma.model.UiPrefs,
+    meta: MobileFrameMeta,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let st = nav.style
+    let prefs = raw_prefs.normalized()
+    let active_preset = plasma.model.normalize_theme_preset(prefs.theme_preset)
+
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg) })
+    let scroll_st = v.style(ui.Style { bg: .Some(p.bg), overscroll: .Stretch })
+    let body_pad = v.style(ui.Style { pad: ui.Insets.all(st.horiz_margin) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 16.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let sec_lbl_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_BOLD) })
+    let title_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(16.0, ui.FACE_BOLD) })
+    let row_lbl_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let body_st = v.style(ui.Style { color: .Some(p.text_secondary), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let seg_on_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.accent),
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let seg_off_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let seg_on_txt = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let seg_off_txt = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center),
+        text_align: .Some(.Center),
+    })
+    let primary_btn_st = v.style(ui.Style {
+        bg: .Some(p.accent),
+        pressed_bg: .Some(p.accent.with_alpha(0.85)),
+        radius: 12.0,
+        pad: ui.Insets.xy(16.0, 12.0),
+    })
+    let primary_txt = v.style(ui.Style {
+        color: .Some(p.on_accent),
+        font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let step_btn_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 10.0,
+    })
+    let step_txt = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.aligned(16.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let val_pill_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 10.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+    })
+    let val_txt = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.aligned(13.5, ui.FACE_MONO, .Center),
+        text_align: .Some(.Center),
+    })
+
+    v.col("m_settings_screen", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        draw_mobile_pushed_header("ms_hdr", mobile_settings_title(section), "", nav, 0u64, p, mut v)
+
+        v.scroll("ms_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
+            v.col("ms_body", ui.Box { w: .Fill, max_w: 640.0, gap: 14.0, style: body_pad }) { mut v =>
+                match section {
+                    "appearance" => {
+                        let sys_sub = if nav.env.system_is_dark { "Auto · Obsidian Dark" } else { "Auto · Alabaster Light" }
+                        let preset_ids: [str; 7] = ["system", "obsidian", "alabaster", "tokyonight", "catppuccin", "gruvbox", "matte"]
+                        let preset_titles: [str; 7] = [
+                            "System (Auto)",
+                            "Obsidian Dark",
+                            "Alabaster Light",
+                            "Tokyo Night",
+                            "Catppuccin",
+                            "Gruvbox Dark",
+                            "Matte Black",
+                        ]
+                        let preset_subs: [str; 7] = [
+                            sys_sub,
+                            "Default deep slate",
+                            "Crisp daylight",
+                            "Midnight cobalt",
+                            "Warm pastel dark",
+                            "Retro warm",
+                            "Minimal sand",
+                        ]
+                        v.text("th_sec", "THEME PALETTE", sec_lbl_st)
+                        v.col("pal_grid", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                            let n_rows: u64 = 4
+                            for r_idx in 0u64..n_rows {
+                                v.row_at("pr", r_idx, ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                                    let i0 = r_idx * 2u64
+                                    let i1 = i0 + 1u64
+                                    if i0 < 7u64 {
+                                        draw_mobile_swatch_card(
+                                            SwatchCardSpec { preset_id: preset_ids[i0].clone(), title: preset_titles[i0].clone(), subtitle: preset_subs[i0].clone() },
+                                            active_preset,
+                                            nav.env.system_is_dark,
+                                            p,
+                                            mut v,
+                                        )
+                                    }
+                                    if i1 < 7u64 {
+                                        draw_mobile_swatch_card(
+                                            SwatchCardSpec { preset_id: preset_ids[i1].clone(), title: preset_titles[i1].clone(), subtitle: preset_subs[i1].clone() },
+                                            active_preset,
+                                            nav.env.system_is_dark,
+                                            p,
+                                            mut v,
+                                        )
+                                    } else {
+                                        v.spacer("pad_end", .Fill, .Fixed { pt: 1.0 })
+                                    }
+                                }
+                            }
+                        }
+
+                        v.col("typo_card", ui.Box { w: .Fill, gap: 12.0, style: card_st }) { mut v =>
+                            v.row("ty_h", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                                v.text("l", "TYPOGRAPHY & DENSITY", sec_lbl_st)
+                                v.space()
+                                v.row("rst", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: seg_off_st }) { mut v =>
+                                    v.on_click(.ResetTextPrefs)
+                                    v.text("t", "Reset", seg_off_txt)
+                                }
+                            }
+                            v.row("fs_row", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 8.0 }) { mut v =>
+                                v.text("l", "Text Size", row_lbl_st)
+                                v.space()
+                                v.col("dec", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: step_btn_st }) { mut v =>
+                                    v.on_click(.AdjustFontSize { delta: -0.5 })
+                                    v.text("m", "−", step_txt)
+                                }
+                                v.row("val", ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, align: .Center, style: val_pill_st }) { mut v =>
+                                    v.text("v", format_mobile_pt(prefs.message_font_size), val_txt)
+                                }
+                                v.col("inc", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: step_btn_st }) { mut v =>
+                                    v.on_click(.AdjustFontSize { delta: 0.5 })
+                                    v.text("p", "+", step_txt)
+                                }
+                            }
+                            v.col("dn_col", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                v.text("l", "Message Density", row_lbl_st)
+                                v.row("dn_r", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                    let dens_keys: [str; 3] = ["compact", "normal", "cozy"]
+                                    let dens_lbls: [str; 3] = ["Compact", "Normal", "Cozy"]
+                                    for di in 0u64..3u64 {
+                                        let on = prefs.density == dens_keys[di]
+                                        v.row_at("dn", di, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: if on { seg_on_st } else { seg_off_st } }) { mut v =>
+                                            v.on_click(.SetTextDensity { density: dens_keys[di].clone() })
+                                            v.text("l", dens_lbls[di], if on { seg_on_txt } else { seg_off_txt })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        v.col("a11y_card", ui.Box { w: .Fill, gap: 12.0, style: card_st }) { mut v =>
+                            v.text("l", "ACCESSIBILITY", sec_lbl_st)
+                            draw_mobile_toggle_row("sh_dots", "Shaped Status Dots", "Use distinct shapes for Online, Away, and Offline", prefs.shaped_status_dots, move .ToggleShapedStatusDots, st.min_touch_pt, p, mut v)
+                            v.col("ds_col", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                v.text("l", "Color Desaturation", row_lbl_st)
+                                v.row("ds_r", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                    let amts: [f32; 4] = [0.0, 0.25, 0.50, 1.0]
+                                    let lbls: [str; 4] = ["0%", "25%", "50%", "100%"]
+                                    for ai in 0u64..4u64 {
+                                        let on = (prefs.desaturation - amts[ai]).abs() < 0.12
+                                        v.row_at("ds", ai, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: if on { seg_on_st } else { seg_off_st } }) { mut v =>
+                                            v.on_click(.SetDesaturation { amount: amts[ai] })
+                                            v.text("l", lbls[ai], if on { seg_on_txt } else { seg_off_txt })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    "notifications" => {
+                        let room_lvl = plasma.model.push_level_from_pref(prefs.default_room_push_level)
+                        let dm_lvl = plasma.model.push_level_from_pref(prefs.default_dm_push_level)
+                        let lvls: [plasma.model.PushLevel; 3] = [.All, .MentionsOnly, .Muted]
+                        let lvl_lbls: [str; 3] = ["All", "Mentions", "Muted"]
+
+                        v.col("dnd_card", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                            v.text("l", "QUIET HOURS", sec_lbl_st)
+                            draw_mobile_toggle_row("dnd_r", "Do Not Disturb", "Silence all incoming Plasma alerts", prefs.dnd_enabled, move .ToggleDnd, st.min_touch_pt, p, mut v)
+                        }
+
+                        v.col("rm_notif_card", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                            v.row("h", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                                v.text("l", "CHANNELS & ROOMS DEFAULT", sec_lbl_st)
+                                v.space()
+                                v.row("ap", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: seg_off_st }) { mut v =>
+                                    v.on_click(.ApplyDefaultPushLevel { scope: .Rooms })
+                                    v.text("t", "Apply to all", seg_off_txt)
+                                }
+                            }
+                            v.row("btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                for i in 0u64..3u64 {
+                                    let on = room_lvl == lvls[i]
+                                    v.row_at("rl", i, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: if on { seg_on_st } else { seg_off_st } }) { mut v =>
+                                        v.on_click(.SetDefaultPushLevel { scope: .Rooms, level: lvls[i] })
+                                        v.text("t", lvl_lbls[i], if on { seg_on_txt } else { seg_off_txt })
+                                    }
+                                }
+                            }
+                        }
+
+                        v.col("dm_notif_card", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                            v.row("h", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                                v.text("l", "DIRECT MESSAGES DEFAULT", sec_lbl_st)
+                                v.space()
+                                v.row("ap", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: seg_off_st }) { mut v =>
+                                    v.on_click(.ApplyDefaultPushLevel { scope: .DirectMessages })
+                                    v.text("t", "Apply to all", seg_off_txt)
+                                }
+                            }
+                            v.row("btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                for i in 0u64..3u64 {
+                                    let on = dm_lvl == lvls[i]
+                                    v.row_at("dl", i, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: if on { seg_on_st } else { seg_off_st } }) { mut v =>
+                                        v.on_click(.SetDefaultPushLevel { scope: .DirectMessages, level: lvls[i] })
+                                        v.text("t", lvl_lbls[i], if on { seg_on_txt } else { seg_off_txt })
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    "messages" => {
+                        v.col("msg_opts", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                            v.text("l", "COMPOSING & DISPLAY", sec_lbl_st)
+                            draw_mobile_toggle_row("m_spell", "Spell Check", "Underline misspelled words in the composer", prefs.spellcheck_enabled, move .ToggleSpellcheck, st.min_touch_pt, p, mut v)
+                            v.rect("d0", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            draw_mobile_toggle_row("m_urls", "Clickable Links", "Open web URLs in your browser on tap", prefs.clickable_urls, move .ToggleClickableUrls, st.min_touch_pt, p, mut v)
+                            v.rect("d1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            draw_mobile_toggle_row("m_prevs", "Hide Chat Previews", "Hide message snippets on the Chats list", prefs.hide_room_previews, move .ToggleHideRoomPreviews, st.min_touch_pt, p, mut v)
+                        }
+                        v.col("lp_opts", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                            v.text("l", "PRIVACY & LINK PREVIEWS", sec_lbl_st)
+                            draw_mobile_toggle_row("lp_on", "Show Link Previews", "Render encrypted preview cards sent by Plasma peers", prefs.link_previews_enabled, move .ToggleLinkPreviews, st.min_touch_pt, p, mut v)
+                            v.rect("d2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            draw_mobile_toggle_row("lp_cmp", "Attach Encrypted Previews", "Include private link previews inside E2EE messages you send", prefs.link_preview_composer_enabled, move .ToggleLinkPreviewComposer, st.min_touch_pt, p, mut v)
+                            v.rect("d3", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            draw_mobile_toggle_row("lp_ext", "Auto-Load External Previews", "Fetch previews from third-party sites automatically (OFF protects your IP)", prefs.link_preview_auto_fetch_external, move .ToggleLinkPreviewAutoFetch, st.min_touch_pt, p, mut v)
+                        }
+                    }
+
+                    "encryption" => {
+                        let cs = snap.cross_signing
+                        let verified = cs.self_signed_device
+                        let dev_id = match snap.session {
+                            .Some(sess) => sess.device_id.clone()
+                            .None => "—"
+                        }
+                        let ok_st = v.style(ui.Style { color: .Some(p.emerald), font: ui.Font.sized(14.0, ui.FACE_BOLD) })
+                        let warn_st = v.style(ui.Style { color: .Some(p.amber), font: ui.Font.sized(14.0, ui.FACE_BOLD) })
+                        v.col("enc_card", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                            v.row("e_top", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                                v.canvas("sh", ui.Size.new(24.0, 24.0)) { mut c, _r =>
+                                    paint_shield_icon(if verified { p.emerald } else { p.amber }, 24.0, mut c)
+                                }
+                                v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                                    v.text("st", if verified { "This device is verified" } else { "Device not yet verified" }, if verified { ok_st } else { warn_st })
+                                    v.text("id", "Device ID: ${dev_id}", sub_st)
+                                }
+                            }
+                            v.text_box("b_txt", if cs.backup_enabled { "Encrypted key backup is active (${cs.backed_up_count} room keys backed up)." } else { "Verify this device with another Plasma session or your recovery key to unlock encrypted history." }, .Fill, .Hug, body_st)
+                            v.row("open_ver_btn", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, justify: .Center, style: primary_btn_st }) { mut v =>
+                                v.on_click(.OpenVerification)
+                                v.text("l", "Open Verification & Devices", primary_txt)
+                            }
+                        }
+                    }
+
+                    _ => {
+                        // Dedicated Mobile "About Plasma" screen — NO desktop GitHub self-updater!
+                        let platform_name = match st.platform {
+                            .Ios => "iOS"
+                            .Android => "Android"
+                        }
+                        let store_note = match st.platform {
+                            .Ios => "Updates are delivered through TestFlight and the App Store. In-app self-updates are disabled on iOS."
+                            .Android => "Updates are delivered through Google Play and signed APK releases. In-app desktop self-updates are disabled on Android."
+                        }
+                        v.row("ab_brand", ui.Box { w: .Fill, align: .Center, gap: 14.0, style: card_st }) { mut v =>
+                            v.canvas("logo", ui.Size.new(44.0, 44.0)) { mut c, _r =>
+                                paint_plasma_logo_icon(p.accent, p.emerald, 44.0, mut c)
+                            }
+                            v.col("b_m", ui.Box { w: .Fill, min_w: 0.0, gap: 3.0 }) { mut v =>
+                                v.text("nm", "Plasma Mobile v${meta.app_version}", title_st)
+                                v.text_box("tag", "Pure-Blood Matrix E2EE client running natively on ${platform_name} via Metal GPU rendering.", .Fill, .Hug, body_st)
+                            }
+                        }
+                        v.col("ab_e2ee", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                            v.text("l", "EXPERIMENTAL PURE-BLOOD E2EE", sec_lbl_st)
+                            v.text_box("d", "Plasma's cryptography engine (Olm v3, Megolm v1, SSSS, SAS) is implemented in pure Blood and has not yet undergone an independent third-party security audit.", .Fill, .Hug, body_st)
+                        }
+                        v.col("ab_upd", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                            v.text("l", "APP UPDATES · v${meta.app_version}", sec_lbl_st)
+                            v.text_box("d", store_note, .Fill, .Hug, body_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

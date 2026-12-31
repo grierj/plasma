@@ -366,6 +366,88 @@ pub fn compute_workspace_layout_ex(
     }
 }
 
+/// Extended responsive workspace layout engine with optional `mobile_mode` phone ergonomics.
+///
+/// When `mobile_mode` is `false`, behavior is identical to `compute_workspace_layout_ex`.
+/// When `mobile_mode` is `true` on `Compact` viewports (`< 485pt`, e.g. iPhone):
+/// - Chat timeline and drawers hide the 64pt left Space rail to claim 100% of screen width.
+/// - Opening the room switcher (`compact_show_sidebar = true`) reveals Rail (64pt) + Sidebar
+///   side-by-side so Spaces and Channels/DMs remain one tap away.
+/// - Full-canvas views (Settings, Search, Explore, SpaceHome) hide the left rail and rely on
+///   their top header close/back control.
+pub fn compute_workspace_layout_mobile(
+    viewport_w: f32,
+    view: WorkspaceView,
+    right_panel_open: bool,
+    compact_show_sidebar: bool,
+    user_sidebar_collapsed: bool,
+    desired_sidebar_w: f32,
+    mobile_mode: bool,
+) -> WorkspaceLayout {
+    let lay = compute_workspace_layout_ex(
+        viewport_w,
+        view,
+        right_panel_open,
+        compact_show_sidebar,
+        user_sidebar_collapsed,
+        desired_sidebar_w,
+    )
+    if !mobile_mode || !(lay.tier is .Compact) {
+        return lay
+    }
+    let vw = lay.viewport_w
+    match view {
+        .Chat => {
+            if compact_show_sidebar {
+                lay
+            } else if right_panel_open {
+                WorkspaceLayout {
+                    tier: .Compact,
+                    viewport_w: vw,
+                    rail_w: 0.0,
+                    sidebar_w: 0.0,
+                    drawer_w: vw,
+                    show_rail: false,
+                    show_sidebar: false,
+                    show_timeline: false,
+                    show_drawer: true,
+                    drawer_replaces_timeline: true,
+                    timeline_w: 0.0,
+                }
+            } else {
+                WorkspaceLayout {
+                    tier: .Compact,
+                    viewport_w: vw,
+                    rail_w: 0.0,
+                    sidebar_w: 0.0,
+                    drawer_w: 0.0,
+                    show_rail: false,
+                    show_sidebar: false,
+                    show_timeline: true,
+                    show_drawer: false,
+                    drawer_replaces_timeline: false,
+                    timeline_w: vw,
+                }
+            }
+        }
+        .Settings | .Search | .Explore | .SpaceHome => {
+            WorkspaceLayout {
+                tier: .Compact,
+                viewport_w: vw,
+                rail_w: 0.0,
+                sidebar_w: 0.0,
+                drawer_w: 0.0,
+                show_rail: false,
+                show_sidebar: false,
+                show_timeline: true,
+                show_drawer: false,
+                drawer_replaces_timeline: false,
+                timeline_w: vw,
+            }
+        }
+    }
+}
+
 test "compute_workspace_layout enforces tier breakpoints and geometric invariants" {
     let widths: [f32; 8] = [0.0, 320.0, 488.0, 560.0, 749.0, 750.0, 960.0, 1280.0]
     let views: [WorkspaceView; 4] = [.Chat, .Settings, .Search, .Explore]
@@ -482,4 +564,31 @@ test "compute_workspace_layout_ex handles user_sidebar_collapsed, custom sidebar
             }
         }
     }
+}
+
+test "compute_workspace_layout_mobile reclaims full iPhone width on Compact while preserving desktop invariants" {
+    // iPhone portrait (390pt) in mobile_mode hides left rail on Chat timeline, Drawer, and Settings/Search/Explore
+    let ph_chat = compute_workspace_layout_mobile(390.0, .Chat, false, false, false, SIDEBAR_W, true)
+    assert ph_chat.tier == .Compact && !ph_chat.show_rail && !ph_chat.show_sidebar && ph_chat.show_timeline && ph_chat.timeline_w == 390.0
+
+    // Opening Rooms switcher on iPhone shows Rail (64pt) + Sidebar side-by-side
+    let ph_sb = compute_workspace_layout_mobile(390.0, .Chat, false, true, false, SIDEBAR_W, true)
+    assert ph_sb.tier == .Compact && ph_sb.show_rail && ph_sb.show_sidebar && !ph_sb.show_timeline && ph_sb.rail_w + ph_sb.sidebar_w <= 390.0
+
+    // Opening Thread / RoomInfo drawer on iPhone gets full width
+    let ph_dr = compute_workspace_layout_mobile(390.0, .Chat, true, false, false, SIDEBAR_W, true)
+    assert ph_dr.tier == .Compact && !ph_dr.show_rail && ph_dr.show_drawer && ph_dr.drawer_replaces_timeline && ph_dr.drawer_w == 390.0
+
+    // Settings/Search/Explore get full 390pt width
+    let ph_set = compute_workspace_layout_mobile(390.0, .Settings, false, false, false, SIDEBAR_W, true)
+    assert !ph_set.show_rail && ph_set.timeline_w == 390.0
+
+    // iPad landscape (1180pt) uses standard Wide desktop multi-pane layout even with mobile_mode=true
+    let ipad = compute_workspace_layout_mobile(1180.0, .Chat, true, false, false, SIDEBAR_W, true)
+    assert ipad.tier == .Wide && ipad.show_rail && ipad.show_sidebar && ipad.show_timeline && ipad.show_drawer
+
+    // Desktop mode (mobile_mode=false) matches compute_workspace_layout_ex verbatim
+    let desk = compute_workspace_layout_mobile(390.0, .Chat, false, false, false, SIDEBAR_W, false)
+    let ex = compute_workspace_layout_ex(390.0, .Chat, false, false, false, SIDEBAR_W)
+    assert desk == ex
 }

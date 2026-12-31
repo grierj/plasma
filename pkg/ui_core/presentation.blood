@@ -1,0 +1,388 @@
+namespace plasma.ui_core
+
+/// Contextual E2EE security anomaly surfaced on messages (zero noisy lock spam on normal encrypted messages).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MessageTrustBadge {
+    None
+    UnencryptedInEncryptedRoom
+    BlacklistedSender
+}
+
+/// Computes the contextual security warning badge for `item` inside `room`.
+pub fn message_trust_badge(room: plasma.model.RoomSummary, item: plasma.model.TimelineItem) -> MessageTrustBadge {
+    if item.redacted || (item.kind is .Redacted) {
+        return .None
+    }
+    if item.sender_trust is .Blacklisted {
+        return .BlacklistedSender
+    }
+    if room.is_encrypted && !item.encrypted && !item.pending_local_echo {
+        return .UnencryptedInEncryptedRoom
+    }
+    .None
+}
+
+/// Returns true iff poll option tallies/percentages may be disclosed for `poll`.
+/// Enforces Matrix MSC3381 undisclosed-poll privacy so hidden votes are never leaked before reveal.
+pub fn poll_should_show_counts(poll: plasma.model.PollView) -> bool {
+    poll.show_results
+}
+
+/// Returns true iff `item`'s media payload is actually end-to-end encrypted (never assumes encryption).
+pub fn media_is_encrypted(item: plasma.model.TimelineItem) -> bool {
+    if item.encrypted {
+        return true
+    }
+    match item.media {
+        .Some(mi) => mi.encrypted_file_json.is_some()
+        .None => false
+    }
+}
+
+/// Resolves whether a message's link preview should be rendered, collapsed, or suppressed,
+/// enforcing global preferences, per-room privacy overrides (`off`, `always_ask`, `auto`),
+/// and user-hidden event IDs consistently across Desktop and Mobile.
+pub fn message_link_preview_decision(
+    prefs: plasma.model.UiPrefs,
+    room_id: str,
+    item: plasma.model.TimelineItem,
+    is_hidden_by_user: bool,
+    is_revealed_by_user: bool,
+    has_cached: bool,
+) -> plasma.model.LinkPreviewRenderDecision {
+    let has_embedded = item.link_preview.is_some()
+    let hidden = is_hidden_by_user || prefs.hidden_link_preview_events.contains(item.event_id)
+    plasma.model.resolve_link_preview_policy(
+        prefs,
+        room_id,
+        has_embedded,
+        hidden,
+        is_revealed_by_user,
+        has_cached,
+    )
+}
+
+/// Linear-RGB luminance desaturation (0.0 = full color, 1.0 = monochrome) shared across palettes.
+pub fn desaturate_color(c: ui.Color, amount: f32) -> ui.Color {
+    if !std.f32.is_finite(amount) || amount <= 0.001 {
+        return c
+    }
+    let a = if amount >= 1.0 { 1.0 } else { amount }
+    let luma = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+    ui.Color {
+        r: c.r + (luma - c.r) * a,
+        g: c.g + (luma - c.g) * a,
+        b: c.b + (luma - c.b) * a,
+        a: c.a,
+    }
+}
+
+/// Indexes `messages_by_room[room_id]` by `event_id -> index` in O(N) once so pinned lists,
+/// reply jumps, and context menus avoid quadratic scans.
+pub fn index_room_events(snap: plasma.model.UiSnapshot, room_id: str) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    if snap.messages_by_room.get_view(room_id) is .Some(msgs) {
+        for i in 0..msgs.len() {
+            out.insert(msgs[i].event_id.clone(), i)
+        }
+    }
+    out
+}
+
+// ── Shared Authoritative Mention Highlight & Typed Composer Autocomplete ─────
+
+priv fn core_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn core_word_boundary(b: u8) -> bool {
+    !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-')
+}
+
+priv fn core_contains_bounded(haystack: str, needle: str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() { return false }
+    let n = haystack.len()
+    let m = needle.len()
+    let b0 = needle.byte(0)
+    let i: u64 = 0
+    while i + m <= n {
+        if haystack.byte(i) == b0 {
+            let eq = true
+            for k in 1u64..m {
+                if haystack.byte(i + k) != needle.byte(k) {
+                    eq = false
+                    break
+                }
+            }
+            if eq {
+                let left_ok = i == 0 || core_word_boundary(haystack.byte(i - 1))
+                let right_ok = i + m == n || core_word_boundary(haystack.byte(i + m))
+                if left_ok && right_ok { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Authoritative shared mention highlight predicate across Desktop & Mobile.
+/// Honors explicit `m.mentions` (`user_ids` / `room`) whenever present; falls back to bounded
+/// legacy body matching only when `m.mentions` was absent on the event.
+pub fn item_mentions_user(item: plasma.model.TimelineItem, me_id: str) -> bool {
+    if me_id.is_empty() || item.redacted || (item.kind is .Redacted) || item.sender == me_id { return false }
+    if item.has_explicit_mentions {
+        return item.mentions_room || item.mentioned_user_ids.contains(me_id)
+    }
+    if item.formatted_html is .Some(html) {
+        let needle = "matrix.to/#/"
+        needle.push(me_id)
+        if html.contains(needle) { return true }
+    }
+    let body = core_ascii_lower(item.body)
+    if core_contains_bounded(body, "@room") || core_contains_bounded(body, "@everyone") {
+        return true
+    }
+    let me_lo = core_ascii_lower(me_id)
+    if core_contains_bounded(body, me_lo) { return true }
+    if me_lo.starts_with("@") {
+        for i in 1u64..me_lo.len() {
+            if me_lo.byte(i) == ':' {
+                let lp: view str = me_lo[0..i]
+                let lp_str = lp.to_owned()
+                if lp_str.len() > 1 && core_contains_bounded(body, lp_str) { return true }
+                break
+            }
+        }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub enum AutocompleteKind {
+    Role { role_id: str, handle: str, name: str, color_rgb: u32, member_count: u64 }
+    User { user_id: str, display_name: str, avatar_mxc: Option<str> }
+    RoomMention { member_count: u64 }
+    Channel { name: str }
+    Slash { command: str }
+}
+
+@derive(Eq, Show)
+pub struct AutocompleteOption {
+    pub insert_text: str
+    pub kind: AutocompleteKind
+}
+
+priv const CORE_SLASH_COMMANDS: [str; 13] = [
+    "/me", "/topic", "/invite", "/kick", "/ban", "/nick", "/join", "/part", "/leave", "/shrug", "/slop", "/poll", "/clear",
+]
+
+priv fn last_composer_token(text: str) -> str {
+    let n = text.len()
+    if n == 0 { return "" }
+    let last_b = text.byte(n - 1)
+    if last_b == ' ' || last_b == '\t' || last_b == '\n' || last_b == '\r' {
+        return ""
+    }
+    let i = n
+    while i > 0 {
+        let b = text.byte(i - 1)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { break }
+        i -= 1
+    }
+    let v: view str = text[i..n]
+    v.to_owned()
+}
+
+/// Computes typed autocomplete options for `@role`, `@user`, `@room`, `#channel`, and `/` slash commands.
+/// Shared across Desktop, Mobile main composer, and Mobile/Desktop thread composers.
+pub fn compute_typed_autocomplete(
+    snap: plasma.model.UiSnapshot,
+    room_id_opt: Option<str>,
+    me_id: str,
+    composer_text: str,
+    max_items: u64,
+) -> Vec<AutocompleteOption> {
+    let out: Vec<AutocompleteOption> = []
+    if composer_text.is_empty() || max_items == 0 { return out }
+
+    let trimmed = composer_text.trim()
+    if trimmed.starts_with("/") && !trimmed.starts_with("//") {
+        let has_space = false
+        for i in 0..trimmed.len() {
+            if trimmed.byte(i) == ' ' || trimmed.byte(i) == '\n' {
+                has_space = true
+                break
+            }
+        }
+        if !has_space {
+            let needle = core_ascii_lower(trimmed)
+            for idx in 0u64..13u64 {
+                let cmd = CORE_SLASH_COMMANDS[idx]
+                if cmd.starts_with(needle) {
+                    out.push(AutocompleteOption { insert_text: cmd.clone(), kind: .Slash { command: cmd.clone() } })
+                    if out.len() >= max_items { break }
+                }
+            }
+            return out
+        }
+    }
+
+    let tok = last_composer_token(composer_text)
+    if tok.starts_with("@") {
+        let q_lo = core_ascii_lower(tok)
+        let q_tail: str = if q_lo.len() > 1 {
+            let v: view str = q_lo[1..]
+            v.to_owned()
+        } else {
+            ""
+        }
+        let .Some(rid) = room_id_opt else { return out }
+        let room_opt: Option<plasma.model.RoomSummary> = .None
+        for r in snap.rooms {
+            if r.room_id == rid {
+                room_opt = .Some(r.clone())
+                break
+            }
+        }
+        let joined_members: Vec<plasma.model.RoomMember> = []
+        let joined_set: Set<str> = Set.new()
+        if snap.members_by_room.get_view(rid) is .Some(ms) {
+            for i in 0..ms.len() {
+                if ms[i].membership == .Join {
+                    let _ = joined_set.insert(ms[i].user_id.clone())
+                    joined_members.push(ms[i].clone())
+                }
+            }
+        }
+
+        // 1. Mentionable custom roles (`@helldivers`, `@e2ee-squad`, etc.)
+        if room_opt is .Some(room) {
+            let sender_pl = room.power_levels.effective_level(me_id)
+            let can_send = room.power_levels.can_send_message(me_id)
+            let seen_handles: Set<str> = Set.new()
+            for role in room.custom_roles {
+                if !plasma.model.can_mention_role(role, sender_pl, can_send) { continue }
+                let h = plasma.model.normalize_role_handle(role.handle)
+                if h.is_empty() || seen_handles.contains(h) { continue }
+                let nm_lo = core_ascii_lower(role.name)
+                if q_tail.is_empty() || h.starts_with(q_tail) || h.contains(q_tail) || nm_lo.contains(q_tail) {
+                    let _ = seen_handles.insert(h.clone())
+                    let count: u64 = 0
+                    if room.role_members.get_view(role.id) is .Some(roster) {
+                        for ri in 0u64..roster.len() {
+                            if joined_set.contains(roster[ri]) { count += 1u64 }
+                        }
+                    }
+                    out.push(AutocompleteOption {
+                        insert_text: "@${h}",
+                        kind: .Role {
+                            role_id: role.id.clone(),
+                            handle: h,
+                            name: role.name.clone(),
+                            color_rgb: role.color_rgb,
+                            member_count: count,
+                        },
+                    })
+                    if out.len() >= max_items { return out }
+                }
+            }
+
+            // 2. Joined room members (display name prefix first, then substring / MXID)
+            let seen_uids: Set<str> = Set.new()
+            for pass in 0u8..3u8 {
+                for m in joined_members {
+                    if seen_uids.contains(m.user_id) { continue }
+                    let disp = if m.display_name.trim().is_empty() { m.user_id.clone() } else { m.display_name.trim() }
+                    let d_lo = core_ascii_lower(disp)
+                    let u_lo = core_ascii_lower(m.user_id)
+                    let local_lo: str = if u_lo.starts_with("@") {
+                        let v: view str = u_lo[1..]
+                        v.to_owned()
+                    } else {
+                        u_lo.clone()
+                    }
+                    let matched = if pass == 0u8 {
+                        q_tail.is_empty() || d_lo.starts_with(q_tail)
+                    } else if pass == 1u8 {
+                        !q_tail.is_empty() && (d_lo.contains(q_tail) || local_lo.starts_with(q_tail))
+                    } else {
+                        !q_tail.is_empty() && u_lo.contains(q_tail)
+                    }
+                    if matched {
+                        let _ = seen_uids.insert(m.user_id.clone())
+                        out.push(AutocompleteOption {
+                            insert_text: m.user_id.clone(),
+                            kind: .User {
+                                user_id: m.user_id.clone(),
+                                display_name: disp,
+                                avatar_mxc: m.avatar_mxc.clone(),
+                            },
+                        })
+                        if out.len() >= max_items { return out }
+                    }
+                }
+            }
+
+            // 3. `@room` when authorized to notify room
+            if room.power_levels.can_notify_room(me_id) && (q_tail.is_empty() || "room".starts_with(q_tail)) {
+                if out.len() < max_items {
+                    out.push(AutocompleteOption {
+                        insert_text: "@room",
+                        kind: .RoomMention { member_count: joined_members.len() },
+                    })
+                }
+            }
+        }
+        return out
+    }
+
+    if tok.starts_with("#") {
+        let q_lo = core_ascii_lower(tok)
+        let q_tail: str = if q_lo.len() > 1 {
+            let v: view str = q_lo[1..]
+            v.to_owned()
+        } else {
+            ""
+        }
+        for r in snap.rooms {
+            if r.kind is .Channel {
+                let r_lo = core_ascii_lower(r.name)
+                if q_tail.is_empty() || r_lo.contains(q_tail) {
+                    out.push(AutocompleteOption {
+                        insert_text: "#${r.name}",
+                        kind: .Channel { name: r.name.clone() },
+                    })
+                    if out.len() >= max_items { break }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Replaces the active autocomplete token at the end of `composer_text` with `insert_text + " "`.
+pub fn apply_autocomplete_insert(composer_text: str, insert_text: str) -> str {
+    let trimmed = composer_text.trim()
+    if trimmed.starts_with("/") && insert_text.starts_with("/") {
+        let out = insert_text.clone()
+        out.push(" ")
+        return out
+    }
+    let n = composer_text.len()
+    let i = n
+    while i > 0 {
+        let b = composer_text.byte(i - 1)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { break }
+        i -= 1
+    }
+    let prefix: view str = composer_text[0..i]
+    let out = prefix.to_owned()
+    out.push(insert_text)
+    out.push(" ")
+    out
+}

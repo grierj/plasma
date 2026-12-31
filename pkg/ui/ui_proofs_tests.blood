@@ -3571,3 +3571,521 @@ test "formal proof & layout audit: rich link previews hide/re-show, channel over
     assert s.failed_link_preview_events.is_empty()
     assert s.auto_fetched_link_preview_events.is_empty()
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 19. Mobile Keyboard Focus Safety Formal Proof (`verify.Model` + `verify.Sut` + `verify.breaks`)
+//     Proves across EVERY avenue for entering/leaving rooms, threads, mentions, pins,
+//     spaces, groups, tabs, and overlays that on mobile (`s.mobile_mode == true`)
+//     the software keyboard NEVER opens without an explicit click in a message entry box,
+//     and any open keyboard is cleanly dismissed on navigation transitions.
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum MobileSurface {
+    Sidebar
+    RoomGeneral
+    RoomE2ee
+    Thread
+    RoomInfo
+    SearchView
+    ExploreView
+    SettingsView
+    MentionsModal
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct MobileFocusState {
+    surface: MobileSurface
+    keyboard_open: bool
+    unsolicited_keyboard: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum MobileFocusAct {
+    ClickComposer
+    DismissKeyboard
+    SendMessage
+    SelectRoomGeneral
+    SelectRoomE2ee
+    SelectSpace
+    SelectGroup
+    JumpToMentionThread
+    JumpToMentionE2ee
+    JumpToPinnedGeneral
+    OpenThread
+    CloseThreadBack
+    SetRightPanelNone
+    ToggleRoomInfo
+    TapMessage
+    JumpToLatest
+    SwitchTabSearch
+    SwitchTabExplore
+    SwitchTabSettings
+    SwitchTabChats
+    ToggleSidebarBack
+    OpenMentions
+    OpenEmojiPicker
+}
+
+@derive(Copy)
+priv struct MobileFocusModel {
+    bug_focus_on_close_thread: bool = false
+    bug_focus_on_open_thread: bool = false
+    bug_focus_on_enter_room: bool = false
+    bug_focus_on_switch_tab: bool = false
+    bug_focus_on_send_message: bool = false
+}
+
+impl verify.Named<MobileFocusAct> for MobileFocusModel {
+    fn action_name(_m: Self, a: MobileFocusAct) -> str {
+        match a {
+            .ClickComposer => "click_composer"
+            .DismissKeyboard => "dismiss_keyboard"
+            .SendMessage => "send_message"
+            .SelectRoomGeneral => "select_room_general"
+            .SelectRoomE2ee => "select_room_e2ee"
+            .SelectSpace => "select_space"
+            .SelectGroup => "select_group"
+            .JumpToMentionThread => "jump_to_mention_thread"
+            .JumpToMentionE2ee => "jump_to_mention_e2ee"
+            .JumpToPinnedGeneral => "jump_to_pinned_general"
+            .OpenThread => "open_thread"
+            .CloseThreadBack => "close_thread_back"
+            .SetRightPanelNone => "set_right_panel_none"
+            .ToggleRoomInfo => "toggle_room_info"
+            .TapMessage => "tap_message"
+            .JumpToLatest => "jump_to_latest"
+            .SwitchTabSearch => "switch_tab_search"
+            .SwitchTabExplore => "switch_tab_explore"
+            .SwitchTabSettings => "switch_tab_settings"
+            .SwitchTabChats => "switch_tab_chats"
+            .ToggleSidebarBack => "toggle_sidebar_back"
+            .OpenMentions => "open_mentions"
+            .OpenEmojiPicker => "open_emoji_picker"
+        }
+    }
+}
+
+impl verify.Model<MobileFocusState, MobileFocusAct> for MobileFocusModel {
+    fn init(_m: Self, mut out: Vec<MobileFocusState>) {
+        out.push(MobileFocusState {
+            surface: .RoomGeneral,
+            keyboard_open: false,
+            unsolicited_keyboard: false,
+        })
+    }
+
+    fn actions(_m: Self, s: MobileFocusState, mut out: Vec<MobileFocusAct>) {
+        // Explicit composer tap is only available on surfaces with a message entry box
+        if !s.keyboard_open && (s.surface is .RoomGeneral | .RoomE2ee | .Thread) {
+            out.push(.ClickComposer)
+        }
+        if s.keyboard_open {
+            out.push(.DismissKeyboard)
+            if s.surface is .RoomGeneral | .RoomE2ee | .Thread {
+                out.push(.SendMessage)
+            }
+        }
+        // Every navigation avenue for entering/leaving channels & views
+        out.push(.SelectRoomGeneral)
+        out.push(.SelectRoomE2ee)
+        out.push(.SelectSpace)
+        out.push(.SelectGroup)
+        out.push(.JumpToMentionThread)
+        out.push(.JumpToMentionE2ee)
+        out.push(.JumpToPinnedGeneral)
+        out.push(.SwitchTabSearch)
+        out.push(.SwitchTabExplore)
+        out.push(.SwitchTabSettings)
+        out.push(.SwitchTabChats)
+        out.push(.OpenMentions)
+        if s.surface is .RoomGeneral | .RoomE2ee {
+            out.push(.OpenThread)
+            out.push(.ToggleRoomInfo)
+            out.push(.TapMessage)
+            out.push(.JumpToLatest)
+            out.push(.ToggleSidebarBack)
+            out.push(.OpenEmojiPicker)
+        }
+        if s.surface is .Thread {
+            out.push(.CloseThreadBack)
+            out.push(.SetRightPanelNone)
+        }
+        if s.surface is .RoomInfo {
+            out.push(.ToggleRoomInfo)
+            out.push(.SetRightPanelNone)
+        }
+    }
+
+    fn step(m: Self, s: MobileFocusState, a: MobileFocusAct) -> Option<MobileFocusState> {
+        let next = s
+        match a {
+            .ClickComposer => {
+                if s.keyboard_open || !(s.surface is .RoomGeneral | .RoomE2ee | .Thread) { return .None }
+                next.keyboard_open = true
+                .Some(next)
+            }
+            .DismissKeyboard => {
+                if !s.keyboard_open { return .None }
+                next.keyboard_open = false
+                .Some(next)
+            }
+            .SendMessage => {
+                if !s.keyboard_open || !(s.surface is .RoomGeneral | .RoomE2ee | .Thread) { return .None }
+                next.keyboard_open = m.bug_focus_on_send_message
+                if next.keyboard_open { next.unsolicited_keyboard = true }
+                .Some(next)
+            }
+            .SelectRoomGeneral => {
+                next.surface = .RoomGeneral
+                next.keyboard_open = m.bug_focus_on_enter_room
+                if next.keyboard_open { next.unsolicited_keyboard = true }
+                .Some(next)
+            }
+            .SelectRoomE2ee => {
+                next.surface = .RoomE2ee
+                next.keyboard_open = m.bug_focus_on_enter_room
+                if next.keyboard_open { next.unsolicited_keyboard = true }
+                .Some(next)
+            }
+            .SelectSpace | .SelectGroup | .SwitchTabChats => {
+                next.surface = .Sidebar
+                next.keyboard_open = false
+                .Some(next)
+            }
+            .JumpToMentionThread => {
+                next.surface = .Thread
+                next.keyboard_open = m.bug_focus_on_open_thread
+                if next.keyboard_open { next.unsolicited_keyboard = true }
+                .Some(next)
+            }
+            .JumpToMentionE2ee => {
+                next.surface = .RoomE2ee
+                next.keyboard_open = m.bug_focus_on_enter_room
+                if next.keyboard_open { next.unsolicited_keyboard = true }
+                .Some(next)
+            }
+            .JumpToPinnedGeneral => {
+                next.surface = .RoomGeneral
+                next.keyboard_open = m.bug_focus_on_enter_room
+                if next.keyboard_open { next.unsolicited_keyboard = true }
+                .Some(next)
+            }
+            .OpenThread => {
+                if !(s.surface is .RoomGeneral | .RoomE2ee) { return .None }
+                next.surface = .Thread
+                next.keyboard_open = m.bug_focus_on_open_thread
+                if next.keyboard_open { next.unsolicited_keyboard = true }
+                .Some(next)
+            }
+            .CloseThreadBack => {
+                if !(s.surface is .Thread) { return .None }
+                next.surface = .RoomGeneral
+                next.keyboard_open = m.bug_focus_on_close_thread
+                if next.keyboard_open { next.unsolicited_keyboard = true }
+                .Some(next)
+            }
+            .SetRightPanelNone => {
+                if !(s.surface is .Thread | .RoomInfo) { return .None }
+                next.surface = .RoomGeneral
+                next.keyboard_open = m.bug_focus_on_close_thread
+                if next.keyboard_open { next.unsolicited_keyboard = true }
+                .Some(next)
+            }
+            .ToggleRoomInfo => {
+                if s.surface is .RoomInfo {
+                    next.surface = .RoomGeneral
+                } else if s.surface is .RoomGeneral | .RoomE2ee {
+                    next.surface = .RoomInfo
+                } else {
+                    return .None
+                }
+                next.keyboard_open = false
+                .Some(next)
+            }
+            .TapMessage | .JumpToLatest | .OpenEmojiPicker => {
+                if !(s.surface is .RoomGeneral | .RoomE2ee) { return .None }
+                next.keyboard_open = false
+                .Some(next)
+            }
+            .SwitchTabSearch => {
+                next.surface = .SearchView
+                next.keyboard_open = m.bug_focus_on_switch_tab
+                if next.keyboard_open { next.unsolicited_keyboard = true }
+                .Some(next)
+            }
+            .SwitchTabExplore => {
+                next.surface = .ExploreView
+                next.keyboard_open = m.bug_focus_on_switch_tab
+                if next.keyboard_open { next.unsolicited_keyboard = true }
+                .Some(next)
+            }
+            .SwitchTabSettings => {
+                next.surface = .SettingsView
+                next.keyboard_open = false
+                .Some(next)
+            }
+            .ToggleSidebarBack => {
+                if !(s.surface is .RoomGeneral | .RoomE2ee) { return .None }
+                next.surface = .Sidebar
+                next.keyboard_open = false
+                .Some(next)
+            }
+            .OpenMentions => {
+                next.surface = .MentionsModal
+                next.keyboard_open = false
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: MobileFocusState, mut broken: Vec<verify.FailureId>) {
+        if s.unsolicited_keyboard {
+            broken.push(verify.FailureId.invariant("mobile_no_unsolicited_keyboard", .Custom("navigation_opened_keyboard")))
+        }
+        if s.keyboard_open && !(s.surface is .RoomGeneral | .RoomE2ee | .Thread) {
+            broken.push(verify.FailureId.invariant("mobile_keyboard_only_in_chat", .Custom("keyboard_open_outside_chat")))
+        }
+    }
+}
+
+priv struct MobileFocusSut {
+    ui: PlasmaUiState
+    focused_id: ui.Id
+    unsolicited_keyboard: bool
+}
+
+priv fn apply_mobile_msg(mut sut: MobileFocusSut, msg: PlasmaMsg, allow_focus: bool) {
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut sut.ui, msg.clone(), mut cmds)
+    let next_focus = sut.focused_id
+    let opened_keyboard = false
+    cmds.drain { move eff =>
+        if eff is .Focus { key } {
+            next_focus = key
+            if key != ui.Id.none() {
+                opened_keyboard = true
+            }
+        }
+    }
+    sut.focused_id = next_focus
+    if opened_keyboard && !allow_focus {
+        sut.unsolicited_keyboard = true
+    }
+}
+
+impl verify.Sut<MobileFocusState, MobileFocusAct> for MobileFocusSut {
+    fn reset(mut sut: Self) {
+        let s = PlasmaUiState.new_demo(.Dark)
+        s.mobile_mode = true
+        s.show_members = false
+        s.right_panel = .None
+        s.compact_show_sidebar = false
+        sut.ui = move s
+        sut.focused_id = ui.Id.none()
+        sut.unsolicited_keyboard = false
+    }
+
+    fn apply(mut sut: Self, a: MobileFocusAct) fails { verify.Refused } {
+        match a {
+            .ClickComposer => {
+                if sut.ui.right_panel is .Thread { .. } {
+                    sut.focused_id = thread_composer_id()
+                } else {
+                    sut.focused_id = composer_field_id()
+                }
+            }
+            .DismissKeyboard => {
+                sut.focused_id = ui.Id.none()
+            }
+            .SendMessage => {
+                if sut.ui.right_panel is .Thread { .. } {
+                    sut.ui.thread_composer.set_multiline("Quick mobile thread reply")
+                    apply_mobile_msg(mut sut, .SendThreadReply, false)
+                } else {
+                    sut.ui.composer.set_multiline("Quick mobile message")
+                    apply_mobile_msg(mut sut, .SendComposer, false)
+                }
+            }
+            .SelectRoomGeneral => {
+                apply_mobile_msg(mut sut, .SelectRoom { room_id: "!hq_general:plasma.chat" }, false)
+            }
+            .SelectRoomE2ee => {
+                apply_mobile_msg(mut sut, .SelectRoom { room_id: "!hq_e2ee:plasma.chat" }, false)
+            }
+            .SelectSpace => {
+                apply_mobile_msg(mut sut, .SelectSpace { space_id: "!space_hq:plasma.chat" }, false)
+            }
+            .SelectGroup => {
+                apply_mobile_msg(mut sut, .SelectGroup { space_id: "!space_hq:plasma.chat", group_id: .Some("!grp_eng:plasma.chat") }, false)
+            }
+            .JumpToMentionThread => {
+                apply_mobile_msg(mut sut, .JumpToMention {
+                    room_id: "!hq_general:plasma.chat",
+                    event_id: r"$ev_hq_6",
+                    space_id: .Some("!space_hq:plasma.chat"),
+                    group_id: .None,
+                }, false)
+            }
+            .JumpToMentionE2ee => {
+                apply_mobile_msg(mut sut, .JumpToMention {
+                    room_id: "!hq_e2ee:plasma.chat",
+                    event_id: r"$ev_e2_3",
+                    space_id: .Some("!space_hq:plasma.chat"),
+                    group_id: .Some("!grp_eng:plasma.chat"),
+                }, false)
+            }
+            .JumpToPinnedGeneral => {
+                apply_mobile_msg(mut sut, .JumpToEvent {
+                    room_id: "!hq_general:plasma.chat",
+                    event_id: r"$ev_hq_1",
+                }, false)
+            }
+            .OpenThread => {
+                apply_mobile_msg(mut sut, .OpenThread { root_event_id: r"$ev_hq_4" }, false)
+            }
+            .CloseThreadBack => {
+                // Close thread back to #general (matches Milo Reyes mention -> Back flow)
+                if sut.ui.selected_room_id != .Some("!hq_general:plasma.chat") {
+                    apply_mobile_msg(mut sut, .SelectRoom { room_id: "!hq_general:plasma.chat" }, false)
+                    apply_mobile_msg(mut sut, .OpenThread { root_event_id: r"$ev_hq_4" }, false)
+                }
+                apply_mobile_msg(mut sut, .CloseThread, false)
+            }
+            .SetRightPanelNone => {
+                if sut.ui.selected_room_id != .Some("!hq_general:plasma.chat") {
+                    let prev_rp = sut.ui.right_panel.clone()
+                    apply_mobile_msg(mut sut, .SelectRoom { room_id: "!hq_general:plasma.chat" }, false)
+                    sut.ui.right_panel = prev_rp
+                }
+                apply_mobile_msg(mut sut, .SetRightPanel { panel: .None }, false)
+            }
+            .ToggleRoomInfo => {
+                if sut.ui.right_panel is .RoomInfo && sut.ui.selected_room_id != .Some("!hq_general:plasma.chat") {
+                    apply_mobile_msg(mut sut, .SelectRoom { room_id: "!hq_general:plasma.chat" }, false)
+                    apply_mobile_msg(mut sut, .ToggleRoomInfo, false)
+                }
+                apply_mobile_msg(mut sut, .ToggleRoomInfo, false)
+            }
+            .TapMessage => {
+                apply_mobile_msg(mut sut, .SelectMessage { event_id: r"$ev_hq_1" }, false)
+            }
+            .JumpToLatest => {
+                apply_mobile_msg(mut sut, .JumpToLatest, false)
+            }
+            .SwitchTabSearch => {
+                apply_mobile_msg(mut sut, .SetWorkspaceView { view: .Search }, false)
+            }
+            .SwitchTabExplore => {
+                apply_mobile_msg(mut sut, .SetWorkspaceView { view: .Explore }, false)
+            }
+            .SwitchTabSettings => {
+                apply_mobile_msg(mut sut, .SetWorkspaceView { view: .Settings }, false)
+            }
+            .SwitchTabChats => {
+                apply_mobile_msg(mut sut, .MobileOpenChatsTab, false)
+            }
+            .ToggleSidebarBack => {
+                apply_mobile_msg(mut sut, .ToggleCompactSidebar, false)
+            }
+            .OpenMentions => {
+                apply_mobile_msg(mut sut, .OpenMentionsInbox, false)
+            }
+            .OpenEmojiPicker => {
+                apply_mobile_msg(mut sut, .OpenEmojiPicker { event_id: r"$ev_hq_1" }, false)
+                sut.ui.modal = .None
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> MobileFocusState {
+        let surf: MobileSurface = if sut.ui.modal is .MentionsInbox {
+            .MentionsModal
+        } else {
+            match sut.ui.workspace_view {
+                .Search => .SearchView
+                .Explore => .ExploreView
+                .Settings | .SpaceHome => .SettingsView
+                .Chat => {
+                    if sut.ui.compact_show_sidebar {
+                        .Sidebar
+                    } else if sut.ui.right_panel is .Thread { .. } {
+                        .Thread
+                    } else if sut.ui.right_panel is .RoomInfo {
+                        .RoomInfo
+                    } else if sut.ui.selected_room_id == .Some("!hq_e2ee:plasma.chat") {
+                        .RoomE2ee
+                    } else {
+                        .RoomGeneral
+                    }
+                }
+            }
+        }
+        MobileFocusState {
+            surface: surf,
+            keyboard_open: sut.focused_id != ui.Id.none(),
+            unsolicited_keyboard: sut.unsolicited_keyboard,
+        }
+    }
+}
+
+test "formal proof (production conformance): mobile navigation never opens keyboard without explicit composer click" {
+    let sp = verify.spec<MobileFocusModel, MobileFocusState, MobileFocusAct>(MobileFocusModel {})
+    let space = sp.explore(.{ name: "mobile_keyboard_focus_safety", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 10
+
+    let init_ui = PlasmaUiState.new_demo(.Dark)
+    init_ui.mobile_mode = true
+    init_ui.show_members = false
+    init_ui.right_panel = .None
+    init_ui.compact_show_sidebar = false
+    let sut = MobileFocusSut {
+        ui: move init_ui,
+        focused_id: ui.Id.none(),
+        unsolicited_keyboard: false,
+    }
+    sp.conform(space, mut sut, .{ name: "mobile_keyboard_focus_conform" })
+
+    // Mutation gates: prove that any unguarded mobile focus regression breaks the invariant.
+    let m_close_thr = verify.spec<MobileFocusModel, MobileFocusState, MobileFocusAct>(
+        MobileFocusModel { bug_focus_on_close_thread: true }
+    ).try_explore(.{ name: "mob_mut_close_thread" }).verdict
+    let m_open_thr = verify.spec<MobileFocusModel, MobileFocusState, MobileFocusAct>(
+        MobileFocusModel { bug_focus_on_open_thread: true }
+    ).try_explore(.{ name: "mob_mut_open_thread" }).verdict
+    let m_enter_room = verify.spec<MobileFocusModel, MobileFocusState, MobileFocusAct>(
+        MobileFocusModel { bug_focus_on_enter_room: true }
+    ).try_explore(.{ name: "mob_mut_enter_room" }).verdict
+    let m_switch_tab = verify.spec<MobileFocusModel, MobileFocusState, MobileFocusAct>(
+        MobileFocusModel { bug_focus_on_switch_tab: true }
+    ).try_explore(.{ name: "mob_mut_switch_tab" }).verdict
+    let m_send_msg = verify.spec<MobileFocusModel, MobileFocusState, MobileFocusAct>(
+        MobileFocusModel { bug_focus_on_send_message: true }
+    ).try_explore(.{ name: "mob_mut_send_message" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("focus_on_close_thread", m_close_thr, op: .Some("mobile_no_unsolicited_keyboard"), kind: .Some(.Custom("navigation_opened_keyboard"))),
+        verify.breaks("focus_on_open_thread", m_open_thr, op: .Some("mobile_no_unsolicited_keyboard"), kind: .Some(.Custom("navigation_opened_keyboard"))),
+        verify.breaks("focus_on_enter_room", m_enter_room, op: .Some("mobile_no_unsolicited_keyboard"), kind: .Some(.Custom("navigation_opened_keyboard"))),
+        verify.breaks("focus_on_switch_tab", m_switch_tab, op: .Some("mobile_no_unsolicited_keyboard"), kind: .Some(.Custom("navigation_opened_keyboard"))),
+        verify.breaks("focus_on_send_message", m_send_msg, op: .Some("mobile_no_unsolicited_keyboard"), kind: .Some(.Custom("navigation_opened_keyboard"))),
+    ])
+}
+
+test "system preset auto-switches between Obsidian Dark and Alabaster Light following system_is_dark" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.system_theme_colors = .None
+    s.system_is_dark = false
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .SetThemePreset { preset: "system" }, mut cmds)
+    assert s.prefs.theme_preset == "system"
+    assert s.mode is .Light
+    let p_light = palette_for(s)
+    assert p_light.mode is .Light && p_light.canvas_bg == palette(.Light).canvas_bg
+
+    // OS switches to Dark Mode -> System preset switches seamlessly to Obsidian Dark without losing "system"
+    s.system_is_dark = true
+    let p_dark = palette_for(s)
+    assert p_dark.mode is .Dark && p_dark.canvas_bg == palette(.Dark).canvas_bg
+    assert s.prefs.theme_preset == "system"
+}

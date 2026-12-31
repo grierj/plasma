@@ -1,0 +1,701 @@
+namespace plasma.ui_mobile
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 1. Formal Conformance Proof (`verify.Model` + `verify.Sut` + `verify.breaks`)
+//    Proves Navigation Stack, Scope Switching, Focus, and VisibilityReport safety
+//    against the live production `on_mobile` + `compute_visibility_report` reducer.
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum AbsRoute {
+    Root
+    ConvGeneral
+    ConvE2ee
+    ThreadGeneral
+    RoomInfoGeneral
+    PinsGeneral
+    SettingsAbout
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum AbsScope {
+    AllChats
+    ViewDaily
+    SpaceHq
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct MobileNavSpecState {
+    tab: MobileTab
+    chats_route: AbsRoute
+    mentions_route: AbsRoute
+    search_route: AbsRoute
+    you_route: AbsRoute
+    scope: AbsScope
+    sheet_open: bool
+    auto_read_allowed: bool
+    unsolicited_keyboard: bool
+    scope_opened_room: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum MobileNavAct {
+    TabChats
+    TabMentions
+    TabSearch
+    TabYou
+    OpenScopeSheet
+    DismissSheet
+    ScopeAllChats
+    ScopeViewDaily
+    ScopeSpaceHq
+    OpenGeneral
+    OpenE2ee
+    OpenThread
+    OpenRoomInfo
+    OpenPins
+    JumpFromPins
+    OpenSettingsAbout
+    SendMsg
+    JumpMentionThread
+    Back
+}
+
+@derive(Copy)
+priv struct MobileNavModel {
+    bug_scope_opens_room: bool = false
+    bug_nav_focuses_keyboard: bool = false
+    bug_auto_read_in_sheet: bool = false
+}
+
+priv fn active_abs_route(s: MobileNavSpecState) -> AbsRoute {
+    match s.tab {
+        .Chats => s.chats_route
+        .Mentions => s.mentions_route
+        .Search => s.search_route
+        .You => s.you_route
+    }
+}
+
+priv fn set_abs_route(mut s: MobileNavSpecState, r: AbsRoute) {
+    match s.tab {
+        .Chats => { s.chats_route = r }
+        .Mentions => { s.mentions_route = r }
+        .Search => { s.search_route = r }
+        .You => { s.you_route = r }
+    }
+}
+
+priv fn model_auto_read(m: MobileNavModel, s: MobileNavSpecState) -> bool {
+    let r = active_abs_route(s)
+    let on_conv = r is .ConvGeneral | .ConvE2ee
+    if m.bug_auto_read_in_sheet {
+        on_conv
+    } else {
+        on_conv && !s.sheet_open
+    }
+}
+
+impl verify.Named<MobileNavAct> for MobileNavModel {
+    fn action_name(_m: Self, a: MobileNavAct) -> str {
+        match a {
+            .TabChats => "tab_chats"
+            .TabMentions => "tab_mentions"
+            .TabSearch => "tab_search"
+            .TabYou => "tab_you"
+            .OpenScopeSheet => "open_scope_sheet"
+            .DismissSheet => "dismiss_sheet"
+            .ScopeAllChats => "scope_all_chats"
+            .ScopeViewDaily => "scope_view_daily"
+            .ScopeSpaceHq => "scope_space_hq"
+            .OpenGeneral => "open_general"
+            .OpenE2ee => "open_e2ee"
+            .OpenThread => "open_thread"
+            .OpenRoomInfo => "open_room_info"
+            .OpenPins => "open_pins"
+            .JumpFromPins => "jump_from_pins"
+            .OpenSettingsAbout => "open_settings_about"
+            .SendMsg => "send_msg"
+            .JumpMentionThread => "jump_mention_thread"
+            .Back => "back"
+        }
+    }
+}
+
+impl verify.Model<MobileNavSpecState, MobileNavAct> for MobileNavModel {
+    fn init(_m: Self, mut out: Vec<MobileNavSpecState>) {
+        out.push(MobileNavSpecState {
+            tab: .Chats,
+            chats_route: .Root,
+            mentions_route: .Root,
+            search_route: .Root,
+            you_route: .Root,
+            scope: .AllChats,
+            sheet_open: false,
+            auto_read_allowed: false,
+            unsolicited_keyboard: false,
+            scope_opened_room: false,
+        })
+    }
+
+    fn actions(_m: Self, s: MobileNavSpecState, mut out: Vec<MobileNavAct>) {
+        out.push(.TabChats)
+        out.push(.TabMentions)
+        out.push(.TabSearch)
+        out.push(.TabYou)
+        out.push(.Back)
+        if s.sheet_open {
+            out.push(.DismissSheet)
+            out.push(.ScopeAllChats)
+            out.push(.ScopeViewDaily)
+            out.push(.ScopeSpaceHq)
+            return
+        }
+        let r = active_abs_route(s)
+        if (s.tab is .Chats) && (r is .Root) {
+            out.push(.OpenScopeSheet)
+            out.push(.ScopeAllChats)
+            out.push(.ScopeViewDaily)
+            out.push(.ScopeSpaceHq)
+            out.push(.OpenGeneral)
+            out.push(.OpenE2ee)
+        }
+        if (s.tab is .Mentions) && (r is .Root) {
+            out.push(.JumpMentionThread)
+        }
+        if (s.tab is .You) && (r is .Root) {
+            out.push(.OpenSettingsAbout)
+        }
+        if r is .ConvGeneral {
+            out.push(.OpenThread)
+            out.push(.OpenRoomInfo)
+            out.push(.OpenPins)
+            out.push(.OpenScopeSheet)
+            out.push(.SendMsg)
+        }
+        if r is .PinsGeneral {
+            out.push(.JumpFromPins)
+        }
+    }
+
+    fn step(m: Self, s: MobileNavSpecState, a: MobileNavAct) -> Option<MobileNavSpecState> {
+        let next = s
+        match a {
+            .TabChats => {
+                next.sheet_open = false
+                if s.tab is .Chats { next.chats_route = .Root } else { next.tab = .Chats }
+                if m.bug_nav_focuses_keyboard { next.unsolicited_keyboard = true }
+            }
+            .TabMentions => {
+                next.sheet_open = false
+                if s.tab is .Mentions { next.mentions_route = .Root } else { next.tab = .Mentions }
+            }
+            .TabSearch => {
+                next.sheet_open = false
+                if s.tab is .Search { next.search_route = .Root } else { next.tab = .Search }
+            }
+            .TabYou => {
+                next.sheet_open = false
+                if s.tab is .You { next.you_route = .Root } else { next.tab = .You }
+            }
+            .OpenScopeSheet => {
+                let r = active_abs_route(s)
+                if s.sheet_open || !((s.tab is .Chats && r is .Root) || r is .ConvGeneral) { return .None }
+                next.sheet_open = true
+            }
+            .DismissSheet => {
+                if !s.sheet_open { return .None }
+                next.sheet_open = false
+            }
+            .ScopeAllChats => {
+                next.sheet_open = false
+                next.tab = .Chats
+                next.scope = .AllChats
+                next.chats_route = .Root
+            }
+            .ScopeViewDaily => {
+                next.sheet_open = false
+                next.tab = .Chats
+                next.scope = .ViewDaily
+                if m.bug_scope_opens_room {
+                    next.chats_route = .ConvE2ee
+                    next.scope_opened_room = true
+                } else {
+                    next.chats_route = .Root
+                }
+            }
+            .ScopeSpaceHq => {
+                next.sheet_open = false
+                next.tab = .Chats
+                next.scope = .SpaceHq
+                if m.bug_scope_opens_room {
+                    next.chats_route = .ConvGeneral
+                    next.scope_opened_room = true
+                } else {
+                    next.chats_route = .Root
+                }
+            }
+            .OpenGeneral => {
+                if !(s.tab is .Chats) || !(s.chats_route is .Root) || s.sheet_open { return .None }
+                next.chats_route = .ConvGeneral
+            }
+            .OpenE2ee => {
+                if !(s.tab is .Chats) || !(s.chats_route is .Root) || s.sheet_open { return .None }
+                next.chats_route = .ConvE2ee
+            }
+            .OpenThread => {
+                if !(active_abs_route(s) is .ConvGeneral) || s.sheet_open { return .None }
+                set_abs_route(mut next, .ThreadGeneral)
+            }
+            .OpenRoomInfo => {
+                if !(active_abs_route(s) is .ConvGeneral) || s.sheet_open { return .None }
+                set_abs_route(mut next, .RoomInfoGeneral)
+            }
+            .OpenPins => {
+                if !(active_abs_route(s) is .ConvGeneral) || s.sheet_open { return .None }
+                set_abs_route(mut next, .PinsGeneral)
+            }
+            .JumpFromPins => {
+                if !(active_abs_route(s) is .PinsGeneral) || s.sheet_open { return .None }
+                set_abs_route(mut next, .ConvGeneral)
+            }
+            .OpenSettingsAbout => {
+                if !(s.tab is .You) || !(s.you_route is .Root) || s.sheet_open { return .None }
+                next.you_route = .SettingsAbout
+            }
+            .SendMsg => {
+                if !(active_abs_route(s) is .ConvGeneral) || s.sheet_open { return .None }
+                if m.bug_nav_focuses_keyboard { next.unsolicited_keyboard = true }
+            }
+            .JumpMentionThread => {
+                if !(s.tab is .Mentions) || !(s.mentions_route is .Root) || s.sheet_open { return .None }
+                next.mentions_route = .ThreadGeneral
+            }
+            .Back => {
+                if s.sheet_open {
+                    next.sheet_open = false
+                } else {
+                    let cur = active_abs_route(s)
+                    let prev: AbsRoute = match cur {
+                        .Root => .Root
+                        .ConvGeneral | .ConvE2ee | .SettingsAbout => .Root
+                        .ThreadGeneral | .RoomInfoGeneral | .PinsGeneral => .ConvGeneral
+                    }
+                    set_abs_route(mut next, prev)
+                }
+            }
+        }
+        next.auto_read_allowed = model_auto_read(m, next)
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: MobileNavSpecState, mut broken: Vec<verify.FailureId>) {
+        if s.unsolicited_keyboard {
+            broken.push(verify.FailureId.invariant("no_unsolicited_keyboard", .Custom("nav_opened_keyboard")))
+        }
+        if s.scope_opened_room {
+            broken.push(verify.FailureId.invariant("scope_never_opens_room", .Custom("scope_dropped_into_room")))
+        }
+        let r = active_abs_route(s)
+        let should_allow = (r is .ConvGeneral | .ConvE2ee) && !s.sheet_open
+        if s.auto_read_allowed != should_allow {
+            broken.push(verify.FailureId.invariant("visibility_read_safety", .Custom("auto_read_outside_visible_conv")))
+        }
+    }
+}
+
+priv struct MobileNavSut {
+    nav: MobileNavState
+    snap: plasma.model.UiSnapshot
+    unsolicited_keyboard: bool
+    scope_opened_room: bool
+}
+
+priv fn step_sut(mut sut: MobileNavSut, move msg: MobileMsg, check_scope_no_room: bool) {
+    let cmds = ui.Cmds.new<MobileMsg>()
+    let _ = on_mobile(mut sut.nav, sut.snap, move msg, mut cmds)
+    let opened = false
+    cmds.drain { move eff =>
+        if eff is .Focus { key } && key != ui.Id.none() {
+            opened = true
+        }
+    }
+    if opened { sut.unsolicited_keyboard = true }
+    if check_scope_no_room && !(current_route(sut.nav) is .Root) {
+        sut.scope_opened_room = true
+    }
+}
+
+priv fn observe_abs_route(nav: MobileNavState, tab: MobileTab) -> AbsRoute {
+    match active_route_for_tab(nav, tab) {
+        .Root => .Root
+        .Conversation { room_id } => if room_id == "!hq_e2ee:plasma.chat" { .ConvE2ee } else { .ConvGeneral }
+        .Thread { .. } => .ThreadGeneral
+        .RoomInfo { .. } => .RoomInfoGeneral
+        .Pins { .. } => .PinsGeneral
+        .SettingsSection { .. } => .SettingsAbout
+        _ => .Root
+    }
+}
+
+impl verify.Sut<MobileNavSpecState, MobileNavAct> for MobileNavSut {
+    fn reset(mut sut: Self) {
+        sut.nav = MobileNavState.new(.Ios)
+        sut.unsolicited_keyboard = false
+        sut.scope_opened_room = false
+    }
+
+    fn apply(mut sut: Self, a: MobileNavAct) fails { verify.Refused } {
+        match a {
+            .TabChats => step_sut(mut sut, .SelectTab { tab: .Chats }, false)
+            .TabMentions => step_sut(mut sut, .SelectTab { tab: .Mentions }, false)
+            .TabSearch => step_sut(mut sut, .SelectTab { tab: .Search }, false)
+            .TabYou => step_sut(mut sut, .SelectTab { tab: .You }, false)
+            .OpenScopeSheet => step_sut(mut sut, .OpenSheet { sheet: .ScopePicker }, false)
+            .DismissSheet => step_sut(mut sut, .DismissSheet, false)
+            .ScopeAllChats => step_sut(mut sut, .SetChatScope { scope: .AllChats }, true)
+            .ScopeViewDaily => step_sut(mut sut, .SetChatScope { scope: .View { view_id: "v_daily_1" } }, true)
+            .ScopeSpaceHq => step_sut(mut sut, .SetChatScope { scope: .Space { space_id: "!space_hq:plasma.chat" } }, true)
+            .OpenGeneral => step_sut(mut sut, .OpenConversation { room_id: "!hq_general:plasma.chat" }, false)
+            .OpenE2ee => step_sut(mut sut, .OpenConversation { room_id: "!hq_e2ee:plasma.chat" }, false)
+            .OpenThread => step_sut(mut sut, .OpenThread { room_id: "!hq_general:plasma.chat", root_event_id: r"$ev_hq_4" }, false)
+            .OpenRoomInfo => step_sut(mut sut, .OpenRoomInfo { room_id: "!hq_general:plasma.chat" }, false)
+            .OpenPins => step_sut(mut sut, .OpenPins { room_id: "!hq_general:plasma.chat" }, false)
+            .JumpFromPins => step_sut(mut sut, .JumpToEvent { room_id: "!hq_general:plasma.chat", event_id: r"$ev_hq_1" }, false)
+            .OpenSettingsAbout => step_sut(mut sut, .OpenSettingsSection { section: "about" }, false)
+            .SendMsg => step_sut(mut sut, .SendComposer, false)
+            .JumpMentionThread => step_sut(mut sut, .JumpToMention {
+                room_id: "!hq_general:plasma.chat",
+                event_id: r"$ev_hq_6",
+                space_id: .Some("!space_hq:plasma.chat"),
+                group_id: .None,
+            }, false)
+            .Back => step_sut(mut sut, .Back, false)
+        }
+    }
+
+    fn observe(sut: Self) -> MobileNavSpecState {
+        let sc: AbsScope = match sut.nav.chat_scope {
+            .AllChats => .AllChats
+            .View { .. } => .ViewDaily
+            .Space { .. } => .SpaceHq
+        }
+        let vis = compute_visibility_report(sut.nav, sut.snap, true, .Some(r"$ev_latest"))
+        MobileNavSpecState {
+            tab: sut.nav.active_tab,
+            chats_route: observe_abs_route(sut.nav, .Chats),
+            mentions_route: observe_abs_route(sut.nav, .Mentions),
+            search_route: observe_abs_route(sut.nav, .Search),
+            you_route: observe_abs_route(sut.nav, .You),
+            scope: sc,
+            sheet_open: sut.nav.active_sheet.is_some(),
+            auto_read_allowed: visibility_allows_auto_read(vis),
+            unsolicited_keyboard: sut.unsolicited_keyboard,
+            scope_opened_room: sut.scope_opened_room,
+        }
+    }
+}
+
+test "formal proof (production conformance): MobileNavState navigation, scope, focus, and VisibilityReport invariants" {
+    let sp = verify.spec<MobileNavModel, MobileNavSpecState, MobileNavAct>(MobileNavModel {})
+    let space = sp.explore(.{ name: "mobile_nav_safety", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 30
+
+    let demo = plasma.model.build_demo_workspace()
+    let sut = MobileNavSut {
+        nav: MobileNavState.new(.Ios),
+        snap: move demo,
+        unsolicited_keyboard: false,
+        scope_opened_room: false,
+    }
+    sp.conform(space, mut sut, .{ name: "mobile_nav_conform" })
+
+    let m_scope = verify.spec<MobileNavModel, MobileNavSpecState, MobileNavAct>(
+        MobileNavModel { bug_scope_opens_room: true }
+    ).try_explore(.{ name: "mnav_mut_scope" }).verdict
+    let m_focus = verify.spec<MobileNavModel, MobileNavSpecState, MobileNavAct>(
+        MobileNavModel { bug_nav_focuses_keyboard: true }
+    ).try_explore(.{ name: "mnav_mut_focus" }).verdict
+    let m_read = verify.spec<MobileNavModel, MobileNavSpecState, MobileNavAct>(
+        MobileNavModel { bug_auto_read_in_sheet: true }
+    ).try_explore(.{ name: "mnav_mut_read" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("scope_opens_room", m_scope, op: .Some("scope_never_opens_room"), kind: .Some(.Custom("scope_dropped_into_room"))),
+        verify.breaks("nav_focuses_keyboard", m_focus, op: .Some("no_unsolicited_keyboard"), kind: .Some(.Custom("nav_opened_keyboard"))),
+        verify.breaks("auto_read_in_sheet", m_read, op: .Some("visibility_read_safety"), kind: .Some(.Custom("auto_read_outside_visible_conv"))),
+    ])
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2. Scope & Snapshot Reconciliation + Conversation Projection Proof
+// ═════════════════════════════════════════════════════════════════════════════
+
+test "reconcile_mobile_nav recovers cleanly when active View or Space disappears and deduplicates rooms" {
+    let demo = plasma.model.build_demo_workspace()
+    let nav = MobileNavState.new(.Ios)
+    let cmds = ui.Cmds.new<MobileMsg>()
+
+    // Select demo View ("Daily") — mixes Plasma HQ channels (minus #offtopic) + Aria/Devon DMs
+    let _ = on_mobile(mut nav, demo, .SetChatScope { scope: .View { view_id: "v_daily_1" } }, mut cmds)
+    let view_rooms = project_mobile_conversations(nav, demo)
+    assert view_rooms.len() >= 3
+    // Verify deduplication by room_id and exclusion of #offtopic
+    let seen: Set<str> = Set.new()
+    for r in view_rooms {
+        assert !seen.contains(r.room_id)
+        assert r.room_id != "!hq_offtopic:plasma.chat"
+        let _ = seen.insert(r.room_id.clone())
+    }
+
+    // Empty snapshot (deleted view / left all spaces) -> falls back deterministically to AllChats with empty stack
+    let empty_snap = plasma.model.UiSnapshot {}
+    let _ = on_mobile(mut nav, demo, .OpenConversation { room_id: "!hq_e2ee:plasma.chat" }, mut cmds)
+    reconcile_mobile_nav(mut nav, empty_snap)
+    assert nav.chat_scope is .AllChats
+    assert current_route(nav) is .Root
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3. Headless Layout Lint Audits (iPhone 390pt, iPhone Pro Max 430pt, Android 412pt, iPad 844pt)
+// ═════════════════════════════════════════════════════════════════════════════
+
+priv struct MobileHarnessState {
+    nav: MobileNavState
+    snap: plasma.model.UiSnapshot
+    prefs: plasma.model.UiPrefs
+    drafts: Map<str, str>
+    image_ids: Map<str, ui.ImageId>
+    composer: ui.TextField
+    thread_composer: ui.TextField
+    meta: MobileFrameMeta
+}
+
+priv fn draw_mobile_harness(st: MobileHarnessState, mut v: ui.View<MobileMsg>) {
+    let env = MobileEnvironment {
+        viewport_w: v.width(),
+        viewport_h: v.height(),
+        ..st.nav.env
+    }
+    let nav = MobileNavState { env, ..st.nav.clone() }
+    let p = mobile_palette_with_desat(st.prefs.theme_preset, env.system_is_dark, st.prefs.desaturation)
+    let show_rail = should_show_nav_rail(nav)
+    let route = current_route(nav)
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if !show_rail {
+            if route is .Root {
+                v.col("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    draw_mobile_tab_root(nav, st.snap, st.prefs, st.drafts, st.image_ids, st.meta, v.width(), p, mut v)
+                    draw_mobile_bottom_bar(nav, st.snap, p, mut v)
+                }
+            } else {
+                match route {
+                    .Conversation { room_id } => draw_mobile_conversation(room_id, nav, st.snap, st.prefs, st.image_ids, st.composer, st.meta, v.width(), 2u64, true, p, mut v)
+                    .Thread { room_id, root_event_id } => draw_mobile_thread(room_id, root_event_id, nav, st.snap, st.prefs, st.image_ids, st.thread_composer, st.meta, v.width(), p, mut v)
+                    .RoomInfo { room_id } => draw_mobile_room_info(room_id, nav, st.snap, st.image_ids, p, mut v)
+                    .Pins { room_id } => draw_mobile_pins(room_id, nav, st.snap, st.meta, p, mut v)
+                    .SettingsSection { section } => draw_mobile_settings_section(section, nav, st.snap, st.prefs, st.meta, p, mut v)
+                    _ => draw_mobile_tab_root(nav, st.snap, st.prefs, st.drafts, st.image_ids, st.meta, v.width(), p, mut v)
+                }
+            }
+        } else {
+            v.row("rail_shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_mobile_nav_rail(nav, st.snap, p, mut v)
+                let pw = std.num.max<f32>(320.0, v.width() - nav.style.rail_w - 1.0)
+                v.col("main", ui.Box { w: .Fill, h: .Fill, min_w: 0.0 }) { mut v =>
+                    match route {
+                        .Root => draw_mobile_tab_root(nav, st.snap, st.prefs, st.drafts, st.image_ids, st.meta, pw, p, mut v)
+                        .Conversation { room_id } => draw_mobile_conversation(room_id, nav, st.snap, st.prefs, st.image_ids, st.composer, st.meta, pw, 0u64, false, p, mut v)
+                        .Thread { room_id, root_event_id } => draw_mobile_thread(room_id, root_event_id, nav, st.snap, st.prefs, st.image_ids, st.thread_composer, st.meta, pw, p, mut v)
+                        .RoomInfo { room_id } => draw_mobile_room_info(room_id, nav, st.snap, st.image_ids, p, mut v)
+                        .Pins { room_id } => draw_mobile_pins(room_id, nav, st.snap, st.meta, p, mut v)
+                        .SettingsSection { section } => draw_mobile_settings_section(section, nav, st.snap, st.prefs, st.meta, p, mut v)
+                        _ => draw_mobile_tab_root(nav, st.snap, st.prefs, st.drafts, st.image_ids, st.meta, pw, p, mut v)
+                    }
+                }
+            }
+        }
+        if nav.active_sheet is .Some(sh) {
+            draw_mobile_sheet(nav, st.snap, st.image_ids, sh, p, mut v)
+        }
+    }
+}
+
+priv fn assert_mobile_layout_clean(st: MobileHarnessState, w: f32, h: f32, dark: bool) {
+    let sc = ui.Scene.open<MobileMsg>(1024, w, h)
+    let sh = ui.FakeShell {}
+    let _ = sc.step_with(st, mut sh, ui.OutlineText {}, draw_mobile_harness)
+    let cfg = ui.LayoutLintConfig {
+        theme: if dark { .Dark } else { .Light },
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW,
+    }
+    let findings = ui.lint_layout(sc, cfg)
+    if !findings.is_empty() {
+        for fi in 0..findings.len() {
+            let f0 = findings[fi]
+            let msg = "layout finding [${f0.rule.slug()}] node=${f0.node} other=${f0.other}: ${f0.detail} rect=(${f0.rect.x},${f0.rect.y},${f0.rect.w},${f0.rect.h}) measured=${f0.measured} limit=${f0.limit}"
+            let _ = dbg(msg)
+        }
+        assert false
+    }
+    assert findings.is_empty()
+}
+
+test "mobile UI layout lints cleanly across Phone (390/430/599pt), CompactRail (600/839pt), Tablet (840/1200pt), and Android 412pt" {
+    let demo = plasma.model.build_demo_workspace()
+    let base = MobileHarnessState {
+        nav: MobileNavState.new(.Ios),
+        snap: move demo,
+        prefs: plasma.model.UiPrefs { theme_preset: "system" },
+        drafts: Map.new(),
+        image_ids: Map.new(),
+        composer: ui.TextField {},
+        thread_composer: ui.TextField {},
+        meta: MobileFrameMeta { now_ms: 1735082000000 },
+    }
+
+    // 1. iPhone 390x844 (Dark & Light) across all 4 tabs + Space scope + ScopePicker + NewChat sheets
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.nav.env.system_is_dark = false
+    assert_mobile_layout_clean(base, 390.0, 844.0, false)
+    base.nav.env.system_is_dark = true
+
+    base.nav.chat_scope = .Space { space_id: "!space_hq:plasma.chat" }
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+
+    // User-owned Views: populated View scope + all View sheets (AddToView, CreateView, EditView, RecommendedViews)
+    base.nav.chat_scope = .View { view_id: "v_daily_1" }
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    assert_mobile_layout_clean(base, 430.0, 932.0, true)
+    base.nav.active_sheet = .Some(.AddToView { target_id: "!hq_general:plasma.chat", is_space: false })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.nav.active_sheet = .Some(.CreateView { initial_target_id: .Some("!space_hq:plasma.chat"), initial_is_space: true })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.nav.active_sheet = .Some(.EditView { view_id: "v_daily_1" })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.nav.active_sheet = .Some(.RecommendedViews { space_id: "!space_hq:plasma.chat" })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.nav.active_sheet = .None
+    base.nav.chat_scope = .AllChats
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+
+    base.nav.active_sheet = .Some(.ScopePicker)
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+
+    base.nav.active_sheet = .Some(.NewChat)
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+
+    base.nav.active_sheet = .Some(.ConfirmLeaveRoom { room_id: "!hq_general:plasma.chat" })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+
+    base.nav.active_sheet = .Some(.ConfirmDeleteMessage { room_id: "!hq_general:plasma.chat", event_id: r"$ev_hq_1" })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+
+    base.nav.active_sheet = .None
+    base.nav.active_tab = .Mentions
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+
+    base.nav.active_tab = .Search
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.nav.search_mode = .Explore
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+
+    base.nav.active_tab = .You
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+
+    // 2. Breakpoint boundary checks (430pt, 599pt, 600pt, 839pt, 840pt, 1200pt)
+    base.nav = MobileNavState.new(.Ios)
+    assert_mobile_layout_clean(base, 430.0, 932.0, true)
+    assert_mobile_layout_clean(base, 599.0, 900.0, true)
+    assert_mobile_layout_clean(base, 600.0, 900.0, true)
+    assert_mobile_layout_clean(base, 839.0, 1000.0, true)
+    assert_mobile_layout_clean(base, 840.0, 1100.0, true)
+    assert_mobile_layout_clean(base, 1200.0, 900.0, true)
+
+    // Verify breakpoint-aware scroll ID resolution across all window classes
+    let widths: [f32; 6] = [390.0, 599.0, 600.0, 839.0, 840.0, 1200.0]
+    for wi in 0u64..6u64 {
+        base.nav.env.viewport_w = widths[wi]
+        let sid = mobile_messages_scroll_id_for(base.nav)
+        assert sid != ui.Id.none()
+        if widths[wi] < 600.0 {
+            assert sid == mobile_messages_scroll_id()
+        } else if widths[wi] >= 840.0 {
+            assert sid == mobile_tablet_messages_scroll_id()
+        } else {
+            assert sid != mobile_messages_scroll_id() && sid != mobile_tablet_messages_scroll_id()
+        }
+    }
+
+    // 3. Android 412x915 (Material 3 Expressive style: 48dp targets, 56x32dp tonal active pill, 28dp sheet radius)
+    base.nav = MobileNavState.new(.Android)
+    assert_mobile_layout_clean(base, 412.0, 915.0, true)
+    base.nav.active_sheet = .Some(.ScopePicker)
+    assert_mobile_layout_clean(base, 412.0, 915.0, true)
+
+    // 4. Native Mobile Screens: Conversation, Thread, Room Info, Pins, Settings (all 5 sections) & Bottom Sheets
+    base.nav = MobileNavState.new(.Ios)
+    base.nav.chats_stack.push(.Conversation { room_id: "!hq_general:plasma.chat" })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    // Verify `@` mention autocomplete popup (showing @role + @user + @room rows) lints cleanly!
+    base.composer.set_multiline("hey @")
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.composer.set_multiline("")
+    base.meta.timeline_scrolled_up = true
+    base.meta.unread_below_count = 3u64
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.meta.timeline_scrolled_up = false
+    base.meta.unread_below_count = 0u64
+    assert_mobile_layout_clean(base, 430.0, 932.0, true)
+    assert_mobile_layout_clean(base, 440.0, 956.0, true)
+    base.nav.env.system_is_dark = false
+    assert_mobile_layout_clean(base, 390.0, 844.0, false)
+    base.nav.env.system_is_dark = true
+
+    base.nav.active_sheet = .Some(.MessageActions { room_id: "!hq_general:plasma.chat", event_id: r"$ev_hq_1", thread_root_id: .None })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.nav.active_sheet = .Some(.MessageActions { room_id: "!hq_general:plasma.chat", event_id: r"$ev_hq_4", thread_root_id: .Some(r"$ev_hq_4") })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.nav.active_sheet = .Some(.ComposerAttach { room_id: "!hq_general:plasma.chat" })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.nav.active_sheet = .None
+
+    base.nav.chats_stack.push(.Thread { room_id: "!hq_general:plasma.chat", root_event_id: r"$ev_hq_4" })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    let _ = base.nav.chats_stack.pop()?
+
+    base.nav.chats_stack.push(.RoomInfo { room_id: "!hq_general:plasma.chat" })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.nav.active_sheet = .Some(.MemberActions { room_id: "!hq_general:plasma.chat", user_id: "@grier:plasma.chat" })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.nav.active_sheet = .Some(.RoleMembers { room_id: "!hq_general:plasma.chat", role_id: "role_e2ee_squad_1" })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.nav.active_sheet = .Some(.CreateRole { room_id: "!hq_general:plasma.chat" })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+    base.nav.active_sheet = .None
+    let _ = base.nav.chats_stack.pop()?
+
+    base.nav.chats_stack.push(.Pins { room_id: "!hq_general:plasma.chat" })
+    assert_mobile_layout_clean(base, 390.0, 844.0, true)
+
+    // Dedicated Mobile Settings sections (including About Plasma with no desktop updater) on iOS & Android
+    let sections: [str; 5] = ["appearance", "notifications", "messages", "encryption", "about"]
+    for si in 0u64..5u64 {
+        base.nav = MobileNavState.new(.Ios)
+        base.nav.active_tab = .You
+        base.nav.you_stack.push(.SettingsSection { section: sections[si].clone() })
+        assert_mobile_layout_clean(base, 390.0, 844.0, true)
+
+        base.nav = MobileNavState.new(.Android)
+        base.nav.active_tab = .You
+        base.nav.you_stack.push(.SettingsSection { section: sections[si].clone() })
+        assert_mobile_layout_clean(base, 412.0, 915.0, true)
+    }
+
+    // Android 412x915 Conversation + Composer (48dp touch targets)
+    base.nav = MobileNavState.new(.Android)
+    base.nav.chats_stack.push(.Conversation { room_id: "!hq_general:plasma.chat" })
+    assert_mobile_layout_clean(base, 412.0, 915.0, true)
+}

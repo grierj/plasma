@@ -542,6 +542,10 @@ pub fn draw_browse_groups_modal(s: PlasmaUiState, space_id: str, p: PlasmaPalett
     }
     let is_admin = can_manage_space(s, space_id)
     let q = ascii_lower(s.group_search_field.value.trim())
+    let is_narrow = s.mobile_mode || card_w < 460.0
+    let grp_scroll_st = v.style(ui.Style {
+        overscroll: if s.mobile_mode { .Stretch } else { .None },
+    })
 
     v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
         v.on_click(.Noop)
@@ -552,25 +556,54 @@ pub fn draw_browse_groups_modal(s: PlasmaUiState, space_id: str, p: PlasmaPalett
             mut v,
         )
 
-        v.row("group_toolbar", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
-            v.text_field("group_search_in", "Filter groups…", s.group_search_field, spec, on_group_search_change)
-            v.button_box("grp_refresh", "Refresh", .Hug, .Fixed { pt: CTRL_MD }, following_btn_st, .RefreshSpaceHierarchy { space_id: space_id.clone() })
-            if is_admin {
-                v.button_box("grp_new_btn", "+ New", .Hug, .Fixed { pt: CTRL_MD }, follow_btn_st, .OpenCreateGroup { space_id: space_id.clone() })
+        if is_narrow {
+            v.col("group_toolbar", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                v.text_field("group_search_in", "Filter groups…", s.group_search_field, spec, on_group_search_change)
+                v.row("group_toolbar_btns", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                    v.button_box("grp_refresh", "Refresh", .Fill, .Fixed { pt: CTRL_MD }, following_btn_st, .RefreshSpaceHierarchy { space_id: space_id.clone() })
+                    if is_admin {
+                        v.button_box("grp_new_btn", "+ New Group", .Fill, .Fixed { pt: CTRL_MD }, follow_btn_st, .OpenCreateGroup { space_id: space_id.clone() })
+                    }
+                }
+            }
+        } else {
+            v.row("group_toolbar", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                v.text_field("group_search_in", "Filter groups…", s.group_search_field, spec, on_group_search_change)
+                v.button_box("grp_refresh", "Refresh", .Hug, .Fixed { pt: CTRL_MD }, following_btn_st, .RefreshSpaceHierarchy { space_id: space_id.clone() })
+                if is_admin {
+                    v.button_box("grp_new_btn", "+ New", .Hug, .Fixed { pt: CTRL_MD }, follow_btn_st, .OpenCreateGroup { space_id: space_id.clone() })
+                }
             }
         }
 
-        v.scroll("groups_list", ui.Box { w: .Fill, h: .Hug, max_h: 360.0, gap: SPACE_8 }) { mut v =>
+        v.scroll("groups_list", ui.Box { w: .Fill, h: .Hug, max_h: if is_narrow { 420.0 } else { 360.0 }, gap: SPACE_8, style: grp_scroll_st }) { mut v =>
             // Home shortcut row
-            v.row("home_group_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_12, style: row_st }) { mut v =>
-                v.col("ico", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: icon_box_st }) { mut v =>
-                    v.text("t", "H", icon_txt_st)
+            if is_narrow {
+                v.col("home_group_row", ui.Box { w: .Fill, gap: SPACE_8, style: row_st }) { mut v =>
+                    v.row("head", ui.Box { w: .Fill, align: .Center, gap: SPACE_12 }) { mut v =>
+                        v.col("ico", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: icon_box_st }) { mut v =>
+                            v.text("t", "H", icon_txt_st)
+                        }
+                        v.col("info", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                            v.text("nm", "Home", name_st)
+                            v.text_box("ds", "Main channels for ${space_name}", .Fill, .Hug, desc_st)
+                        }
+                    }
+                    v.row("acts", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                        v.button_box("open_home", "View Home Channels", .Fill, .Fixed { pt: 36.0 }, open_btn_st, .SelectGroup { space_id: space_id.clone(), group_id: .None })
+                    }
                 }
-                v.col("info", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
-                    v.text("nm", "Home", name_st)
-                    v.text("ds", "Main channels for ${space_name}", desc_st)
+            } else {
+                v.row("home_group_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_12, style: row_st }) { mut v =>
+                    v.col("ico", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: icon_box_st }) { mut v =>
+                        v.text("t", "H", icon_txt_st)
+                    }
+                    v.col("info", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                        v.text("nm", "Home", name_st)
+                        v.text("ds", "Main channels for ${space_name}", desc_st)
+                    }
+                    v.button_box("open_home", "View", .Hug, .Fixed { pt: CTRL_SM }, open_btn_st, .SelectGroup { space_id: space_id.clone(), group_id: .None })
                 }
-                v.button_box("open_home", "View", .Hug, .Fixed { pt: CTRL_SM }, open_btn_st, .SelectGroup { space_id: space_id.clone(), group_id: .None })
             }
 
             let shown: u64 = 0
@@ -611,41 +644,86 @@ pub fn draw_browse_groups_modal(s: PlasmaUiState, space_id: str, p: PlasmaPalett
                     ch_cnt.push(" · Not joined")
                 }
                 let is_fol = g.followed || g.policy is .Default
-                v.row_at("grp_row", gi, ui.Box { w: .Fill, align: .Center, gap: SPACE_8, style: row_st }) { mut v =>
-                    v.col("ico", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: icon_box_st }) { mut v =>
-                        v.text("t", badge, icon_txt_st)
-                    }
-                    v.col("info", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
-                        v.text("nm", ellipsize(g.name, 20), name_st)
-                        if !g.description.is_empty() {
-                            v.text_box("ds", ellipsize(g.description, 48), .Fill, .Hug, desc_st)
+                let is_fav = plasma.model.is_favorite_group(s.snapshot.favorite_groups.view_of(), space_id, g.group_id)
+
+                if is_narrow {
+                    // Responsive 2-row card so group name, description, and channel count get 100% width on phones.
+                    v.col_at("grp_row", gi, ui.Box { w: .Fill, gap: SPACE_8, style: row_st }) { mut v =>
+                        v.row("head", ui.Box { w: .Fill, align: .Start, gap: SPACE_12 }) { mut v =>
+                            v.col("ico", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: icon_box_st }) { mut v =>
+                                v.text("t", badge, icon_txt_st)
+                            }
+                            v.col("info", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                                v.text_box("nm", g.name.clone(), .Fill, .Hug, name_st)
+                                if !g.description.is_empty() {
+                                    v.text_box("ds", g.description.clone(), .Fill, .Hug, desc_st)
+                                }
+                                v.text_box("mt", ch_cnt, .Fill, .Hug, meta_st)
+                            }
                         }
-                        v.text_box("mt", ch_cnt, .Fill, .Hug, meta_st)
-                    }
-                    let is_fav = plasma.model.is_favorite_group(s.snapshot.favorite_groups.view_of(), space_id, g.group_id)
-                    if !g.archived {
-                        v.button_box(
-                            "fav_g",
-                            if is_fav { "★" } else { "☆" },
-                            .Hug,
-                            .Fixed { pt: CTRL_SM },
-                            if is_fav { open_btn_st } else { following_btn_st },
-                            .ToggleFavoriteGroup { space_id: space_id.clone(), group_id: g.group_id.clone() },
-                        )
-                    }
-                    if is_admin {
-                        v.button_box("edit_g", "Edit", .Hug, .Fixed { pt: CTRL_SM }, following_btn_st, .OpenEditGroup { space_id: space_id.clone(), group_id: g.group_id.clone() })
-                    }
-                    if is_fol {
-                        v.button_box("open_g", "View", .Hug, .Fixed { pt: CTRL_SM }, open_btn_st, .SelectGroup { space_id: space_id.clone(), group_id: .Some(g.group_id.clone()) })
-                        if !(g.policy is .Default) {
-                            v.button_box("unfol_g", "Unfollow", .Hug, .Fixed { pt: CTRL_SM }, following_btn_st, .UnfollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), also_mute: false })
+                        v.row("acts", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                            if !g.archived {
+                                v.button_box(
+                                    "fav_g",
+                                    if is_fav { "★" } else { "☆" },
+                                    .Fixed { pt: 36.0 },
+                                    .Fixed { pt: 36.0 },
+                                    if is_fav { open_btn_st } else { following_btn_st },
+                                    .ToggleFavoriteGroup { space_id: space_id.clone(), group_id: g.group_id.clone() },
+                                )
+                            }
+                            if is_fol {
+                                v.button_box("open_g", "View", .Fill, .Fixed { pt: 36.0 }, open_btn_st, .SelectGroup { space_id: space_id.clone(), group_id: .Some(g.group_id.clone()) })
+                                if !(g.policy is .Default) {
+                                    v.button_box("unfol_g", "Unfollow", .Hug, .Fixed { pt: 36.0 }, following_btn_st, .UnfollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), also_mute: false })
+                                }
+                            } else if unjoined_sug > 0 {
+                                v.button_box("fol_sug_g", "Follow +${unjoined_sug}", .Fill, .Fixed { pt: 36.0 }, follow_btn_st, .FollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), join_suggested: true })
+                                v.button_box("fol_only_g", "Follow", .Hug, .Fixed { pt: 36.0 }, open_btn_st, .FollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), join_suggested: false })
+                            } else {
+                                v.button_box("fol_g", "Follow", .Fill, .Fixed { pt: 36.0 }, follow_btn_st, .FollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), join_suggested: false })
+                            }
+                            if is_admin {
+                                v.button_box("edit_g", "Edit", .Hug, .Fixed { pt: 36.0 }, following_btn_st, .OpenEditGroup { space_id: space_id.clone(), group_id: g.group_id.clone() })
+                            }
                         }
-                    } else if unjoined_sug > 0 {
-                        v.button_box("fol_sug_g", "Follow + Join (${unjoined_sug})", .Hug, .Fixed { pt: CTRL_SM }, follow_btn_st, .FollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), join_suggested: true })
-                        v.button_box("fol_only_g", "Follow", .Hug, .Fixed { pt: CTRL_SM }, open_btn_st, .FollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), join_suggested: false })
-                    } else {
-                        v.button_box("fol_g", "Follow", .Hug, .Fixed { pt: CTRL_SM }, follow_btn_st, .FollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), join_suggested: false })
+                    }
+                } else {
+                    v.row_at("grp_row", gi, ui.Box { w: .Fill, align: .Center, gap: SPACE_8, style: row_st }) { mut v =>
+                        v.col("ico", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD }, align: .Center, justify: .Center, style: icon_box_st }) { mut v =>
+                            v.text("t", badge, icon_txt_st)
+                        }
+                        v.col("info", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                            v.text("nm", ellipsize(g.name, 20), name_st)
+                            if !g.description.is_empty() {
+                                v.text_box("ds", ellipsize(g.description, 48), .Fill, .Hug, desc_st)
+                            }
+                            v.text_box("mt", ch_cnt, .Fill, .Hug, meta_st)
+                        }
+                        if !g.archived {
+                            v.button_box(
+                                "fav_g",
+                                if is_fav { "★" } else { "☆" },
+                                .Hug,
+                                .Fixed { pt: CTRL_SM },
+                                if is_fav { open_btn_st } else { following_btn_st },
+                                .ToggleFavoriteGroup { space_id: space_id.clone(), group_id: g.group_id.clone() },
+                            )
+                        }
+                        if is_admin {
+                            v.button_box("edit_g", "Edit", .Hug, .Fixed { pt: CTRL_SM }, following_btn_st, .OpenEditGroup { space_id: space_id.clone(), group_id: g.group_id.clone() })
+                        }
+                        if is_fol {
+                            v.button_box("open_g", "View", .Hug, .Fixed { pt: CTRL_SM }, open_btn_st, .SelectGroup { space_id: space_id.clone(), group_id: .Some(g.group_id.clone()) })
+                            if !(g.policy is .Default) {
+                                v.button_box("unfol_g", "Unfollow", .Hug, .Fixed { pt: CTRL_SM }, following_btn_st, .UnfollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), also_mute: false })
+                            }
+                        } else if unjoined_sug > 0 {
+                            v.button_box("fol_sug_g", "Follow + Join (${unjoined_sug})", .Hug, .Fixed { pt: CTRL_SM }, follow_btn_st, .FollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), join_suggested: true })
+                            v.button_box("fol_only_g", "Follow", .Hug, .Fixed { pt: CTRL_SM }, open_btn_st, .FollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), join_suggested: false })
+                        } else {
+                            v.button_box("fol_g", "Follow", .Hug, .Fixed { pt: CTRL_SM }, follow_btn_st, .FollowGroup { space_id: space_id.clone(), group_id: g.group_id.clone(), join_suggested: false })
+                        }
                     }
                 }
                 shown += 1

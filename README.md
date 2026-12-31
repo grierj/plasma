@@ -170,13 +170,14 @@ Spins up a local Matrix Synapse container and runs a real Rust `vodozemac` peer 
 ## Packaging
 
 - **Agent-First Install Guide:** [`INSTALL.md`](INSTALL.md)
+- **iOS App (iOS 17.4+, UIKit + Metal):** [`docs/IOS.md`](docs/IOS.md), [`ios/Plasma.xcodeproj`](ios/Plasma.xcodeproj), [`scripts/build-ios.sh`](scripts/build-ios.sh)
 - **Freedesktop Entry & Icon:** [`packaging/linux/plasma.desktop`](packaging/linux/plasma.desktop), [`packaging/linux/plasma.svg`](packaging/linux/plasma.svg)
 - **Arch Linux PKGBUILD:** [`packaging/linux/PKGBUILD`](packaging/linux/PKGBUILD)
 - **Reproducible Portable Linux Release Tarball:**
 
 ```bash
 ./packaging/build-release.sh
-# Produces dist/plasma-v0.5.4-linux-x86_64.tar.gz and dist/SHA256SUMS
+# Produces dist/plasma-v0.6.0-linux-x86_64.tar.gz and dist/SHA256SUMS
 # Bundle layout (static bgpu-native): bin/plasma, share/applications/plasma.desktop,
 #                share/icons/hicolor/scalable/apps/plasma.svg, INSTALL.md, README.md,
 #                LICENSE, THIRD_PARTY_NOTICES.md, and inner SHA256SUMS

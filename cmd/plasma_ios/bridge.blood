@@ -1,0 +1,166 @@
+namespace plasma.ios
+
+/// Conservative iOS GPU texture cache caps to stay well within iOS jetsam limits.
+pub const MAX_IOS_GPU_IMAGES: u64 = 128
+pub const MAX_IOS_GPU_AVATARS: u64 = 80
+pub const MAX_IOS_GPU_IMAGE_BYTES: u64 = 96 * 1024 * 1024
+pub const MAX_IOS_INLINE_IMAGE_DIM: u64 = 720
+pub const MAX_IOS_LIGHTBOX_IMAGE_DIM: u64 = 1600
+pub const MAX_IOS_AVATAR_DIM: u64 = 128
+
+/// Releases any currently uploaded lightbox Metal texture.
+pub fn release_lightbox_image(
+    mut s: plasma.ui.PlasmaUiState,
+    surf: ui.ios.Surface<IosMsg>,
+    handle: u64,
+    mut cache: plasma.ui_bridge.GpuImageCache,
+) needs { ui.WindowHost } {
+    if cache.lightbox_id is .Some(id) && !id.is_none() {
+        surf.release_image(handle, id)
+    } else if s.lightbox_image_id is .Some(id) && !id.is_none() {
+        surf.release_image(handle, id)
+    }
+    cache.lightbox_id = .None
+    s.lightbox_image_id = .None
+    s.lightbox_image_mxc = .None
+}
+
+/// Releases all resident Metal textures (used on logout, close, and iOS memory warnings).
+pub fn release_all_gpu_images(
+    mut s: plasma.ui.PlasmaUiState,
+    surf: ui.ios.Surface<IosMsg>,
+    handle: u64,
+    mut cache: plasma.ui_bridge.GpuImageCache,
+) needs { ui.WindowHost } {
+    release_lightbox_image(mut s, surf, handle, mut cache)
+    for i in 0..cache.entries.len() {
+        surf.release_image(handle, cache.entries[i].id)
+    }
+    cache.entries.clear()
+    cache.total_bytes = 0
+    s.image_ids.clear()
+}
+
+/// Evicts off-room / oldest textures to stay within iOS memory budgets and removes evicted URIs
+/// from `requested_media` so scrolling back can re-fetch them cleanly.
+priv fn evict_gpu_cache_if_needed(
+    mut s: plasma.ui.PlasmaUiState,
+    surf: ui.ios.Surface<IosMsg>,
+    handle: u64,
+    mut cache: plasma.ui_bridge.GpuImageCache,
+    mut requested_media: Set<str>,
+    active_inline_uris: Set<str>,
+    incoming_is_avatar: bool,
+    incoming_bytes: u64,
+) -> bool needs { ui.WindowHost } {
+    loop {
+        let avatar_count: u64 = 0
+        for i in 0..cache.entries.len() {
+            if cache.entries[i].is_avatar { avatar_count += 1 }
+        }
+        let need_evict = cache.entries.len() >= MAX_IOS_GPU_IMAGES
+            || (cache.total_bytes + incoming_bytes) > MAX_IOS_GPU_IMAGE_BYTES
+            || (incoming_is_avatar && avatar_count >= MAX_IOS_GPU_AVATARS)
+        if !need_evict { return true }
+        if cache.entries.is_empty() { return false }
+
+        let evict_ix: Option<u64> = .None
+        for i in 0..cache.entries.len() {
+            let e = cache.entries[i]
+            if !e.is_avatar && !active_inline_uris.contains(e.mxc_uri) {
+                evict_ix = .Some(i)
+                break
+            }
+        }
+        if evict_ix.is_none() && incoming_is_avatar {
+            for i in 0..cache.entries.len() {
+                if cache.entries[i].is_avatar {
+                    evict_ix = .Some(i)
+                    break
+                }
+            }
+        }
+        if evict_ix.is_none() {
+            evict_ix = .Some(0u64)
+        }
+        let .Some(idx) = evict_ix else { return false }
+        let evicted = cache.entries[idx].clone()
+        let next_entries: Vec<plasma.ui_bridge.GpuImageEntry> = []
+        for i in 0..cache.entries.len() {
+            if i != idx { next_entries.push(cache.entries[i].clone()) }
+        }
+        cache.entries = move next_entries
+        if cache.total_bytes >= evicted.bytes {
+            cache.total_bytes -= evicted.bytes
+        } else {
+            cache.total_bytes = 0
+        }
+        surf.release_image(handle, evicted.id)
+        let _ = s.image_ids.remove(evicted.mxc_uri)
+        let _ = requested_media.remove(evicted.mxc_uri)
+    }
+}
+
+/// Decodes and uploads pending images/avatars to Metal via `ui.ios.Surface`.
+pub fn upload_pending_media(
+    mut s: plasma.ui.PlasmaUiState,
+    surf: ui.ios.Surface<IosMsg>,
+    handle: u64,
+    mut pending_media: Vec<plasma.ui_bridge.PendingMedia>,
+    mut cache: plasma.ui_bridge.GpuImageCache,
+    mut requested_media: Set<str>,
+) -> bool needs { ui.WindowHost } {
+    if handle == 0u64 || pending_media.is_empty() { return false }
+    let uploaded_any = false
+    let active_inline_uris = plasma.ui_bridge.active_room_inline_image_uris(s)
+    while (try pending_media.pop()).ok() is .Some(item) {
+        if item.is_lightbox {
+            let still_open = match s.modal {
+                .ImageLightbox { mxc_uri, .. } => mxc_uri == item.mxc_uri
+                _ => false
+            }
+            if !still_open { continue }
+            if s.lightbox_image_mxc == .Some(item.mxc_uri.clone()) && s.lightbox_image_id.is_some() { continue }
+            let decoded = try image.decode(item.data.view_of(), image.Caps.default())
+            if move decoded is .Ok(img) && img.w > 0 && img.h > 0 {
+                let (upload_px, uw, uh) = plasma.ui_bridge.downsample_rgba_max_dim(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64(), MAX_IOS_LIGHTBOX_IMAGE_DIM)
+                release_lightbox_image(mut s, surf, handle, mut cache)
+                let id = surf.upload_image(handle, upload_px.view_of(), uw, uh)
+                if !id.is_none() {
+                    cache.lightbox_id = .Some(id)
+                    s.lightbox_image_mxc = .Some(item.mxc_uri)
+                    s.lightbox_image_id = .Some(id)
+                    uploaded_any = true
+                }
+            }
+            continue
+        }
+        if s.image_ids.contains(item.mxc_uri) { continue }
+        let decoded = try image.decode(item.data.view_of(), image.Caps.default())
+        if move decoded is .Ok(img) && img.w > 0 && img.h > 0 {
+            let (upload_px, uw, uh): (Vec<u8>, u64, u64) = if item.is_avatar {
+                let (sq_px, sq_w, sq_h) = plasma.ui_bridge.crop_square_rgba(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+                plasma.ui_bridge.downsample_rgba_max_dim(sq_px.view_of(), sq_w, sq_h, MAX_IOS_AVATAR_DIM)
+            } else {
+                plasma.ui_bridge.downsample_rgba_max_dim(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64(), MAX_IOS_INLINE_IMAGE_DIM)
+            }
+            let bytes = uw * uh * 4
+            if !evict_gpu_cache_if_needed(mut s, surf, handle, mut cache, mut requested_media, active_inline_uris, item.is_avatar, bytes) {
+                continue
+            }
+            let id = surf.upload_image(handle, upload_px.view_of(), uw, uh)
+            if !id.is_none() {
+                s.set_image(item.mxc_uri, id)
+                cache.entries.push(plasma.ui_bridge.GpuImageEntry {
+                    mxc_uri: item.mxc_uri,
+                    id,
+                    bytes,
+                    is_avatar: item.is_avatar,
+                })
+                cache.total_bytes += bytes
+                uploaded_any = true
+            }
+        }
+    }
+    uploaded_any
+}

@@ -44,6 +44,9 @@ pub enum ModalKind {
     CreateSchedule { room_id: str }
     CreateTask { room_id: str }
     ManagePersonalGroups
+    ViewEditor
+    AddToView { target_id: str, is_space: bool }
+    RecommendedViews { space_id: str }
     AccountSwitcher
     EventsHub { space_id: Option<str> }
 }
@@ -234,6 +237,7 @@ pub enum UiAction {
     BackupSessions
     RestoreRecoveryKey { recovery_key: str }
     SaveCustomRoles { room_id: str, roles: Vec<plasma.model.CustomRole> }
+    SaveRoleMembers { room_id: str, role_id: str, members: Vec<str> }
     ApplyRoleTemplate { space_id: str, template: plasma.model.SpaceRoleTemplate, include_nested_groups: bool = true, target_room_ids: Vec<str> = [] }
     SetPushLevel { room_id: str, level: plasma.model.PushLevel }
     ApplyPushLevelToScope { scope: plasma.model.NotificationScope, level: plasma.model.PushLevel }
@@ -287,6 +291,10 @@ pub enum UiAction {
     CreateTask { room_id: str, title: str, description: str, column: plasma.model.TaskColumn, assignee: str, tags: Vec<str>, source_event_id: Option<str> = .None }
     UpdateTask { room_id: str, task_event_id: str, column: Option<plasma.model.TaskColumn>, assignee: Option<str> }
     SavePersonalGroups { groups: Vec<plasma.model.PersonalGroup> }
+    SaveMobilePins { pins: plasma.model.MobilePins }
+    SaveConversationViews { doc: plasma.model.ConversationViewDocument }
+    SaveRecommendedView { space_id: str, rec: plasma.model.RecommendedView }
+    DeleteRecommendedView { space_id: str, rec_id: str }
     SendSticker { room_id: str, body: str, mxc_uri: str }
     SwitchAccountProfile { profile_id: str }
     MarkMentionRead { room_id: str, event_id: str }
@@ -344,6 +352,9 @@ pub enum PlasmaMsg {
     AddCustomRole
     RemoveCustomRole { role_id: str }
     SaveCustomRoles
+    ToggleRoleMentionable { room_id: str, role_id: str }
+    ToggleRoleMember { room_id: str, role_id: str, user_id: str }
+    CreateMentionableRole { room_id: str, name: str }
     ApplySpaceRoleTemplate
     AcceptKnock { user_id: str }
     DismissKnock { user_id: str }
@@ -484,6 +495,8 @@ pub enum PlasmaMsg {
     StartDirectChat { user_id: str }
     SwitcherRunIntent { intent: str, target: str }
     ToggleCompactSidebar
+    MobileOpenChatsTab
+    ToggleMobileComposerSheet
     ToggleSidebarCollapsed
     RevealSidebar
     SidebarResizeStart
@@ -620,6 +633,26 @@ pub enum PlasmaMsg {
     CreatePersonalGroup
     SelectEditingPersonalGroup { group_id: str }
     ToggleRoomInPersonalGroup { group_id: str, room_id: str }
+    ToggleMobilePinSpace { space_id: str }
+    ToggleMobilePinRoom { room_id: str }
+    // Unified Conversation Views (`dev.plasmahq.views`) & Space-Recommended Views
+    SelectView { view_id: str }
+    OpenNewView { initial_target_id: Option<str>, initial_is_space: bool }
+    OpenEditView { view_id: str }
+    ViewNameChanged(ui.FieldChange)
+    ViewIconTextChanged(ui.FieldChange)
+    SetViewDraftIcon { icon: plasma.model.ViewIcon }
+    ToggleViewDraftSpace { space_id: str }
+    ToggleViewDraftRoom { room_id: str }
+    SaveViewDraft
+    DeleteView { view_id: str }
+    ReorderView { view_id: str, delta: i64 }
+    OpenAddToView { target_id: str, is_space: bool }
+    ToggleTargetInView { view_id: str, target_id: str, is_space: bool }
+    CreateQuickView { name: str, icon: plasma.model.ViewIcon, space_ids: Vec<str>, room_ids: Vec<str> }
+    OpenRecommendedViews { space_id: str }
+    AdoptRecommendedView { space_id: str, rec_id: str }
+    JoinRecommendedRemaining { space_id: str, rec_id: str }
     DeletePersonalGroup { group_id: str }
     SelectHomePersonalGroup { group_id: Option<str> }
     OpenAccountSwitcher
@@ -720,7 +753,7 @@ pub struct PlasmaUiState {
     pub switcher_selected_ix: u64 = 0
     pub autocomplete_selected_ix: u64 = 0
     pub update_status: UpdateStatus = .Idle
-    pub app_version: str = "0.5.4"
+    pub app_version: str = "0.6.0"
     pub workspace_view: WorkspaceView = .Chat
     pub right_panel: RightPanel = .None
     pub settings_section: SettingsSection = .Appearance
@@ -731,6 +764,12 @@ pub struct PlasmaUiState {
     pub pending_jump: Option<PendingJump> = .None
     pub jump_gen: u64 = 0
     pub flash_event_id: Option<str> = .None
+    /// Mobile safe-area top inset (pt) passed by iOS host so Blood renders edge-to-edge behind Dynamic Island/status bar.
+    pub safe_top_inset: f32 = 0.0
+    /// Mobile safe-area bottom inset (pt) passed by iOS host (0 when software keyboard is visible).
+    pub safe_bottom_inset: f32 = 0.0
+    /// Whether the host OS currently prefers dark appearance (used when `prefs.theme_preset == "system"`).
+    pub system_is_dark: bool = true
     pub flash_until_ms: i64 = 0
     pub staged_attachment: Option<StagedAttachment> = .None
     pub staged_attachments_by_room: Map<str, StagedAttachment> = Map.new()
@@ -755,6 +794,8 @@ pub struct PlasmaUiState {
     pub verify_recovery_mode: bool = false
     pub verify_confirm_reset: bool = false
     pub compact_show_sidebar: bool = false
+    pub mobile_mode: bool = false
+    pub mobile_composer_sheet: bool = false
     pub sidebar_dragging: bool = false
     pub sidebar_drag_orig_w: f32 = 256.0
     pub search_submitted_query: str = ""
@@ -804,6 +845,14 @@ pub struct PlasmaUiState {
     pub nav_history_index: u64 = 0
     pub settings_search_field: ui.TextField = ui.TextField {}
     pub active_home_personal_group_id: Option<str> = .None
+    pub active_view_id: Option<str> = .None
+    pub view_edit_id: Option<str> = .None
+    pub view_name_field: ui.TextField = ui.TextField {}
+    pub view_icon_text_field: ui.TextField = ui.TextField {}
+    pub view_draft_icon: plasma.model.ViewIcon = .Monogram { text: "", accent_rgb: 0x6c72ff }
+    pub view_draft_spaces: Vec<str> = []
+    pub view_draft_rooms: Vec<str> = []
+    pub view_draft_excluded: Vec<str> = []
     pub voice_playing_event_id: Option<str> = .None
     pub voice_speed_x10: u8 = 10u8
     pub account_registry: plasma.model.AccountRegistry = plasma.model.AccountRegistry {}
@@ -1027,6 +1076,16 @@ priv fn pick_default_room_for_space(snap: plasma.model.UiSnapshot, space_id: Opt
                 }
             }
             for r in snap.rooms {
+                if r.kind is .Channel && r.parent_space_id is .Some(ps) && ps == sid && r.highlight_count > 0 {
+                    return .Some(r.room_id.clone())
+                }
+            }
+            for r in snap.rooms {
+                if r.kind is .Channel && r.parent_space_id is .Some(ps) && ps == sid && r.unread_count > 0 {
+                    return .Some(r.room_id.clone())
+                }
+            }
+            for r in snap.rooms {
                 if r.kind is .Channel && r.parent_space_id is .Some(ps) && ps == sid {
                     return .Some(r.room_id.clone())
                 }
@@ -1171,6 +1230,19 @@ pub fn PlasmaUiState.apply_snapshot(mut s: PlasmaUiState, move snap: plasma.mode
             .None
         }
     }
+    if s.active_view_id is .Some(avid) {
+        let view_valid = for cv in s.snapshot.views_doc.views {
+            if cv.id == avid { break true }
+        } else {
+            false
+        }
+        if !view_valid {
+            s.active_view_id = .None
+        } else {
+            // Keep View and Space selection mutually exclusive.
+            s.selected_space_id = .None
+        }
+    }
     if s.active_home_favorite_group is .Some(fg) {
         let resolved_favs = plasma.model.resolve_favorite_groups(s.snapshot.favorite_groups.view_of(), s.snapshot.spaces.view_of())
         let still_valid = for rf in resolved_favs {
@@ -1213,7 +1285,10 @@ pub fn PlasmaUiState.apply_snapshot(mut s: PlasmaUiState, move snap: plasma.mode
             }
         }
         let fallback_rid = pick_default_room_for_space(s.snapshot, s.selected_space_id) ?? ""
-        let _ = switch_active_room(mut s, fallback_rid, false)
+        let _ = switch_active_room(mut s, fallback_rid.clone(), false)
+        if s.mobile_mode && fallback_rid.is_empty() {
+            s.compact_show_sidebar = true
+        }
         did_fallback_switch = true
     }
     let next_rid = s.selected_room_id.clone()
@@ -1458,6 +1533,13 @@ pub fn switch_active_room(mut s: PlasmaUiState, room_id: str, sync_space: bool) 
     }
 
     s.selected_room_id = next_opt.clone()
+    if s.mobile_mode && next_opt.is_some() {
+        s.compact_show_sidebar = false
+        s.mobile_composer_sheet = false
+        s.modal = .None
+        s.right_panel = .None
+        s.show_members = false
+    }
     s.staged_attachment = match next_opt {
         .Some(nrid) => staged_attachment_for(s, nrid)
         .None => .None
@@ -2159,8 +2241,29 @@ pub fn compute_autocomplete_items(s: PlasmaUiState, composer_text: str) -> Vec<s
             ""
         }
         if s.selected_room_id is .Some(rid) {
+            let me_id = current_user_id(s)
+            // 1. Mentionable custom roles (`@helldivers`, `@e2ee-squad`, etc.)
+            for r in s.snapshot.rooms {
+                if r.room_id != rid { continue }
+                let sender_pl = r.power_levels.effective_level(me_id)
+                let can_send = r.power_levels.can_send_message(me_id)
+                for role in r.custom_roles {
+                    if !plasma.model.can_mention_role(role, sender_pl, can_send) { continue }
+                    let h = plasma.model.normalize_role_handle(role.handle)
+                    if h.is_empty() { continue }
+                    let nm_lo = ascii_lower(role.name)
+                    if q_tail.is_empty() || h.starts_with(q_tail) || h.contains(q_tail) || nm_lo.contains(q_tail) {
+                        let entry = "@${h}"
+                        if !out.contains(entry) {
+                            out.push(move entry)
+                            if out.len() >= 6 { return out }
+                        }
+                    }
+                }
+                break
+            }
+            // 2. Joined room members (display-name prefix matches rank ahead of substring and MXID matches)
             if s.snapshot.members_by_room.get_view(rid) is .Some(members) {
-                // Display-name prefix matches rank ahead of substring and MXID matches.
                 for rank in 0u8..5u8 {
                     for i in 0..members.len() {
                         if members[i].membership != .Join { continue }
@@ -2172,6 +2275,17 @@ pub fn compute_autocomplete_items(s: PlasmaUiState, composer_text: str) -> Vec<s
                             }
                         }
                     }
+                }
+            }
+            // 3. `@room` when authorized
+            for r in s.snapshot.rooms {
+                if r.room_id == rid {
+                    if r.power_levels.can_notify_room(me_id) && (q_tail.is_empty() || "room".starts_with(q_tail)) {
+                        if out.len() < 6 && !out.contains("@room") {
+                            out.push("@room")
+                        }
+                    }
+                    break
                 }
             }
         }

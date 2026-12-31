@@ -134,6 +134,7 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .BackupSessions => .Some(.BackupSessions)
         .RestoreRecoveryKey { recovery_key } => .Some(.RestoreRecoveryKey { recovery_key })
         .SaveCustomRoles { room_id, roles } => .Some(.SaveCustomRoles { room_id, roles })
+        .SaveRoleMembers { room_id, role_id, members } => .Some(.SaveRoleMembers { room_id, role_id, members })
         .ApplyRoleTemplate { space_id, template, include_nested_groups, target_room_ids } =>
             .Some(.ApplyRoleTemplate { space_id, template, include_nested_groups, target_room_ids })
         .SetPushLevel { room_id, level } => .Some(.SetPushLevel { room_id, level })
@@ -209,6 +210,14 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
             .Some(.UpdateTask { room_id, task_event_id, column, assignee })
         .SavePersonalGroups { groups } =>
             .Some(.SavePersonalGroups { groups })
+        .SaveMobilePins { pins } =>
+            .Some(.SaveMobilePins { pins })
+        .SaveConversationViews { doc } =>
+            .Some(.SaveConversationViews { doc })
+        .SaveRecommendedView { space_id, rec } =>
+            .Some(.SaveRecommendedView { space_id, rec })
+        .DeleteRecommendedView { space_id, rec_id } =>
+            .Some(.DeleteRecommendedView { space_id, rec_id })
         .SendSticker { room_id, body, mxc_uri } =>
             .Some(.SendSticker { room_id, body, mxc_uri })
         .SwitchAccountProfile { .. } => .None
@@ -436,7 +445,7 @@ pub fn apply_engine_event(
             s.sliding_sync_active = eff_sliding
             s.snapshot.sync_mode = if eff_sliding { "sliding" } else { "v3" }
             if !(s.mode is .Slop) {
-                let resolved = plasma.ui.palette_by_preset(s.prefs.theme_preset, s.system_theme_colors)
+                let resolved = plasma.ui.palette_by_preset_for(s.prefs.theme_preset, s.system_theme_colors, s.system_is_dark)
                 s.mode = resolved.mode
             }
             true
@@ -477,6 +486,7 @@ pub fn apply_engine_event(
             let pre_slop = s.pre_slop_mode
             let prefs = s.prefs.clone()
             let sys_colors = s.system_theme_colors.clone()
+            let sys_dark = s.system_is_dark
             let hs = s.login_homeserver.value.clone()
             let upd = s.update_status.clone()
             let ver = s.app_version.clone()
@@ -484,6 +494,7 @@ pub fn apply_engine_event(
             fresh.mode = mode
             fresh.pre_slop_mode = pre_slop
             fresh.system_theme_colors = move sys_colors
+            fresh.system_is_dark = sys_dark
             fresh.apply_prefs(prefs)
             fresh.sliding_sync_active = fresh.prefs.sliding_sync_enabled
             fresh.snapshot.sync_mode = if fresh.prefs.sliding_sync_enabled { "sliding" } else { "v3" }
@@ -929,7 +940,7 @@ pub fn apply_theme_preset(mut state: plasma.ui.PlasmaUiState, preset: str) {
     next.theme_preset = norm.clone()
     state.apply_prefs(next)
     if !(state.mode is .Slop) {
-        let resolved = plasma.ui.palette_by_preset(norm, state.system_theme_colors)
+        let resolved = plasma.ui.palette_by_preset_for(norm, state.system_theme_colors, state.system_is_dark)
         state.mode = resolved.mode
     }
 }
@@ -1007,34 +1018,13 @@ pub fn apply_render_view(mut state: plasma.ui.PlasmaUiState, view_name: str) {
     }
 }
 
-priv fn clear_room_unreads_state(mut s: plasma.ui.PlasmaUiState, room_id: str) {
-    let parent_sp: Option<str> = .None
-    for i in 0..s.snapshot.rooms.len() {
-        if s.snapshot.rooms[i].room_id == room_id {
-            s.snapshot.rooms[i].unread_count = 0
-            s.snapshot.rooms[i].highlight_count = 0
-            s.snapshot.rooms[i].unread_divider_event_id = .None
-            parent_sp = s.snapshot.rooms[i].parent_space_id.clone()
-            break
+priv fn room_has_unreads(s: plasma.ui.PlasmaUiState, room_id: str) -> bool {
+    for r in s.snapshot.rooms {
+        if r.room_id == room_id {
+            return r.unread_count > 0 || r.highlight_count > 0
         }
     }
-    if parent_sp is .Some(sid) {
-        let u_sum: u64 = 0
-        let h_sum: u64 = 0
-        for r in s.snapshot.rooms {
-            if r.parent_space_id is .Some(ps) && ps == sid {
-                u_sum += r.unread_count
-                h_sum += r.highlight_count
-            }
-        }
-        for j in 0..s.snapshot.spaces.len() {
-            if s.snapshot.spaces[j].space_id == sid {
-                s.snapshot.spaces[j].unread_count = u_sum
-                s.snapshot.spaces[j].highlight_count = h_sum
-                break
-            }
-        }
-    }
+    false
 }
 
 pub fn reconcile_bottom_read_receipt(
@@ -1042,7 +1032,7 @@ pub fn reconcile_bottom_read_receipt(
     viewport_w: f32,
     scrolled_up: bool,
 ) -> Option<(str, str)> {
-    if !s.logged_in || s.demo_mode || !(s.workspace_view is .Chat) {
+    if !s.logged_in || !(s.workspace_view is .Chat) {
         return .None
     }
     let thread_open = s.active_thread_root_id.is_some() || s.right_panel is .Thread { .. }
@@ -1057,10 +1047,10 @@ pub fn reconcile_bottom_read_receipt(
     }
     let .Some(rid) = s.selected_room_id.clone() else { return .None }
     let .Some(last_ev) = plasma.ui.latest_main_event_id_in_room(s.snapshot, rid) else { return .None }
-    if s.unread_below_count > 0 || s.active_unread_divider_id.is_some() || last_ev != s.last_receipt_event_id {
+    if room_has_unreads(s, rid) || s.unread_below_count > 0 || s.active_unread_divider_id.is_some() || last_ev != s.last_receipt_event_id {
         s.unread_below_count = 0
         s.active_unread_divider_id = .None
-        clear_room_unreads_state(mut s, rid)
+        plasma.ui.clear_room_unreads(mut s, rid)
         if last_ev != s.last_receipt_event_id {
             s.last_receipt_event_id = last_ev.clone()
             return .Some((rid, last_ev))

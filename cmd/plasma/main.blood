@@ -1,7 +1,7 @@
 namespace plasma
 
 priv const MAIN_WIN_ID: u8 = 0u8
-priv const APP_VERSION: str = "0.5.4"
+priv const APP_VERSION: str = "0.6.0"
 
 priv struct AppHost {
     ui: plasma.ui.PlasmaUiState
@@ -114,7 +114,7 @@ priv fn run_install_desktop(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs
     0u8
 }
 
-priv fn run_headless_render(args: CliArgs, out_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, ui.WindowHost, std.sys.Stdio } {
+priv fn run_headless_render(args: CliArgs, out_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, std.sys.Stdio } {
     let state = if args.login_screen {
         let ls = plasma.ui.PlasmaUiState.new_login(args.homeserver)
         ls.mode = args.mode
@@ -122,6 +122,7 @@ priv fn run_headless_render(args: CliArgs, out_path: str) -> u8 needs { std.sys.
     } else {
         plasma.ui.PlasmaUiState.new_demo(args.mode)
     }
+    state.system_is_dark = plasma.platform.detect_system_is_dark()
     if plasma.platform.load_system_theme_colors() is .Some(sc) {
         state.system_theme_colors = .Some(to_system_palette_input(sc))
     }
@@ -240,6 +241,7 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
 
     let initial_ui = plasma.ui.PlasmaUiState.new_login(args.homeserver)
     initial_ui.mode = args.mode
+    initial_ui.system_is_dark = plasma.platform.detect_system_is_dark()
     if plasma.platform.load_system_theme_colors() is .Some(sc) {
         initial_ui.system_theme_colors = .Some(to_system_palette_input(sc))
     }
@@ -548,7 +550,7 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
                     .Err(_) => break
                 }
             }
-            if app.ui.logged_in && !app.ui.demo_mode && timeline_laid_out && last_presented_scroll_gen == app.ui.scroll_req_gen {
+            if app.ui.logged_in && timeline_laid_out && last_presented_scroll_gen == app.ui.scroll_req_gen {
                 if r.window(MAIN_WIN_ID) is .Some(win_info) {
                     let viewport_w = if win_info.w > 0.0 { win_info.w } else { app.width }
                     let scrolled_up = if app.ui.workspace_view is .Chat {
@@ -560,7 +562,9 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
                     let prev_has_div = app.ui.active_unread_divider_id.is_some()
                     let prev_scrolled = app.ui.timeline_scrolled_up
                     if reconcile_bottom_read_receipt(mut app.ui, viewport_w, scrolled_up) is .Some((rid, ev_id)) {
-                        let _ = cmd_sink.try_send(.SendReadReceipt { room_id: rid, event_id: ev_id })
+                        if !app.ui.demo_mode {
+                            let _ = cmd_sink.try_send(.SendReadReceipt { room_id: rid, event_id: ev_id })
+                        }
                         dirty = true
                     }
                     if app.ui.unread_below_count != prev_unread_below
@@ -876,6 +880,7 @@ priv fn env_synergy_overdrive() -> bool needs { std.sys.Env } {
 
 priv fn run_demo(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost } {
     let demo_state = plasma.ui.PlasmaUiState.new_demo(args.mode)
+    demo_state.system_is_dark = plasma.platform.detect_system_is_dark()
     if plasma.platform.load_system_theme_colors() is .Some(sc) {
         demo_state.system_theme_colors = .Some(to_system_palette_input(sc))
     }

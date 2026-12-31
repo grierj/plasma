@@ -354,8 +354,9 @@ pub fn derive_system_palette(sys: SystemPaletteInput) -> PlasmaPalette {
 }
 
 /// Resolves a curated theme preset name (`"obsidian"`, `"alabaster"`, `"tokyonight"`, `"catppuccin"`,
-/// `"gruvbox"`, `"matte"`, `"system"`) into a full `PlasmaPalette`.
-pub fn palette_by_preset(preset: str, system_colors: Option<SystemPaletteInput>) -> PlasmaPalette {
+/// `"gruvbox"`, `"matte"`, `"system"`) into a full `PlasmaPalette`, using `system_is_dark` to switch
+/// `"system"` cleanly between Obsidian Dark and Alabaster Light when no custom `system_colors` exist.
+pub fn palette_by_preset_for(preset: str, system_colors: Option<SystemPaletteInput>, system_is_dark: bool) -> PlasmaPalette {
     let key = plasma.model.normalize_theme_preset(preset)
     if key == "alabaster" {
         return palette(.Light)
@@ -520,9 +521,14 @@ pub fn palette_by_preset(preset: str, system_colors: Option<SystemPaletteInput>)
         if system_colors is .Some(sys) {
             return derive_system_palette(sys)
         }
-        return palette(.Dark)
+        return palette(if system_is_dark { .Dark } else { .Light })
     }
     palette(.Dark)
+}
+
+/// Backward-compatible wrapper resolving a theme preset with dark fallback for `"system"`.
+pub fn palette_by_preset(preset: str, system_colors: Option<SystemPaletteInput>) -> PlasmaPalette {
+    palette_by_preset_for(preset, system_colors, true)
 }
 
 priv fn desaturate_color(c: ui.Color, amount: f32) -> ui.Color {
@@ -582,7 +588,7 @@ pub fn apply_palette_desaturation(p: PlasmaPalette, amount: f32) -> PlasmaPalett
 }
 
 /// Resolves the active `PlasmaPalette` for `s`, honoring `ThemeMode.Slop`, `prefs.theme_preset`,
-/// `system_theme_colors`, `prefs.desaturation`, and direct `s.mode` overrides.
+/// `system_theme_colors`, `system_is_dark`, `prefs.desaturation`, and direct `s.mode` overrides.
 pub fn palette_for(s: PlasmaUiState) -> PlasmaPalette {
     let base = if s.mode is .Slop {
         palette(.Slop)
@@ -593,7 +599,7 @@ pub fn palette_for(s: PlasmaUiState) -> PlasmaPalette {
         } else if s.mode is .Dark && preset == "alabaster" {
             palette(.Dark)
         } else {
-            palette_by_preset(preset, s.system_theme_colors)
+            palette_by_preset_for(preset, s.system_theme_colors, s.system_is_dark)
         }
     }
     apply_palette_desaturation(base, s.prefs.desaturation)
@@ -612,7 +618,7 @@ pub fn theme_preset_label(preset: str) -> str {
     else if key == "catppuccin" { "Catppuccin Mocha" }
     else if key == "gruvbox" { "Gruvbox Dark" }
     else if key == "matte" { "Matte Black" }
-    else if key == "system" { "System Theme" }
+    else if key == "system" { "System (Auto)" }
     else { "Obsidian Dark" }
 }
 
@@ -1815,4 +1821,34 @@ pub fn paint_sidebar_icon(ink: ui.Color, size: f32, open: bool, mut c: ui.canvas
     c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), st)
     c.line(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), st)
     c.line(ui.canvas.Pt.new(x_div, y0), ui.canvas.Pt.new(x_div, y1), st)
+}
+
+/// Draws a crisp iOS-style `<` navigation back chevron icon.
+pub fn paint_back_chevron_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.64, size * 0.18), ui.canvas.Pt.new(size * 0.30, size * 0.50), st)
+    c.line(ui.canvas.Pt.new(size * 0.30, size * 0.50), ui.canvas.Pt.new(size * 0.64, size * 0.82), st)
+}
+
+/// Draws a crisp `+` icon for circular mobile composer & action triggers.
+pub fn paint_plus_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.9, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.50, size * 0.20), ui.canvas.Pt.new(size * 0.50, size * 0.80), st)
+    c.line(ui.canvas.Pt.new(size * 0.20, size * 0.50), ui.canvas.Pt.new(size * 0.80, size * 0.50), st)
+}
+
+/// Draws a crisp upward-arrow iOS Send icon (`↑`) for circular mobile send buttons.
+pub fn paint_send_up_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.50, size * 0.78), ui.canvas.Pt.new(size * 0.50, size * 0.22), st)
+    c.line(ui.canvas.Pt.new(size * 0.26, size * 0.44), ui.canvas.Pt.new(size * 0.50, size * 0.20), st)
+    c.line(ui.canvas.Pt.new(size * 0.74, size * 0.44), ui.canvas.Pt.new(size * 0.50, size * 0.20), st)
+}
+
+/// Draws a crisp rounded chat speech bubble icon for the mobile Chats tab.
+pub fn paint_chat_bubble_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.55, ink, caps: ui.CAP_ROUND }
+    c.arc(ui.canvas.Pt.new(size * 0.50, size * 0.46), size * 0.34, 2.55, 8.20, st)
+    c.line(ui.canvas.Pt.new(size * 0.22, size * 0.66), ui.canvas.Pt.new(size * 0.16, size * 0.84), st)
+    c.line(ui.canvas.Pt.new(size * 0.16, size * 0.84), ui.canvas.Pt.new(size * 0.36, size * 0.77), st)
 }

@@ -1,0 +1,271 @@
+namespace plasma.ui_bridge
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Formal Conformance Proof: Logout Stale-Snapshot Rejection + Visibility Receipts
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct BridgeState {
+    logged_in: bool
+    logging_out: bool
+    has_secret_draft: bool
+    scrolled_up: bool
+    resurrected_after_logout: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum BridgeAct {
+    Authenticate
+    TypeDraft
+    StartLogout
+    ArriveStaleSnapshot
+    ArriveLoggedOut
+    ObserveScrolledUp
+    ObserveBottom
+}
+
+@derive(Copy)
+priv struct BridgeModel {
+    bug_stale_snapshot_resurrects: bool = false
+    bug_logout_keeps_draft: bool = false
+}
+
+impl verify.Named<BridgeAct> for BridgeModel {
+    fn action_name(_m: Self, a: BridgeAct) -> str {
+        match a {
+            .Authenticate => "authenticate"
+            .TypeDraft => "type_draft"
+            .StartLogout => "start_logout"
+            .ArriveStaleSnapshot => "arrive_stale_snapshot"
+            .ArriveLoggedOut => "arrive_logged_out"
+            .ObserveScrolledUp => "observe_scrolled_up"
+            .ObserveBottom => "observe_bottom"
+        }
+    }
+}
+
+impl verify.Model<BridgeState, BridgeAct> for BridgeModel {
+    fn init(_m: Self, mut out: Vec<BridgeState>) {
+        out.push(BridgeState {
+            logged_in: false,
+            logging_out: false,
+            has_secret_draft: false,
+            scrolled_up: false,
+            resurrected_after_logout: false,
+        })
+    }
+
+    fn actions(_m: Self, s: BridgeState, mut out: Vec<BridgeAct>) {
+        if !s.logged_in && !s.logging_out {
+            out.push(.Authenticate)
+        }
+        if s.logged_in {
+            out.push(.TypeDraft)
+            out.push(.StartLogout)
+            out.push(.ObserveScrolledUp)
+            out.push(.ObserveBottom)
+        }
+        if s.logging_out {
+            out.push(.ArriveStaleSnapshot)
+            out.push(.ArriveLoggedOut)
+        }
+    }
+
+    fn step(m: Self, s: BridgeState, a: BridgeAct) -> Option<BridgeState> {
+        let next = s
+        match a {
+            .Authenticate => {
+                next.logged_in = true
+                next.logging_out = false
+            }
+            .TypeDraft => {
+                next.has_secret_draft = true
+            }
+            .StartLogout => {
+                next.logged_in = false
+                next.logging_out = true
+                next.scrolled_up = false
+                if !m.bug_logout_keeps_draft {
+                    next.has_secret_draft = false
+                }
+            }
+            .ArriveStaleSnapshot => {
+                if m.bug_stale_snapshot_resurrects {
+                    next.logged_in = true
+                    next.resurrected_after_logout = true
+                }
+            }
+            .ArriveLoggedOut => {
+                next.logging_out = false
+                next.logged_in = false
+                next.has_secret_draft = false
+                next.scrolled_up = false
+            }
+            .ObserveScrolledUp => {
+                next.scrolled_up = true
+            }
+            .ObserveBottom => {
+                next.scrolled_up = false
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: BridgeState, mut broken: Vec<verify.FailureId>) {
+        if s.resurrected_after_logout || (s.logging_out && s.logged_in) {
+            broken.push(verify.FailureId.invariant("no_stale_logout_resurrection", .Custom("snapshot_resurrected_session")))
+        }
+        if !s.logged_in && s.has_secret_draft {
+            broken.push(verify.FailureId.invariant("logout_wipes_draft", .Custom("secret_draft_leaked")))
+        }
+    }
+}
+
+priv struct BridgeSut {
+    ui: plasma.ui.PlasmaUiState
+    logging_out: bool
+    pending_media: Vec<PendingMedia>
+    tracker: NotificationTracker
+    notifs: Vec<plasma.platform.NotificationRequest>
+}
+
+priv fn make_auth_snap() -> plasma.model.UiSnapshot {
+    let snap = plasma.model.build_demo_workspace()
+    snap
+}
+
+impl verify.Sut<BridgeState, BridgeAct> for BridgeSut {
+    fn reset(mut sut: Self) {
+        sut.ui = plasma.ui.PlasmaUiState.new_login("https://matrix.org")
+        sut.logging_out = false
+        sut.pending_media.clear()
+        sut.tracker = NotificationTracker {}
+        sut.notifs.clear()
+    }
+
+    fn apply(mut sut: Self, a: BridgeAct) fails { verify.Refused } {
+        let hidden_vis = plasma.ui_core.VisibilityReport {}
+        match a {
+            .Authenticate => {
+                let _ = apply_engine_event_guarded(mut sut.ui, mut sut.logging_out, .Snapshot(make_auth_snap()), hidden_vis, mut sut.pending_media, mut sut.tracker, mut sut.notifs)
+            }
+            .TypeDraft => {
+                sut.ui.composer.set("top secret draft")
+            }
+            .StartLogout => {
+                sut.logging_out = true
+                reset_ui_for_logout(mut sut.ui)
+            }
+            .ArriveStaleSnapshot => {
+                let _ = apply_engine_event_guarded(mut sut.ui, mut sut.logging_out, .Snapshot(make_auth_snap()), hidden_vis, mut sut.pending_media, mut sut.tracker, mut sut.notifs)
+            }
+            .ArriveLoggedOut => {
+                let _ = apply_engine_event_guarded(mut sut.ui, mut sut.logging_out, .LoggedOut, hidden_vis, mut sut.pending_media, mut sut.tracker, mut sut.notifs)
+            }
+            .ObserveScrolledUp => {
+                let vis = plasma.ui_core.VisibilityReport {
+                    app_foreground: true,
+                    account_id: "@grier:plasma.chat",
+                    visible_surface: .ConversationMain,
+                    visible_room_id: .Some("!hq_general:plasma.chat"),
+                    layout_observed: true,
+                    overlay_open: false,
+                    at_bottom: false,
+                    latest_visible_event_id: .Some(r"$ev1"),
+                }
+                let _ = reconcile_visible_read_receipt(mut sut.ui, vis)
+            }
+            .ObserveBottom => {
+                let vis = plasma.ui_core.VisibilityReport {
+                    app_foreground: true,
+                    account_id: "@grier:plasma.chat",
+                    visible_surface: .ConversationMain,
+                    visible_room_id: .Some("!hq_general:plasma.chat"),
+                    layout_observed: true,
+                    overlay_open: false,
+                    at_bottom: true,
+                    latest_visible_event_id: .Some(r"$ev1"),
+                }
+                let _ = reconcile_visible_read_receipt(mut sut.ui, vis)
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> BridgeState {
+        BridgeState {
+            logged_in: sut.ui.logged_in,
+            logging_out: sut.logging_out,
+            has_secret_draft: !sut.ui.composer.value.is_empty(),
+            scrolled_up: sut.ui.timeline_scrolled_up,
+            resurrected_after_logout: sut.logging_out && sut.ui.logged_in,
+        }
+    }
+}
+
+test "formal proof (production conformance): logout blocks stale snapshots, wipes drafts, and visibility drives scroll/receipt state" {
+    let sp = verify.spec<BridgeModel, BridgeState, BridgeAct>(BridgeModel {})
+    let space = sp.explore(.{ name: "ui_bridge_logout_vis", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 6
+
+    let sut = BridgeSut {
+        ui: plasma.ui.PlasmaUiState.new_login("https://matrix.org"),
+        logging_out: false,
+        pending_media: [],
+        tracker: NotificationTracker {},
+        notifs: [],
+    }
+    sp.conform(space, mut sut, .{ name: "ui_bridge_conform" })
+
+    let m_res = verify.spec<BridgeModel, BridgeState, BridgeAct>(BridgeModel { bug_stale_snapshot_resurrects: true }).try_explore(.{ name: "mut_res" }).verdict
+    let m_dr = verify.spec<BridgeModel, BridgeState, BridgeAct>(BridgeModel { bug_logout_keeps_draft: true }).try_explore(.{ name: "mut_dr" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("stale_snapshot_resurrects", m_res, op: .Some("no_stale_logout_resurrection"), kind: .Some(.Custom("snapshot_resurrected_session"))),
+        verify.breaks("logout_keeps_draft", m_dr, op: .Some("logout_wipes_draft"), kind: .Some(.Custom("secret_draft_leaked"))),
+    ])
+}
+
+test "hidden selected room still emits notifications when VisibilityReport shows Chats root" {
+    let snap = plasma.model.build_demo_workspace()
+    let tracker = NotificationTracker {}
+    let notifs: Vec<plasma.platform.NotificationRequest> = []
+    let prefs = plasma.model.UiPrefs {}
+    // Seed baseline
+    collect_snapshot_notifications_with_visibility(mut tracker, snap, plasma.ui_core.VisibilityReport {}, mut notifs, prefs, 1000)
+    assert notifs.is_empty()
+
+    // Increment unread count on #general while user is on Chats root (NOT viewing #general)
+    for i in 0..snap.rooms.len() {
+        if snap.rooms[i].room_id == "!hq_general:plasma.chat" {
+            snap.rooms[i].unread_count += 1
+        }
+    }
+    let chats_root_vis = plasma.ui_core.VisibilityReport {
+        app_foreground: true,
+        account_id: "@grier:plasma.chat",
+        visible_surface: .Other,
+        visible_room_id: .None,
+        layout_observed: true,
+        overlay_open: false,
+    }
+    collect_snapshot_notifications_with_visibility(mut tracker, snap, chats_root_vis, mut notifs, prefs, 2000)
+    assert notifs.len() == 1
+
+    // Now while actively viewing #general in foreground, another unread is suppressed
+    notifs.clear()
+    for i in 0..snap.rooms.len() {
+        if snap.rooms[i].room_id == "!hq_general:plasma.chat" {
+            snap.rooms[i].unread_count += 1
+        }
+    }
+    let conv_vis = plasma.ui_core.VisibilityReport {
+        app_foreground: true,
+        account_id: "@grier:plasma.chat",
+        visible_surface: .ConversationMain,
+        visible_room_id: .Some("!hq_general:plasma.chat"),
+        layout_observed: true,
+        overlay_open: false,
+    }
+    collect_snapshot_notifications_with_visibility(mut tracker, snap, conv_vis, mut notifs, prefs, 3000)
+    assert notifs.is_empty()
+}

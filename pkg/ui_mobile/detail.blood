@@ -1,0 +1,467 @@
+namespace plasma.ui_mobile
+
+/// Phase 2/3 Zero-Clone Native Mobile Thread Screen (pinned root card + thread replies + 44pt thread composer).
+pub fn draw_mobile_thread(
+    room_id: str,
+    root_event_id: str,
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    prefs: plasma.model.UiPrefs,
+    image_ids: Map<str, ui.ImageId>,
+    thread_composer: ui.TextField,
+    meta: MobileFrameMeta,
+    pane_w: f32,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let st = nav.style
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg) })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let scroll_st = v.style(ui.Style { bg: .Some(p.bg), overscroll: .Stretch })
+    let feed_pad = v.style(ui.Style { pad: ui.Insets.xy(6.0, 10.0) })
+    let root_wrap_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 14.0,
+        pad: ui.Insets.all(6.0),
+    })
+    let sec_lbl_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_BOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+
+    let .Some(room_ix) = find_mobile_room_index(snap, room_id) else {
+        v.col("m_thread_screen", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+            draw_mobile_pushed_header("mt_hdr", "Thread", "", nav, 0u64, p, mut v)
+        }
+        return
+    }
+    let room = snap.rooms[room_ix]
+    let me_id = mobile_me_id(snap)
+
+    let root_ix_opt: Option<u64> = .None
+    let reply_indices: Vec<u64> = []
+    if snap.messages_by_room.get_view(room_id) is .Some(all_msgs) {
+        for i in 0..all_msgs.len() {
+            if all_msgs[i].event_id == root_event_id {
+                root_ix_opt = .Some(i)
+            } else if all_msgs[i].thread_root_id == .Some(root_event_id.clone()) {
+                reply_indices.push(i)
+            }
+        }
+    }
+
+    let room_sub = if room.kind is .DirectMessage { room.name.clone() } else { "# ${room.name}" }
+
+    v.col("m_thread_screen", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        draw_mobile_pushed_header("mt_hdr", "Thread", room_sub, nav, 0u64, p, mut v)
+
+        let th_scroll_id = mobile_detail_scope_id(nav).child("m_thread").child("m_thread_screen").child("m_thread_scroll")
+        let th_scroll_target: ui.ScrollTarget = match meta.scroll_mode.clone() {
+            .ToEvent { event_id } => {
+                let target_node: Option<ui.Id> = .None
+                if snap.messages_by_room.get_view(room_id) is .Some(all_msgs) {
+                    for ri in 0u64..reply_indices.len() {
+                        if all_msgs[reply_indices[ri]].event_id == event_id {
+                            target_node = .Some(th_scroll_id.child("mt_feed").child("trep").index(ri))
+                            break
+                        }
+                    }
+                }
+                match target_node {
+                    .Some(node) => ui.ScrollTarget.NodeTop { node, margin_top: 24.0, fallback_bottom: true }
+                    .None => ui.ScrollTarget.Bottom
+                }
+            }
+            _ => ui.ScrollTarget.Bottom
+        }
+        v.scroll_request(th_scroll_id, meta.scroll_req_gen, th_scroll_target)
+        v.scroll_sticky_bottom(th_scroll_id, 64.0)
+
+        v.scroll("m_thread_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
+            let msg_styles = make_mobile_msg_styles(p, mobile_body_pt(prefs, st), mobile_msg_row_pad_y(prefs), mut v)
+            v.col("mt_feed", ui.Box { w: .Fill, gap: 8.0, style: feed_pad }) { mut v =>
+                if snap.messages_by_room.get_view(room_id) is .Some(all_msgs) {
+                    if root_ix_opt is .Some(rix) {
+                        v.col("root_box", ui.Box { w: .Fill, style: root_wrap_st }) { mut v =>
+                            draw_mobile_message_row("troot", 0u64, room, all_msgs[rix], false, .Some(root_event_id.clone()), me_id, pane_w - 20.0, prefs, image_ids, meta, p, msg_styles, mut v)
+                        }
+                    }
+                }
+                let rep_hdr = if reply_indices.len() == 1u64 { "1 REPLY" } else { "${reply_indices.len()} REPLIES" }
+                v.row("rep_div", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("l", rep_hdr, sec_lbl_st)
+                    v.rect("d", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                }
+                if reply_indices.is_empty() {
+                    let ep = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+                    v.col("no_rep", ui.Box { w: .Fill, align: .Center, style: ep }) { mut v =>
+                        v.text("t", "No replies yet. Start the thread below.", sub_st)
+                    }
+                } else if snap.messages_by_room.get_view(room_id) is .Some(all_msgs) {
+                    for ri in 0u64..reply_indices.len() {
+                        draw_mobile_message_row("trep", ri, room, all_msgs[reply_indices[ri]], false, .Some(root_event_id.clone()), me_id, pane_w, prefs, image_ids, meta, p, msg_styles, mut v)
+                    }
+                }
+            }
+        }
+
+        draw_mobile_composer(room, true, nav, snap, image_ids, thread_composer, meta, p, mut v)
+    }
+}
+
+/// Phase 2/3 Zero-Clone Native Mobile Room Info & Members Screen.
+pub fn draw_mobile_room_info(
+    room_id: str,
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    image_ids: Map<str, ui.ImageId>,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let st = nav.style
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg) })
+    let scroll_st = v.style(ui.Style { bg: .Some(p.bg), overscroll: .Stretch })
+    let pad_st = v.style(ui.Style { pad: ui.Insets.all(st.horiz_margin) })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 16.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let row_st = v.style(ui.Style {
+        bg: .None,
+        pressed_bg: .Some(p.pressed_bg),
+        radius: 10.0,
+        pad: ui.Insets.xy(8.0, 10.0),
+    })
+    let sec_lbl_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_BOLD) })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.aligned(18.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let row_lbl_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    let body_st = v.style(ui.Style { color: .Some(p.text_secondary), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let danger_lbl_st = v.style(ui.Style { color: .Some(p.coral), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let seg_on_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.accent),
+        radius: 10.0,
+        pad: ui.Insets.xy(8.0, 8.0),
+    })
+    let seg_off_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 10.0,
+        pad: ui.Insets.xy(8.0, 8.0),
+    })
+    let seg_on_txt = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center),
+        text_align: .Some(.Center),
+    })
+    let seg_off_txt = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center),
+        text_align: .Some(.Center),
+    })
+    let enc_pill_st = v.style(ui.Style {
+        bg: .Some(p.emerald.with_alpha(0.15)),
+        border_w: 1.0,
+        border: .Some(p.emerald),
+        corners: .Capsule,
+        radius: 12.0,
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+    let enc_txt_st = v.style(ui.Style { color: .Some(p.emerald), font: ui.Font.sized(12.0, ui.FACE_BOLD) })
+    let role_pill_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        corners: .Capsule,
+        radius: 8.0,
+        pad: ui.Insets.xy(7.0, 2.0),
+    })
+    let role_txt_st = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(11.0, ui.FACE_BOLD) })
+
+    let .Some(room_ix) = find_mobile_room_index(snap, room_id) else {
+        v.col("m_room_info_screen", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+            draw_mobile_pushed_header("ri_hdr", "Room Info", "", nav, 0u64, p, mut v)
+        }
+        return
+    }
+    let room = snap.rooms[room_ix]
+    let is_dm = room.kind is .DirectMessage
+    let room_img = lookup_mobile_image(image_ids, room.avatar_mxc)
+    let members: Vec<plasma.model.RoomMember> = []
+    if snap.members_by_room.get_view(room_id) is .Some(ms) {
+        for i in 0..ms.len() {
+            if ms[i].membership is .Join {
+                members.push(ms[i].clone())
+            }
+        }
+    }
+    members.sort_by { a, b =>
+        if a.power_level > b.power_level { .Less }
+        else if a.power_level < b.power_level { .Greater }
+        else if a.display_name < b.display_name { .Less }
+        else if a.display_name > b.display_name { .Greater }
+        else { .Equal }
+    }
+
+    v.col("m_room_info_screen", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        draw_mobile_pushed_header("ri_hdr", "Room Info", "", nav, 0u64, p, mut v)
+
+        v.scroll("ri_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
+            v.col("ri_body", ui.Box { w: .Fill, max_w: 640.0, gap: 14.0, style: pad_st }) { mut v =>
+                v.col("hero_card", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: card_st }) { mut v =>
+                    draw_mobile_avatar("av", 64.0, if is_dm { 32.0 } else { 18.0 }, is_dm, mobile_avatar_color(room_id), hex_color(0xffffff, 1.0), room.name, room_img, mut v)
+                    v.text("nm", mobile_ellipsize(if is_dm { room.name.clone() } else { "# ${room.name}" }, 28), title_st)
+                    if room.canonical_alias is .Some(alias) && !alias.is_empty() {
+                        v.text("al", mobile_ellipsize(alias, 36), sub_st)
+                    }
+                    if room.is_encrypted {
+                        v.row("enc_b", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 5.0, style: enc_pill_st }) { mut v =>
+                            v.canvas("lk", ui.Size.new(12.0, 12.0)) { mut c, _r =>
+                                paint_lock_icon(p.emerald, 12.0, mut c)
+                            }
+                            v.text("t", "End-to-end encrypted", enc_txt_st)
+                        }
+                    }
+                    if !room.topic.is_empty() {
+                        v.text_box("tp", room.topic, .Fill, .Hug, body_st)
+                    }
+                }
+
+                let lvls: [plasma.model.PushLevel; 3] = [.All, .MentionsOnly, .Muted]
+                let lvl_lbls: [str; 3] = ["All", "Mentions", "Muted"]
+                v.col("notif_card", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                    v.text("sec", "NOTIFICATIONS", sec_lbl_st)
+                    v.row("btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        for i in 0u64..3u64 {
+                            let on = room.push_level == lvls[i]
+                            v.row_at("pl", i, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: if on { seg_on_st } else { seg_off_st } }) { mut v =>
+                                v.on_click(.SetRoomPushLevel { room_id: room_id.clone(), level: lvls[i] })
+                                v.text("t", lvl_lbls[i], if on { seg_on_txt } else { seg_off_txt })
+                            }
+                        }
+                    }
+                }
+
+                v.col("act_card", ui.Box { w: .Fill, gap: 2.0, style: card_st }) { mut v =>
+                    v.text("sec", "ROOM ACTIONS", sec_lbl_st)
+                    let view_cnt: u64 = 0
+                    for rv in snap.resolved_views {
+                        if rv.room_ids.contains(room_id) { view_cnt += 1u64 }
+                    }
+                    let vw_status = if view_cnt == 0 {
+                        "None  >"
+                    } else if view_cnt == 1 {
+                        "1 View  >"
+                    } else {
+                        "${view_cnt} Views  >"
+                    }
+                    v.row("act_atv", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.OpenSheet { sheet: .AddToView { target_id: room_id.clone(), is_space: false } })
+                        v.text("l", "Add to View", row_lbl_st)
+                        v.space()
+                        v.text("st", vw_status, if view_cnt > 0 { role_txt_st } else { sub_st })
+                    }
+                    v.row("act_pins", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.OpenPins { room_id: room_id.clone() })
+                        v.text("l", "Pinned Messages", row_lbl_st)
+                        v.space()
+                        v.text("c", "${room.pinned_event_ids.len()}  >", sub_st)
+                    }
+                    v.rect("d0", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                    v.row("act_inv", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.TriggerInviteMember { room_id: room_id.clone() })
+                        v.text("l", "Invite Member", row_lbl_st)
+                        v.space()
+                        v.text("c", ">", sub_st)
+                    }
+                    v.rect("d1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                    v.row("act_leave", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.OpenSheet { sheet: .ConfirmLeaveRoom { room_id: room_id.clone() } })
+                        v.text("l", "Leave Room", danger_lbl_st)
+                    }
+                }
+
+                // Mentionable Custom Roles (`@role`) — Discord-style pingable groups separate from Matrix PLs
+                let me_id = mobile_me_id(snap)
+                let can_create_roles = room.power_levels.can_change_state(me_id, plasma.model.EVENT_CUSTOM_ROLES)
+                let social_roles: Vec<plasma.model.CustomRole> = []
+                for cr in room.custom_roles {
+                    if cr.assignable || cr.mentionable {
+                        social_roles.push(cr.clone())
+                    }
+                }
+                if !is_dm && (!social_roles.is_empty() || can_create_roles) {
+                    let add_pill_st = v.style(ui.Style {
+                        bg: .Some(p.accent_tint),
+                        pressed_bg: .Some(p.pressed_bg),
+                        border_w: 1.0,
+                        border: .Some(p.accent),
+                        corners: .Capsule,
+                        radius: 12.0,
+                        pad: ui.Insets.xy(10.0, 4.0),
+                    })
+                    v.col("roles_card", ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                        v.row("r_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                            v.text("sec", "MENTIONABLE ROLES (@)", sec_lbl_st)
+                            v.space()
+                            if can_create_roles {
+                                v.row("new_r", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: add_pill_st }) { mut v =>
+                                    v.on_click(.OpenSheet { sheet: .CreateRole { room_id: room_id.clone() } })
+                                    v.text("t", "+ New @role", role_txt_st)
+                                }
+                            }
+                        }
+                        if social_roles.is_empty() {
+                            v.text("none", "Create a @role (like @helldivers) so members can ping a group easily.", sub_st)
+                        } else {
+                            for ri in 0u64..social_roles.len() {
+                                let sr = social_roles[ri]
+                                let r_cnt = match room.role_members.get_view(sr.id) {
+                                    .Some(rm) => rm.len()
+                                    .None => 0u64
+                                }
+                                let rcol = hex_color(sr.color_rgb, 1.0)
+                                let dot_st = v.style(ui.Style { bg: .Some(rcol), corners: .Circle, radius: 6.0 })
+                                v.row_at("srole_r", ri, ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                                    v.on_click(.OpenSheet { sheet: .RoleMembers { room_id: room_id.clone(), role_id: sr.id.clone() } })
+                                    v.rect("dot", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: dot_st })
+                                    v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                                        let hlbl = if sr.handle.is_empty() { sr.name.clone() } else { "@${sr.handle}" }
+                                        v.text("h", mobile_ellipsize(hlbl, 22), row_lbl_st)
+                                        v.text("s", "${mobile_ellipsize(sr.name, 20)} · ${r_cnt} members", sub_st)
+                                    }
+                                    v.text("ar", ">", sub_st)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                v.col("mem_card", ui.Box { w: .Fill, gap: 4.0, style: card_st }) { mut v =>
+                    v.text("sec", "MEMBERS (${members.len()})", sec_lbl_st)
+                    if members.is_empty() {
+                        v.text("none", "Member list syncing…", sub_st)
+                    } else {
+                        let cap = if members.len() > 60u64 { 60u64 } else { members.len() }
+                        for mi in 0u64..cap {
+                            let m = members[mi]
+                            let disp = if m.display_name.is_empty() { m.user_id.clone() } else { m.display_name.clone() }
+                            let m_img = lookup_mobile_image(image_ids, m.avatar_mxc)
+                            let role_lbl = if m.power_level >= 100i64 {
+                                "Admin"
+                            } else if m.power_level >= 50i64 {
+                                "Mod"
+                            } else {
+                                ""
+                            }
+                            v.row_at("mem_r", mi, ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                                v.on_click(.OpenSheet { sheet: .MemberActions { room_id: room_id.clone(), user_id: m.user_id.clone() } })
+                                draw_mobile_avatar("av", 34.0, 17.0, true, mobile_avatar_color(m.user_id), hex_color(0xffffff, 1.0), disp, m_img, mut v)
+                                v.col("info", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                                    v.text("nm", mobile_ellipsize(disp, 22), row_lbl_st)
+                                    v.text("id", mobile_ellipsize(m.user_id, 28), sub_st)
+                                }
+                                if !role_lbl.is_empty() {
+                                    v.row("rb", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: role_pill_st }) { mut v =>
+                                        v.text("t", role_lbl, role_txt_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Phase 2/3 Native Mobile Pinned Messages Screen (O(N) event index; tap any pin to unwind & jump).
+pub fn draw_mobile_pins(
+    room_id: str,
+    nav: MobileNavState,
+    snap: plasma.model.UiSnapshot,
+    meta: MobileFrameMeta,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let st = nav.style
+    let bg_st = v.style(ui.Style { bg: .Some(p.bg) })
+    let scroll_st = v.style(ui.Style { bg: .Some(p.bg), overscroll: .Stretch })
+    let pad_st = v.style(ui.Style { pad: ui.Insets.all(st.horiz_margin) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 14.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let sn_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(14.5, ui.FACE_BOLD) })
+    let ts_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let body_st = v.style(ui.Style { color: .Some(p.text_secondary), font: ui.Font.sized(14.5, ui.FACE_REGULAR) })
+    let jump_st = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) })
+
+    let pin_ids: Vec<str> = match find_mobile_room_index(snap, room_id) {
+        .Some(rix) => snap.rooms[rix].pinned_event_ids.clone()
+        .None => []
+    }
+    // Single O(N) event index instead of O(pins * messages) quadratic scan.
+    let ev_index = plasma.ui_core.index_room_events(snap, room_id)
+
+    v.col("m_pins_screen", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        draw_mobile_pushed_header("pn_hdr", "Pinned Messages", "${pin_ids.len()} pinned", nav, 0u64, p, mut v)
+
+        v.scroll("pn_scroll", ui.Box { w: .Fill, h: .Fill, style: scroll_st }) { mut v =>
+            v.col("pn_body", ui.Box { w: .Fill, max_w: 640.0, gap: 10.0, style: pad_st }) { mut v =>
+                if pin_ids.is_empty() {
+                    let ep = v.style(ui.Style { pad: ui.Insets.all(28.0) })
+                    v.col("pn_empty", ui.Box { w: .Fill, align: .Center, gap: 6.0, style: ep }) { mut v =>
+                        v.text("t", "No pinned messages", sn_st)
+                        v.text("s", "Long-press any message in the chat to pin it here.", ts_st)
+                    }
+                } else {
+                    for pi in 0u64..pin_ids.len() {
+                        let ev_id = pin_ids[pi].clone()
+                        let sender_nm = "Pinned message"
+                        let body_txt = ev_id.clone()
+                        let ts_lbl = ""
+                        if ev_index.get_cloned(ev_id) is .Some(mi) {
+                            if snap.messages_by_room.get_view(room_id) is .Some(msgs) && mi < msgs.len() {
+                                let it = msgs[mi]
+                                sender_nm = if it.sender_name.is_empty() { it.sender.clone() } else { it.sender_name.clone() }
+                                body_txt = it.body.clone()
+                                ts_lbl = mobile_format_time(it.origin_server_ts, meta.now_ms)
+                            }
+                        }
+                        v.col_at("pin_c", pi, ui.Box { w: .Fill, gap: 6.0, style: card_st }) { mut v =>
+                            v.on_click(.JumpToEvent { room_id: room_id.clone(), event_id: ev_id })
+                            v.row("h", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                                v.canvas("ic", ui.Size.new(13.0, 13.0)) { mut c, _r =>
+                                    paint_pin_icon(p.amber, 13.0, mut c)
+                                }
+                                v.text("sn", mobile_ellipsize(sender_nm, 24), sn_st)
+                                v.space()
+                                if !ts_lbl.is_empty() {
+                                    v.text("ts", ts_lbl, ts_st)
+                                }
+                            }
+                            v.text_box("bd", mobile_ellipsize(body_txt, 180), .Fill, .Hug, body_st)
+                            v.text("jp", "Jump to message →", jump_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

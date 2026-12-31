@@ -137,6 +137,14 @@ priv fn on_emoji_query_change(move ch: ui.FieldChange) -> PlasmaMsg {
     .EmojiQueryChanged(move ch)
 }
 
+priv fn on_view_name_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .ViewNameChanged(move ch)
+}
+
+priv fn on_view_icon_text_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .ViewIconTextChanged(move ch)
+}
+
 pub fn draw_modal_header(
     title: str,
     subtitle: str,
@@ -226,6 +234,9 @@ pub fn draw_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>)
             .ManagePersonalGroups => draw_manage_personal_groups_modal(s, p, mut v)
             .AccountSwitcher => draw_account_switcher_modal(s, p, mut v)
             .EventsHub { space_id } => draw_events_hub_modal(s, space_id, p, mut v)
+            .ViewEditor => draw_view_editor_modal(s, p, mut v)
+            .AddToView { target_id, is_space } => draw_add_to_view_modal(s, target_id, is_space, p, mut v)
+            .RecommendedViews { space_id } => draw_recommended_views_modal(s, space_id, p, mut v)
         }
     }
 }
@@ -1209,6 +1220,410 @@ priv fn draw_image_lightbox_modal(
     }
 }
 
+priv fn draw_view_editor_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
+    let card_st = modal_card_style(p, mut v)
+    let input_st = modal_input_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_MD)
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: CTRL_MD },
+        font: .Some(ui.Font.sized(TYPE_BODY, ui.FACE_REGULAR)),
+        style: input_st,
+    }
+    let lbl_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_6),
+    })
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_6),
+    })
+    let row_txt_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+    })
+    let chip_idle_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD)
+    })
+    let chip_active_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_12, SPACE_4, TYPE_CAPTION, ui.FACE_BOLD
+    ))
+    let primary_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_16, SPACE_6, TYPE_UI, ui.FACE_BOLD
+    ))
+    let danger_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.coral),
+        ..pill_button_style(p.coral_tint, p.hover_bg, p.coral, R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_BOLD)
+    })
+    let cancel_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_SEMIBOLD)
+    })
+
+    let is_edit = s.view_edit_id.is_some()
+    let title = if is_edit { "Edit View" } else { "New View" }
+    let subtitle = "Combine any Spaces, channels, and direct messages into one unified list"
+
+    let is_inherit = s.view_draft_icon is .Inherited { .. }
+    let is_emoji = s.view_draft_icon is .Emoji { .. }
+    let is_mono = s.view_draft_icon is .Monogram { .. }
+    let cur_accent: u32 = match s.view_draft_icon {
+        .Emoji { accent_rgb, .. } => accent_rgb
+        .Monogram { accent_rgb, .. } => accent_rgb
+        _ => 0x5865F2u32
+    }
+
+    // Build draft view for live supplier checks
+    let draft_view = plasma.model.ConversationView {
+        id: s.view_edit_id.clone() ?? "draft",
+        name: if s.view_name_field.value.trim().is_empty() { "New View" } else { s.view_name_field.value.clone() },
+        icon: s.view_draft_icon.clone(),
+        space_ids: s.view_draft_spaces.clone(),
+        room_ids: s.view_draft_rooms.clone(),
+        excluded_room_ids: s.view_draft_excluded.clone(),
+    }
+
+    let default_inherit_target: str = if !s.view_draft_spaces.is_empty() {
+        s.view_draft_spaces[0].clone()
+    } else if !s.view_draft_rooms.is_empty() {
+        s.view_draft_rooms[0].clone()
+    } else if !s.snapshot.spaces.is_empty() {
+        s.snapshot.spaces[0].space_id.clone()
+    } else {
+        ""
+    }
+
+    let emoji_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_primary, R_MD, SPACE_4, SPACE_4, TYPE_BODY, ui.FACE_REGULAR)
+    })
+    let max_list_h = std.num.clamp<f32>(v.vp().h - 480.0, 120.0, 220.0)
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header(title, subtitle, p, mut v)
+
+        v.col("view_name_grp", ui.Box { w: .Fill, gap: SPACE_4 }) { mut v =>
+            v.text("lbl", "VIEW NAME", lbl_st)
+            v.text_field("view_name_input", "e.g. Daily, Gaming, Core Team…", s.view_name_field, spec, on_view_name_change)
+        }
+
+        v.col("view_icon_grp", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+            v.text("lbl", "ICON STYLE", lbl_st)
+            v.row("icon_kind_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                v.button_box("ik_mono", "Monogram", .Hug, .Fixed { pt: CTRL_SM }, if is_mono { chip_active_st } else { chip_idle_st }, .SetViewDraftIcon {
+                    icon: .Monogram { text: s.view_icon_text_field.value.clone(), accent_rgb: cur_accent },
+                })
+                v.button_box("ik_emoji", "Emoji", .Hug, .Fixed { pt: CTRL_SM }, if is_emoji { chip_active_st } else { chip_idle_st }, .SetViewDraftIcon {
+                    icon: .Emoji {
+                        glyph: if s.view_icon_text_field.value.trim().is_empty() { "⚡" } else { s.view_icon_text_field.value.clone() },
+                        accent_rgb: cur_accent,
+                    },
+                })
+                if !default_inherit_target.is_empty() {
+                    v.button_box("ik_inherit", "Inherit Icon", .Hug, .Fixed { pt: CTRL_SM }, if is_inherit { chip_active_st } else { chip_idle_st }, .SetViewDraftIcon {
+                        icon: .Inherited { target_id: default_inherit_target.clone() },
+                    })
+                }
+            }
+            if is_emoji || is_mono {
+                v.row("icon_edit_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                    v.text_field(
+                        "view_icon_text_input",
+                        if is_emoji { "Emoji glyph (e.g. 🎮, ⚡, 🌱)" } else { "Short label (blank = initials)" },
+                        s.view_icon_text_field,
+                        spec,
+                        on_view_icon_text_change,
+                    )
+                }
+                let presets: [str; 5] = ["⚡", "🎮", "💼", "🌱", "★"]
+                if is_emoji {
+                    v.row("emoji_presets", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                        for pi in 0..5u64 {
+                            let em = presets[pi].clone()
+                            v.button_box("em_${pi}", em.clone(), .Fixed { pt: CTRL_MD }, .Fixed { pt: CTRL_SM }, emoji_btn_st, .SetViewDraftIcon {
+                                icon: .Emoji { glyph: move em, accent_rgb: cur_accent },
+                            })
+                        }
+                    }
+                }
+            }
+            v.text("icon_note", "Custom encrypted image icons will arrive with Secret Storage (SSSS).", sub_st)
+        }
+
+        v.text("sources_lbl", "SPACES, CHANNELS & DIRECT MESSAGES", lbl_st)
+        v.scroll("view_sources_scroll", ui.Box { w: .Fill, h: .Fixed { pt: max_list_h }, gap: SPACE_6 }) { mut v =>
+            if !s.snapshot.spaces.is_empty() {
+                v.text("sp_hdr", "SPACES (INCLUDE ALL JOINED CHANNELS)", lbl_st)
+                for si in 0..s.snapshot.spaces.len() {
+                    let sp = s.snapshot.spaces[si]
+                    let checked = s.view_draft_spaces.contains(sp.space_id)
+                    v.row_at("v_sp_row", si, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: SPACE_8, style: if checked { row_sel_st } else { row_st } }) { mut v =>
+                        v.on_click(.ToggleViewDraftSpace { space_id: sp.space_id.clone() })
+                        v.text("chk", if checked { "[x]" } else { "[ ]" }, row_txt_st)
+                        v.text("nm", ellipsize(sp.name, 28), row_txt_st)
+                        v.space()
+                        v.text("meta", "${sp.child_room_ids.len()} ch", sub_st)
+                    }
+                }
+            }
+            v.text("rm_hdr", "CHANNELS & DIRECT MESSAGES", lbl_st)
+            for ri in 0..s.snapshot.rooms.len() {
+                let r = s.snapshot.rooms[ri]
+                let supplier = plasma.model.view_space_supplier_name(draft_view, s.snapshot.spaces.view_of(), s.snapshot.rooms.view_of(), r.room_id)
+                let explicit = s.view_draft_rooms.contains(r.room_id)
+                let excluded = s.view_draft_excluded.contains(r.room_id)
+                let included = explicit || (supplier.is_some() && !excluded)
+                let prefix = if r.kind is .DirectMessage { "@" } else { "#" }
+                let status_lbl: str = if explicit {
+                    "Pinned"
+                } else if excluded {
+                    "Excluded"
+                } else if supplier is .Some(sp_name) {
+                    "Via ${ellipsize(sp_name, 14)}"
+                } else {
+                    ""
+                }
+                v.row_at("v_rm_row", ri, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: SPACE_8, style: if included { row_sel_st } else { row_st } }) { mut v =>
+                    v.on_click(.ToggleViewDraftRoom { room_id: r.room_id.clone() })
+                    v.text("chk", if included { "[x]" } else { "[ ]" }, row_txt_st)
+                    v.text("nm", "${prefix}${ellipsize(r.name, 24)}", row_txt_st)
+                    v.space()
+                    if !status_lbl.is_empty() {
+                        v.text("st", status_lbl, sub_st)
+                    }
+                }
+            }
+        }
+
+        v.row("view_editor_footer", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            if s.view_edit_id is .Some(vid) {
+                v.button_box("view_move_up", "Up", .Hug, .Fixed { pt: CTRL_MD }, cancel_btn_st, .ReorderView { view_id: vid.clone(), delta: -1 })
+                v.button_box("view_move_dn", "Down", .Hug, .Fixed { pt: CTRL_MD }, cancel_btn_st, .ReorderView { view_id: vid.clone(), delta: 1 })
+                v.button_box("view_delete_btn", "Delete", .Hug, .Fixed { pt: CTRL_MD }, danger_btn_st, .DeleteView { view_id: vid.clone() })
+            }
+            v.space()
+            v.button_box("view_cancel_btn", "Cancel", .Hug, .Fixed { pt: CTRL_MD }, cancel_btn_st, .CloseModal)
+            v.button_box("view_save_btn", if is_edit { "Save View" } else { "Create View" }, .Hug, .Fixed { pt: CTRL_MD }, primary_btn_st, .SaveViewDraft)
+        }
+    }
+}
+
+priv fn draw_add_to_view_modal(
+    s: PlasmaUiState,
+    target_id: str,
+    is_space: bool,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let card_st = modal_card_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_SM)
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_8),
+    })
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.hover_bg),
+        border_w: 1.0,
+        border: .Some(p.accent_border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_8),
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
+    let primary_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_16, SPACE_6, TYPE_UI, ui.FACE_BOLD
+    ))
+    let done_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.sidebar_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_12, SPACE_6, TYPE_UI, ui.FACE_SEMIBOLD)
+    })
+
+    let target_name = target_id.clone()
+    if is_space {
+        for sp in s.snapshot.spaces {
+            if sp.space_id == target_id { target_name = sp.name.clone(); break }
+        }
+    } else {
+        for r in s.snapshot.rooms {
+            if r.room_id == target_id {
+                let prefix = if r.kind is .DirectMessage { "@" } else { "#" }
+                target_name = "${prefix}${r.name}"
+                break
+            }
+        }
+    }
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header("Add to View", "Choose Views for ${ellipsize(target_name, 26)}", p, mut v)
+
+        if s.snapshot.views_doc.views.is_empty() {
+            v.text("no_views_lbl", "You don't have any Views yet. Create one below.", sub_st)
+        } else {
+            v.col("add_view_list", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                for vi in 0..s.snapshot.views_doc.views.len() {
+                    let cv = s.snapshot.views_doc.views[vi]
+                    let included = if is_space {
+                        cv.space_ids.contains(target_id)
+                    } else {
+                        let supplier = plasma.model.view_space_supplier_name(cv, s.snapshot.spaces.view_of(), s.snapshot.rooms.view_of(), target_id)
+                        cv.room_ids.contains(target_id) || (supplier.is_some() && !cv.excluded_room_ids.contains(target_id))
+                    }
+                    let via_hint: str = if !is_space && !cv.room_ids.contains(target_id) {
+                        match plasma.model.view_space_supplier_name(cv, s.snapshot.spaces.view_of(), s.snapshot.rooms.view_of(), target_id) {
+                            .Some(sp_n) => if cv.excluded_room_ids.contains(target_id) { "Excluded" } else { "Via ${ellipsize(sp_n, 14)}" }
+                            .None => ""
+                        }
+                    } else {
+                        ""
+                    }
+                    v.row_at("atv_row", vi, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: SPACE_8, style: if included { row_sel_st } else { row_st } }) { mut v =>
+                        v.on_click(.ToggleTargetInView { view_id: cv.id.clone(), target_id: target_id.clone(), is_space })
+                        v.text("chk", if included { "[x]" } else { "[ ]" }, name_st)
+                        v.text("nm", ellipsize(cv.name, 24), name_st)
+                        v.space()
+                        if !via_hint.is_empty() {
+                            v.text("via", via_hint, sub_st)
+                        }
+                    }
+                }
+            }
+        }
+
+        v.row("atv_footer", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+            v.button_box("atv_new_view", "+ New View", .Hug, .Fixed { pt: CTRL_MD }, primary_btn_st, .OpenNewView {
+                initial_target_id: .Some(target_id.clone()),
+                initial_is_space: is_space,
+            })
+            v.space()
+            v.button_box("atv_done", "Done", .Hug, .Fixed { pt: CTRL_MD }, done_btn_st, .CloseModal)
+        }
+    }
+}
+
+priv fn draw_recommended_views_modal(
+    s: PlasmaUiState,
+    space_id: str,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let card_st = modal_card_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_MD)
+    let item_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+        pad: ui.Insets.all(SPACE_12),
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_HEADER, ui.FACE_BOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
+    let adopt_btn_st = v.style(pill_button_style(
+        p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_12, SPACE_6, TYPE_CAPTION, ui.FACE_BOLD
+    ))
+    let join_btn_st = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(p.border),
+        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_primary, R_MD, SPACE_12, SPACE_6, TYPE_CAPTION, ui.FACE_SEMIBOLD)
+    })
+
+    let sp_name = space_id.clone()
+    for sp in s.snapshot.spaces {
+        if sp.space_id == space_id { sp_name = sp.name.clone(); break }
+    }
+    let recs = s.snapshot.recommended_views_by_space.get_cloned(space_id) ?? []
+
+    let joined_set: Set<str> = Set.new()
+    for r in s.snapshot.rooms {
+        let _ = joined_set.insert(r.room_id.clone())
+    }
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header("Recommended Views", "Curated starter Views from ${ellipsize(sp_name, 26)} (copies are yours to edit)", p, mut v)
+
+        if recs.is_empty() {
+            v.text("empty_recs", "This Space has not published any recommended Views yet.", sub_st)
+        } else {
+            let max_rec_h = std.num.clamp<f32>(v.vp().h - 220.0, 180.0, 440.0)
+            v.scroll("rec_scroll", ui.Box { w: .Fill, max_h: max_rec_h }) { mut v =>
+            v.col("rec_list", ui.Box { w: .Fill, gap: SPACE_8 }) { mut v =>
+                for ri in 0..recs.len() {
+                    let rec = recs[ri]
+                    let joined_cnt: u64 = 0
+                    for rid in rec.room_ids {
+                        if joined_set.contains(rid) { joined_cnt += 1 }
+                    }
+                    let unjoined = rec.room_ids.len() - joined_cnt
+                    v.col_at("rec_card", ri, ui.Box { w: .Fill, gap: SPACE_8, style: item_st }) { mut v =>
+                        v.row("rec_top", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                            v.text("nm", ellipsize(rec.name, 28), name_st)
+                            v.space()
+                            v.text("cnt", "${joined_cnt}/${rec.room_ids.len()} joined", sub_st)
+                        }
+                        if !rec.description.is_empty() {
+                            v.text_box("desc", rec.description.clone(), .Fill, .Hug, sub_st)
+                        }
+                        v.row("rec_acts", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                            v.button_box("adopt_btn", "Add to My Views", .Hug, .Fixed { pt: CTRL_SM }, adopt_btn_st, .AdoptRecommendedView {
+                                space_id: space_id.clone(),
+                                rec_id: rec.id.clone(),
+                            })
+                            if unjoined > 0 {
+                                v.button_box("join_rem_btn", "Join ${unjoined} remaining", .Hug, .Fixed { pt: CTRL_SM }, join_btn_st, .JoinRecommendedRemaining {
+                                    space_id: space_id.clone(),
+                                    rec_id: rec.id.clone(),
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            }
+        }
+    }
+}
+
 test "Quick Switcher explicit intents, Create Room subtitles, and Settings full-view button audit cleanly" {
     let s = PlasmaUiState.new_demo(.Dark)
     s.snapshot.sas = .None
@@ -1263,4 +1678,94 @@ test "Quick Switcher explicit intents, Create Room subtitles, and Settings full-
     let full_btn = ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("settings_footer").child("open_full_settings_btn")
     w.input_with(mut s, .Activate { id: full_btn }, draw, on_scene)
     assert s.modal == .None && s.workspace_view == .Settings
+}
+
+test "Desktop Views: rail selection, ViewEditor, AddToView, and RecommendedViews audit cleanly" {
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.snapshot.sas = .None
+    let w = ui.Scene.open<PlasmaMsg>(1024, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let cfg = ui.LayoutLintConfig {
+        theme: kit_theme_of(s.mode),
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        flags: ui.LINT_REDUNDANT_OVERDRAW,
+    }
+
+    // 1. Select first demo View ("Daily") from the left rail
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let v0_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("rail")
+        .child("spaces_scroll")
+        .child("view_row").index(0)
+        .child("vq_wrap")
+        .child("vq_btn")
+    w.input_with(mut s, .Activate { id: v0_btn }, draw, on_scene)
+    assert s.active_view_id == .Some("v_daily_1")
+    assert s.selected_space_id.is_none()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg).is_empty()
+
+    // 2. Open Edit View modal from sidebar header
+    let edit_btn = ui.key("plasma_root")
+        .child("workspace")
+        .child("sidebar")
+        .child("sb_header")
+        .child("edit_view_btn")
+    w.input_with(mut s, .Activate { id: edit_btn }, draw, on_scene)
+    assert s.modal is .ViewEditor
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg).is_empty()
+
+    // 3. Open Add to View modal
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+    on(mut s, .OpenAddToView { target_id: "!hq_general:plasma.chat", is_space: false }, mut cmds)
+    assert s.modal is .AddToView { .. }
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg).is_empty()
+
+    // 4. Open Space-Recommended Views modal and adopt one into an independent user View
+    let before_views = s.snapshot.views_doc.views.len()
+    on(mut s, .OpenRecommendedViews { space_id: "!space_hq:plasma.chat" }, mut cmds)
+    assert s.modal is .RecommendedViews { .. }
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg).is_empty()
+
+    let adopt_btn = ui.key("plasma_root")
+        .child("modal_backdrop")
+        .child("modal_card")
+        .child("rec_scroll")
+        .child("rec_list")
+        .child("rec_card").index(0)
+        .child("rec_acts")
+        .child("adopt_btn")
+    w.input_with(mut s, .Activate { id: adopt_btn }, draw, on_scene)
+    assert s.snapshot.views_doc.views.len() == before_views + 1
+    assert s.active_view_id.is_some()
+
+    // 5. Regression checks: Unicode emoji prefix @room (no UTF-8 slice trap) + explicit role mention highlight
+    let emoji_room_item = plasma.model.TimelineItem {
+        event_id: r"$ev_uni_1",
+        room_id: "!hq_general:plasma.chat",
+        sender: "@aria:plasma.chat",
+        sender_name: "Aria",
+        origin_server_ts: 1,
+        body: "🎮 @room squad up!",
+    }
+    assert message_mentions_user(emoji_room_item, "@grier:plasma.chat")
+    let expl_role_item = plasma.model.TimelineItem {
+        event_id: r"$ev_role_1",
+        room_id: "!hq_general:plasma.chat",
+        sender: "@aria:plasma.chat",
+        sender_name: "Aria",
+        origin_server_ts: 2,
+        body: "🎮 @e2ee-squad ready?",
+        has_explicit_mentions: true,
+        mentioned_user_ids: ["@grier:plasma.chat"],
+    }
+    assert message_mentions_user(expl_role_item, "@grier:plasma.chat")
+    assert !message_mentions_user(expl_role_item, "@aria:plasma.chat")
 }

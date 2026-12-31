@@ -243,26 +243,12 @@ test "selecting channel, typing in composer, and sending appends optimistic loca
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
-    // Switch to Engineering group tab, then select #e2ee-dev (room index 2 in ENGINEERING category index 0)
-    let eng_tab = ui.key("plasma_root")
-        .child("workspace")
-        .child("sidebar")
-        .child("group_strip_wrap")
-        .child("group_tabs_row")
-        .child("grp_tab").index(0)
-        .child("btn")
-    w.input_with(mut s, .Activate { id: eng_tab }, draw, on_scene)
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let _ = s.drain_actions()
-    // Re-click #e2ee-dev row directly from the Engineering group sidebar
-    on(mut s, .SelectRoom { room_id: "!hq_ui:plasma.chat" }, mut ui.Cmds.new<PlasmaMsg>())
-    let _ = s.drain_actions()
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // All joined channels in Plasma HQ are now directly visible (category 2 = ENGINEERING, room index 2 = #e2ee-dev)
     let e2ee_row = ui.key("plasma_root")
         .child("workspace")
         .child("sidebar")
         .child("channels_scroll")
-        .child("cat_block").index(0)
+        .child("cat_block").index(2)
         .child("chan_row").index(2)
     w.input_with(mut s, .Activate { id: e2ee_row }, draw, on_scene)
     assert s.selected_room_id == .Some("!hq_e2ee:plasma.chat")
@@ -704,7 +690,8 @@ test "Roles Studio 4 tabs: CustomRoles, Thresholds, SpaceSync, and AuditAndKnock
     assert cr_acts.len() == 1
     assert cr_acts[0] is .SaveCustomRoles { room_id, roles }
         && room_id == "!hq_general:plasma.chat"
-        && roles.len() == 7
+        && roles.len() == 9
+        && roles[8].mentionable && roles[8].assignable && !roles[8].handle.is_empty()
 
     // Reopen Roles Studio -> Tab 3: Space Sync (shows diffs for newly added custom role)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
@@ -1121,18 +1108,17 @@ test "Light Alabaster and Dark Obsidian full audits at 1440x900 and 1280x800 wit
     let _ = w_l1.step_with(s_light, mut sh_l1, ui.OutlineText {}, draw)
     assert_clean_layout(w_l1, s_light.mode)
 
-    // Switch to Engineering group -> #e2ee-dev to render the NEW MESSAGES unread divider in Light mode at 1280x800
+    // Select #e2ee-dev directly in Plasma HQ to render the NEW MESSAGES unread divider in Light mode at 1280x800
     let w_l2 = ui.Scene.open<PlasmaMsg>(512, 1280.0, 800.0)
     let sh_l2 = ui.FakeShell {}
     let _ = w_l2.step_with(s_light, mut sh_l2, ui.OutlineText {}, draw)
-    let eng_tab = ui.key("plasma_root")
+    let e2ee_row = ui.key("plasma_root")
         .child("workspace")
         .child("sidebar")
-        .child("group_strip_wrap")
-        .child("group_tabs_row")
-        .child("grp_tab").index(0)
-        .child("btn")
-    w_l2.input_with(mut s_light, .Activate { id: eng_tab }, draw, on_scene)
+        .child("channels_scroll")
+        .child("cat_block").index(2)
+        .child("chan_row").index(2)
+    w_l2.input_with(mut s_light, .Activate { id: e2ee_row }, draw, on_scene)
     let _ = w_l2.step_with(s_light, mut sh_l2, ui.OutlineText {}, draw)
     assert w_l2.rect_of(unread_divider_id()) is .Some(_)
     assert_clean_layout(w_l2, s_light.mode)
@@ -2737,4 +2723,124 @@ test "v0.4.2 integration: collapsible & draggable sidebar, Ctrl+B, masked UIAA p
     assert s.sliding_sync_active == !before_ss && s.prefs.sliding_sync_enabled == !before_ss
     let ss_acts = s.drain_actions()
     assert ss_acts.len() == 1 && ss_acts[0] is .SetSlidingSync { enabled } && enabled == !before_ss
+}
+
+test "iOS mobile_mode 390x844 iPhone layout audits cleanly across Login, Chat, Sidebar, Drawer, Settings, Search, and Explore" {
+    let sh = ui.FakeShell {}
+    let cmds = ui.Cmds.new<PlasmaMsg>()
+
+    // 1. Login screen on iPhone 390x844 (Dark + Light)
+    let sl = PlasmaUiState.new_login("https://matrix.org")
+    sl.mobile_mode = true
+    let wl = ui.Scene.open<PlasmaMsg>(1024, 390.0, 844.0)
+    let _ = wl.step_with(sl, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(wl, .Dark)
+    sl.mode = .Light
+    wl.invalidate()
+    let _ = wl.step_with(sl, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(wl, .Light)
+
+    // 2. Demo Chat Timeline on iPhone 390x844 (rail hidden -> full 390pt timeline)
+    let s = PlasmaUiState.new_demo(.Dark)
+    s.mobile_mode = true
+    s.right_panel = .None
+    s.show_members = false
+    s.snapshot.sas = .None
+    let w = ui.Scene.open<PlasmaMsg>(1024, 390.0, 844.0)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, .Dark)
+    let tl_r = w.rect_of(ui.key("plasma_root").child("workspace").child("timeline")).get()?
+    assert tl_r.w >= 389.0
+
+    // 3. Rooms Sidebar on iPhone 390x844 (Rail + Sidebar + 5-tab iOS Bottom Tab Bar)
+    on(mut s, .ToggleCompactSidebar, mut cmds)
+    assert s.compact_show_sidebar
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, .Dark)
+    let shell_k = ui.key("plasma_root").child("mobile_tab_shell")
+    assert w.rect_of(shell_k.child("workspace").child("rail")).is_some()
+    assert w.rect_of(shell_k.child("workspace").child("sidebar")).is_some()
+    assert w.rect_of(shell_k.child("mob_tab_bar")).is_some()
+
+    // Selecting a room automatically closes the mobile sidebar back to Chat (hiding bottom tab bar)
+    let target_rid = s.snapshot.rooms[0].room_id.clone()
+    let _ = switch_active_room(mut s, target_rid, false)
+    assert !s.compact_show_sidebar
+
+    // 3b. Mobile '+' Composer Action Sheet & Message Bottom Action Sheet
+    on(mut s, .ToggleMobileComposerSheet, mut cmds)
+    assert s.mobile_composer_sheet
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, .Dark)
+    on(mut s, .ToggleMobileComposerSheet, mut cmds)
+    assert !s.mobile_composer_sheet
+
+    if s.snapshot.messages_by_room.get_view(target_rid) is .Some(msgs) && !msgs.is_empty() {
+        on(mut s, .OpenMessageContextMenu { event_id: msgs[0].event_id.clone(), x: 100.0, y: 200.0 }, mut cmds)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert_clean_layout(w, .Dark)
+        on(mut s, .CloseContextMenu, mut cmds)
+    }
+
+    // 4. Room Info / Members drawer replaces timeline at full 390pt width
+    on(mut s, .ToggleRoomInfo, mut cmds)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, .Dark)
+
+    // 5. Settings, Search, and Explore full-width phone views (with persistent iOS Bottom Tab Bar)
+    on(mut s, .SetRightPanel { panel: .None }, mut cmds)
+    let views: [WorkspaceView; 3] = [.Settings, .Search, .Explore]
+    for vi in 0..3u64 {
+        on(mut s, .SetWorkspaceView { view: views[vi] }, mut cmds)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert_clean_layout(w, .Dark)
+        assert w.rect_of(shell_k.child("mob_tab_bar")).is_some()
+    }
+    on(mut s, .MobileOpenChatsTab, mut cmds)
+    assert s.workspace_view is .Chat && s.compact_show_sidebar
+
+    // 6. Selecting a community/space on mobile keeps channel list open (does not jump into a random room)
+    if !s.snapshot.spaces.is_empty() {
+        let sp_id = s.snapshot.spaces[0].space_id.clone()
+        on(mut s, .SelectSpace { space_id: sp_id.clone() }, mut cmds)
+        assert s.compact_show_sidebar
+        assert s.selected_space_id == .Some(sp_id.clone())
+
+        // 7. Browse Groups modal at 390x844 gives full readable width to group names & descriptions
+        s.modal = .BrowseGroups { space_id: sp_id }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert_clean_layout(w, .Dark)
+        let grp0_nm = ui.key("plasma_root").child("modal_backdrop").child("modal_card").child("groups_list").child("grp_row").index(0).child("head").child("info").child("nm")
+        let nm_r = w.rect_of(grp0_nm).get()?
+        assert nm_r.w >= 180.0
+        s.modal = .None
+    }
+
+    // 8. Pinned Messages modal renders cleanly on 390x844 and JumpToEvent jumps + closes modal
+    let general_rid = "!hq_general:plasma.chat"
+    on(mut s, .SelectRoom { room_id: general_rid.clone() }, mut cmds)
+    assert !s.compact_show_sidebar
+    on(mut s, .OpenPins, mut cmds)
+    assert s.modal is .Pins
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert_clean_layout(w, .Dark)
+    if s.snapshot.messages_by_room.get_view(general_rid) is .Some(msgs) {
+        for mi in 0..msgs.len() {
+            if msgs[mi].pinned {
+                let target_ev = msgs[mi].event_id.clone()
+                on(mut s, .JumpToEvent { room_id: general_rid.clone(), event_id: target_ev.clone() }, mut cmds)
+                assert s.modal is .None
+                assert s.selected_event_id == .Some(target_ev.clone())
+                assert s.flash_event_id == .Some(target_ev)
+                break
+            }
+        }
+    }
 }

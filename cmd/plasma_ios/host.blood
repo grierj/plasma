@@ -1,0 +1,208 @@
+namespace plasma.ios
+
+/// Native iOS platform hooks implemented in Objective-C (`ios/Plasma/PlasmaIosHost.m`).
+/// All functions are safe to invoke from either the main thread or background worker threads.
+pub shareable extern service IosHost {
+    /// Signals UIKit on the main thread that background Matrix events are ready to drain.
+    fn wake_ui(session_handle: u64) = "plasma_ios_host_wake_ui"
+    /// Opens an `http://` or `https://` URL via `UIApplication openURL:`. Returns 1 on dispatch.
+    fn open_url(url: [u8]) -> u64 = "plasma_ios_host_open_url"
+    /// Posts a local notification via `UNUserNotificationCenter`. Returns 1 on dispatch.
+    fn notify(title: [u8], body: [u8]) -> u64 = "plasma_ios_host_notify"
+    /// Presents the iOS photo/document picker for `room_id`; delivers result via `plasma_ios_file_picked`.
+    fn pick_file(session_handle: u64, room_id: [u8]) -> u64 = "plasma_ios_host_pick_file"
+    /// Reads the 64-char hex master key from the iOS Keychain into `out`. Returns byte length or 0.
+    fn keychain_get(account: [u8], mut out: [u8]) -> u64 = "plasma_ios_host_keychain_get"
+    /// Stores the 64-char hex master key in the iOS Keychain. Returns 1 on success.
+    fn keychain_set(account: [u8], hex_key: [u8]) -> u64 = "plasma_ios_host_keychain_set"
+    /// Writes the app's `Application Support/Plasma` directory path into `out`. Returns byte length.
+    fn data_dir(mut out: [u8]) -> u64 = "plasma_ios_host_data_dir"
+    /// Writes the app's `Documents/Downloads` directory path into `out`. Returns byte length.
+    fn downloads_dir(mut out: [u8]) -> u64 = "plasma_ios_host_downloads_dir"
+    /// Returns 1 when iOS is currently in Dark interface style, 0 for Light.
+    fn system_is_dark() -> u64 = "plasma_ios_host_system_is_dark"
+    /// Copies the bundled CA root certificates PEM into `out`. Returns total byte length.
+    fn tls_roots_pem(mut out: [u8]) -> u64 = "plasma_ios_host_tls_roots_pem"
+}
+
+/// Abstract platform bridge so `plasma.ios` can run live against `IosHost` and offline tests
+/// can substitute `PlatformBridge.Mock` without linking UIKit/Security frameworks.
+pub shareable service PlatformBridge {
+    fn wake_ui(session_handle: u64)
+    fn open_url(url: [u8]) -> u64
+    fn notify(title: [u8], body: [u8]) -> u64
+    fn pick_file(session_handle: u64, room_id: [u8]) -> u64
+    fn keychain_get(account: [u8], mut out: [u8]) -> u64
+    fn keychain_set(account: [u8], hex_key: [u8]) -> u64
+    fn data_dir(mut out: [u8]) -> u64
+    fn downloads_dir(mut out: [u8]) -> u64
+    fn system_is_dark() -> u64
+    fn tls_roots_pem(mut out: [u8]) -> u64
+}
+
+pub layer PlatformBridge.Live: PlatformBridge needs { IosHost } {
+    fn wake_ui(session_handle: u64) { IosHost.wake_ui(session_handle) }
+    fn open_url(url: [u8]) -> u64 { IosHost.open_url(url) }
+    fn notify(title: [u8], body: [u8]) -> u64 { IosHost.notify(title, body) }
+    fn pick_file(session_handle: u64, room_id: [u8]) -> u64 { IosHost.pick_file(session_handle, room_id) }
+    fn keychain_get(account: [u8], mut out: [u8]) -> u64 { IosHost.keychain_get(account, mut out) }
+    fn keychain_set(account: [u8], hex_key: [u8]) -> u64 { IosHost.keychain_set(account, hex_key) }
+    fn data_dir(mut out: [u8]) -> u64 { IosHost.data_dir(mut out) }
+    fn downloads_dir(mut out: [u8]) -> u64 { IosHost.downloads_dir(mut out) }
+    fn system_is_dark() -> u64 { IosHost.system_is_dark() }
+    fn tls_roots_pem(mut out: [u8]) -> u64 { IosHost.tls_roots_pem(mut out) }
+}
+
+/// Pure-Blood mock layer for offline tests.
+pub layer PlatformBridge.Mock: PlatformBridge {
+    fn wake_ui(_session_handle: u64) {}
+    fn open_url(_url: [u8]) -> u64 { 1u64 }
+    fn notify(_title: [u8], _body: [u8]) -> u64 { 1u64 }
+    fn pick_file(_session_handle: u64, _room_id: [u8]) -> u64 { 1u64 }
+    fn keychain_get(_account: [u8], mut _out: [u8]) -> u64 { 0u64 }
+    fn keychain_set(_account: [u8], _hex_key: [u8]) -> u64 { 1u64 }
+    fn data_dir(mut _out: [u8]) -> u64 { 0u64 }
+    fn downloads_dir(mut _out: [u8]) -> u64 { 0u64 }
+    fn system_is_dark() -> u64 { 1u64 }
+    fn tls_roots_pem(mut _out: [u8]) -> u64 { 0u64 }
+}
+
+/// iOS TLS root-certificate provider replacing macOS-only `std.sys.TlsRoots.Live`
+/// (`SecTrustSettingsCopyCertificates` is unavailable on iOS and fails with `ENOSYS`).
+pub layer IosTlsRoots: std.sys.TlsRoots needs { PlatformBridge } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let probe: [u8; 0] = []
+        let need = PlatformBridge.tls_roots_pem(mut probe)
+        if need == 0u64 {
+            fail std.sys.IoError { kind: .NotFound, path: "cacert.pem" }
+        }
+        let buf = Vec.filled<u8>(need, 0u8)
+        let got = PlatformBridge.tls_roots_pem(mut buf.items.slice_mut(0u64, need))
+        let limit = std.num.min<u64>(got, buf.len())
+        let bytes = std.bytes.Bytes.with_capacity(limit)
+        bytes.push_bytes(buf.view_of()[0u64..limit])
+        .Pem { bytes: move bytes }
+    }
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn bytes_to_str(buf: [u8], n: u64) -> str {
+    let limit = std.num.min<u64>(n, buf.len)
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..limit {
+        out.push_byte(buf[i])
+    }
+    out.into_str_lossy()
+}
+
+pub fn ios_wake_ui(session_handle: u64) needs { PlatformBridge } {
+    if session_handle != 0u64 {
+        PlatformBridge.wake_ui(session_handle)
+    }
+}
+
+pub fn ios_open_url(url: str) -> bool needs { PlatformBridge } {
+    if !plasma.platform.is_http_url(url) { return false }
+    let bytes = str_bytes(url.trim())
+    PlatformBridge.open_url(bytes.view_of()) == 1u64
+}
+
+pub fn ios_send_notification(req: plasma.platform.NotificationRequest) -> bool needs { PlatformBridge } {
+    if !plasma.platform.should_notify(req.push_level, req.is_mention) {
+        return false
+    }
+    let (title, body) = plasma.platform.format_notification(req)
+    let tb = str_bytes(title)
+    let bb = str_bytes(body)
+    PlatformBridge.notify(tb.view_of(), bb.view_of()) == 1u64
+}
+
+pub fn ios_pick_file(session_handle: u64, room_id: str) -> bool needs { PlatformBridge } {
+    if session_handle == 0u64 || room_id.is_empty() { return false }
+    let rb = str_bytes(room_id)
+    PlatformBridge.pick_file(session_handle, rb.view_of()) == 1u64
+}
+
+pub fn ios_data_dir() -> str needs { PlatformBridge, std.sys.Env } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = PlatformBridge.data_dir(mut buf)
+    if n > 0u64 {
+        let s = bytes_to_str(buf, n).trim()
+        if !s.is_empty() { return s }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        return std.path.join(std.path.join(home.trim(), "Library/Application Support"), "Plasma")
+    }
+    ".plasma-ios-data"
+}
+
+pub fn ios_downloads_dir() -> str needs { PlatformBridge, std.sys.Env } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = PlatformBridge.downloads_dir(mut buf)
+    if n > 0u64 {
+        let s = bytes_to_str(buf, n).trim()
+        if !s.is_empty() { return s }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty() {
+        return std.path.join(std.path.join(home.trim(), "Documents"), "Downloads")
+    }
+    ".plasma-ios-downloads"
+}
+
+pub fn ios_system_is_dark() -> bool needs { PlatformBridge } {
+    PlatformBridge.system_is_dark() != 0u64
+}
+
+/// Loads or creates the 32-byte E2EE at-rest master key using the iOS Keychain
+/// (with `PLASMA_KEYRING_KEY_HEX` override for deterministic testing).
+pub fn ios_load_or_create_master_key(profile: str) -> plasma.platform.KeyringResult needs { PlatformBridge, std.sys.Env, std.sys.Random } {
+    if std.sys.Env.var("PLASMA_KEYRING_KEY_HEX") is .Some(raw_hex) {
+        if plasma.platform.parse_hex_key(raw_hex) is .Some(bytes) {
+            return plasma.platform.KeyringResult { key: .Some(bytes), backend: "env" }
+        }
+        return plasma.platform.KeyringResult { key: .None, backend: "env-invalid" }
+    }
+    let account = {
+        let trimmed = profile.trim()
+        if trimmed.is_empty() { "default" } else { trimmed }
+    }
+    let acc_bytes = str_bytes(account)
+    let buf: [u8; 128] = [0u8; 128]
+    let n = PlatformBridge.keychain_get(acc_bytes.view_of(), mut buf)
+    if n == std.u64.MAX {
+        // Keychain is locked or unavailable; never generate or overwrite an existing master key.
+        return plasma.platform.KeyringResult { key: .None, backend: "ios-keychain-locked" }
+    }
+    if n > 0u64 {
+        let hex_str = bytes_to_str(buf, n)
+        if plasma.platform.parse_hex_key(hex_str) is .Some(existing) {
+            return plasma.platform.KeyringResult { key: .Some(existing), backend: "ios-keychain" }
+        }
+        return plasma.platform.KeyringResult { key: .None, backend: "corrupt" }
+    }
+    let raw = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        std.os.Errno { .. } => return plasma.platform.KeyringResult { key: .None, backend: "none" }
+    }
+    if raw.len() != 32u64 {
+        return plasma.platform.KeyringResult { key: .None, backend: "none" }
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        key[i] = raw[i]
+    }
+    let hex_key = std.enc.hex_32(key)
+    let hex_bytes = str_bytes(hex_key)
+    if PlatformBridge.keychain_set(acc_bytes.view_of(), hex_bytes.view_of()) == 1u64 {
+        return plasma.platform.KeyringResult { key: .Some(key), backend: "ios-keychain" }
+    }
+    plasma.platform.KeyringResult { key: .None, backend: "none" }
+}

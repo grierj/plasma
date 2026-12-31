@@ -1,0 +1,805 @@
+namespace plasma.model
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Unified Cross-Platform Conversation Views (`dev.plasmahq.views`)
+// & Optional Space-Recommended Starter Views (`dev.plasmahq.recommended_views`)
+//
+// Replaces single-list Mobile Pins, Desktop Personal Collections, and
+// Kozachat-style Space Channel Groups/Subscriptions with ONE user-owned,
+// cross-Space curation model shared identically across Desktop and Mobile.
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub const ACCOUNT_DATA_CONVERSATION_VIEWS: str = "dev.plasmahq.views"
+pub const CONVERSATION_VIEWS_SCHEMA_VERSION: u64 = 1
+pub const EVENT_RECOMMENDED_VIEWS: str = "dev.plasmahq.recommended_views"
+
+/// Discriminated icon representation for a Conversation View.
+@derive(Eq, Hash, Show)
+pub enum ViewIcon {
+    /// Dynamically inherits avatar/initials/accent from an included Space, channel, or DM.
+    Inherited { target_id: str }
+    /// Explicit emoji/symbol glyph with a 24-bit RGB accent tint.
+    Emoji { glyph: str, accent_rgb: u32 }
+    /// Short custom monogram (or auto-derived initials when `text` is empty) with accent tint.
+    Monogram { text: str, accent_rgb: u32 }
+    /// Forward-compatible encrypted custom image descriptor (upload deferred until SSSS arbitrary secrets land).
+    Image { mxc_uri: str, secret_id: str }
+}
+
+/// User-owned unified conversation view combining any Spaces, channels, DMs, and channel exclusions.
+@derive(Eq, Show)
+pub struct ConversationView {
+    pub id: str
+    pub name: str
+    pub icon: ViewIcon = .Monogram { text: "", accent_rgb: 0x6c72ff }
+    pub space_ids: Vec<str> = []
+    pub room_ids: Vec<str> = []
+    pub excluded_room_ids: Vec<str> = []
+}
+
+/// Global Matrix account-data document stored under `dev.plasmahq.views`.
+@derive(Eq, Show)
+pub struct ConversationViewDocument {
+    pub version: u64 = 1
+    pub views: Vec<ConversationView> = []
+}
+
+/// Space-published starter view template (`dev.plasmahq.recommended_views`, `state_key = id`).
+/// Adoption performs a one-tap snapshot copy into `ConversationViewDocument` (fork-and-own).
+@derive(Eq, Show)
+pub struct RecommendedView {
+    pub id: str
+    pub space_id: str
+    pub name: str
+    pub description: str = ""
+    pub icon: ViewIcon = .Monogram { text: "", accent_rgb: 0x6c72ff }
+    pub room_ids: Vec<str> = []
+    pub order: str = ""
+}
+
+/// Pre-resolved Conversation View projected once per `UiSnapshot` so Desktop and Mobile
+/// render in O(1) without rescanning Space hierarchies on every frame.
+@derive(Eq, Show)
+pub struct ResolvedConversationView {
+    pub view: ConversationView
+    pub room_ids: Vec<str> = []
+    pub unread_count: u64 = 0
+    pub highlight_count: u64 = 0
+}
+
+// ── Icon & Document JSON Codecs ──────────────────────────────────────────────
+
+priv fn write_view_icon(mut w: std.json.Writer, icon: ViewIcon) {
+    w.begin_object()
+    match icon {
+        .Inherited { target_id } => {
+            w.field_str("kind", "inherited")
+            w.field_str("target_id", target_id.trim())
+        }
+        .Emoji { glyph, accent_rgb } => {
+            w.field_str("kind", "emoji")
+            w.field_str("glyph", glyph.trim())
+            w.field_u64("accent_rgb", (accent_rgb & 0xffffffu32).to_u64())
+        }
+        .Monogram { text, accent_rgb } => {
+            w.field_str("kind", "monogram")
+            w.field_str("text", text.trim())
+            w.field_u64("accent_rgb", (accent_rgb & 0xffffffu32).to_u64())
+        }
+        .Image { mxc_uri, secret_id } => {
+            w.field_str("kind", "image")
+            w.field_str("mxc_uri", mxc_uri.trim())
+            w.field_str("secret_id", secret_id.trim())
+        }
+    }
+    w.end_object()
+}
+
+priv fn decode_view_icon(node_opt: Option<std.json.DocNode>) -> ViewIcon {
+    let .Some(node) = node_opt else { return .Monogram { text: "", accent_rgb: 0x6c72ff } }
+    if !node.is_object() { return .Monogram { text: "", accent_rgb: 0x6c72ff } }
+    let kind = match node.get("kind") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    let rgb_u64 = match node.get("accent_rgb") { .Some(v) => v.as_u64() ?? 0x6c72ffu64, .None => 0x6c72ffu64 }
+    let rgb: u32 = (rgb_u64 & 0xffffffu64).to_u32()
+    match kind {
+        "inherited" => {
+            let tid = match node.get("target_id") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            if tid.is_empty() {
+                .Monogram { text: "", accent_rgb: rgb }
+            } else {
+                .Inherited { target_id: tid }
+            }
+        }
+        "emoji" => {
+            let gl = match node.get("glyph") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            .Emoji { glyph: gl, accent_rgb: rgb }
+        }
+        "image" => {
+            let uri = match node.get("mxc_uri") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            let sec = match node.get("secret_id") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            .Image { mxc_uri: uri, secret_id: sec }
+        }
+        _ => {
+            let txt = match node.get("text") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            .Monogram { text: txt, accent_rgb: rgb }
+        }
+    }
+}
+
+priv fn write_dedup_str_array(mut w: std.json.Writer, key: str, items: [str]) {
+    w.key(key)
+    w.begin_array()
+    let seen: Set<str> = Set.new()
+    for it in items {
+        let t = it.trim()
+        if !t.is_empty() && !seen.contains(t) {
+            let _ = seen.insert(t.clone())
+            w.str(t)
+        }
+    }
+    w.end_array()
+}
+
+priv fn read_dedup_str_array(parent: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if parent.get(key) is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            let t = (el.as_str() ?? "").trim()
+            if !t.is_empty() && !seen.contains(t) {
+                let _ = seen.insert(t.clone())
+                out.push(t)
+            }
+        }
+    }
+    out
+}
+
+pub fn encode_conversation_views(doc: ConversationViewDocument) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", if doc.version == 0 { CONVERSATION_VIEWS_SCHEMA_VERSION } else { doc.version })
+    w.key("views")
+    w.begin_array()
+    let seen_v: Set<str> = Set.new()
+    for cv in doc.views {
+        let vid = cv.id.trim()
+        let nm = cv.name.trim()
+        if vid.is_empty() || nm.is_empty() || seen_v.contains(vid) { continue }
+        let _ = seen_v.insert(vid.clone())
+        w.begin_object()
+        w.field_str("id", vid)
+        w.field_str("name", nm)
+        w.key("icon")
+        write_view_icon(mut w, cv.icon)
+        write_dedup_str_array(mut w, "space_ids", cv.space_ids.view_of())
+        write_dedup_str_array(mut w, "room_ids", cv.room_ids.view_of())
+        write_dedup_str_array(mut w, "excluded_room_ids", cv.excluded_room_ids.view_of())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_conversation_views(raw_json: str) -> ConversationViewDocument {
+    let out = ConversationViewDocument {}
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    if root.get("version") is .Some(v) {
+        if v.as_u64() is .Some(ver) && ver > 0 {
+            out.version = ver
+        }
+    }
+    let seen_v: Set<str> = Set.new()
+    if root.get("views") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            if !el.is_object() { continue }
+            let vid = match el.get("id") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            let nm = match el.get("name") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+            if vid.is_empty() || nm.is_empty() || seen_v.contains(vid) { continue }
+            let _ = seen_v.insert(vid.clone())
+            out.views.push(ConversationView {
+                id: vid,
+                name: nm,
+                icon: decode_view_icon(el.get("icon")),
+                space_ids: read_dedup_str_array(el, "space_ids"),
+                room_ids: read_dedup_str_array(el, "room_ids"),
+                excluded_room_ids: read_dedup_str_array(el, "excluded_room_ids"),
+            })
+        }
+    }
+    out
+}
+
+pub fn encode_recommended_view(rec: RecommendedView) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.field_str("name", rec.name.trim())
+    if !rec.description.trim().is_empty() {
+        w.field_str("description", rec.description.trim())
+    }
+    w.key("icon")
+    // Recommendations restrict icons to Emoji, Monogram, or Inherited (never private uploaded images).
+    let safe_icon: ViewIcon = match rec.icon {
+        .Image { .. } => .Monogram { text: "", accent_rgb: 0x6c72ff }
+        other => other
+    }
+    write_view_icon(mut w, safe_icon)
+    write_dedup_str_array(mut w, "room_ids", rec.room_ids.view_of())
+    if !rec.order.trim().is_empty() {
+        w.field_str("order", rec.order.trim())
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_recommended_view(space_id: str, rec_id: str, raw_json: str) -> Option<RecommendedView> {
+    if space_id.trim().is_empty() || rec_id.trim().is_empty() { return .None }
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let nm = match root.get("name") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    if nm.is_empty() { return .None }
+    let desc = match root.get("description") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    let ord = match root.get("order") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    let raw_icon = decode_view_icon(root.get("icon"))
+    let safe_icon: ViewIcon = match raw_icon {
+        .Image { .. } => .Monogram { text: "", accent_rgb: 0x6c72ff }
+        other => other
+    }
+    let rids = read_dedup_str_array(root, "room_ids")
+    .Some(RecommendedView {
+        id: rec_id.trim(),
+        space_id: space_id.trim(),
+        name: nm,
+        description: desc,
+        icon: safe_icon,
+        room_ids: move rids,
+        order: ord,
+    })
+}
+
+// ── Pure Membership Resolution & Projection ──────────────────────────────────
+
+/// Resolves the deduplicated set of joined non-Space conversation IDs visible in `cv`:
+///   `visible = ((union(joined channels in cv.space_ids) − cv.excluded_room_ids) ∪ cv.room_ids) ∩ joined_conversations`
+/// Explicit inclusions (`cv.room_ids`) always beat exclusions. Spaces expand to channels only; DMs require explicit inclusion.
+pub fn resolve_view_room_ids(
+    cv: ConversationView,
+    spaces: [SpaceSummary],
+    rooms: [RoomSummary],
+) -> Set<str> {
+    let joined_conv: Set<str> = Set.new()
+    let joined_channels: Set<str> = Set.new()
+    for r in rooms {
+        if r.kind is .Space { continue }
+        let _ = joined_conv.insert(r.room_id.clone())
+        if !(r.kind is .DirectMessage) {
+            let _ = joined_channels.insert(r.room_id.clone())
+        }
+    }
+    let out: Set<str> = Set.new()
+    if joined_conv.is_empty() { return out }
+
+    let excluded: Set<str> = Set.new()
+    for ex in cv.excluded_room_ids {
+        let _ = excluded.insert(ex.clone())
+    }
+
+    // 1. Expand included Spaces into joined channels (excluding `excluded_room_ids`).
+    if !cv.space_ids.is_empty() {
+        let wanted_sp: Set<str> = Set.new()
+        for sid in cv.space_ids { let _ = wanted_sp.insert(sid.clone()) }
+        for sp in spaces {
+            if !wanted_sp.contains(sp.space_id) { continue }
+            for cid in sp.child_room_ids {
+                if joined_channels.contains(cid) && !excluded.contains(cid) {
+                    let _ = out.insert(cid.clone())
+                }
+            }
+            for hid in sp.home_room_ids {
+                if joined_channels.contains(hid) && !excluded.contains(hid) {
+                    let _ = out.insert(hid.clone())
+                }
+            }
+            for g in sp.groups {
+                for gid_room in g.channel_ids {
+                    if joined_channels.contains(gid_room) && !excluded.contains(gid_room) {
+                        let _ = out.insert(gid_room.clone())
+                    }
+                }
+            }
+        }
+        // Fallback for channels whose parent_space_id points to an included Space.
+        for r in rooms {
+            if !(r.kind is .Space | .DirectMessage) && !excluded.contains(r.room_id) {
+                if r.parent_space_id is .Some(ps) && wanted_sp.contains(ps) {
+                    let _ = out.insert(r.room_id.clone())
+                }
+            }
+        }
+    }
+
+    // 2. Union explicit room & DM inclusions (explicit additions always win over exclusions!).
+    for rid in cv.room_ids {
+        if joined_conv.contains(rid) {
+            let _ = out.insert(rid.clone())
+        }
+    }
+    out
+}
+
+/// Returns the first included Space name supplying `room_id` (regardless of exclusion), if any.
+pub fn view_space_supplier_name(
+    cv: ConversationView,
+    spaces: [SpaceSummary],
+    rooms: [RoomSummary],
+    room_id: str,
+) -> Option<str> {
+    if room_id.trim().is_empty() || cv.space_ids.is_empty() { return .None }
+    for sid in cv.space_ids {
+        for sp in spaces {
+            if sp.space_id != sid { continue }
+            if sp.child_room_ids.contains(room_id) || sp.home_room_ids.contains(room_id) {
+                return .Some(sp.name.clone())
+            }
+            for g in sp.groups {
+                if g.channel_ids.contains(room_id) {
+                    return .Some(sp.name.clone())
+                }
+            }
+            // Fallback check via room's parent_space_id
+            for r in rooms {
+                if r.room_id == room_id && !(r.kind is .Space | .DirectMessage) && r.parent_space_id == .Some(sid.clone()) {
+                    return .Some(sp.name.clone())
+                }
+            }
+            break
+        }
+    }
+    .None
+}
+
+/// Resolves all views in `doc` once per snapshot into ordered room IDs and deduplicated badge totals.
+pub fn resolve_all_conversation_views(
+    doc: ConversationViewDocument,
+    spaces: [SpaceSummary],
+    rooms: [RoomSummary],
+) -> Vec<ResolvedConversationView> {
+    let out: Vec<ResolvedConversationView> = []
+    if doc.views.is_empty() { return out }
+    // Pre-sort non-space rooms once by (last_activity_ts DESC, room_id ASC) for O(V * R) linear projection.
+    let conv_indices: Vec<u64> = []
+    for i in 0u64..rooms.len() {
+        if !(rooms[i].kind is .Space) {
+            conv_indices.push(i)
+        }
+    }
+    conv_indices.sort_by { ai, bi =>
+        let a = rooms[ai]
+        let b = rooms[bi]
+        if a.last_activity_ts > b.last_activity_ts { .Less }
+        else if a.last_activity_ts < b.last_activity_ts { .Greater }
+        else if a.room_id < b.room_id { .Less }
+        else if a.room_id > b.room_id { .Greater }
+        else { .Equal }
+    }
+    for cv in doc.views {
+        let member_set = resolve_view_room_ids(cv, spaces, rooms)
+        let ordered_ids: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        let unreads: u64 = 0
+        let highlights: u64 = 0
+        for rix in conv_indices {
+            let r = rooms[rix]
+            if seen.contains(r.room_id) || !member_set.contains(r.room_id) { continue }
+            let _ = seen.insert(r.room_id.clone())
+            ordered_ids.push(r.room_id.clone())
+            unreads += r.unread_count
+            highlights += r.highlight_count
+        }
+        out.push(ResolvedConversationView {
+            view: cv.clone(),
+            room_ids: move ordered_ids,
+            unread_count: unreads,
+            highlight_count: highlights,
+        })
+    }
+    out
+}
+
+/// Validates a Space's recommended views so only discoverable descendant channels of that Space are exposed.
+pub fn validate_recommended_views_for_space(
+    space: SpaceSummary,
+    raw_recs: [RecommendedView],
+) -> Vec<RecommendedView> {
+    let valid_desc: Set<str> = Set.new()
+    for cid in space.child_room_ids { let _ = valid_desc.insert(cid.clone()) }
+    for hid in space.home_room_ids { let _ = valid_desc.insert(hid.clone()) }
+    for g in space.groups {
+        for cid in g.channel_ids { let _ = valid_desc.insert(cid.clone()) }
+        for dcid in g.discoverable_channel_ids { let _ = valid_desc.insert(dcid.clone()) }
+    }
+    let out: Vec<RecommendedView> = []
+    for rec in raw_recs {
+        if rec.space_id != space.space_id { continue }
+        let kept_rids: Vec<str> = []
+        for rid in rec.room_ids {
+            if valid_desc.contains(rid) && !kept_rids.contains(rid) {
+                kept_rids.push(rid.clone())
+            }
+        }
+        let next = rec.clone()
+        next.room_ids = move kept_rids
+        out.push(move next)
+    }
+    out.sort_by { a, b =>
+        if a.order < b.order { .Less }
+        else if a.order > b.order { .Greater }
+        else if a.name < b.name { .Less }
+        else if a.name > b.name { .Greater }
+        else if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+// ── Pure Document Mutations (Version-Guarded) ────────────────────────────────
+
+/// Generates a deterministic-safe unique ID for a newly created Conversation View.
+pub fn generate_view_id(name: str, existing: [ConversationView]) -> str {
+    let base = normalize_role_handle(name)
+    let stem = if base.is_empty() { "view" } else { base }
+    let idx: u64 = 1u64
+    loop {
+        let cand = "v_${stem}_${idx}"
+        let taken = false
+        for cv in existing {
+            if cv.id == cand {
+                taken = true
+                break
+            }
+        }
+        if !taken { return cand }
+        idx += 1u64
+    }
+}
+
+pub fn create_conversation_view(
+    doc: ConversationViewDocument,
+    id: str,
+    name: str,
+    icon: ViewIcon,
+    space_ids: [str],
+    room_ids: [str],
+) -> ConversationViewDocument {
+    if doc.version > CONVERSATION_VIEWS_SCHEMA_VERSION { return doc.clone() }
+    let nm = name.trim()
+    let vid = id.trim()
+    if nm.is_empty() || vid.is_empty() { return doc.clone() }
+    let next = doc.clone()
+    if next.version == 0 { next.version = CONVERSATION_VIEWS_SCHEMA_VERSION }
+    for ex in next.views {
+        if ex.id == vid { return next }
+    }
+    let sids: Vec<str> = []
+    for s in space_ids {
+        let t = s.trim()
+        if !t.is_empty() && !sids.contains(t) { sids.push(t) }
+    }
+    let rids: Vec<str> = []
+    for r in room_ids {
+        let t = r.trim()
+        if !t.is_empty() && !rids.contains(t) { rids.push(t) }
+    }
+    next.views.push(ConversationView {
+        id: vid,
+        name: nm,
+        icon: icon.clone(),
+        space_ids: move sids,
+        room_ids: move rids,
+        excluded_room_ids: [],
+    })
+    next
+}
+
+pub fn update_conversation_view(
+    doc: ConversationViewDocument,
+    updated: ConversationView,
+) -> ConversationViewDocument {
+    if doc.version > CONVERSATION_VIEWS_SCHEMA_VERSION { return doc.clone() }
+    let nm = updated.name.trim()
+    if nm.is_empty() { return doc.clone() }
+    let next = doc.clone()
+    for i in 0u64..next.views.len() {
+        if next.views[i].id == updated.id {
+            let clean = updated.clone()
+            clean.name = nm
+            next.views[i] = move clean
+            break
+        }
+    }
+    next
+}
+
+pub fn delete_conversation_view(
+    doc: ConversationViewDocument,
+    view_id: str,
+) -> ConversationViewDocument {
+    if doc.version > CONVERSATION_VIEWS_SCHEMA_VERSION { return doc.clone() }
+    let kept: Vec<ConversationView> = []
+    for cv in doc.views {
+        if cv.id != view_id { kept.push(cv.clone()) }
+    }
+    ConversationViewDocument {
+        version: if doc.version == 0 { CONVERSATION_VIEWS_SCHEMA_VERSION } else { doc.version },
+        views: move kept,
+    }
+}
+
+pub fn reorder_conversation_view(
+    doc: ConversationViewDocument,
+    view_id: str,
+    delta: i64,
+) -> ConversationViewDocument {
+    if doc.version > CONVERSATION_VIEWS_SCHEMA_VERSION || delta == 0 || doc.views.len() < 2 {
+        return doc.clone()
+    }
+    let idx_opt: Option<u64> = .None
+    for i in 0u64..doc.views.len() {
+        if doc.views[i].id == view_id {
+            idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(ix) = idx_opt else { return doc.clone() }
+    let next = doc.clone()
+    if delta < 0 && ix > 0 {
+        let tmp = next.views[ix - 1].clone()
+        next.views[ix - 1] = next.views[ix].clone()
+        next.views[ix] = move tmp
+    } else if delta > 0 && ix + 1 < next.views.len() {
+        let tmp = next.views[ix + 1].clone()
+        next.views[ix + 1] = next.views[ix].clone()
+        next.views[ix] = move tmp
+    }
+    next
+}
+
+/// Toggles a whole Space inside `view_id`. Removing a Space preserves explicitly added `room_ids`.
+pub fn toggle_space_in_view(
+    doc: ConversationViewDocument,
+    view_id: str,
+    space_id: str,
+) -> ConversationViewDocument {
+    if doc.version > CONVERSATION_VIEWS_SCHEMA_VERSION { return doc.clone() }
+    let st = space_id.trim()
+    if st.is_empty() { return doc.clone() }
+    let next = doc.clone()
+    for i in 0u64..next.views.len() {
+        if next.views[i].id != view_id { continue }
+        if next.views[i].space_ids.contains(st) {
+            let kept: Vec<str> = []
+            for s in next.views[i].space_ids {
+                if s != st { kept.push(s.clone()) }
+            }
+            next.views[i].space_ids = move kept
+        } else {
+            next.views[i].space_ids.push(st)
+        }
+        break
+    }
+    next
+}
+
+/// Toggles a single channel or DM inside `view_id` using exact exclusion semantics:
+/// - If currently visible in the view: removes explicit inclusion AND adds to `excluded_room_ids` if supplied by an included Space.
+/// - If currently NOT visible in the view: removes from `excluded_room_ids` AND adds to `room_ids` (if not already supplied by Space expansion).
+pub fn toggle_room_in_view(
+    doc: ConversationViewDocument,
+    view_id: str,
+    room_id: str,
+    spaces: [SpaceSummary],
+    rooms: [RoomSummary],
+) -> ConversationViewDocument {
+    if doc.version > CONVERSATION_VIEWS_SCHEMA_VERSION { return doc.clone() }
+    let rt = room_id.trim()
+    if rt.is_empty() { return doc.clone() }
+    let next = doc.clone()
+    for i in 0u64..next.views.len() {
+        if next.views[i].id != view_id { continue }
+        let cur_vis = resolve_view_room_ids(next.views[i], spaces, rooms)
+        let supplied_by_space = view_space_supplier_name(next.views[i], spaces, rooms, rt).is_some()
+        if cur_vis.contains(rt) || next.views[i].room_ids.contains(rt) {
+            // Remove from explicit `room_ids`
+            let kept_r: Vec<str> = []
+            for r in next.views[i].room_ids {
+                if r != rt { kept_r.push(r.clone()) }
+            }
+            next.views[i].room_ids = move kept_r
+            // If an included Space still supplies this channel, add to `excluded_room_ids`
+            if supplied_by_space && !next.views[i].excluded_room_ids.contains(rt) {
+                next.views[i].excluded_room_ids.push(rt)
+            }
+        } else {
+            // Clear any prior exclusion
+            let kept_ex: Vec<str> = []
+            for ex in next.views[i].excluded_room_ids {
+                if ex != rt { kept_ex.push(ex.clone()) }
+            }
+            next.views[i].excluded_room_ids = move kept_ex
+            // If not already supplied by an included Space, add explicitly to `room_ids`
+            if !supplied_by_space && !next.views[i].room_ids.contains(rt) {
+                next.views[i].room_ids.push(rt)
+            }
+        }
+        break
+    }
+    next
+}
+
+/// Adopts a Space-recommended starter view as an independent user-owned snapshot copy.
+/// Only includes channels the user is currently joined to (zero automatic joins, zero provenance coupling!).
+pub fn adopt_recommended_view(
+    doc: ConversationViewDocument,
+    rec: RecommendedView,
+    rooms: [RoomSummary],
+) -> ConversationViewDocument {
+    if doc.version > CONVERSATION_VIEWS_SCHEMA_VERSION { return doc.clone() }
+    let joined_set: Set<str> = Set.new()
+    for r in rooms {
+        if !(r.kind is .Space) { let _ = joined_set.insert(r.room_id.clone()) }
+    }
+    let initial_rooms: Vec<str> = []
+    for rid in rec.room_ids {
+        if joined_set.contains(rid) && !initial_rooms.contains(rid) {
+            initial_rooms.push(rid.clone())
+        }
+    }
+    let new_id = generate_view_id(rec.name, doc.views.view_of())
+    create_conversation_view(doc, new_id, rec.name, rec.icon, [], initial_rooms.view_of())
+}
+
+// ── Icon Display Resolution & Legacy One-Time Migration ──────────────────────
+
+priv fn view_initials_of(name: str) -> str {
+    let t = name.trim()
+    if t.is_empty() { return "V" }
+    let out = ""
+    let count: u64 = 0
+    for word in t.split(" ") {
+        if word.is_empty() { continue }
+        let c = std.text.decode_char(word, 0)
+        out.push(word[0..c.len])
+        count += 1
+        if count >= 2 { break }
+    }
+    std.text.upper(out)
+}
+
+priv fn view_fallback_rgb(seed: str) -> u32 {
+    let pal: [u32; 6] = [0x6c72ff, 0x2dc770, 0xf5a623, 0xec4899, 0x06b6d4, 0xa855f7]
+    let h: u64 = 5381u64
+    for i in 0u64..seed.len() {
+        h = h.wrapping_mul(33u64).wrapping_add(seed.byte(i).to_u64())
+    }
+    pal[h % 6u64]
+}
+
+/// Resolves `(avatar_mxc_opt, display_glyph_or_initials, accent_rgb)` for a View's icon,
+/// gracefully falling back to deterministic initials & color if an inherited target disappears.
+pub fn resolve_view_icon_display(
+    cv: ConversationView,
+    spaces: [SpaceSummary],
+    rooms: [RoomSummary],
+) -> (Option<str>, str, u32) {
+    match cv.icon {
+        .Inherited { target_id } => {
+            for sp in spaces {
+                if sp.space_id == target_id {
+                    let lbl = if sp.initials.is_empty() { view_initials_of(sp.name) } else { sp.initials.clone() }
+                    return (sp.avatar_mxc.clone(), lbl, sp.accent_rgb)
+                }
+            }
+            for r in rooms {
+                if r.room_id == target_id {
+                    return (r.avatar_mxc.clone(), view_initials_of(r.name), view_fallback_rgb(r.room_id))
+                }
+            }
+            (.None, view_initials_of(cv.name), view_fallback_rgb(cv.id))
+        }
+        .Emoji { glyph, accent_rgb } => {
+            let g = if glyph.trim().is_empty() { view_initials_of(cv.name) } else { glyph.trim() }
+            (.None, g, accent_rgb)
+        }
+        .Monogram { text, accent_rgb } => {
+            let m = if text.trim().is_empty() { view_initials_of(cv.name) } else { text.trim() }
+            (.None, m, accent_rgb)
+        }
+        .Image { mxc_uri, .. } => {
+            let av: Option<str> = if mxc_uri.is_empty() { .None } else { .Some(mxc_uri.clone()) }
+            (av, view_initials_of(cv.name), view_fallback_rgb(cv.id))
+        }
+    }
+}
+
+/// Deterministic one-time migration from legacy `mobile_pins`, `personal_groups`, and `favorite_groups`
+/// when `dev.plasmahq.views` is absent in account data. Never modifies legacy records.
+pub fn migrate_legacy_to_conversation_views(
+    mobile_pins: MobilePins,
+    personal_groups: [PersonalGroup],
+    favorite_groups: [FavoriteGroupRef],
+    spaces: [SpaceSummary],
+) -> ConversationViewDocument {
+    let out = ConversationViewDocument { version: CONVERSATION_VIEWS_SCHEMA_VERSION, views: [] }
+    let seen_ids: Set<str> = Set.new()
+
+    // 1. Legacy Mobile Pins -> "Pinned" view if non-empty
+    if !mobile_pins.is_empty() {
+        let icon: ViewIcon = if !mobile_pins.space_ids.is_empty() {
+            .Inherited { target_id: mobile_pins.space_ids[0].clone() }
+        } else if !mobile_pins.room_ids.is_empty() {
+            .Inherited { target_id: mobile_pins.room_ids[0].clone() }
+        } else {
+            .Monogram { text: "PN", accent_rgb: 0x6c72ff }
+        }
+        let _ = seen_ids.insert("mig_pinned")
+        out.views.push(ConversationView {
+            id: "mig_pinned",
+            name: "Pinned",
+            icon,
+            space_ids: mobile_pins.space_ids.clone(),
+            room_ids: mobile_pins.room_ids.clone(),
+            excluded_room_ids: [],
+        })
+    }
+
+    // 2. Legacy Desktop Personal Groups -> preserve names, icons, order & explicit rooms
+    for pg in personal_groups {
+        let vid = "mig_pg_${pg.id}"
+        if seen_ids.contains(vid) || pg.name.trim().is_empty() { continue }
+        let _ = seen_ids.insert(vid.clone())
+        let icon: ViewIcon = if pg.icon.trim().is_empty() {
+            .Monogram { text: "", accent_rgb: view_fallback_rgb(vid) }
+        } else {
+            .Monogram { text: pg.icon.trim(), accent_rgb: view_fallback_rgb(vid) }
+        }
+        out.views.push(ConversationView {
+            id: vid,
+            name: pg.name.trim(),
+            icon,
+            space_ids: [],
+            room_ids: pg.room_ids.clone(),
+            excluded_room_ids: [],
+        })
+    }
+
+    // 3. Legacy Favorite Groups -> convert each resolved favorite group into a View of its channels
+    let resolved_favs = resolve_favorite_groups(favorite_groups, spaces)
+    for rf in resolved_favs {
+        let vid = "mig_fg_${rf.space_id}_${rf.group.group_id}"
+        if seen_ids.contains(vid) || rf.group.name.trim().is_empty() { continue }
+        let _ = seen_ids.insert(vid.clone())
+        let icon: ViewIcon = if rf.group.icon.trim().is_empty() {
+            .Inherited { target_id: rf.space_id.clone() }
+        } else {
+            .Monogram { text: rf.group.icon.trim(), accent_rgb: rf.space_accent_rgb }
+        }
+        out.views.push(ConversationView {
+            id: vid,
+            name: rf.group.name.trim(),
+            icon,
+            space_ids: [],
+            room_ids: rf.group.channel_ids.clone(),
+            excluded_room_ids: [],
+        })
+    }
+
+    out
+}

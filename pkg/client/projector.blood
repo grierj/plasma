@@ -31,6 +31,35 @@ priv fn render_body(mut item: plasma.model.TimelineItem, content: std.json.DocNo
     if value(content, "format") == "org.matrix.custom.html" {
         item.formatted_html = field(content, "formatted_body")
     }
+    item.has_explicit_mentions = false
+    item.mentioned_user_ids = []
+    item.mentions_room = false
+    if content.get("m.mentions") is .Some(mnode) && mnode.is_object() {
+        item.has_explicit_mentions = true
+        if mnode.get("user_ids") is .Some(uids) && uids.is_array() {
+            let it = uids.elems()
+            while it.next(uids) is .Some(el) {
+                if el.as_str() is .Some(uid) && !uid.is_empty() && !item.mentioned_user_ids.contains(uid) {
+                    item.mentioned_user_ids.push(uid)
+                }
+            }
+        }
+        if mnode.get("room") is .Some(rm) && (rm.as_bool() ?? false) {
+            item.mentions_room = true
+        }
+    }
+    item.role_mentions = []
+    if content.get(plasma.model.EXT_ROLE_MENTIONS) is .Some(rarr) && rarr.is_array() {
+        let rit = rarr.elems()
+        while rit.next(rarr) is .Some(el) {
+            if !el.is_object() { continue }
+            let rid = value(el, "id")
+            let h = plasma.model.normalize_role_handle(value(el, "handle"))
+            if !rid.is_empty() && !h.is_empty() {
+                item.role_mentions.push(plasma.model.RoleMentionRef { id: rid, handle: h })
+            }
+        }
+    }
 }
 
 priv fn media_info(content: std.json.DocNode) -> Option<plasma.model.MediaInfo> {
@@ -907,6 +936,7 @@ pub fn project_snapshot_with_presence(
         }
         room.unread_divider_event_id = compute_unread_divider(mut store, room.room_id, items.view_of(), receipts.view_of(), room.unread_count, me)?
         room.typing_users = typing_by_room.get_cloned(room.room_id) ?? []
+        room.role_members = store.load_role_members_for_room(room.room_id) catch { err => fail Error.Store { err } }
         let audit = store.load_audit_entries(room.room_id, 100) catch { err => fail Error.Store { err } }
         snap.messages_by_room.insert(room.room_id.clone(), items)
         snap.members_by_room.insert(room.room_id.clone(), members)
@@ -1052,6 +1082,38 @@ pub fn project_snapshot_with_presence(
     snap.favorite_groups = plasma.model.decode_favorite_groups(raw_fav_groups)
     let raw_personal_groups = (store.get_account_data("", plasma.model.ACCOUNT_DATA_PERSONAL_GROUPS) catch { err => fail Error.Store { err } }) ?? "{}"
     snap.personal_groups = plasma.model.decode_personal_groups(raw_personal_groups)
+    let raw_mobile_pins = (store.get_account_data("", plasma.model.ACCOUNT_DATA_MOBILE_PINS) catch { err => fail Error.Store { err } }) ?? "{}"
+    snap.mobile_pins = plasma.model.decode_mobile_pins(raw_mobile_pins)
+    let raw_views_opt = store.get_account_data("", plasma.model.ACCOUNT_DATA_CONVERSATION_VIEWS) catch { err => fail Error.Store { err } }
+    snap.views_doc = match raw_views_opt {
+        .Some(raw_v) => plasma.model.decode_conversation_views(raw_v)
+        .None => plasma.model.migrate_legacy_to_conversation_views(
+            snap.mobile_pins,
+            snap.personal_groups.view_of(),
+            snap.favorite_groups.view_of(),
+            snap.spaces.view_of(),
+        )
+    }
+    snap.resolved_views = plasma.model.resolve_all_conversation_views(snap.views_doc, snap.spaces.view_of(), snap.rooms.view_of())
+    let stored_recs = store.load_all_recommended_views() catch { err => fail Error.Store { err } }
+    if !stored_recs.is_empty() {
+        let recs_raw_by_sp: Map<str, Vec<plasma.model.RecommendedView>> = Map.new()
+        for sr in stored_recs {
+            if plasma.model.decode_recommended_view(sr.space_id, sr.rec_id, sr.content_json) is .Some(rv) {
+                let list = recs_raw_by_sp.remove(sr.space_id) ?? []
+                list.push(move rv)
+                recs_raw_by_sp.insert(sr.space_id.clone(), move list)
+            }
+        }
+        for sp in snap.spaces {
+            if recs_raw_by_sp.get_view(sp.space_id) is .Some(raw_list) {
+                let validated = plasma.model.validate_recommended_views_for_space(sp, raw_list.view_of())
+                if !validated.is_empty() {
+                    snap.recommended_views_by_space.insert(sp.space_id.clone(), move validated)
+                }
+            }
+        }
+    }
     if (store.get_account_data("", plasma.model.ACCOUNT_DATA_USER_EMOTES) catch { err => fail Error.Store { err } }) is .Some(ue_json) {
         if plasma.model.decode_emote_pack("user_emotes", .None, ue_json) is .Some(upack) {
             snap.custom_emote_packs.push(upack)

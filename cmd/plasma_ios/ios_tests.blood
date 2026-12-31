@@ -1,0 +1,418 @@
+namespace plasma.ios
+
+priv fn wire_pt(kind: u32, x: f32, y: f32, t_ns: u64) -> (u32, i32, i32, u64) {
+    (kind, (x * 16.0).to_i32(), (y * 16.0).to_i32(), t_ns)
+}
+
+test "snapshot hint round-trips homeserver, demo mode, and dark mode" {
+    let raw_str = "plasma_ios_v1\nhomeserver=https://chat.example.org\ndemo=1\ndark=0\n"
+    let bytes: Vec<u8> = []
+    for i in 0u64..raw_str.len() { bytes.push(raw_str.byte(i)) }
+    let hint = parse_snapshot_hint(bytes.view_of())
+    assert hint.homeserver == "https://chat.example.org"
+    assert hint.demo_mode
+    assert hint.dark_mode == .Some(false)
+}
+
+test "iOS session lifecycle: demo open, iPhone 390x844 layout, touch focus keyboard, typing & send" {
+    provide { std.sys.Host, ui.WindowHost, PlatformBridge.Mock } {
+        let snap_str = "plasma_ios_v1\nhomeserver=https://matrix.org\ndemo=1\ndark=1\n"
+        let snap_bytes: Vec<u8> = []
+        for i in 0u64..snap_str.len() { snap_bytes.push(snap_str.byte(i)) }
+
+        let handle = open_session_with_host(snap_bytes.view_of())
+        assert handle != 0u64
+
+        // Take session and drive resize + frame through step_session_event directly with Mock PlatformBridge.
+        let .Some(sess) = std.hot.try_box_take<IosSession>(handle) else {
+            assert false
+            return
+        }
+        assert sess.app.ui.mobile_mode
+        assert sess.app.ui.demo_mode
+        assert sess.app.ui.logged_in
+
+        let empty: [u8; 0] = []
+        let (rk, ra, rb, rt) = wire_pt(ui.engine.EV_RESIZE, 390.0, 844.0, 1000u64)
+        let req0 = step_session_event(handle, mut sess, rk, 0u32, ra, rb, rt, 0u32, empty)
+        // Starts cleanly on the new 4-tab Chats root screen with keyboard closed!
+        assert (req0 & ui.ios.REQ_WANTS_KEYBOARD) == 0u32
+        assert sess.viewport_w == 390.0
+        assert sess.viewport_h == 844.0
+        assert sess.app.nav.active_tab is .Chats
+        assert plasma.ui_mobile.current_route(sess.app.nav) is .Root
+
+        // Open #general from the new Chats root (verifying route push + no unsolicited keyboard)
+        let open_cmds = ui.Cmds.new<IosMsg>()
+        let _ = ios_on(mut sess.app, .Mobile { msg: .OpenConversation { room_id: "!hq_general:plasma.chat" } }, move open_cmds)
+        sess.surface.window.invalidate()
+        let req_open = step_session_event(handle, mut sess, ui.engine.EV_TICK, 0u32, 0i32, 0i32, 1500u64, 0u32, empty)
+        assert (req_open & ui.ios.REQ_WANTS_KEYBOARD) == 0u32
+        assert plasma.ui_mobile.current_route(sess.app.nav) == .Conversation { room_id: "!hq_general:plasma.chat" }
+
+        // Verify Phase 2 native mobile composer rect exists (>= 44pt HIG height) and tap it ONCE to focus & open keyboard.
+        let comp_id = plasma.ui_mobile.mobile_composer_input_id()
+        let comp_rect_opt = sess.surface.rect_of(comp_id)
+        assert comp_rect_opt.is_some()
+        if comp_rect_opt is .Some(cr) {
+            assert cr.h >= 44.0
+            let cx = cr.x + cr.w * 0.5
+            let cy = cr.y + cr.h * 0.5
+            let (dk, da, db, dt) = wire_pt(ui.engine.EV_DOWN, cx, cy, 2000u64)
+            let _ = step_session_event(handle, mut sess, dk, 0u32, da, db, dt, 0u32, empty)
+            let (uk, ua, ub, ut) = wire_pt(ui.engine.EV_UP, cx, cy, 3000u64)
+            let req_kbd = step_session_event(handle, mut sess, uk, 0u32, ua, ub, ut, 0u32, empty)
+            assert (req_kbd & ui.ios.REQ_WANTS_KEYBOARD) == ui.ios.REQ_WANTS_KEYBOARD
+            assert (req_kbd >> 8) == IOS_EDITOR_MAX_BYTES
+
+            // Sending synthetic pointer-away Move(-1, -1) after tap-up clears hover without ever dropping keyboard focus!
+            let (mk, ma, mb, mt) = wire_pt(ui.engine.EV_MOVE, -1.0, -1.0, 3100u64)
+            let req_after_mv = step_session_event(handle, mut sess, mk, 0u32, ma, mb, mt, 0u32, empty)
+            assert (req_after_mv & ui.ios.REQ_WANTS_KEYBOARD) == ui.ios.REQ_WANTS_KEYBOARD
+
+            // Type `@` via UIKit commit event -> renders touch-friendly autocomplete popup with `@e2ee-squad` role!
+            let at_txt = "hey @"
+            let at_bytes: Vec<u8> = []
+            for i in 0u64..at_txt.len() { at_bytes.push(at_txt.byte(i)) }
+            let _ = step_session_event(handle, mut sess, ui.engine.EV_COMMIT, 0u32, 0i32, 0i32, 3500u64, 0u32, at_bytes.view_of())
+            let ac_row0 = ui.key("plasma_root").child("m_conv").child("m_conv_screen").child("m_comp_outer").child("m_ac_popup").child("m_ac_item").index(0)
+            let ac_rect = sess.surface.rect_of(ac_row0)
+            assert ac_rect.is_some()
+            if ac_rect is .Some(ar) {
+                let acx = ar.x + ar.w * 0.5
+                let acy = ar.y + ar.h * 0.5
+                let (adk, ada, adb, adt) = wire_pt(ui.engine.EV_DOWN, acx, acy, 3600u64)
+                let _ = step_session_event(handle, mut sess, adk, 0u32, ada, adb, adt, 0u32, empty)
+                let (auk, aua, aub, aut) = wire_pt(ui.engine.EV_UP, acx, acy, 3700u64)
+                let req_ac = step_session_event(handle, mut sess, auk, 0u32, aua, aub, aut, 0u32, empty)
+                assert sess.app.ui.composer.value == "hey @e2ee-squad "
+                assert (req_ac & ui.ios.REQ_WANTS_KEYBOARD) == ui.ios.REQ_WANTS_KEYBOARD
+            }
+
+            // Type message via UIKit full-text commit event.
+            let msg_txt = "Hello from iPhone!"
+            let msg_bytes: Vec<u8> = []
+            for i in 0u64..msg_txt.len() { msg_bytes.push(msg_txt.byte(i)) }
+            let _ = step_session_event(handle, mut sess, ui.engine.EV_COMMIT, 0u32, 0i32, 0i32, 4000u64, 0u32, msg_bytes.view_of())
+            assert sess.app.ui.composer.value == "Hello from iPhone!"
+
+            // Press Return to send message -> clears composer AND dismisses software keyboard on mobile.
+            let req_sent = step_session_event(handle, mut sess, ui.engine.EV_KEY, 0u32, ui.tokens.KEY_ENTER.to_i32(), 0i32, 5000u64, 0u32, empty)
+            assert sess.app.ui.composer.value.is_empty()
+            assert (req_sent & ui.ios.REQ_WANTS_KEYBOARD) == 0u32
+
+            // Re-focus composer and test explicit Done-button dismissal via UI_EV_A11Y_ACTION (A11Y_ACT_FOCUS -> Id.none()).
+            let (dk2, da2, db2, dt2) = wire_pt(ui.engine.EV_DOWN, cx, cy, 5500u64)
+            let _ = step_session_event(handle, mut sess, dk2, 0u32, da2, db2, dt2, 0u32, empty)
+            let (uk2, ua2, ub2, ut2) = wire_pt(ui.engine.EV_UP, cx, cy, 5600u64)
+            let req_kbd2 = step_session_event(handle, mut sess, uk2, 0u32, ua2, ub2, ut2, 0u32, empty)
+            assert (req_kbd2 & ui.ios.REQ_WANTS_KEYBOARD) == ui.ios.REQ_WANTS_KEYBOARD
+            // Verify clipboard image pasting requires active composer focus:
+            // Focused in Conversation -> returns 1 and stages attachment!
+            let img_path = "/tmp/pasted-demo.png"
+            let img_bytes: Vec<u8> = []
+            for i in 0u64..img_path.len() { img_bytes.push(img_path.byte(i)) }
+            if std.hot.try_box_put<IosSession>(handle, move sess) is .Some(rejected) {
+                drop_session(move rejected)
+                assert false
+                return
+            }
+            assert plasma_ios_stage_pasted_file(handle, img_bytes.view_of()) == 1u32
+            let .Some(sess_img) = std.hot.try_box_take<IosSession>(handle) else {
+                assert false
+                return
+            }
+            assert sess_img.app.ui.staged_attachment.is_some()
+            sess_img.app.ui.staged_attachment = .None
+            sess = move sess_img
+
+            // Explicit Done-button dismissal via UI_EV_A11Y_ACTION clears focus -> subsequent paste MUST return 0!
+            let req_dismiss = step_session_event(handle, mut sess, ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_FOCUS, 0i32, 0i32, 6000u64, 0u32, empty)
+            assert (req_dismiss & ui.ios.REQ_WANTS_KEYBOARD) == 0u32
+            let req_after = step_session_event(handle, mut sess, ui.engine.EV_TICK, 0u32, 0i32, 0i32, 20_000_000u64, 0u32, empty)
+            assert (req_after & ui.ios.REQ_WANTS_KEYBOARD) == 0u32
+            if std.hot.try_box_put<IosSession>(handle, move sess) is .Some(rejected) {
+                drop_session(move rejected)
+                assert false
+                return
+            }
+            assert plasma_ios_stage_pasted_file(handle, img_bytes.view_of()) == 0u32
+            // Verify stale session_gen picker callback is rejected and current gen is accepted!
+            let rid_s = "!hq_general:plasma.chat"
+            let rid_bytes: Vec<u8> = []
+            for i in 0u64..rid_s.len() { rid_bytes.push(rid_s.byte(i)) }
+            let cur_gen = plasma_ios_session_gen(handle)
+            assert cur_gen >= 1u64
+            assert plasma_ios_file_picked_gen(handle, cur_gen + 99u64, rid_bytes.view_of(), img_bytes.view_of()) == 0u32
+            assert plasma_ios_file_picked_gen(handle, cur_gen, rid_bytes.view_of(), img_bytes.view_of()) == 1u32
+            let .Some(sess_back) = std.hot.try_box_take<IosSession>(handle) else {
+                assert false
+                return
+            }
+            assert sess_back.app.ui.staged_attachment.is_some()
+            sess_back.app.ui.staged_attachment = .None
+            sess = move sess_back
+        }
+
+        // Also verify You -> About Plasma opens on a SINGLE tap, renders the mobile About screen (no desktop updater), and Back returns cleanly.
+        let you_cmds = ui.Cmds.new<IosMsg>()
+        let _ = ios_on(mut sess.app, .Mobile { msg: .SelectTab { tab: .You } }, move you_cmds)
+        sess.surface.window.invalidate()
+        let _ = step_session_event(handle, mut sess, ui.engine.EV_TICK, 0u32, 0i32, 0i32, 25_000_000u64, 0u32, empty)
+        let about_row_id = ui.key("plasma_root")
+            .child("mobile_phone_shell")
+            .child("m_root")
+            .child("mobile_you_root")
+            .child("you_scroll")
+            .child("y_body")
+            .child("set_card")
+            .child("set_r")
+            .index(4)
+        let about_rect = sess.surface.rect_of(about_row_id)
+        assert about_rect.is_some()
+        if about_rect is .Some(ar) {
+            let ax = ar.x + ar.w * 0.5
+            let ay = ar.y + ar.h * 0.5
+            let (dk3, da3, db3, dt3) = wire_pt(ui.engine.EV_DOWN, ax, ay, 26_000_000u64)
+            let _ = step_session_event(handle, mut sess, dk3, 0u32, da3, db3, dt3, 0u32, empty)
+            let (uk3, ua3, ub3, ut3) = wire_pt(ui.engine.EV_UP, ax, ay, 26_100_000u64)
+            let _ = step_session_event(handle, mut sess, uk3, 0u32, ua3, ub3, ut3, 0u32, empty)
+            assert plasma.ui_mobile.current_route(sess.app.nav) == .SettingsSection { section: "about" }
+            let ab_brand_id = ui.key("plasma_root")
+                .child("m_settings")
+                .child("m_settings_screen")
+                .child("ms_scroll")
+                .child("ms_body")
+                .child("ab_brand")
+            assert sess.surface.rect_of(ab_brand_id).is_some()
+        }
+
+        // Snapshot formatting produces valid v1 payload.
+        let out_snap = format_snapshot_hint(sess)
+        assert out_snap.starts_with("plasma_ios_v1\n")
+        assert out_snap.contains("demo=1\n")
+        assert out_snap.contains("dark=1\n")
+
+        // Verify verification secret wipe on Back and Demo logout isolation (must NOT queue real worker .Logout).
+        let vc = ui.Cmds.new<IosMsg>()
+        let _ = ios_on(mut sess.app, .Mobile { msg: .OpenVerification }, move vc)
+        sess.app.ui.recovery_key_input.set("SECRET-RECOVERY-KEY-1234")
+        let bc = ui.Cmds.new<IosMsg>()
+        let _ = ios_on(mut sess.app, .Mobile { msg: .Back }, move bc)
+        assert sess.app.ui.recovery_key_input.value.is_empty()
+
+        let lc = ui.Cmds.new<IosMsg>()
+        let _ = ios_on(mut sess.app, .Mobile { msg: .Logout }, move lc)
+        assert !sess.app.ui.logged_in
+        assert !sess.app.ui.demo_mode
+        assert sess.app.ui.actions.is_empty()
+
+        // Clean shutdown.
+        if std.hot.try_box_put<IosSession>(handle, move sess) is .Some(rejected) {
+            drop_session(move rejected)
+        }
+        if std.hot.try_box_into_inner<IosSession>(handle) is .Some(owned) {
+            drop_session(move owned)
+        }
+    }
+}
+
+test "iOS Keychain master key generator creates 32-byte key via PlatformBridge" {
+    provide { std.sys.Host, PlatformBridge.Mock } {
+        let kr = ios_load_or_create_master_key("default")
+        assert kr.key.is_some()
+        assert kr.backend == "ios-keychain"
+    }
+}
+
+test "iOS login screen tapping Explore Demo Mode transitions cleanly without trapping" {
+    provide { std.sys.Host, ui.WindowHost, PlatformBridge.Mock } {
+        let empty: [u8; 0] = []
+        let handle = open_session_with_host(empty)
+        assert handle != 0u64
+        let .Some(sess) = std.hot.try_box_take<IosSession>(handle) else {
+            assert false
+            return
+        }
+        assert !sess.app.ui.logged_in
+        assert !sess.app.ui.demo_mode
+
+        // First resize to iPhone portrait
+        let (rk, ra, rb, rt) = wire_pt(ui.engine.EV_RESIZE, 390.0, 844.0, 1000u64)
+        let _ = step_session_event(handle, mut sess, rk, 0u32, ra, rb, rt, 0u32, empty)
+
+        // Verify login overlay rects are reported and native field updates preserve real cleartext password
+        if std.hot.try_box_put<IosSession>(handle, move sess) is .Some(rejected) {
+            drop_session(move rejected)
+            assert false
+            return
+        }
+        let ov = IosLoginOverlay {}
+        assert plasma_ios_login_overlay(handle, mut ov) == 1u32
+        assert ov.active == 1u32 && ov.hs_w > 100.0 && ov.user_w > 100.0 && ov.pass_w > 100.0
+        let pw_raw = "P@ssw0rd!24Chars#Random9"
+        let pw_bytes: Vec<u8> = []
+        for i in 0u64..pw_raw.len() { pw_bytes.push(pw_raw.byte(i)) }
+        plasma_ios_set_login_field(handle, 2u32, pw_bytes.view_of())
+        let .Some(sess2) = std.hot.try_box_take<IosSession>(handle) else {
+            assert false
+            return
+        }
+        assert sess2.app.ui.login_password.value == pw_raw
+        sess = move sess2
+
+        // Tap "Explore Demo Mode" button
+        let demo_btn = ui.key("plasma_root")
+            .child("login_screen")
+            .child("login_card")
+            .child("actions_group")
+            .child("demo_mode_btn")
+        let btn_rect = sess.surface.rect_of(demo_btn)
+        assert btn_rect.is_some()
+        if btn_rect is .Some(br) {
+            let bx = br.x + br.w * 0.5
+            let by = br.y + br.h * 0.5
+            let (dk, da, db, dt) = wire_pt(ui.engine.EV_DOWN, bx, by, 2000u64)
+            let _ = step_session_event(handle, mut sess, dk, 0u32, da, db, dt, 0u32, empty)
+            let (uk, ua, ub, ut) = wire_pt(ui.engine.EV_UP, bx, by, 3000u64)
+            let _ = step_session_event(handle, mut sess, uk, 0u32, ua, ub, ut, 0u32, empty)
+        }
+        assert sess.app.ui.logged_in
+        assert sess.app.ui.demo_mode
+        assert !sess.app.ui.show_members
+        assert sess.app.ui.right_panel is .None
+        assert sess.app.nav.active_tab is .Chats
+        assert plasma.ui_mobile.current_route(sess.app.nav) is .Root
+
+        // Step another Tick frame after demo mode transition
+        let _ = step_session_event(handle, mut sess, ui.engine.EV_TICK, 0u32, 0i32, 0i32, 20_000_000u64, 0u32, empty)
+
+        if std.hot.try_box_put<IosSession>(handle, move sess) is .Some(rejected) {
+            drop_session(move rejected)
+        }
+        if std.hot.try_box_into_inner<IosSession>(handle) is .Some(owned) {
+            drop_session(move owned)
+        }
+    }
+}
+
+priv layer BundledCaBridge: PlatformBridge needs { std.sys.Fs } {
+    fn wake_ui(_session_handle: u64) {}
+    fn open_url(_url: [u8]) -> u64 { 1u64 }
+    fn notify(_title: [u8], _body: [u8]) -> u64 { 1u64 }
+    fn pick_file(_session_handle: u64, _room_id: [u8]) -> u64 { 1u64 }
+    fn keychain_get(_account: [u8], mut _out: [u8]) -> u64 { 0u64 }
+    fn keychain_set(_account: [u8], _hex_key: [u8]) -> u64 { 1u64 }
+    fn data_dir(mut _out: [u8]) -> u64 { 0u64 }
+    fn downloads_dir(mut _out: [u8]) -> u64 { 0u64 }
+    fn system_is_dark() -> u64 { 1u64 }
+    fn tls_roots_pem(mut out: [u8]) -> u64 {
+        let data = try { std.sys.Fs.read("ios/Plasma/cacert.pem")? } catch { _ => return 0u64 }
+        let n = data.len()
+        if out.len >= n {
+            for i in 0u64..n { out[i] = data[i] }
+        }
+        n
+    }
+}
+
+test "IosTlsRoots loads bundled ios/Plasma/cacert.pem into a valid TLS trust store without macOS Keychain" {
+    provide { std.sys.Host } {
+        provide { BundledCaBridge } {
+            provide { IosTlsRoots } {
+                let store = tls.TrustStore.system()?
+                assert store.len() >= 100u64
+            }
+        }
+    }
+}
+
+test "reconcile_visible_read_receipt enforces fail-closed VisibilityReport and clears #e2ee-dev badges cleanly" {
+    let s = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    s.mobile_mode = true
+    s.show_members = false
+    s.right_panel = .None
+    let nav = plasma.ui_mobile.MobileNavState.new(.Ios)
+    let mcmds = ui.Cmds.new<plasma.ui_mobile.MobileMsg>()
+    let _ = plasma.ui_mobile.on_mobile(mut nav, s.snapshot, .OpenConversation { room_id: "!hq_e2ee:plasma.chat" }, mut mcmds)
+    let cmds = ui.Cmds.new<plasma.ui.PlasmaMsg>()
+
+    // Confirm #e2ee-dev starts with highlight_count == 1 and $ev_e2_3 visibly mentions @grier:plasma.chat
+    let found_mention = false
+    if s.snapshot.messages_by_room.get_view("!hq_e2ee:plasma.chat") is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if msgs[i].event_id == r"$ev_e2_3" {
+                found_mention = plasma.ui.message_mentions_user(msgs[i], "@grier:plasma.chat")
+                break
+            }
+        }
+    }
+    assert found_mention
+
+    // Enter #e2ee-dev (opens with unread divider -> not cleared inside activate_room)
+    plasma.ui.on(mut s, .SelectRoom { room_id: "!hq_e2ee:plasma.chat" }, mut cmds)
+    assert s.selected_room_id == .Some("!hq_e2ee:plasma.chat")
+    assert s.active_unread_divider_id == .Some(r"$ev_e2_3")
+
+    // Fail-closed checks: unobserved layout, overlay open, backgrounded app, or scrolled up NEVER auto-read!
+    let vis_unobs = plasma.ui_mobile.compute_visibility_report_full(nav, s.snapshot, s.selected_room_id.clone(), 1u64, false, false, true, .Some(r"$ev_e2_3"))
+    assert plasma.ui_bridge.reconcile_visible_read_receipt(mut s, vis_unobs).is_none()
+
+    let vis_ov = plasma.ui_mobile.compute_visibility_report_full(nav, s.snapshot, s.selected_room_id.clone(), 1u64, true, true, true, .Some(r"$ev_e2_3"))
+    assert plasma.ui_bridge.reconcile_visible_read_receipt(mut s, vis_ov).is_none()
+
+    nav.env.app_foreground = false
+    let vis_bg = plasma.ui_mobile.compute_visibility_report_full(nav, s.snapshot, s.selected_room_id.clone(), 1u64, true, false, true, .Some(r"$ev_e2_3"))
+    assert plasma.ui_bridge.reconcile_visible_read_receipt(mut s, vis_bg).is_none()
+    nav.env.app_foreground = true
+
+    let vis_up = plasma.ui_mobile.compute_visibility_report_full(nav, s.snapshot, s.selected_room_id.clone(), 1u64, true, false, false, .Some(r"$ev_e2_3"))
+    assert plasma.ui_bridge.reconcile_visible_read_receipt(mut s, vis_up).is_none()
+    assert s.timeline_scrolled_up
+
+    // Once foreground + layout observed + no overlay + at bottom: clears room, group, space, and mention badges!
+    let vis_bot = plasma.ui_mobile.compute_visibility_report_full(nav, s.snapshot, s.selected_room_id.clone(), 1u64, true, false, true, .Some(r"$ev_e2_3"))
+    let rr_bot = plasma.ui_bridge.reconcile_visible_read_receipt(mut s, vis_bot)
+    assert rr_bot == .Some(("!hq_e2ee:plasma.chat", r"$ev_e2_3"))
+    assert !s.timeline_scrolled_up
+    assert s.active_unread_divider_id.is_none()
+    for r in s.snapshot.rooms {
+        if r.room_id == "!hq_e2ee:plasma.chat" {
+            assert r.unread_count == 0 && r.highlight_count == 0 && r.unread_divider_event_id.is_none()
+        }
+    }
+    for sp in s.snapshot.spaces {
+        if sp.space_id == "!space_hq:plasma.chat" {
+            assert sp.highlight_count == 0
+            for g in sp.groups {
+                if g.group_id == "!grp_eng:plasma.chat" {
+                    // #e2ee-dev's mention & 2 unreads cleared; only #ui-design's 1 unread remains in Engineering.
+                    assert g.highlight_count == 0 && g.unread_count == 1
+                }
+            }
+        }
+    }
+    for m in s.snapshot.mentions {
+        if m.room_id == "!hq_e2ee:plasma.chat" {
+            assert m.is_read
+        }
+    }
+}
+
+pub fn bench_mobile_ios_frame_rebuild(mut b: std.perf.Bencher) -> u64 {
+    let ui_st = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    ui_st.mobile_mode = true
+    let nav = plasma.ui_mobile.MobileNavState.new(.Ios)
+    nav.chats_stack.push(.Conversation { room_id: "!hq_general:plasma.chat" })
+    let _ = plasma.ui.switch_active_room(mut ui_st, "!hq_general:plasma.chat", true)
+    let app = IosAppState { nav: move nav, ui: move ui_st }
+    let sc = ui.Scene.open<IosMsg>(1024, 390.0, 844.0)
+    let sh = ui.FakeShell {}
+    let acc: u64 = 0u64
+    while b.step() {
+        sc.invalidate()
+        let _ = sc.step_with(app, mut sh, ui.OutlineText {}, ios_draw)
+        acc = acc.wrapping_add(1u64)
+    }
+    acc
+}

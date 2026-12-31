@@ -41,6 +41,7 @@ pub enum EngineCmd {
     BackupSessions
     RestoreRecoveryKey { recovery_key: str }
     SaveCustomRoles { room_id: str, roles: Vec<plasma.model.CustomRole> }
+    SaveRoleMembers { room_id: str, role_id: str, members: Vec<str> }
     ApplyRoleTemplate { space_id: str, template: plasma.model.SpaceRoleTemplate, include_nested_groups: bool = true, target_room_ids: Vec<str> = [] }
     SetPushLevel { room_id: str, level: plasma.model.PushLevel }
     ApplyPushLevelToScope { scope: plasma.model.NotificationScope, level: plasma.model.PushLevel }
@@ -86,6 +87,10 @@ pub enum EngineCmd {
     CreateTask { room_id: str, title: str, description: str, column: plasma.model.TaskColumn, assignee: str, tags: Vec<str>, source_event_id: Option<str> = .None }
     UpdateTask { room_id: str, task_event_id: str, column: Option<plasma.model.TaskColumn>, assignee: Option<str> }
     SavePersonalGroups { groups: Vec<plasma.model.PersonalGroup> }
+    SaveMobilePins { pins: plasma.model.MobilePins }
+    SaveConversationViews { doc: plasma.model.ConversationViewDocument }
+    SaveRecommendedView { space_id: str, rec: plasma.model.RecommendedView }
+    DeleteRecommendedView { space_id: str, rec_id: str }
     SendSticker { room_id: str, body: str, mxc_uri: str }
     MarkMentionRead { room_id: str, event_id: str }
     MarkAllMentionsRead
@@ -320,6 +325,7 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
             notice = .Some("Restored $count encrypted room key sessions")
         }
         .SaveCustomRoles { room_id, roles } => e.save_custom_roles(room_id, roles)?
+        .SaveRoleMembers { room_id, role_id, members } => e.save_role_members(room_id, role_id, members)?
         .ApplyRoleTemplate { space_id, template, include_nested_groups, target_room_ids } => {
             let _ = e.apply_role_template_to_space(space_id, template, include_nested_groups, target_room_ids)?
         }
@@ -484,6 +490,20 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
             e.save_personal_groups(groups)?
             notice = .Some("Personal collections updated")
         }
+        .SaveMobilePins { pins } => {
+            e.save_mobile_pins(pins)?
+        }
+        .SaveConversationViews { doc } => {
+            e.save_conversation_views(doc)?
+        }
+        .SaveRecommendedView { space_id, rec } => {
+            e.save_recommended_view(space_id, rec)?
+            notice = .Some("Published recommended view")
+        }
+        .DeleteRecommendedView { space_id, rec_id } => {
+            e.delete_recommended_view(space_id, rec_id)?
+            notice = .Some("Removed recommended view")
+        }
         .SendSticker { room_id, body, mxc_uri } => {
             let _ = e.send_sticker(room_id, body, mxc_uri)?
         }
@@ -569,6 +589,7 @@ pub fn run_worker_with_key(
         }
         if cmd is .Shutdown { return }
         let is_sync_cmd = cmd is .SyncNow
+        let is_bg_best_effort = cmd is .SyncNow | .SendReadReceipt { .. } | .SendTyping { .. } | .SetPresence { .. } | .FetchMedia { .. } | .FetchAvatar { .. } | .FetchDecryptedMedia { .. }
         let send_meta: Option<(u64, str)> = match cmd {
             .SendMessage { local_id, room_id, .. } => .Some((local_id, room_id.clone()))
             .SendThreadReply { local_id, room_id, .. } => .Some((local_id, room_id.clone()))
@@ -577,6 +598,7 @@ pub fn run_worker_with_key(
             .SendTextAttachment { local_id, room_id, .. } => .Some((local_id, room_id.clone()))
             _ => .None
         }
+        let had_bg_http_err = false
         let events = dispatch(mut e, cmd, timeout) catch {
             err => {
                 if err is Error.Matrix { err: plasma.matrix.Error.Api { errcode, .. } } && errcode == "M_UNKNOWN_TOKEN" {
@@ -593,6 +615,11 @@ pub fn run_worker_with_key(
                     out_tok.push(.LoggedOut)
                     out_tok.push(.Error { message: "Session expired; please sign in again." })
                     out_tok
+                } else if is_bg_best_effort && (err is Error.Matrix { err: plasma.matrix.Error.Http { .. } }) {
+                    // Transient socket/TLS reset (e.g., iOS background suspension wakeup): quietly back off & retry
+                    // instead of popping up a raw `Error.Matrix { err: Error.Http ... }` toast on app resume!
+                    had_bg_http_err = true
+                    []
                 } else {
                     let err_str = std.text.show(err)
                     if send_meta is .Some((lid, rid)) {
@@ -610,7 +637,7 @@ pub fn run_worker_with_key(
                 }
             }
         }
-        let had_err = false
+        let had_err = had_bg_http_err
         for event in move events {
             if event is .Error { .. } { had_err = true }
             if evt_tx.send(event).is_err() { return }

@@ -1,0 +1,965 @@
+namespace plasma.ios
+
+/// Combined iOS app state pairing independent `MobileNavState` with shared `PlasmaUiState`.
+pub struct IosAppState {
+    pub nav: plasma.ui_mobile.MobileNavState
+    pub ui: plasma.ui.PlasmaUiState
+}
+
+/// Unified message type for `ui.ios.Surface<IosMsg>`, scoping `MobileMsg` and legacy `PlasmaMsg` cleanly.
+pub enum IosMsg {
+    Mobile { msg: plasma.ui_mobile.MobileMsg }
+    Legacy { msg: plasma.ui.PlasmaMsg }
+}
+
+priv fn wrap_mobile(move m: plasma.ui_mobile.MobileMsg) -> IosMsg {
+    .Mobile { msg: move m }
+}
+
+priv fn wrap_legacy(move m: plasma.ui.PlasmaMsg) -> IosMsg {
+    .Legacy { msg: move m }
+}
+
+/// Zero-clone lightweight frame metadata extracted from `PlasmaUiState` (no `UiSnapshot`, `Map`, or `Vec` deep copies!).
+priv fn build_mobile_frame_meta(ui_state: plasma.ui.PlasmaUiState) -> plasma.ui_mobile.MobileFrameMeta {
+    let (staged_nm, staged_meta): (Option<str>, str) = match ui_state.staged_attachment {
+        .Some(att) => {
+            let m = att.mime.clone()
+            if att.is_image { m.push(" · Image") }
+            (.Some(att.filename.clone()), m)
+        }
+        .None => (.None, "")
+    }
+    let scroll_mode: plasma.ui_mobile.MobileScrollMode = match ui_state.scroll_req_mode {
+        .UnreadOrBottom => .UnreadOrBottom
+        .AnchorBottom => .AnchorBottom
+        .ToEvent { event_id } => .ToEvent { event_id: event_id.clone() }
+        _ => .Bottom
+    }
+    plasma.ui_mobile.MobileFrameMeta {
+        now_ms: ui_state.now_ms,
+        app_version: ui_state.app_version.clone(),
+        search_loading: ui_state.search_loading,
+        reply_to: ui_state.reply_to.clone(),
+        editing_event_id: ui_state.editing_event_id.clone(),
+        staged_attachment_name: staged_nm,
+        staged_attachment_meta: staged_meta,
+        unread_divider_id: ui_state.active_unread_divider_id.clone(),
+        unread_below_count: ui_state.unread_below_count,
+        timeline_scrolled_up: ui_state.timeline_scrolled_up,
+        flash_event_id: ui_state.flash_event_id.clone(),
+        scroll_req_gen: ui_state.scroll_req_gen,
+        scroll_mode,
+    }
+}
+
+priv fn settings_section_from_key(section: str) -> plasma.ui.SettingsSection {
+    match section {
+        "appearance" => .Appearance
+        "notifications" => .Notifications
+        "messages" => .Messages
+        "encryption" => .Encryption
+        "account" => .Account
+        "about" => .About
+        _ => .Appearance
+    }
+}
+
+priv fn space_title_in_snap(snap: plasma.model.UiSnapshot, space_id: str) -> str {
+    for sp in snap.spaces {
+        if sp.space_id == space_id { return sp.name.clone() }
+    }
+    "Space"
+}
+
+/// Authoritatively aligns shared `PlasmaUiState` selection, thread, space, and secret buffers
+/// with the active `MobileNavState` route so displayed room/thread can never drift from composer/actions.
+pub fn sync_ui_selection_to_nav(mut app: IosAppState) {
+    let route = plasma.ui_mobile.current_route(app.nav)
+
+    // Wipe sensitive recovery/backup secrets immediately whenever leaving Verification or Encryption settings.
+    let in_sensitive = match route {
+        .Verification => true
+        .SettingsSection { section } => section == "encryption"
+        _ => false
+    }
+    if !in_sensitive {
+        plasma.ui.clear_sensitive_verify_state(mut app.ui)
+    }
+
+    match route {
+        .Conversation { room_id } => {
+            if app.ui.selected_room_id != .Some(room_id.clone()) {
+                let _ = plasma.ui.switch_active_room(mut app.ui, room_id.clone(), true)
+            }
+            if app.ui.active_thread_root_id.is_some() {
+                app.ui.active_thread_root_id = .None
+            }
+            if app.ui.right_panel is .Thread { .. } {
+                app.ui.right_panel = .None
+            }
+            app.ui.workspace_view = .Chat
+        }
+        .Thread { room_id, root_event_id } => {
+            if app.ui.selected_room_id != .Some(room_id.clone()) {
+                let _ = plasma.ui.switch_active_room(mut app.ui, room_id.clone(), true)
+            }
+            app.ui.active_thread_root_id = .Some(root_event_id.clone())
+            app.ui.right_panel = .Thread { root_id: root_event_id }
+            app.ui.workspace_view = .Chat
+        }
+        .RoomInfo { room_id } => {
+            if app.ui.selected_room_id != .Some(room_id.clone()) {
+                let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+            }
+            app.ui.active_thread_root_id = .None
+            app.ui.right_panel = .RoomInfo
+            app.ui.show_members = true
+            app.ui.workspace_view = .Chat
+        }
+        .Pins { room_id } => {
+            if app.ui.selected_room_id != .Some(room_id.clone()) {
+                let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+            }
+            app.ui.active_thread_root_id = .None
+            app.ui.workspace_view = .Chat
+        }
+        .SpaceDetails { space_id } => {
+            app.ui.selected_space_id = .Some(space_id)
+            app.ui.active_thread_root_id = .None
+        }
+        .SettingsSection { section } => {
+            app.ui.settings_section = settings_section_from_key(section)
+            app.ui.workspace_view = .Settings
+            app.ui.active_thread_root_id = .None
+        }
+        .Verification => {
+            app.ui.modal = .None
+            app.ui.workspace_view = .Chat
+            app.ui.active_thread_root_id = .None
+        }
+        .Root => {
+            app.ui.active_thread_root_id = .None
+            if app.ui.right_panel is .Thread { .. } {
+                app.ui.right_panel = .None
+            }
+        }
+    }
+}
+
+/// Root declarative zero-clone frame builder for iOS using `pkg/ui_mobile` shell + shared screens.
+pub fn ios_draw(app: IosAppState, mut v: ui.View<IosMsg>) {
+    // Logged-out Login screen: keep `ui.key("plasma_root").child("login_screen")...` exact for native AutoFill overlays.
+    if !app.ui.logged_in {
+        let legacy_p = plasma.ui.palette_for(app.ui)
+        v.scope("plasma_root", wrap_legacy) { mut cv =>
+            plasma.ui.draw_login(app.ui, legacy_p, mut cv)
+        }
+        return
+    }
+
+    // Zero-clone fast path when `app.nav.env` already matches viewport dimensions (99.9% of steady-state frames!).
+    if app.nav.env.viewport_w == v.width() && app.nav.env.viewport_h == v.height() {
+        ios_draw_logged_in(app.nav, app.ui, mut v)
+    } else {
+        let env = plasma.ui_mobile.MobileEnvironment {
+            viewport_w: v.width(),
+            viewport_h: v.height(),
+            ..app.nav.env
+        }
+        let nav = plasma.ui_mobile.MobileNavState {
+            env,
+            ..app.nav.clone()
+        }
+        ios_draw_logged_in(nav, app.ui, mut v)
+    }
+}
+
+priv fn ios_draw_logged_in(
+    nav: plasma.ui_mobile.MobileNavState,
+    ui_state: plasma.ui.PlasmaUiState,
+    mut v: ui.View<IosMsg>,
+) {
+    let env = nav.env
+    let p = plasma.ui_mobile.mobile_palette_with_desat(ui_state.prefs.theme_preset, ui_state.system_is_dark, ui_state.prefs.desaturation)
+    let meta = build_mobile_frame_meta(ui_state)
+    let bp = plasma.ui_mobile.classify_mobile_breakpoint(v.width())
+    let route = plasma.ui_mobile.current_route(nav)
+    let show_bot_bar = plasma.ui_mobile.should_show_bottom_bar(nav)
+    let show_rail = plasma.ui_mobile.should_show_nav_rail(nav)
+    let top_pad = plasma.ui_mobile.effective_top_inset(env)
+    let bot_pad = if show_bot_bar { 0.0 } else { plasma.ui_mobile.effective_bottom_inset(env) }
+    let has_safe_pad = top_pad > 0.0 || bot_pad > 0.0
+
+    let root_st = v.style(ui.Style {
+        bg: if has_safe_pad { .Some(p.bg) } else { .None },
+        pad: if has_safe_pad {
+            ui.Insets { top: top_pad, bottom: bot_pad, left: env.safe_left, right: env.safe_right, specified: true }
+        } else {
+            ui.Insets {}
+        },
+    })
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let (tot_un, tot_hl) = plasma.ui_mobile.total_unread_counts(ui_state.snapshot)
+    let back_badge = if tot_hl > 0 { tot_hl } else { tot_un }
+
+    v.stack("plasma_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        if !show_rail {
+            if show_bot_bar {
+                v.col("mobile_phone_shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    draw_active_mobile_route(nav, ui_state, meta, move route.clone(), v.width(), back_badge, true, p, mut v)
+                    v.scope("m_bot_bar", wrap_mobile) { mut mv =>
+                        plasma.ui_mobile.draw_mobile_bottom_bar(nav, ui_state.snapshot, p, mut mv)
+                    }
+                }
+            } else {
+                draw_active_mobile_route(nav, ui_state, meta, move route.clone(), v.width(), back_badge, true, p, mut v)
+            }
+        } else if (bp is .TwoPane | .ThreePane) && (nav.active_tab is .Chats) {
+            // Tablet / Foldable (>= 840pt) on Chats: 4-item nav rail + 340pt Chats list + active Conversation/detail.
+            v.row("mobile_tablet_shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.scope("m_rail", wrap_mobile) { mut mv =>
+                    plasma.ui_mobile.draw_mobile_nav_rail(nav, ui_state.snapshot, p, mut mv)
+                }
+                v.col("m_list_pane", ui.Box { w: .Fixed { pt: 340.0 }, h: .Fill }) { mut v =>
+                    v.scope("m_chats_pane", wrap_mobile) { mut mv =>
+                        plasma.ui_mobile.draw_mobile_chats_root(nav, ui_state.snapshot, ui_state.prefs, ui_state.drafts_by_room, ui_state.image_ids, meta, 340.0, p, mut mv)
+                    }
+                }
+                v.rect("m_pane_div", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+                v.col("m_detail_pane", ui.Box { w: .Fill, h: .Fill, min_w: 0.0 }) { mut v =>
+                    let det_w = std.num.max<f32>(320.0, v.width() - nav.style.rail_w - 342.0)
+                    if route is .Root {
+                        if ui_state.selected_room_id.clone() is .Some(rid) {
+                            v.scope("m_conv", wrap_mobile) { mut mv =>
+                                plasma.ui_mobile.draw_mobile_conversation(rid, nav, ui_state.snapshot, ui_state.prefs, ui_state.image_ids, ui_state.composer, meta, det_w, back_badge, false, p, mut mv)
+                            }
+                        } else {
+                            let empty_bg = v.style(ui.Style { bg: .Some(p.bg) })
+                            let empty_t = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(15.0, ui.FACE_MEDIUM) })
+                            v.col("tablet_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: empty_bg }) { mut v =>
+                                v.text("l", "Select a conversation", empty_t)
+                            }
+                        }
+                    } else {
+                        draw_active_mobile_route(nav, ui_state, meta, move route.clone(), det_w, back_badge, false, p, mut v)
+                    }
+                }
+            }
+        } else {
+            // CompactRail (600..839pt) or non-Chats tab on tablet: 4-item nav rail + single main pane.
+            v.row("mobile_rail_shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.scope("m_rail", wrap_mobile) { mut mv =>
+                    plasma.ui_mobile.draw_mobile_nav_rail(nav, ui_state.snapshot, p, mut mv)
+                }
+                let pane_w = std.num.max<f32>(320.0, v.width() - nav.style.rail_w - 1.0)
+                v.col("m_main_pane", ui.Box { w: .Fill, h: .Fill, min_w: 0.0 }) { mut v =>
+                    draw_active_mobile_route(nav, ui_state, meta, move route.clone(), pane_w, back_badge, true, p, mut v)
+                }
+            }
+        }
+
+        // Overlays: new Mobile Bottom Sheets take priority, followed by legacy modals/composer sheets/context menus.
+        if nav.active_sheet is .Some(sheet) {
+            v.scope("m_sheet", wrap_mobile) { mut mv =>
+                plasma.ui_mobile.draw_mobile_sheet(nav, ui_state.snapshot, ui_state.image_ids, sheet, p, mut mv)
+            }
+        } else if !(ui_state.modal is .None) {
+            let legacy_p = plasma.ui.palette_for(ui_state)
+            v.scope("legacy_modal", wrap_legacy) { mut lv =>
+                plasma.ui.draw_modal(ui_state, legacy_p, mut lv)
+            }
+        } else if ui_state.mobile_composer_sheet {
+            let legacy_p = plasma.ui.palette_for(ui_state)
+            v.scope("legacy_csheet", wrap_legacy) { mut lv =>
+                plasma.ui.draw_mobile_composer_sheet(ui_state, legacy_p, mut lv)
+            }
+        } else if ui_state.message_context_menu is .Some(mm) {
+            let legacy_p = plasma.ui.palette_for(ui_state)
+            v.scope("legacy_mctx", wrap_legacy) { mut lv =>
+                plasma.ui.draw_message_context_menu(ui_state, mm, legacy_p, mut lv)
+            }
+        } else if ui_state.room_context_menu is .Some(rm) {
+            let legacy_p = plasma.ui.palette_for(ui_state)
+            v.scope("legacy_rctx", wrap_legacy) { mut lv =>
+                plasma.ui.draw_room_context_menu(ui_state, rm, legacy_p, mut lv)
+            }
+        }
+
+        // Toast banner (tappable to inspect full error/notice details & copy!)
+        if ui_state.toast_text is .Some(toast) {
+            let toast_wrap_st = v.style(ui.Style {
+                overlay: true,
+                blocks_input: false,
+                pad: ui.Insets.all(16.0),
+            })
+            let toast_card_st = v.style(ui.Style {
+                overlay: true,
+                bg: .Some(p.elevated),
+                pressed_bg: .Some(p.pressed_bg),
+                border_w: 1.0,
+                border: .Some(p.accent),
+                radius: 14.0,
+                pad: ui.Insets.xy(14.0, 10.0),
+            })
+            let toast_txt_st = v.style(ui.Style {
+                color: .Some(p.text_primary),
+                font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD),
+            })
+            let toast_sub_st = v.style(ui.Style {
+                color: .Some(p.text_muted),
+                font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+            })
+            let is_long = toast.len() > 56u64
+            let toast_max_w = std.num.max<f32>(240.0, v.width() - 32.0)
+            v.col("m_toast_layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, style: toast_wrap_st }) { mut v =>
+                v.scope("m_toast_sc", wrap_mobile) { mut mv =>
+                    mv.col("m_toast_card", ui.Box { w: .Hug, max_w: toast_max_w, h: .Hug, gap: 2.0, style: toast_card_st }) { mut mv =>
+                        mv.on_click(.OpenSheet { sheet: .ToastDetail { message: toast.clone() } })
+                        mv.text_box("msg", plasma.ui_mobile.mobile_ellipsize(toast, 84), .Hug, .Hug, toast_txt_st)
+                        if is_long {
+                            mv.text("tap", "Tap for full details", toast_sub_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_active_mobile_route(
+    nav: plasma.ui_mobile.MobileNavState,
+    ui_state: plasma.ui.PlasmaUiState,
+    meta: plasma.ui_mobile.MobileFrameMeta,
+    move route: plasma.ui_mobile.MobileRoute,
+    pane_w: f32,
+    back_badge: u64,
+    show_conv_back: bool,
+    p: plasma.ui_mobile.MobilePalette,
+    mut v: ui.View<IosMsg>,
+) {
+    match move route {
+        .Root => {
+            v.scope("m_root", wrap_mobile) { mut mv =>
+                plasma.ui_mobile.draw_mobile_tab_root(nav, ui_state.snapshot, ui_state.prefs, ui_state.drafts_by_room, ui_state.image_ids, meta, pane_w, p, mut mv)
+            }
+        }
+        .Conversation { room_id } => {
+            v.scope("m_conv", wrap_mobile) { mut mv =>
+                plasma.ui_mobile.draw_mobile_conversation(room_id, nav, ui_state.snapshot, ui_state.prefs, ui_state.image_ids, ui_state.composer, meta, pane_w, back_badge, show_conv_back, p, mut mv)
+            }
+        }
+        .Thread { room_id, root_event_id } => {
+            v.scope("m_thread", wrap_mobile) { mut mv =>
+                plasma.ui_mobile.draw_mobile_thread(room_id, root_event_id, nav, ui_state.snapshot, ui_state.prefs, ui_state.image_ids, ui_state.thread_composer, meta, pane_w, p, mut mv)
+            }
+        }
+        .RoomInfo { room_id } => {
+            v.scope("m_room_info", wrap_mobile) { mut mv =>
+                plasma.ui_mobile.draw_mobile_room_info(room_id, nav, ui_state.snapshot, ui_state.image_ids, p, mut mv)
+            }
+        }
+        .Pins { room_id } => {
+            v.scope("m_pins", wrap_mobile) { mut mv =>
+                plasma.ui_mobile.draw_mobile_pins(room_id, nav, ui_state.snapshot, meta, p, mut mv)
+            }
+        }
+        .SpaceDetails { space_id } => {
+            let sp_title = space_title_in_snap(ui_state.snapshot, space_id.clone())
+            let sp_view_cnt: u64 = 0
+            for cv in ui_state.snapshot.views_doc.views {
+                if cv.space_ids.contains(space_id) { sp_view_cnt += 1u64 }
+            }
+            let rec_cnt: u64 = match ui_state.snapshot.recommended_views_by_space.get_view(space_id) {
+                .Some(rs) => rs.len()
+                .None => 0u64
+            }
+            let bar_st = v.style(ui.Style {
+                bg: .Some(p.elevated),
+                border_w: 1.0,
+                border: .Some(p.border),
+                pad: ui.Insets.xy(16.0, 10.0),
+            })
+            let bar_lbl_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD) })
+            let bar_sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+            let pill_st = v.style(ui.Style {
+                bg: .Some(if sp_view_cnt > 0 { p.accent_tint } else { p.surface }),
+                pressed_bg: .Some(p.pressed_bg),
+                border_w: 1.0,
+                border: .Some(if sp_view_cnt > 0 { p.accent } else { p.border }),
+                corners: .Capsule,
+                radius: 14.0,
+                pad: ui.Insets.xy(12.0, 6.0),
+            })
+            let pill_txt = v.style(ui.Style {
+                color: .Some(if sp_view_cnt > 0 { p.accent } else { p.text_secondary }),
+                font: ui.Font.sized(12.5, ui.FACE_BOLD),
+            })
+            v.col("m_space_details_screen", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.scope("hdr", wrap_mobile) { mut mv =>
+                    plasma.ui_mobile.draw_mobile_pushed_header("sd_hdr", sp_title, "Space overview", nav, back_badge, p, mut mv)
+                }
+                v.scope("sp_view_bar", wrap_mobile) { mut mv =>
+                    mv.col("bars", ui.Box { w: .Fill, gap: 0.0 }) { mut mv =>
+                        mv.row("bar", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: bar_st }) { mut mv =>
+                            mv.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut mv =>
+                                mv.text("t", "Views", bar_lbl_st)
+                                mv.text("s", if sp_view_cnt == 0 { "Include all joined channels of this Space in a View" } else if sp_view_cnt == 1 { "Included in 1 View" } else { "Included in ${sp_view_cnt} Views" }, bar_sub_st)
+                            }
+                            mv.row("btn", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: pill_st }) { mut mv =>
+                                mv.on_click(.OpenSheet { sheet: .AddToView { target_id: space_id.clone(), is_space: true } })
+                                mv.text("l", "Add to View", pill_txt)
+                            }
+                        }
+                        if rec_cnt > 0 {
+                            mv.row("rec_bar", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: bar_st }) { mut mv =>
+                                mv.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut mv =>
+                                    mv.text("t", "Recommended Views", bar_lbl_st)
+                                    mv.text("s", "${rec_cnt} curated starter Views from this Space", bar_sub_st)
+                                }
+                                mv.row("rbtn", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: pill_st }) { mut mv =>
+                                    mv.on_click(.OpenSheet { sheet: .RecommendedViews { space_id: space_id.clone() } })
+                                    mv.text("l", "Browse", pill_txt)
+                                }
+                            }
+                        }
+                    }
+                }
+                let legacy_p = plasma.ui.palette_for(ui_state)
+                v.scope("workspace", wrap_legacy) { mut lv =>
+                    plasma.ui.draw_space_home_view(ui_state, legacy_p, mut lv)
+                }
+            }
+        }
+        .SettingsSection { section } => {
+            v.scope("m_settings", wrap_mobile) { mut mv =>
+                plasma.ui_mobile.draw_mobile_settings_section(section, nav, ui_state.snapshot, ui_state.prefs, meta, p, mut mv)
+            }
+        }
+        .Verification => {
+            let legacy_p = plasma.ui.palette_for(ui_state)
+            v.col("m_verify_screen", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.scope("hdr", wrap_mobile) { mut mv =>
+                    plasma.ui_mobile.draw_mobile_pushed_header("vr_hdr", "Device Verification", "Cross-signing & E2EE", nav, 0u64, p, mut mv)
+                }
+                v.scope("workspace", wrap_legacy) { mut lv =>
+                    plasma.ui.draw_security_studio(ui_state, legacy_p, mut lv)
+                }
+            }
+        }
+    }
+}
+
+priv fn dispatch_legacy(mut app: IosAppState, move lmsg: plasma.ui.PlasmaMsg, mut cmds: ui.Cmds<IosMsg>) {
+    let lc = ui.Cmds.new<plasma.ui.PlasmaMsg>()
+    plasma.ui.on(mut app.ui, move lmsg, mut lc)
+    lc.drain { move eff =>
+        cmds.push(eff.map(wrap_legacy))
+    }
+}
+
+priv fn apply_mobile_effects(
+    mut app: IosAppState,
+    move effects: Vec<plasma.ui_mobile.MobileEffect>,
+    mut cmds: ui.Cmds<IosMsg>,
+) {
+    for eff in move effects {
+        match move eff {
+            .SelectRoom { room_id } => {
+                let _ = plasma.ui.switch_active_room(mut app.ui, room_id.clone(), true)
+                app.ui.workspace_view = .Chat
+                app.ui.compact_show_sidebar = false
+                app.ui.actions.push(.SelectRoom { room_id })
+            }
+            .OpenThread { room_id, root_event_id } => {
+                if app.ui.selected_room_id != .Some(room_id.clone()) {
+                    let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+                }
+                dispatch_legacy(mut app, .OpenThread { root_event_id }, mut cmds)
+            }
+            .CloseThread => {
+                dispatch_legacy(mut app, .CloseThread, mut cmds)
+            }
+            .OpenRoomInfo { room_id } => {
+                if app.ui.selected_room_id != .Some(room_id.clone()) {
+                    let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+                }
+                app.ui.right_panel = .RoomInfo
+                app.ui.show_members = true
+            }
+            .OpenPins { room_id } => {
+                if app.ui.selected_room_id != .Some(room_id.clone()) {
+                    let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+                }
+                app.ui.modal = .None
+            }
+            .OpenCreateRoom { space_id } => {
+                // Explicitly update selected_space_id (including .None from AllChats!) so stale Space context never leaks.
+                app.ui.selected_space_id = space_id
+                dispatch_legacy(mut app, .OpenCreateRoom, mut cmds)
+            }
+            .OpenCreateSpace => {
+                dispatch_legacy(mut app, .OpenCreateSpace, mut cmds)
+            }
+            .MarkRoomRead { room_id } => {
+                dispatch_legacy(mut app, .ContextMarkRoomRead { room_id }, mut cmds)
+            }
+            .ToggleRoomMute { room_id } => {
+                let is_muted = false
+                for r in app.ui.snapshot.rooms {
+                    if r.room_id == room_id {
+                        is_muted = r.push_level is .Muted
+                        break
+                    }
+                }
+                let next_lvl: plasma.model.PushLevel = if is_muted { .All } else { .Muted }
+                dispatch_legacy(mut app, .SetRoomPushLevel { room_id, level: next_lvl }, mut cmds)
+            }
+            .LeaveRoom { room_id } => {
+                // Mobile already confirmed inside `.ConfirmLeaveRoom` bottom sheet -> emit `.LeaveRoom` directly!
+                app.ui.actions.push(.LeaveRoom { room_id })
+                app.ui.toast_text = .Some("Leaving room...")
+            }
+            .AcceptInvite { room_id } => {
+                dispatch_legacy(mut app, .AcceptInvite { room_id }, mut cmds)
+            }
+            .DeclineInvite { room_id } => {
+                dispatch_legacy(mut app, .DeclineInvite { room_id }, mut cmds)
+            }
+            .JumpToMention { room_id, event_id, space_id, group_id } => {
+                dispatch_legacy(mut app, .JumpToMention { room_id, event_id, space_id, group_id }, mut cmds)
+            }
+            .JumpToSearchHit { room_id, event_id } => {
+                // Pure jump without `MarkMentionRead` and without premature read receipt!
+                let _ = plasma.ui.switch_active_room(mut app.ui, room_id.clone(), true)
+                app.ui.workspace_view = .Chat
+                app.ui.scroll_req_gen += 1u64
+                app.ui.scroll_req_mode = .ToEvent { event_id: event_id.clone() }
+                app.ui.flash_event_id = .Some(event_id.clone())
+                app.ui.flash_until_ms = app.ui.now_ms + 2400
+                // Request server context if event isn't loaded locally yet.
+                let found_local = false
+                if app.ui.snapshot.messages_by_room.get_view(room_id) is .Some(msgs) {
+                    for i in 0..msgs.len() {
+                        if msgs[i].event_id == event_id {
+                            found_local = true
+                            break
+                        }
+                    }
+                }
+                if !found_local && !app.ui.demo_mode {
+                    app.ui.actions.push(.LoadEventContext { room_id, event_id })
+                }
+            }
+            .MarkAllMentionsRead => {
+                dispatch_legacy(mut app, .MarkAllMentionsRead, mut cmds)
+            }
+            .SearchMessages { query } => {
+                app.ui.search_query_field.set(query)
+                dispatch_legacy(mut app, .SubmitSearch, mut cmds)
+            }
+            .SearchDirectory { query } => {
+                app.ui.directory_query_field.set(query)
+                dispatch_legacy(mut app, .SubmitDirectorySearch, mut cmds)
+            }
+            .JoinPublicRoom { room_id_or_alias, join_rule } => {
+                dispatch_legacy(mut app, .JoinOrKnockDirectoryRoom { room_id: room_id_or_alias.clone(), alias: .Some(room_id_or_alias), join_rule }, mut cmds)
+            }
+            .SetThemePreset { preset } => {
+                dispatch_legacy(mut app, .SetThemePreset { preset }, mut cmds)
+            }
+            .OpenSettingsSection { section } => {
+                app.ui.settings_section = settings_section_from_key(section)
+                app.ui.workspace_view = .Settings
+            }
+            .OpenVerification => {
+                app.ui.modal = .None
+                app.ui.workspace_view = .Chat
+            }
+            .Logout => {
+                // Demo logout resets UI locally and NEVER touches the real Matrix worker!
+                let was_demo = app.ui.demo_mode
+                let prev_env = app.nav.env
+                let prev_plat = app.nav.style.platform
+                plasma.ui.clear_sensitive_verify_state(mut app.ui)
+                plasma.ui_bridge.reset_ui_for_logout(mut app.ui)
+                app.nav = plasma.ui_mobile.MobileNavState.new(prev_plat)
+                app.nav.env = prev_env
+                if !was_demo {
+                    app.ui.actions.push(.Logout)
+                }
+            }
+            // Phase 2 Settings effects
+            .AdjustFontSize { delta } => {
+                dispatch_legacy(mut app, .AdjustFontSize { delta }, mut cmds)
+            }
+            .SetTextDensity { density } => {
+                dispatch_legacy(mut app, .SetTextDensity { density }, mut cmds)
+            }
+            .ResetTextPrefs => {
+                dispatch_legacy(mut app, .ResetTextPrefs, mut cmds)
+            }
+            .ToggleShapedStatusDots => {
+                dispatch_legacy(mut app, .ToggleShapedStatusDots, mut cmds)
+            }
+            .SetDesaturation { amount } => {
+                dispatch_legacy(mut app, .SetDesaturation { amount }, mut cmds)
+            }
+            .SetDefaultPushLevel { scope, level } => {
+                dispatch_legacy(mut app, .SetDefaultPushLevel { scope, level }, mut cmds)
+            }
+            .ApplyDefaultPushLevel { scope } => {
+                dispatch_legacy(mut app, .ApplyDefaultPushToAll { scope }, mut cmds)
+            }
+            .ToggleDnd => {
+                dispatch_legacy(mut app, .ToggleDnd, mut cmds)
+            }
+            .ToggleSpellcheck => {
+                dispatch_legacy(mut app, .ToggleSpellcheck, mut cmds)
+            }
+            .ToggleClickableUrls => {
+                dispatch_legacy(mut app, .ToggleClickableUrls, mut cmds)
+            }
+            .ToggleLinkPreviews => {
+                dispatch_legacy(mut app, .ToggleLinkPreviews, mut cmds)
+            }
+            .ToggleLinkPreviewComposer => {
+                dispatch_legacy(mut app, .ToggleLinkPreviewComposer, mut cmds)
+            }
+            .ToggleLinkPreviewAutoFetch => {
+                dispatch_legacy(mut app, .ToggleLinkPreviewAutoFetch, mut cmds)
+            }
+            .ToggleHideRoomPreviews => {
+                dispatch_legacy(mut app, .ToggleHideRoomPreviews, mut cmds)
+            }
+            // Phase 2 Conversation, Composer, Thread, Room Info & Pins effects
+            .ComposerChanged(ch) => {
+                dispatch_legacy(mut app, .ComposerChanged(move ch), mut cmds)
+            }
+            .SendComposer => {
+                let has_staged = app.ui.staged_attachment.is_some()
+                let has_draft = !app.ui.composer.value.trim().is_empty()
+                if has_staged && !has_draft && app.ui.editing_event_id.is_none() {
+                    dispatch_legacy(mut app, .SendStagedAttachment, mut cmds)
+                } else {
+                    dispatch_legacy(mut app, .SendComposer, mut cmds)
+                }
+                cmds.focus(ui.Id.none())
+            }
+            .ThreadComposerChanged(ch) => {
+                dispatch_legacy(mut app, .ThreadComposerChanged(move ch), mut cmds)
+            }
+            .SendThreadReply => {
+                dispatch_legacy(mut app, .SendThreadReply, mut cmds)
+                cmds.focus(ui.Id.none())
+            }
+            .CancelComposeContext => {
+                dispatch_legacy(mut app, .CancelComposeContext, mut cmds)
+            }
+            .ClearStagedAttachment => {
+                dispatch_legacy(mut app, .ClearStagedAttachment, mut cmds)
+            }
+            .TriggerPickAttachment { room_id } => {
+                if app.ui.selected_room_id != .Some(room_id.clone()) {
+                    let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+                }
+                dispatch_legacy(mut app, .PickAttachmentFile, mut cmds)
+            }
+            .TriggerCreatePoll { room_id } => {
+                if app.ui.selected_room_id != .Some(room_id.clone()) {
+                    let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+                }
+                dispatch_legacy(mut app, .OpenCreatePoll, mut cmds)
+            }
+            .TriggerCreateEvent { room_id } => {
+                dispatch_legacy(mut app, .OpenCreateEvent { room_id }, mut cmds)
+            }
+            .StartReply { room_id, event_id } => {
+                if app.ui.selected_room_id != .Some(room_id.clone()) {
+                    let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+                }
+                dispatch_legacy(mut app, .StartReply { event_id }, mut cmds)
+            }
+            .StartEdit { room_id, event_id } => {
+                if app.ui.selected_room_id != .Some(room_id.clone()) {
+                    let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+                }
+                dispatch_legacy(mut app, .StartEdit { event_id }, mut cmds)
+            }
+            .ToggleReaction { room_id, event_id, emoji } => {
+                if app.ui.selected_room_id != .Some(room_id.clone()) {
+                    let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+                }
+                dispatch_legacy(mut app, .ToggleReaction { event_id, key: emoji }, mut cmds)
+            }
+            .CopyMessage { body } => {
+                dispatch_legacy(mut app, .CopyText { text: body }, mut cmds)
+            }
+            .TogglePinMessage { room_id, event_id } => {
+                if app.ui.selected_room_id != .Some(room_id.clone()) {
+                    let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+                }
+                dispatch_legacy(mut app, .TogglePinEvent { event_id }, mut cmds)
+            }
+            .DeleteMessage { room_id, event_id } => {
+                // Mobile already confirmed inside `.ConfirmDeleteMessage` bottom sheet!
+                if app.ui.selected_room_id != .Some(room_id.clone()) {
+                    let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+                }
+                dispatch_legacy(mut app, .RequestDeleteMessage { event_id }, mut cmds)
+                dispatch_legacy(mut app, .ConfirmDeleteMessage, mut cmds)
+            }
+            .OpenImageLightbox { mxc_uri, filename } => {
+                let matched_ev: Option<str> = .None
+                if app.ui.selected_room_id.clone() is .Some(rid) {
+                    if app.ui.snapshot.messages_by_room.get_view(rid) is .Some(msgs) {
+                        for i in 0..msgs.len() {
+                            if msgs[i].media is .Some(mi) && mi.url == mxc_uri {
+                                matched_ev = .Some(msgs[i].event_id.clone())
+                                break
+                            }
+                        }
+                    }
+                }
+                if matched_ev is .Some(ev_id) {
+                    dispatch_legacy(mut app, .OpenImageLightbox { event_id: ev_id }, mut cmds)
+                } else {
+                    app.ui.modal = .ImageLightbox { mxc_uri, filename, w: 0u32, h: 0u32, event_id: "" }
+                }
+            }
+            .OpenUrl { url } => {
+                dispatch_legacy(mut app, .OpenExternalUrl { url }, mut cmds)
+            }
+            .JumpToEvent { room_id, event_id } => {
+                dispatch_legacy(mut app, .JumpToEvent { room_id, event_id }, mut cmds)
+            }
+            .JumpToLatest => {
+                dispatch_legacy(mut app, .JumpToLatest, mut cmds)
+            }
+            .LoadOlder { room_id } => {
+                if app.ui.selected_room_id != .Some(room_id.clone()) {
+                    let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+                }
+                dispatch_legacy(mut app, .LoadOlder, mut cmds)
+            }
+            .SetRoomPushLevel { room_id, level } => {
+                dispatch_legacy(mut app, .SetRoomPushLevel { room_id, level }, mut cmds)
+            }
+            .TriggerInviteMember { room_id } => {
+                dispatch_legacy(mut app, .ContextOpenInvite { room_id }, mut cmds)
+            }
+            .StartDirectMessage { user_id } => {
+                dispatch_legacy(mut app, .StartDirectChat { user_id }, mut cmds)
+            }
+            .ToggleTargetInView { view_id, target_id, is_space } => {
+                dispatch_legacy(mut app, .ToggleTargetInView { view_id, target_id, is_space }, mut cmds)
+            }
+            .CreateView { name, icon, initial_target_id, initial_is_space } => {
+                let sp_ids: Vec<str> = []
+                let rm_ids: Vec<str> = []
+                if initial_target_id is .Some(tid) {
+                    if initial_is_space { sp_ids.push(tid) } else { rm_ids.push(tid) }
+                }
+                let new_id = plasma.model.generate_view_id(name, app.ui.snapshot.views_doc.views.view_of())
+                let next_doc = plasma.model.create_conversation_view(
+                    app.ui.snapshot.views_doc,
+                    new_id.clone(),
+                    name,
+                    icon,
+                    sp_ids.view_of(),
+                    rm_ids.view_of(),
+                )
+                if next_doc.views.len() > app.ui.snapshot.views_doc.views.len() {
+                    app.ui.snapshot.views_doc = next_doc.clone()
+                    app.ui.snapshot.resolved_views = plasma.model.resolve_all_conversation_views(
+                        app.ui.snapshot.views_doc,
+                        app.ui.snapshot.spaces.view_of(),
+                        app.ui.snapshot.rooms.view_of(),
+                    )
+                    app.ui.actions.push(.SaveConversationViews { doc: move next_doc })
+                    app.nav.chat_scope = .View { view_id: new_id }
+                    app.nav.chat_filter = .All
+                    app.nav.active_tab = .Chats
+                    app.nav.chats_stack.clear()
+                    app.ui.toast_text = .Some("View created")
+                }
+            }
+            .UpdateViewMeta { view_id, name, icon } => {
+                let cur_opt: Option<plasma.model.ConversationView> = .None
+                for cv in app.ui.snapshot.views_doc.views {
+                    if cv.id == view_id { cur_opt = .Some(cv.clone()); break }
+                }
+                if cur_opt is .Some(cur) {
+                    let updated = plasma.model.ConversationView {
+                        name,
+                        icon,
+                        ..cur
+                    }
+                    let next_doc = plasma.model.update_conversation_view(app.ui.snapshot.views_doc, updated)
+                    app.ui.snapshot.views_doc = next_doc.clone()
+                    app.ui.snapshot.resolved_views = plasma.model.resolve_all_conversation_views(
+                        app.ui.snapshot.views_doc,
+                        app.ui.snapshot.spaces.view_of(),
+                        app.ui.snapshot.rooms.view_of(),
+                    )
+                    app.ui.actions.push(.SaveConversationViews { doc: move next_doc })
+                    app.ui.toast_text = .Some("View updated")
+                }
+            }
+            .DeleteView { view_id } => {
+                dispatch_legacy(mut app, .DeleteView { view_id }, mut cmds)
+            }
+            .ReorderView { view_id, delta } => {
+                dispatch_legacy(mut app, .ReorderView { view_id, delta }, mut cmds)
+            }
+            .AdoptRecommendedView { space_id, rec_id } => {
+                let before_len = app.ui.snapshot.views_doc.views.len()
+                dispatch_legacy(mut app, .AdoptRecommendedView { space_id, rec_id }, mut cmds)
+                if app.ui.snapshot.views_doc.views.len() > before_len {
+                    let adopted_id = app.ui.snapshot.views_doc.views[app.ui.snapshot.views_doc.views.len() - 1].id.clone()
+                    app.nav.chat_scope = .View { view_id: adopted_id }
+                    app.nav.chat_filter = .All
+                    app.nav.active_tab = .Chats
+                    app.nav.chats_stack.clear()
+                }
+            }
+            .JoinRecommendedRemaining { space_id, rec_id } => {
+                dispatch_legacy(mut app, .JoinRecommendedRemaining { space_id, rec_id }, mut cmds)
+            }
+            .PickAutocomplete { is_thread, insert_text } => {
+                if is_thread {
+                    let next_v = plasma.ui_core.apply_autocomplete_insert(app.ui.thread_composer.value, insert_text)
+                    app.ui.thread_composer.set_multiline(next_v)
+                } else {
+                    let next_v = plasma.ui_core.apply_autocomplete_insert(app.ui.composer.value, insert_text)
+                    app.ui.composer.set_multiline(next_v)
+                    app.ui.show_autocomplete = false
+                    app.ui.autocomplete_items = []
+                    app.ui.autocomplete_selected_ix = 0
+                }
+            }
+            .ToggleRoleMentionable { room_id, role_id } => {
+                dispatch_legacy(mut app, .ToggleRoleMentionable { room_id, role_id }, mut cmds)
+            }
+            .ToggleRoleMember { room_id, role_id, user_id } => {
+                dispatch_legacy(mut app, .ToggleRoleMember { room_id, role_id, user_id }, mut cmds)
+            }
+            .CreateMentionableRole { room_id, name } => {
+                dispatch_legacy(mut app, .CreateMentionableRole { room_id, name }, mut cmds)
+            }
+        }
+    }
+}
+
+priv fn dispatch_mobile(mut app: IosAppState, move mmsg: plasma.ui_mobile.MobileMsg, mut cmds: ui.Cmds<IosMsg>) {
+    let mc = ui.Cmds.new<plasma.ui_mobile.MobileMsg>()
+    let effects = plasma.ui_mobile.on_mobile(mut app.nav, app.ui.snapshot, move mmsg, mut mc)
+    mc.drain { move eff =>
+        cmds.push(eff.map(wrap_mobile))
+    }
+    apply_mobile_effects(mut app, move effects, mut cmds)
+    sync_ui_selection_to_nav(mut app)
+}
+
+/// Root message reducer for iOS combining `pkg/ui_mobile` navigation with legacy shared reducers.
+pub fn ios_on(
+    mut app: IosAppState,
+    move msg: IosMsg,
+    move cmds: ui.Cmds<IosMsg>,
+) -> ui.Cmds<IosMsg> {
+    match move msg {
+        .Mobile { msg: mmsg } => {
+            dispatch_mobile(mut app, move mmsg, mut cmds)
+        }
+        .Legacy { msg: lmsg } => {
+            // Intercept navigation actions originating inside adapted legacy screens so `MobileNavState` stays authoritative.
+            match lmsg {
+                .ToggleCompactSidebar | .MobileOpenChatsTab => {
+                    dispatch_mobile(mut app, .Back, mut cmds)
+                    return move cmds
+                }
+                .CloseThread => {
+                    dispatch_mobile(mut app, .Back, mut cmds)
+                    return move cmds
+                }
+                .OpenThread { root_event_id } => {
+                    if app.ui.selected_room_id.clone() is .Some(rid) {
+                        dispatch_mobile(mut app, .OpenThread { room_id: rid, root_event_id: root_event_id.clone() }, mut cmds)
+                        return move cmds
+                    }
+                }
+                .ToggleRoomInfo => {
+                    if plasma.ui_mobile.current_route(app.nav) is .RoomInfo { .. } {
+                        dispatch_mobile(mut app, .Back, mut cmds)
+                    } else if app.ui.selected_room_id.clone() is .Some(rid) {
+                        dispatch_mobile(mut app, .OpenRoomInfo { room_id: rid }, mut cmds)
+                    }
+                    return move cmds
+                }
+                .OpenPins => {
+                    if app.ui.selected_room_id.clone() is .Some(rid) {
+                        dispatch_mobile(mut app, .OpenPins { room_id: rid }, mut cmds)
+                        return move cmds
+                    }
+                }
+                .SelectGroup { space_id, .. } => {
+                    dispatch_mobile(mut app, .SetChatScope { scope: .Space { space_id: space_id.clone() } }, mut cmds)
+                    return move cmds
+                }
+                .SetWorkspaceView { view } => {
+                    match view {
+                        .Chat => {
+                            if plasma.ui_mobile.current_route(app.nav) is .SettingsSection { .. } | .SpaceDetails { .. } | .Verification {
+                                dispatch_mobile(mut app, .Back, mut cmds)
+                                return move cmds
+                            }
+                        }
+                        .Search => {
+                            dispatch_mobile(mut app, .SelectTab { tab: .Search }, mut cmds)
+                            return move cmds
+                        }
+                        .Explore => {
+                            dispatch_mobile(mut app, .SelectTab { tab: .Search }, mut cmds)
+                            dispatch_mobile(mut app, .SetSearchMode { mode: .Explore }, mut cmds)
+                            return move cmds
+                        }
+                        .Settings => {
+                            dispatch_mobile(mut app, .SelectTab { tab: .You }, mut cmds)
+                            return move cmds
+                        }
+                        .SpaceHome => {
+                            if app.ui.selected_space_id.clone() is .Some(sid) {
+                                dispatch_mobile(mut app, .OpenSpaceDetails { space_id: sid }, mut cmds)
+                                return move cmds
+                            }
+                        }
+                    }
+                }
+                .JumpToEvent { room_id, event_id } => {
+                    let target_rid = room_id.clone()
+                    let target_ev = event_id.clone()
+                    dispatch_mobile(mut app, .JumpToEvent { room_id: target_rid, event_id: target_ev }, mut cmds)
+                    return move cmds
+                }
+                .EnterDemoMode => {
+                    dispatch_legacy(mut app, .EnterDemoMode, mut cmds)
+                    app.nav.active_tab = .Chats
+                    app.nav.chats_stack.clear()
+                    app.nav.chat_scope = .AllChats
+                    app.nav.chat_filter = .All
+                    plasma.ui_mobile.reconcile_mobile_nav(mut app.nav, app.ui.snapshot)
+                    sync_ui_selection_to_nav(mut app)
+                    return move cmds
+                }
+                .Logout => {
+                    dispatch_mobile(mut app, .Logout, mut cmds)
+                    return move cmds
+                }
+                _ => {}
+            }
+            dispatch_legacy(mut app, move lmsg, mut cmds)
+            sync_ui_selection_to_nav(mut app)
+        }
+    }
+    move cmds
+}

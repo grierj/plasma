@@ -55,16 +55,10 @@ pub fn draw_rail(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) 
     })
 
     let in_chat = s.workspace_view is .Chat
-    let home_active = in_chat && (s.selected_space_id is .None)
+    let home_active = in_chat && (s.selected_space_id is .None) && (s.active_view_id is .None)
     let (dm_unreads, dm_highlights) = total_dm_unreads(s.snapshot)
     let has_invites = !s.snapshot.invites.is_empty()
     let fav_group_unreads: u64 = 0
-    let resolved_favs = plasma.model.resolve_favorite_groups(s.snapshot.favorite_groups.view_of(), s.snapshot.spaces.view_of())
-    for rf in resolved_favs {
-        if !rf.group.muted {
-            fav_group_unreads += rf.group.unread_count + rf.group.highlight_count
-        }
-    }
     let unread_mentions: u64 = 0
     for m in s.snapshot.mentions {
         if !m.is_read { unread_mentions += 1 }
@@ -198,8 +192,116 @@ pub fn draw_rail(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) 
         // Hairline separator
         v.rect("rail_sep", ui.Box { w: .Fixed { pt: SPACE_32 }, h: .Fixed { pt: 1.0 }, style: div_st })
 
-        // Scrollable Space icons + Explore & Search navigation
-        v.scroll("spaces_scroll", ui.Box { w: .Fill, h: .Fill, gap: SPACE_8, align: .Center }) { mut v =>
+        // Scrollable Views + Spaces + Explore & Search navigation
+        let spaces_scroll_st = v.style(ui.Style {
+            overscroll: if s.mobile_mode { .Stretch } else { .None },
+        })
+        let new_view_st = v.style(ui.Style {
+            bg: .Some(p.elevated_bg),
+            hover_bg: .Some(p.accent_tint),
+            pressed_bg: .Some(p.accent),
+            border_w: 1.0,
+            border: .Some(p.border),
+            radius: R_SQUIRCLE,
+            squircle: true,
+        })
+        let new_view_txt = v.style(ui.Style {
+            color: .Some(p.accent),
+            font: ui.Font.aligned(TYPE_HEADER, ui.FACE_BOLD, .Center),
+            text_align: .Some(.Center),
+        })
+        let view_marker_st = v.style(ui.Style {
+            bg: .Some(p.accent),
+            border_w: 1.5,
+            border: .Some(p.rail_bg),
+            corners: .Circle,
+            radius: 5.0,
+        })
+        v.scroll("spaces_scroll", ui.Box { w: .Fill, h: .Fill, gap: SPACE_8, align: .Center, style: spaces_scroll_st }) { mut v =>
+            // User-owned Conversation Views (`dev.plasmahq.views`)
+            for vi in 0..s.snapshot.resolved_views.len() {
+                let rv = s.snapshot.resolved_views[vi]
+                let cv = rv.view
+                let is_v_active = in_chat && match s.active_view_id {
+                    .Some(avid) => avid == cv.id
+                    .None => false
+                }
+                let (v_av_mxc, v_glyph, v_rgb) = plasma.model.resolve_view_icon_display(
+                    cv,
+                    s.snapshot.spaces.view_of(),
+                    s.snapshot.rooms.view_of(),
+                )
+                let v_accent = color_hex(v_rgb, 1.0)
+                let v_img = lookup_image(s, v_av_mxc)
+                let v_sq_st = v.style(ui.Style {
+                    bg: if v_img is .Some(_) { .None } else { .Some(if is_v_active { v_accent } else { p.elevated_bg }) },
+                    hover_bg: if v_img is .Some(_) { .None } else { .Some(if is_v_active { v_accent } else { p.hover_bg }) },
+                    pressed_bg: if v_img is .Some(_) { .None } else { .Some(v_accent) },
+                    border_w: if is_v_active { 2.0 } else if v_img is .Some(_) { 0.0 } else { 1.0 },
+                    border: .Some(if is_v_active { p.accent } else { p.border }),
+                    radius: avatar_radius(btn_sz),
+                    squircle: v_img.is_none(),
+                    clip_children: v_img.is_some(),
+                })
+                let edit_vid = cv.id.clone()
+                v.row_at("view_row", vi, ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fixed { pt: btn_sz }, align: .Center }) { mut v =>
+                    v.col("ind", ui.Box { w: .Fixed { pt: side_pad }, h: .Fill, align: .Start, justify: .Center }) { mut v =>
+                        if is_v_active {
+                            v.rect("pill", ui.Box { w: .Fixed { pt: SPACE_4 }, h: .Fixed { pt: SPACE_24 }, style: active_pill_st })
+                        } else if rv.unread_count > 0 {
+                            v.rect("dot", ui.Box { w: .Fixed { pt: SPACE_4 }, h: .Fixed { pt: SPACE_8 }, style: unread_dot_st })
+                        } else {
+                            v.spacer("sp", .Fixed { pt: SPACE_4 }, .Fixed { pt: SPACE_4 })
+                        }
+                    }
+                    v.stack("vq_wrap", ui.Box { w: .Fixed { pt: btn_sz }, h: .Fixed { pt: btn_sz } }) { mut v =>
+                        v.col("vq_btn", ui.Box { w: .Fixed { pt: btn_sz }, h: .Fixed { pt: btn_sz }, align: .Center, justify: .Center, style: v_sq_st }) { mut v =>
+                            v.on_click(.SelectView { view_id: cv.id.clone() })
+                            if v_img is .Some(img_id) {
+                                v.image("avatar", ui.Size { w: btn_sz, h: btn_sz }, img_id)
+                            } else if is_v_active {
+                                let v_mono_st = v.style(ui.Style {
+                                    color: .Some(contrast_ink_for(v_accent)),
+                                    font: ui.Font.aligned(TYPE_BODY, ui.FACE_BOLD, .Center),
+                                    text_align: .Some(.Center),
+                                })
+                                v.text("mono", v_glyph, v_mono_st)
+                            } else {
+                                v.text("mono", v_glyph, monogram_idle_st)
+                            }
+                        }
+                        // Subtle bottom-left marker so inherited icons stay distinguishable from raw Spaces
+                        v.col("vm_pos", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End }) { mut v =>
+                            v.rect("vm", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: view_marker_st })
+                        }
+                        if rv.highlight_count > 0 {
+                            v.col("badge_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                                v.row("badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: badge_pill_st }) { mut v =>
+                                    v.text("cnt", format_unread(rv.highlight_count), badge_txt_st)
+                                }
+                            }
+                        }
+                    }
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { button: .Right, .. } => .Send(.OpenEditView { view_id: edit_vid.clone() })
+                            _ => .Pass
+                        }
+                    }
+                    v.spacer("r", .Fixed { pt: side_pad }, .Fixed { pt: SPACE_4 })
+                }
+            }
+
+            // `+` New View button
+            v.row("new_view_slot", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fixed { pt: btn_sz }, align: .Center, justify: .Center }) { mut v =>
+                v.col("new_view_btn", ui.Box { w: .Fixed { pt: btn_sz }, h: .Fixed { pt: btn_sz }, align: .Center, justify: .Center, style: new_view_st }) { mut v =>
+                    v.on_click(.OpenNewView { initial_target_id: .None, initial_is_space: false })
+                    v.text("pl", "+", new_view_txt)
+                }
+            }
+
+            v.rect("views_spaces_sep", ui.Box { w: .Fixed { pt: SPACE_32 }, h: .Fixed { pt: 1.0 }, style: div_st })
+
             for i in 0..s.snapshot.spaces.len() {
                 let sp = s.snapshot.spaces[i]
                 let is_active = in_chat && match s.selected_space_id {

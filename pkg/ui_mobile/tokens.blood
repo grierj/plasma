@@ -1,0 +1,662 @@
+namespace plasma.ui_mobile
+
+/// Target mobile operating system controlling small platform-native HIG vs. Material 3 conventions.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MobilePlatform {
+    Ios
+    Android
+}
+
+/// Adaptive window-width classes aligned with Apple iPadOS & Android Material 3 window classes.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MobileBreakpoint {
+    /// `< 600pt/dp`: Single screen with bottom 4-tab bar on root destinations.
+    Phone
+    /// `600..839pt/dp`: Compact navigation rail + single detail pane with constrained prose width.
+    CompactRail
+    /// `840..1199pt/dp`: Navigation rail + conversation list + active detail side-by-side.
+    TwoPane
+    /// `>= 1200pt/dp`: Navigation rail + list + conversation + optional 3rd pane (Thread / Room Info).
+    ThreePane
+}
+
+/// Static platform-convention tokens (~5% delta between Apple HIG iOS 26 and Material 3 Expressive).
+@derive(Copy)
+pub struct MobileStyle {
+    pub platform: MobilePlatform = .Ios
+    pub min_touch_pt: f32 = 44.0
+    pub body_pt: f32 = 16.0
+    pub title_pt: f32 = 17.0
+    pub header_title_pt: f32 = 18.0
+    pub secondary_pt: f32 = 13.0
+    pub caption_pt: f32 = 12.0
+    pub row_min_h: f32 = 72.0
+    pub horiz_margin: f32 = 16.0
+    pub top_bar_h: f32 = 52.0
+    pub top_bar_center_title: bool = true
+    pub bottom_bar_h: f32 = 56.0
+    pub rail_w: f32 = 72.0
+    pub sheet_top_radius: f32 = 24.0
+    pub use_active_pill_indicator: bool = false
+}
+
+pub fn MobileStyle.ios() -> MobileStyle {
+    MobileStyle {
+        platform: .Ios,
+        min_touch_pt: 44.0,
+        body_pt: 16.0,
+        title_pt: 17.0,
+        header_title_pt: 18.0,
+        secondary_pt: 13.0,
+        caption_pt: 12.0,
+        row_min_h: 72.0,
+        horiz_margin: 16.0,
+        top_bar_h: 52.0,
+        top_bar_center_title: true,
+        bottom_bar_h: 56.0,
+        rail_w: 72.0,
+        sheet_top_radius: 24.0,
+        use_active_pill_indicator: false,
+    }
+}
+
+pub fn MobileStyle.android() -> MobileStyle {
+    MobileStyle {
+        platform: .Android,
+        min_touch_pt: 48.0,
+        body_pt: 16.0,
+        title_pt: 16.0,
+        header_title_pt: 20.0,
+        secondary_pt: 14.0,
+        caption_pt: 12.0,
+        row_min_h: 72.0,
+        horiz_margin: 16.0,
+        top_bar_h: 56.0,
+        top_bar_center_title: false,
+        bottom_bar_h: 64.0,
+        rail_w: 76.0,
+        sheet_top_radius: 28.0,
+        use_active_pill_indicator: true,
+    }
+}
+
+/// Dynamic runtime environment signals reported by the iOS / Android host.
+@derive(Copy)
+pub struct MobileEnvironment {
+    pub viewport_w: f32 = 390.0
+    pub viewport_h: f32 = 844.0
+    pub safe_top: f32 = 0.0
+    pub safe_bottom: f32 = 0.0
+    pub safe_left: f32 = 0.0
+    pub safe_right: f32 = 0.0
+    pub system_is_dark: bool = true
+    pub text_scale: f32 = 1.0
+    pub reduced_motion: bool = false
+    pub keyboard_visible: bool = false
+    pub app_foreground: bool = true
+}
+
+pub fn classify_mobile_breakpoint(viewport_w: f32) -> MobileBreakpoint {
+    if viewport_w >= 1200.0 {
+        .ThreePane
+    } else if viewport_w >= 840.0 {
+        .TwoPane
+    } else if viewport_w >= 600.0 {
+        .CompactRail
+    } else {
+        .Phone
+    }
+}
+
+pub fn effective_top_inset(env: MobileEnvironment) -> f32 {
+    if env.safe_top > 6.0 { env.safe_top - 6.0 } else if env.safe_top > 0.0 { env.safe_top } else { 0.0 }
+}
+
+pub fn effective_bottom_inset(env: MobileEnvironment) -> f32 {
+    if env.keyboard_visible || env.safe_bottom <= 0.0 {
+        0.0
+    } else {
+        std.num.min<f32>(env.safe_bottom, 20.0)
+    }
+}
+
+/// Semantic color palette shared across all mobile screens, synchronized with Plasma's theme presets.
+@derive(Copy)
+pub struct MobilePalette {
+    pub is_dark: bool
+    pub bg: ui.Color
+    pub surface: ui.Color
+    pub elevated: ui.Color
+    pub bar_bg: ui.Color
+    pub input_bg: ui.Color
+    pub pressed_bg: ui.Color
+    pub border: ui.Color
+    pub accent: ui.Color
+    pub accent_tint: ui.Color
+    pub on_accent: ui.Color
+    pub emerald: ui.Color
+    pub amber: ui.Color
+    pub amber_tint: ui.Color
+    pub coral: ui.Color
+    pub coral_tint: ui.Color
+    pub text_primary: ui.Color
+    pub text_secondary: ui.Color
+    pub text_muted: ui.Color
+    pub scrim: ui.Color
+}
+
+pub fn hex_color(rgb: u32, a: f32) -> ui.Color {
+    ui.Color.from_rgb(rgb, a)
+}
+
+pub fn contrast_ink(bg: ui.Color) -> ui.Color {
+    let l = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b
+    if l > 0.22 { hex_color(0x141720, 1.0) } else { hex_color(0xffffff, 1.0) }
+}
+
+pub fn mobile_palette(theme_preset: str, system_is_dark: bool) -> MobilePalette {
+    mobile_palette_with_desat(theme_preset, system_is_dark, 0.0)
+}
+
+pub fn mobile_palette_with_desat(theme_preset: str, system_is_dark: bool, desat: f32) -> MobilePalette {
+    let base = mobile_palette_base(theme_preset, system_is_dark)
+    if !std.f32.is_finite(desat) || desat <= 0.001 {
+        return base
+    }
+    MobilePalette {
+        is_dark: base.is_dark,
+        bg: plasma.ui_core.desaturate_color(base.bg, desat),
+        surface: plasma.ui_core.desaturate_color(base.surface, desat),
+        elevated: plasma.ui_core.desaturate_color(base.elevated, desat),
+        bar_bg: plasma.ui_core.desaturate_color(base.bar_bg, desat),
+        input_bg: plasma.ui_core.desaturate_color(base.input_bg, desat),
+        pressed_bg: plasma.ui_core.desaturate_color(base.pressed_bg, desat),
+        border: plasma.ui_core.desaturate_color(base.border, desat),
+        accent: plasma.ui_core.desaturate_color(base.accent, desat),
+        accent_tint: plasma.ui_core.desaturate_color(base.accent_tint, desat),
+        on_accent: plasma.ui_core.desaturate_color(base.on_accent, desat),
+        emerald: plasma.ui_core.desaturate_color(base.emerald, desat),
+        amber: plasma.ui_core.desaturate_color(base.amber, desat),
+        amber_tint: plasma.ui_core.desaturate_color(base.amber_tint, desat),
+        coral: plasma.ui_core.desaturate_color(base.coral, desat),
+        coral_tint: plasma.ui_core.desaturate_color(base.coral_tint, desat),
+        text_primary: plasma.ui_core.desaturate_color(base.text_primary, desat),
+        text_secondary: plasma.ui_core.desaturate_color(base.text_secondary, desat),
+        text_muted: plasma.ui_core.desaturate_color(base.text_muted, desat),
+        scrim: base.scrim,
+    }
+}
+
+priv fn mobile_palette_base(theme_preset: str, system_is_dark: bool) -> MobilePalette {
+    let key = plasma.model.normalize_theme_preset(theme_preset)
+    let use_light = key == "alabaster" || (key == "system" && !system_is_dark)
+    if use_light {
+        let acc = hex_color(0x5b46e8, 1.0)
+        return MobilePalette {
+            is_dark: false,
+            bg: hex_color(0xffffff, 1.0),
+            surface: hex_color(0xf4f6fb, 1.0),
+            elevated: hex_color(0xffffff, 1.0),
+            bar_bg: hex_color(0xf4f6fb, 1.0),
+            input_bg: hex_color(0xedf0f7, 1.0),
+            pressed_bg: hex_color(0xe3e7f2, 1.0),
+            border: hex_color(0xdfe3ee, 1.0),
+            accent: acc,
+            accent_tint: hex_color(0x5b46e8, 0.12),
+            on_accent: contrast_ink(acc),
+            emerald: hex_color(0x1c8c58, 1.0),
+            amber: hex_color(0x9a5d00, 1.0),
+            amber_tint: hex_color(0x9a5d00, 0.12),
+            coral: hex_color(0xd93848, 1.0),
+            coral_tint: hex_color(0xd93848, 0.12),
+            text_primary: hex_color(0x141722, 1.0),
+            text_secondary: hex_color(0x474f63, 1.0),
+            text_muted: hex_color(0x6c7489, 1.0),
+            scrim: hex_color(0x0c0e14, 0.45),
+        }
+    }
+    if key == "tokyonight" {
+        let acc = hex_color(0x92b6ff, 1.0)
+        return MobilePalette {
+            is_dark: true,
+            bg: hex_color(0x1a1b26, 1.0),
+            surface: hex_color(0x16161e, 1.0),
+            elevated: hex_color(0x24283b, 1.0),
+            bar_bg: hex_color(0x11121a, 1.0),
+            input_bg: hex_color(0x14151f, 1.0),
+            pressed_bg: hex_color(0x292e42, 1.0),
+            border: hex_color(0x292e42, 1.0),
+            accent: acc,
+            accent_tint: hex_color(0x92b6ff, 0.14),
+            on_accent: contrast_ink(acc),
+            emerald: hex_color(0xa6d674, 1.0),
+            amber: hex_color(0xebbf7a, 1.0),
+            amber_tint: hex_color(0xebbf7a, 0.12),
+            coral: hex_color(0xff8da1, 1.0),
+            coral_tint: hex_color(0xff8da1, 0.14),
+            text_primary: hex_color(0xc8d2fa, 1.0),
+            text_secondary: hex_color(0xb2badf, 1.0),
+            text_muted: hex_color(0x8891b5, 1.0),
+            scrim: hex_color(0x06070c, 0.72),
+        }
+    }
+    if key == "catppuccin" {
+        let acc = hex_color(0x99bffc, 1.0)
+        return MobilePalette {
+            is_dark: true,
+            bg: hex_color(0x1e1e2e, 1.0),
+            surface: hex_color(0x181825, 1.0),
+            elevated: hex_color(0x28283c, 1.0),
+            bar_bg: hex_color(0x11111b, 1.0),
+            input_bg: hex_color(0x141420, 1.0),
+            pressed_bg: hex_color(0x313244, 1.0),
+            border: hex_color(0x313244, 1.0),
+            accent: acc,
+            accent_tint: hex_color(0x99bffc, 0.14),
+            on_accent: contrast_ink(acc),
+            emerald: hex_color(0xa6e3a1, 1.0),
+            amber: hex_color(0xf9e2af, 1.0),
+            amber_tint: hex_color(0xf9e2af, 0.12),
+            coral: hex_color(0xf38ba8, 1.0),
+            coral_tint: hex_color(0xf38ba8, 0.14),
+            text_primary: hex_color(0xcdd6f4, 1.0),
+            text_secondary: hex_color(0xbac2de, 1.0),
+            text_muted: hex_color(0x9399b2, 1.0),
+            scrim: hex_color(0x08080e, 0.72),
+        }
+    }
+    if key == "gruvbox" {
+        let acc = hex_color(0x83a598, 1.0)
+        return MobilePalette {
+            is_dark: true,
+            bg: hex_color(0x282828, 1.0),
+            surface: hex_color(0x1d2021, 1.0),
+            elevated: hex_color(0x32302f, 1.0),
+            bar_bg: hex_color(0x191b1c, 1.0),
+            input_bg: hex_color(0x1d2021, 1.0),
+            pressed_bg: hex_color(0x3c3836, 1.0),
+            border: hex_color(0x3c3836, 1.0),
+            accent: acc,
+            accent_tint: hex_color(0x83a598, 0.14),
+            on_accent: contrast_ink(acc),
+            emerald: hex_color(0xb8bb26, 1.0),
+            amber: hex_color(0xfabd2f, 1.0),
+            amber_tint: hex_color(0xfabd2f, 0.12),
+            coral: hex_color(0xfb4934, 1.0),
+            coral_tint: hex_color(0xfb4934, 0.14),
+            text_primary: hex_color(0xebdbb2, 1.0),
+            text_secondary: hex_color(0xd5c4a1, 1.0),
+            text_muted: hex_color(0xa89984, 1.0),
+            scrim: hex_color(0x0c0c0c, 0.72),
+        }
+    }
+    if key == "matte" {
+        let acc = hex_color(0xdcaf82, 1.0)
+        return MobilePalette {
+            is_dark: true,
+            bg: hex_color(0x121212, 1.0),
+            surface: hex_color(0x0e0e0e, 1.0),
+            elevated: hex_color(0x1c1c1c, 1.0),
+            bar_bg: hex_color(0x0a0a0a, 1.0),
+            input_bg: hex_color(0x171717, 1.0),
+            pressed_bg: hex_color(0x242424, 1.0),
+            border: hex_color(0x262626, 1.0),
+            accent: acc,
+            accent_tint: hex_color(0xdcaf82, 0.14),
+            on_accent: contrast_ink(acc),
+            emerald: hex_color(0xa6c096, 1.0),
+            amber: hex_color(0xdcaf82, 1.0),
+            amber_tint: hex_color(0xdcaf82, 0.12),
+            coral: hex_color(0xeb8c8c, 1.0),
+            coral_tint: hex_color(0xeb8c8c, 0.14),
+            text_primary: hex_color(0xececec, 1.0),
+            text_secondary: hex_color(0xc2c2c2, 1.0),
+            text_muted: hex_color(0x949494, 1.0),
+            scrim: hex_color(0x040404, 0.76),
+        }
+    }
+    // Default: Obsidian Dark
+    let acc = hex_color(0x7c6aff, 1.0)
+    MobilePalette {
+        is_dark: true,
+        bg: hex_color(0x151822, 1.0),
+        surface: hex_color(0x12151e, 1.0),
+        elevated: hex_color(0x1d2130, 1.0),
+        bar_bg: hex_color(0x0e1017, 1.0),
+        input_bg: hex_color(0x10131b, 1.0),
+        pressed_bg: hex_color(0x24293b, 1.0),
+        border: hex_color(0x252a3b, 1.0),
+        accent: acc,
+        accent_tint: hex_color(0x7c6aff, 0.16),
+        on_accent: contrast_ink(acc),
+        emerald: hex_color(0x2fd187, 1.0),
+        amber: hex_color(0xf6be46, 1.0),
+        amber_tint: hex_color(0xf6be46, 0.13),
+        coral: hex_color(0xf25f70, 1.0),
+        coral_tint: hex_color(0xf25f70, 0.16),
+        text_primary: hex_color(0xf1f3fa, 1.0),
+        text_secondary: hex_color(0xb9c0d4, 1.0),
+        text_muted: hex_color(0x7f88a3, 1.0),
+        scrim: hex_color(0x07080d, 0.72),
+    }
+}
+
+/// Deterministic avatar accent color from a room ID or user ID.
+pub fn mobile_avatar_color(seed: str) -> ui.Color {
+    let h: u64 = 5381u64
+    for i in 0..seed.len() {
+        h = h.wrapping_mul(33u64).wrapping_add(seed.byte(i).to_u64())
+    }
+    let idx = h % 8u64
+    match idx {
+        0u64 => hex_color(0x6c5ce7, 1.0)
+        1u64 => hex_color(0x0984e3, 1.0)
+        2u64 => hex_color(0x00b894, 1.0)
+        3u64 => hex_color(0xe17055, 1.0)
+        4u64 => hex_color(0xd63031, 1.0)
+        5u64 => hex_color(0x00a8a8, 1.0)
+        6u64 => hex_color(0x8e44ad, 1.0)
+        _ => hex_color(0xc07a1d, 1.0)
+    }
+}
+
+pub fn mobile_initials(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return "?" }
+    let out = ""
+    let take_next = true
+    let count: u64 = 0
+    for ch in trimmed.chars() {
+        let u: u32 = ch
+        let is_sep = u == 32u32 || u == 45u32 || u == 95u32 || u == 35u32 || u == 64u32
+        if is_sep {
+            take_next = true
+            continue
+        }
+        if take_next && count < 2u64 {
+            let up = if u >= 97u32 && u <= 122u32 { u - 32u32 } else { u }
+            if std.text.Char.check(up) is .Some(c) {
+                out.push_char(c)
+                count += 1u64
+            }
+            take_next = false
+        }
+    }
+    if out.is_empty() { "?" } else { out }
+}
+
+pub fn mobile_ellipsize(s: str, max_chars: u64) -> str {
+    if max_chars == 0u64 { return "" }
+    let n: u64 = 0
+    let cut_byte: u64 = 0
+    let byte_pos: u64 = 0
+    for ch in s.chars() {
+        if n == max_chars {
+            let v: view str = s[0..cut_byte]
+            let out = v.to_owned()
+            out.push("…")
+            return out
+        }
+        let u: u32 = ch
+        let clen: u64 = if u < 0x80u32 { 1u64 } else if u < 0x800u32 { 2u64 } else if u < 0x10000u32 { 3u64 } else { 4u64 }
+        byte_pos += clen
+        n += 1u64
+        if n < max_chars { cut_byte = byte_pos }
+    }
+    s.clone()
+}
+
+pub fn mobile_format_badge(n: u64) -> str {
+    if n > 99u64 { "99+" } else { "${n}" }
+}
+
+pub fn mobile_format_time(ts_ms: i64, now_ms: i64) -> str {
+    if ts_ms <= 0i64 { return "" }
+    let diff_s = if now_ms > ts_ms { (now_ms - ts_ms) / 1000i64 } else { 0i64 }
+    if diff_s < 60i64 { return "now" }
+    if diff_s < 3600i64 { return "${diff_s / 60i64}m" }
+    if diff_s < 86400i64 { return "${diff_s / 3600i64}h" }
+    let days = diff_s / 86400i64
+    if days < 7i64 { return "${days}d" }
+    let weeks = days / 7i64
+    if weeks < 52i64 { return "${weeks}w" }
+    "${days / 365i64}y"
+}
+
+// ── Crisp Vector Icons (shared iOS + Android, filled/outlined active state) ──
+
+pub fn paint_chats_icon(ink: ui.Color, size: f32, active: bool, mut c: ui.canvas.Ctx) {
+    let w: f32 = if active { 2.0 } else { 1.55 }
+    let st = ui.canvas.StrokeStyle { width: w, ink, caps: ui.CAP_ROUND }
+    let cx = size * 0.50
+    let cy = size * 0.45
+    let rx = size * 0.36
+    let ry = size * 0.28
+    if active {
+        let fill = ink.with_alpha(0.22)
+        c.tri_solid(ui.canvas.Pt.new(cx - rx * 0.85, cy - ry * 0.75), ui.canvas.Pt.new(cx + rx * 0.85, cy - ry * 0.75), ui.canvas.Pt.new(cx - rx * 0.85, cy + ry * 0.75), fill, 0u32)
+        c.tri_solid(ui.canvas.Pt.new(cx + rx * 0.85, cy - ry * 0.75), ui.canvas.Pt.new(cx + rx * 0.85, cy + ry * 0.75), ui.canvas.Pt.new(cx - rx * 0.85, cy + ry * 0.75), fill, 0u32)
+    }
+    let tl = ui.canvas.Pt.new(cx - rx, cy - ry)
+    let tr = ui.canvas.Pt.new(cx + rx, cy - ry)
+    let br = ui.canvas.Pt.new(cx + rx, cy + ry)
+    let bl = ui.canvas.Pt.new(cx - rx * 0.35, cy + ry)
+    let tail = ui.canvas.Pt.new(cx - rx * 0.88, size * 0.84)
+    let bl2 = ui.canvas.Pt.new(cx - rx, cy + ry * 0.55)
+    c.line(tl, tr, st)
+    c.line(tr, br, st)
+    c.line(br, bl, st)
+    c.line(bl, tail, st)
+    c.line(tail, bl2, st)
+    c.line(bl2, tl, st)
+}
+
+pub fn paint_mentions_icon(ink: ui.Color, size: f32, active: bool, mut c: ui.canvas.Ctx) {
+    let w: f32 = if active { 2.0 } else { 1.55 }
+    let st = ui.canvas.StrokeStyle { width: w, ink, caps: ui.CAP_ROUND }
+    let ctr = ui.canvas.Pt.new(size * 0.50, size * 0.50)
+    c.arc(ctr, size * 0.16, 0.0, 6.28318, st)
+    c.arc(ctr, size * 0.36, 0.55, 5.95, st)
+    c.line(ui.canvas.Pt.new(size * 0.66, size * 0.34), ui.canvas.Pt.new(size * 0.66, size * 0.62), st)
+    c.line(ui.canvas.Pt.new(size * 0.66, size * 0.62), ui.canvas.Pt.new(size * 0.84, size * 0.58), st)
+}
+
+pub fn paint_search_icon(ink: ui.Color, size: f32, active: bool, mut c: ui.canvas.Ctx) {
+    let w: f32 = if active { 2.1 } else { 1.6 }
+    let st = ui.canvas.StrokeStyle { width: w, ink, caps: ui.CAP_ROUND }
+    c.arc(ui.canvas.Pt.new(size * 0.44, size * 0.44), size * 0.26, 0.0, 6.28318, st)
+    c.line(ui.canvas.Pt.new(size * 0.64, size * 0.64), ui.canvas.Pt.new(size * 0.84, size * 0.84), st)
+}
+
+pub fn paint_you_icon(ink: ui.Color, size: f32, active: bool, mut c: ui.canvas.Ctx) {
+    let w: f32 = if active { 2.0 } else { 1.55 }
+    let st = ui.canvas.StrokeStyle { width: w, ink, caps: ui.CAP_ROUND }
+    c.arc(ui.canvas.Pt.new(size * 0.50, size * 0.33), size * 0.17, 0.0, 6.28318, st)
+    c.arc(ui.canvas.Pt.new(size * 0.50, size * 0.88), size * 0.32, 3.55, 5.87, st)
+}
+
+pub fn paint_chevron_down_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.8, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.22, size * 0.36), ui.canvas.Pt.new(size * 0.50, size * 0.66), st)
+    c.line(ui.canvas.Pt.new(size * 0.50, size * 0.66), ui.canvas.Pt.new(size * 0.78, size * 0.36), st)
+}
+
+pub fn paint_back_icon(ink: ui.Color, size: f32, platform: MobilePlatform, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }
+    match platform {
+        .Ios => {
+            c.line(ui.canvas.Pt.new(size * 0.64, size * 0.18), ui.canvas.Pt.new(size * 0.30, size * 0.50), st)
+            c.line(ui.canvas.Pt.new(size * 0.30, size * 0.50), ui.canvas.Pt.new(size * 0.64, size * 0.82), st)
+        }
+        .Android => {
+            c.line(ui.canvas.Pt.new(size * 0.80, size * 0.50), ui.canvas.Pt.new(size * 0.22, size * 0.50), st)
+            c.line(ui.canvas.Pt.new(size * 0.48, size * 0.24), ui.canvas.Pt.new(size * 0.22, size * 0.50), st)
+            c.line(ui.canvas.Pt.new(size * 0.22, size * 0.50), ui.canvas.Pt.new(size * 0.48, size * 0.76), st)
+        }
+    }
+}
+
+pub fn paint_plus_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.9, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.50, size * 0.20), ui.canvas.Pt.new(size * 0.50, size * 0.80), st)
+    c.line(ui.canvas.Pt.new(size * 0.20, size * 0.50), ui.canvas.Pt.new(size * 0.80, size * 0.50), st)
+}
+
+pub fn paint_shield_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.7, ink, caps: ui.CAP_ROUND }
+    let top = ui.canvas.Pt.new(size * 0.50, size * 0.14)
+    let tr = ui.canvas.Pt.new(size * 0.82, size * 0.28)
+    let br = ui.canvas.Pt.new(size * 0.76, size * 0.62)
+    let bot = ui.canvas.Pt.new(size * 0.50, size * 0.86)
+    let bl = ui.canvas.Pt.new(size * 0.24, size * 0.62)
+    let tl = ui.canvas.Pt.new(size * 0.18, size * 0.28)
+    c.line(top, tr, st)
+    c.line(tr, br, st)
+    c.line(br, bot, st)
+    c.line(bot, bl, st)
+    c.line(bl, tl, st)
+    c.line(tl, top, st)
+}
+
+pub fn paint_lock_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND }
+    c.arc(ui.canvas.Pt.new(size * 0.50, size * 0.42), size * 0.18, 3.14159, 6.28318, st)
+    c.line(ui.canvas.Pt.new(size * 0.32, size * 0.42), ui.canvas.Pt.new(size * 0.32, size * 0.50), st)
+    c.line(ui.canvas.Pt.new(size * 0.68, size * 0.42), ui.canvas.Pt.new(size * 0.68, size * 0.50), st)
+    let tl = ui.canvas.Pt.new(size * 0.22, size * 0.50)
+    let tr = ui.canvas.Pt.new(size * 0.78, size * 0.50)
+    let br = ui.canvas.Pt.new(size * 0.78, size * 0.86)
+    let bl = ui.canvas.Pt.new(size * 0.22, size * 0.86)
+    c.line(tl, tr, st)
+    c.line(tr, br, st)
+    c.line(br, bl, st)
+    c.line(bl, tl, st)
+}
+
+pub fn paint_pin_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.65, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.36, size * 0.20), ui.canvas.Pt.new(size * 0.64, size * 0.20), st)
+    c.line(ui.canvas.Pt.new(size * 0.42, size * 0.20), ui.canvas.Pt.new(size * 0.36, size * 0.52), st)
+    c.line(ui.canvas.Pt.new(size * 0.58, size * 0.20), ui.canvas.Pt.new(size * 0.64, size * 0.52), st)
+    c.line(ui.canvas.Pt.new(size * 0.26, size * 0.52), ui.canvas.Pt.new(size * 0.74, size * 0.52), st)
+    c.line(ui.canvas.Pt.new(size * 0.50, size * 0.52), ui.canvas.Pt.new(size * 0.50, size * 0.86), st)
+}
+
+pub fn paint_send_up_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 2.1, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.50, size * 0.78), ui.canvas.Pt.new(size * 0.50, size * 0.24), st)
+    c.line(ui.canvas.Pt.new(size * 0.26, size * 0.46), ui.canvas.Pt.new(size * 0.50, size * 0.22), st)
+    c.line(ui.canvas.Pt.new(size * 0.74, size * 0.46), ui.canvas.Pt.new(size * 0.50, size * 0.22), st)
+}
+
+pub fn paint_info_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.65, ink, caps: ui.CAP_ROUND }
+    c.arc(ui.canvas.Pt.new(size * 0.50, size * 0.50), size * 0.38, 0.0, 6.28318, st)
+    c.line(ui.canvas.Pt.new(size * 0.50, size * 0.46), ui.canvas.Pt.new(size * 0.50, size * 0.68), st)
+    c.line(ui.canvas.Pt.new(size * 0.50, size * 0.32), ui.canvas.Pt.new(size * 0.50, size * 0.34), st)
+}
+
+pub fn paint_reply_icon(ink: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle { width: 1.65, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(size * 0.24, size * 0.42), ui.canvas.Pt.new(size * 0.46, size * 0.22), st)
+    c.line(ui.canvas.Pt.new(size * 0.24, size * 0.42), ui.canvas.Pt.new(size * 0.46, size * 0.62), st)
+    c.line(ui.canvas.Pt.new(size * 0.26, size * 0.42), ui.canvas.Pt.new(size * 0.72, size * 0.42), st)
+    c.line(ui.canvas.Pt.new(size * 0.72, size * 0.42), ui.canvas.Pt.new(size * 0.78, size * 0.76), st)
+}
+
+pub fn paint_plasma_logo_icon(accent: ui.Color, emerald: ui.Color, size: f32, mut c: ui.canvas.Ctx) {
+    let st_a = ui.canvas.StrokeStyle { width: 2.2, ink: accent, caps: ui.CAP_ROUND }
+    let st_e = ui.canvas.StrokeStyle { width: 2.2, ink: emerald, caps: ui.CAP_ROUND }
+    let ctr = ui.canvas.Pt.new(size * 0.50, size * 0.50)
+    c.arc(ctr, size * 0.38, 0.35, 3.65, st_a)
+    c.arc(ctr, size * 0.38, 3.95, 6.20, st_e)
+    let top = ui.canvas.Pt.new(size * 0.50, size * 0.26)
+    let right = ui.canvas.Pt.new(size * 0.70, size * 0.50)
+    let bot = ui.canvas.Pt.new(size * 0.50, size * 0.74)
+    let left = ui.canvas.Pt.new(size * 0.30, size * 0.50)
+    c.tri_solid(top, right, bot, accent.with_alpha(0.85), 0u32)
+    c.tri_solid(top, bot, left, emerald.with_alpha(0.85), 0u32)
+}
+
+/// Formats a compact HH:MM timestamp for mobile message headers.
+pub fn mobile_format_clock_time(ts_ms: i64) -> str {
+    if ts_ms <= 0i64 { return "" }
+    let secs = (ts_ms / 1000i64) % 86400i64
+    let adj = if secs < 0i64 { secs + 86400i64 } else { secs }
+    let hh = adj / 3600i64
+    let mm = (adj % 3600i64) / 60i64
+    let hs = if hh < 10i64 { "0${hh}" } else { "${hh}" }
+    let ms = if mm < 10i64 { "0${mm}" } else { "${mm}" }
+    "${hs}:${ms}"
+}
+
+/// Returns true if `item` explicitly mentions `me_id` (by MXID, `@localpart`, or `@room`).
+pub fn mobile_message_mentions_user(item: plasma.model.TimelineItem, me_id: str) -> bool {
+    if item.redacted || me_id.is_empty() || item.sender == me_id { return false }
+    let body = item.body
+    if body.contains("@room") || body.contains(me_id) { return true }
+    let lp = if me_id.starts_with("@") {
+        match try me_id.find(":") {
+            .Ok(col) => {
+                let sl: view str = me_id[0..col]
+                sl.to_owned()
+            }
+            .Err(_) => me_id.clone()
+        }
+    } else {
+        "@${me_id}"
+    }
+    !lp.is_empty() && lp != "@" && body.contains(lp)
+}
+
+/// Returns the scope prefix ID for the conversation/detail pane across all adaptive breakpoints.
+pub fn mobile_detail_scope_id(nav: MobileNavState) -> ui.Id {
+    let bp = classify_mobile_breakpoint(nav.env.viewport_w)
+    if bp is .Phone {
+        ui.key("plasma_root")
+    } else if (bp is .TwoPane | .ThreePane) && (nav.active_tab is .Chats) {
+        ui.key("plasma_root").child("mobile_tablet_shell").child("m_detail_pane")
+    } else {
+        ui.key("plasma_root").child("mobile_rail_shell").child("m_main_pane")
+    }
+}
+
+/// Canonical scroll container ID for the mobile conversation message list across Phone, CompactRail, and Tablet.
+pub fn mobile_messages_scroll_id_for(nav: MobileNavState) -> ui.Id {
+    mobile_detail_scope_id(nav).child("m_conv").child("m_conv_screen").child("m_feed_stack").child("m_messages_scroll")
+}
+
+/// Canonical unread divider ID inside the mobile conversation message list.
+pub fn mobile_unread_divider_id_for(nav: MobileNavState) -> ui.Id {
+    mobile_messages_scroll_id_for(nav).child("m_feed").child("unread_div")
+}
+
+/// Canonical scroll container ID for the phone mobile conversation message list.
+pub fn mobile_messages_scroll_id() -> ui.Id {
+    ui.key("plasma_root").child("m_conv").child("m_conv_screen").child("m_feed_stack").child("m_messages_scroll")
+}
+
+/// Canonical scroll container ID for the tablet two-pane conversation message list.
+pub fn mobile_tablet_messages_scroll_id() -> ui.Id {
+    ui.key("plasma_root").child("mobile_tablet_shell").child("m_detail_pane").child("m_conv").child("m_conv_screen").child("m_feed_stack").child("m_messages_scroll")
+}
+
+/// Canonical composer input ID for the active breakpoint.
+pub fn mobile_composer_input_id_for(nav: MobileNavState) -> ui.Id {
+    mobile_detail_scope_id(nav).child("m_conv").child("m_conv_screen").child("m_comp_outer").child("m_comp_row").child("m_composer_input")
+}
+
+/// Canonical thread composer input ID for the active breakpoint.
+pub fn mobile_thread_input_id_for(nav: MobileNavState) -> ui.Id {
+    mobile_detail_scope_id(nav).child("m_thread").child("m_thread_screen").child("m_tcomp_outer").child("m_tcomp_row").child("m_thread_input")
+}
+
+/// Canonical composer input ID for the phone mobile conversation composer.
+pub fn mobile_composer_input_id() -> ui.Id {
+    ui.key("plasma_root").child("m_conv").child("m_conv_screen").child("m_comp_outer").child("m_comp_row").child("m_composer_input")
+}
+
+/// Canonical composer input ID for the phone mobile thread composer.
+pub fn mobile_thread_input_id() -> ui.Id {
+    ui.key("plasma_root").child("m_thread").child("m_thread_screen").child("m_tcomp_outer").child("m_tcomp_row").child("m_thread_input")
+}

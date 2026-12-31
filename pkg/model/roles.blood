@@ -2,6 +2,14 @@ namespace plasma.model
 
 /// Room state event type for Plasma custom role definitions (`dev.plasmahq.*` namespace).
 pub const EVENT_CUSTOM_ROLES: str = "dev.plasmahq.roles"
+/// Room state event type for explicit role membership rosters (`state_key = role_id`).
+pub const EVENT_ROLE_MEMBERS: str = "dev.plasmahq.role_members"
+/// Message content extension listing resolved role mentions for styled pill rendering.
+pub const EXT_ROLE_MENTIONS: str = "dev.plasmahq.role_mentions"
+/// Conservative per-roster JSON payload budget (well under Matrix's 65,536-byte federated event cap).
+pub const MAX_ROLE_MEMBERS_BYTES: u64 = 32768
+/// Hard cap on distinct expanded recipients per message from `@role` mentions.
+pub const MAX_ROLE_MENTION_RECIPIENTS: u64 = 100
 
 @derive(Eq, Show)
 pub struct CustomRole {
@@ -12,6 +20,23 @@ pub struct CustomRole {
     pub badge: str = ""
     pub hoist: bool = true
     pub description: str = ""
+    pub handle: str = ""
+    pub assignable: bool = false
+    pub mentionable: bool = false
+    pub mention_min_pl: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct RoleMentionRef {
+    pub id: str
+    pub handle: str
+}
+
+@derive(Eq, Show)
+pub struct RoleMentionResolution {
+    pub user_ids: Vec<str> = []
+    pub roles: Vec<RoleMentionRef> = []
+    pub truncated: bool = false
 }
 
 pub fn default_custom_roles() -> Vec<CustomRole> {
@@ -86,6 +111,10 @@ pub fn encode_custom_roles(roles: [CustomRole]) -> str {
                     w.field_str("badge", r.badge)
                     w.field_bool("hoist", r.hoist)
                     w.field_str("description", r.description)
+                    if !r.handle.is_empty() { w.field_str("handle", r.handle) }
+                    if r.assignable { w.field_bool("assignable", true) }
+                    if r.mentionable { w.field_bool("mentionable", true) }
+                    if r.mention_min_pl != 0 { w.field_i64("mention_min_pl", r.mention_min_pl) }
                 }
             }
         }
@@ -102,6 +131,11 @@ priv fn decode_custom_role_elem(c: std.json.Cursor) -> CustomRole fails { std.js
     let badge = c.str_or("badge", "")?
     let hoist = c.bool_or("hoist", true)?
     let description = c.str_or("description", "")?
+    let raw_handle = c.str_or("handle", "")?
+    let handle = normalize_role_handle(raw_handle)
+    let assignable = c.bool_or("assignable", false)?
+    let mentionable = c.bool_or("mentionable", false)?
+    let mention_min_pl = c.i64_or("mention_min_pl", 0)?
     CustomRole {
         id,
         name,
@@ -110,6 +144,10 @@ priv fn decode_custom_role_elem(c: std.json.Cursor) -> CustomRole fails { std.js
         badge,
         hoist,
         description,
+        handle,
+        assignable,
+        mentionable,
+        mention_min_pl,
     }
 }
 
@@ -242,4 +280,278 @@ pub struct AuditLogEntry {
     pub target: str
     pub detail: str = ""
     pub ts: i64 = 0
+}
+
+// ── Mentionable Social Roles: Handles, Rosters & Resolution ──────────────────
+
+/// Normalizes a candidate role `@handle` to lowercase ASCII `[a-z0-9_-]`, 1–32 chars.
+/// Returns `""` if empty or reserved (`"room"`, `"everyone"`, `"here"`).
+pub fn normalize_role_handle(raw: str) -> str {
+    let t = raw.trim()
+    let start: u64 = if t.starts_with("@") { 1u64 } else { 0u64 }
+    let out = std.bytes.Bytes.new()
+    let prev_sep = false
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+            prev_sep = false
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            prev_sep = false
+        } else if b == '-' || b == '_' || b == ' ' {
+            if out.len() > 0 && !prev_sep {
+                out.push_byte(if b == '_' { '_' } else { '-' })
+                prev_sep = true
+            }
+        }
+        if out.len() >= 32u64 { break }
+    }
+    let s = (out.to_str() ?? "").trim()
+    while s.ends_with("-") || s.ends_with("_") {
+        let v: view str = s[0..s.len() - 1]
+        s = v.to_owned()
+    }
+    if s.is_empty() || s == "room" || s == "everyone" || s == "here" {
+        return ""
+    }
+    s
+}
+
+/// Generates a collision-safe immutable role ID that never reuses an existing ID in `existing`.
+pub fn generate_unique_role_id(name: str, existing: [CustomRole]) -> str {
+    let base = normalize_role_handle(name)
+    let stem = if base.is_empty() { "custom" } else { base }
+    let suffix: u64 = 1u64
+    loop {
+        let cand = "role_${stem}_${suffix}"
+        let taken = false
+        for r in existing {
+            if r.id == cand {
+                taken = true
+                break
+            }
+        }
+        if !taken { return cand }
+        suffix += 1u64
+    }
+}
+
+/// Encodes a role membership roster (`dev.plasmahq.role_members` state event content).
+pub fn encode_role_members(members: [str]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1)
+    w.key("members")
+    w.begin_array()
+    let seen: Set<str> = Set.new()
+    for uid in members {
+        let ut = uid.trim()
+        if ut.starts_with("@") && ut.contains(":") && !seen.contains(ut) {
+            let _ = seen.insert(ut.clone())
+            w.str(ut)
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes `dev.plasmahq.role_members` content JSON into deduplicated MXIDs (empty/redacted -> `[]`).
+pub fn decode_role_members(raw_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    let seen: Set<str> = Set.new()
+    if root.get("members") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            let ut = (el.as_str() ?? "").trim()
+            if ut.starts_with("@") && ut.contains(":") && !seen.contains(ut) {
+                let _ = seen.insert(ut.clone())
+                out.push(ut)
+            }
+        }
+    }
+    out
+}
+
+/// Idempotently toggles `user_id` membership in a role roster.
+pub fn toggle_member_in_role(members: [str], user_id: str) -> Vec<str> {
+    let ut = user_id.trim()
+    let out: Vec<str> = []
+    let existed = false
+    for m in members {
+        let mt = m.trim()
+        if mt.is_empty() { continue }
+        if mt == ut {
+            existed = true
+        } else if !out.contains(mt) {
+            out.push(mt)
+        }
+    }
+    if !existed && ut.starts_with("@") && ut.contains(":") {
+        out.push(ut)
+    }
+    out
+}
+
+/// Returns true iff `sender_pl` is allowed to `@`-mention `role` in this room.
+pub fn can_mention_role(role: CustomRole, sender_pl: i64, can_send_msg: bool) -> bool {
+    can_send_msg && role.mentionable && !role.handle.is_empty() && sender_pl >= role.mention_min_pl
+}
+
+priv fn is_role_handle_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn is_role_boundary_byte(b: u8) -> bool {
+    !(is_role_handle_byte(b) || b == ':' || b == '.' || b == '/')
+}
+
+/// Scans `body` for bounded `@handle` role mentions OUTSIDE fenced code, inline code, URLs,
+/// and full MXIDs (`@user:server`), expanding authorized mentionable roles into deduplicated,
+/// joined-only, sender-excluded recipient MXIDs capped at `MAX_ROLE_MENTION_RECIPIENTS`.
+pub fn resolve_role_mentions(
+    body: str,
+    roles: [CustomRole],
+    role_members: Map<str, Vec<str>>,
+    joined_members: [RoomMember],
+    sender_id: str,
+    sender_pl: i64,
+    can_send_msg: bool,
+) -> RoleMentionResolution {
+    let res = RoleMentionResolution {}
+    if body.is_empty() || roles.is_empty() || !can_send_msg {
+        return res
+    }
+    // Index eligible mentionable roles by normalized handle
+    let by_handle: Map<str, u64> = Map.new()
+    for i in 0u64..roles.len() {
+        let r = roles[i]
+        if can_mention_role(r, sender_pl, can_send_msg) {
+            let h = normalize_role_handle(r.handle)
+            if !h.is_empty() && !by_handle.contains(h) {
+                by_handle.insert(h, i)
+            }
+        }
+    }
+    if by_handle.is_empty() { return res }
+
+    // Index currently joined member MXIDs for O(1) intersection
+    let joined_set: Set<str> = Set.new()
+    for m in joined_members {
+        if m.membership == .Join {
+            let _ = joined_set.insert(m.user_id.clone())
+        }
+    }
+
+    let seen_roles: Set<str> = Set.new()
+    let seen_users: Set<str> = Set.new()
+    let n = body.len()
+    let i: u64 = 0
+    let in_fenced_code = false
+    let in_inline_code = false
+
+    while i < n {
+        // Toggle fenced code blocks (```) using raw byte checks (100% UTF-8 safe)
+        if !in_inline_code && i + 3 <= n && body.byte(i) == '`' && body.byte(i + 1) == '`' && body.byte(i + 2) == '`' {
+            in_fenced_code = !in_fenced_code
+            i += 3
+            continue
+        }
+        // Toggle inline backtick spans (`)
+        if !in_fenced_code && body.byte(i) == '`' {
+            in_inline_code = !in_inline_code
+            i += 1
+            continue
+        }
+        if in_fenced_code || in_inline_code {
+            i += 1
+            continue
+        }
+        // Skip http:// or https:// URLs completely (100% UTF-8 safe ASCII prefix check)
+        let is_http = i + 7 <= n
+            && body.byte(i) == 'h' && body.byte(i + 1) == 't' && body.byte(i + 2) == 't' && body.byte(i + 3) == 'p'
+            && ((body.byte(i + 4) == ':' && body.byte(i + 5) == '/' && body.byte(i + 6) == '/')
+                || (i + 8 <= n && body.byte(i + 4) == 's' && body.byte(i + 5) == ':' && body.byte(i + 6) == '/' && body.byte(i + 7) == '/'))
+        if is_http {
+            while i < n {
+                let ub = body.byte(i)
+                if ub == ' ' || ub == '\t' || ub == '\n' || ub == '\r' || ub == ')' || ub == ']' || ub == '>' {
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if body.byte(i) == '@' && (i == 0 || is_role_boundary_byte(body.byte(i - 1))) {
+            // First detect and skip full Matrix user IDs (including dotted localparts like `@alice.smith:example.org`).
+            let scan_mxid = i + 1
+            let saw_colon = false
+            while scan_mxid < n {
+                let mb = body.byte(scan_mxid)
+                if mb == ':' {
+                    saw_colon = true
+                    scan_mxid += 1
+                    while scan_mxid < n {
+                        let sb = body.byte(scan_mxid)
+                        if is_role_handle_byte(sb) || sb == '.' || sb == ':' || sb == '[' || sb == ']' {
+                            scan_mxid += 1
+                        } else {
+                            break
+                        }
+                    }
+                    break
+                }
+                if is_role_handle_byte(mb) || mb == '.' || mb == '=' || mb == '/' || mb == '+' {
+                    scan_mxid += 1
+                } else {
+                    break
+                }
+            }
+            if saw_colon && scan_mxid > i + 2 {
+                i = scan_mxid
+                continue
+            }
+            let end = i + 1
+            while end < n && is_role_handle_byte(body.byte(end)) {
+                end += 1
+            }
+            // Reject emails/paths or dotted identifiers (`@alice.smith`) immediately following handle
+            let is_mxid_or_path = end < n && (body.byte(end) == ':' || body.byte(end) == '/' || body.byte(end) == '@' || (body.byte(end) == '.' && end + 1 < n && is_role_handle_byte(body.byte(end + 1))))
+            if end > i + 1 && !is_mxid_or_path && (end == n || is_role_boundary_byte(body.byte(end)) || body.byte(end) == '.' || body.byte(end) == ',' || body.byte(end) == '!' || body.byte(end) == '?') {
+                let raw_tok: view str = body[i + 1..end]
+                let h = normalize_role_handle(raw_tok.to_owned())
+                if !h.is_empty() {
+                    if by_handle.get_cloned(h) is .Some(r_ix) {
+                        let role = roles[r_ix]
+                        if !seen_roles.contains(role.id) {
+                            let _ = seen_roles.insert(role.id.clone())
+                            res.roles.push(RoleMentionRef { id: role.id.clone(), handle: h })
+                            if role_members.get_view(role.id) is .Some(roster) {
+                                for ri in 0u64..roster.len() {
+                                    let uid = roster[ri]
+                                    if uid == sender_id { continue }
+                                    if !joined_set.contains(uid) { continue }
+                                    if seen_users.contains(uid) { continue }
+                                    if res.user_ids.len() >= MAX_ROLE_MENTION_RECIPIENTS {
+                                        res.truncated = true
+                                        break
+                                    }
+                                    let _ = seen_users.insert(uid.clone())
+                                    res.user_ids.push(uid.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i = end
+            continue
+        }
+        i += 1
+    }
+    res
 }

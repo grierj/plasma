@@ -75,13 +75,25 @@ priv fn scan_mxid_mentions(body: str) -> Vec<str> {
     out
 }
 
+priv fn bytes_match_at(hay: str, start: u64, needle: str) -> bool {
+    let m = needle.len()
+    if start + m > hay.len() { return false }
+    for k in 0u64..m {
+        if hay.byte(start + k) != needle.byte(k) { return false }
+    }
+    true
+}
+
 priv fn body_has_room_mention(body: str) -> bool {
     let n = body.len()
     let i: u64 = 0
     while i + 5 <= n {
         if body.byte(i) == '@'
+            && body.byte(i + 1) == 'r'
+            && body.byte(i + 2) == 'o'
+            && body.byte(i + 3) == 'o'
+            && body.byte(i + 4) == 'm'
             && (i == 0 || is_word_boundary_byte(body.byte(i - 1)))
-            && body[i..i + 5] == "@room"
             && (i + 5 == n || is_word_boundary_byte(body.byte(i + 5))) {
             return true
         }
@@ -123,7 +135,7 @@ priv fn replace_mxids_with_matrix_to_html(html: str, mentioned_uids: [str], memb
             let matched: Option<str> = .None
             for uid in mentioned_uids {
                 let ulen = uid.len()
-                if i + ulen <= n && html[i..i + ulen] == uid
+                if i + ulen <= n && bytes_match_at(html, i, uid)
                     && (i + ulen == n || is_word_boundary_byte(html.byte(i + ulen))) {
                     matched = .Some(uid.clone())
                     break
@@ -146,44 +158,129 @@ priv fn replace_mxids_with_matrix_to_html(html: str, mentioned_uids: [str], memb
     out.to_str() ?? html.clone()
 }
 
-priv fn text_fields_with_mentions(body: str, members: [plasma.model.RoomMember], can_notify_room: bool) -> str {
+priv fn build_mentions_json_object(mentioned: [str], has_room: bool) -> str {
+    let out = "{"
+    let need_comma = false
+    if !mentioned.is_empty() {
+        out.push("\"user_ids\":[")
+        for mi in 0..mentioned.len() {
+            if mi > 0 { out.push(",") }
+            out.push(q(mentioned[mi]))
+        }
+        out.push("]")
+        need_comma = true
+    }
+    if has_room {
+        if need_comma { out.push(",") }
+        out.push("\"room\":true")
+    }
+    out.push("}")
+    out
+}
+
+priv fn text_fields_with_mentions_full(
+    body: str,
+    members: [plasma.model.RoomMember],
+    roles: [plasma.model.CustomRole],
+    role_members: Map<str, Vec<str>>,
+    sender_id: str,
+    sender_pl: i64,
+    can_send_msg: bool,
+    can_notify_room: bool,
+) -> (str, Vec<str>, bool) {
     let fields = "\"msgtype\":\"m.text\",\"body\":${q(body)}"
-    let mentioned = scan_mxid_mentions(body)
+    let direct_mentioned = scan_mxid_mentions(body)
+    let role_res = plasma.model.resolve_role_mentions(
+        body,
+        roles,
+        role_members,
+        members,
+        sender_id,
+        sender_pl,
+        can_send_msg,
+    )
+    let mentioned: Vec<str> = []
+    for uid in direct_mentioned {
+        if !mentioned.contains(uid) { mentioned.push(uid.clone()) }
+    }
+    for uid in role_res.user_ids {
+        if !mentioned.contains(uid) { mentioned.push(uid.clone()) }
+    }
     let has_room = can_notify_room && body_has_room_mention(body)
     let has_md = body.contains("*") || body.contains("_") || body.contains("[") || body.contains("\x60") || body.contains("\n") || body.starts_with("# ")
-    if has_md || !mentioned.is_empty() {
+    if has_md || !direct_mentioned.is_empty() || !role_res.roles.is_empty() {
         let base_html = if has_md { md.to_html(body) } else { html_escape(body) }
-        let fmt_html = replace_mxids_with_matrix_to_html(base_html, mentioned.view_of(), members)
+        let fmt_html = replace_mxids_with_matrix_to_html(base_html, direct_mentioned.view_of(), members)
         fields.push(",\"format\":\"org.matrix.custom.html\",\"formatted_body\":${q(fmt_html)}")
     }
     if !mentioned.is_empty() || has_room {
-        fields.push(",\"m.mentions\":{")
-        let need_comma = false
-        if !mentioned.is_empty() {
-            fields.push("\"user_ids\":[")
-            for mi in 0..mentioned.len() {
-                if mi > 0 { fields.push(",") }
-                fields.push(q(mentioned[mi]))
-            }
-            fields.push("]")
-            need_comma = true
-        }
-        if has_room {
-            if need_comma { fields.push(",") }
-            fields.push("\"room\":true")
-        }
-        fields.push("}")
+        fields.push(",\"m.mentions\":${build_mentions_json_object(mentioned.view_of(), has_room)}")
     }
+    if !role_res.roles.is_empty() {
+        fields.push(",${q(plasma.model.EXT_ROLE_MENTIONS)}:[")
+        for ri in 0u64..role_res.roles.len() {
+            if ri > 0u64 { fields.push(",") }
+            fields.push("{\"id\":${q(role_res.roles[ri].id)},\"handle\":${q(role_res.roles[ri].handle)}}")
+        }
+        fields.push("]")
+    }
+    (fields, move mentioned, has_room)
+}
+
+priv fn text_fields_with_mentions(body: str, members: [plasma.model.RoomMember], can_notify_room: bool) -> str {
+    let empty_roles: Vec<plasma.model.CustomRole> = []
+    let empty_rm: Map<str, Vec<str>> = Map.new()
+    let (fields, _, _) = text_fields_with_mentions_full(body, members, empty_roles.view_of(), empty_rm, "", 0, true, can_notify_room)
     fields
 }
 
-priv fn room_mention_context(mut store: plasma.store.PlasmaStore, room_id: str, me_id: str) -> (Vec<plasma.model.RoomMember>, bool) needs { std.sys.Fs } {
-    let members = (try store.load_members(room_id)).ok() ?? []
-    let can_room = match (try lookup_room(mut store, room_id)).ok() {
-        .Some(.Some(r)) => r.power_levels.can_notify_room(me_id)
-        _ => false
+priv fn ensure_members_hydrated(mut e: PlasmaEngine, room_id: str) needs { http.Client, std.sys.Fs } fails { Error } {
+    let mem_complete = e.store.get_meta("members_complete:$room_id") catch { err => fail Error.Store { err } }
+    if mem_complete == .Some("1") { return }
+    let .Some(room) = lookup_room(mut e.store, room_id)? else { return }
+    let mem_evs = plasma.matrix.get_members(mut e.mc, room_id) catch { err => fail Error.Matrix { err } }
+    let r_meta = load_room_meta(mut e.store, room_id)?
+    let r_copy = room.clone()
+    for mev in mem_evs {
+        if mev.event_type == "m.room.member" {
+            apply_state(mut e.store, mut r_copy, mut r_meta, mev)?
+        }
     }
-    (move members, can_room)
+    e.store.set_meta("members_complete:$room_id", "1") catch { err => fail Error.Store { err } }
+}
+
+priv struct RoomMentionCtx {
+    members: Vec<plasma.model.RoomMember>
+    roles: Vec<plasma.model.CustomRole>
+    role_members: Map<str, Vec<str>>
+    sender_pl: i64
+    can_send_msg: bool
+    can_notify_room: bool
+}
+
+priv fn room_mention_context_full(mut e: PlasmaEngine, room_id: str, me_id: str) -> RoomMentionCtx needs { http.Client, std.sys.Fs } {
+    // Hydrate authoritatively before mention expansion; any failure leaves members_complete unset
+    // so encrypted sending will never trust an incomplete roster.
+    let _ = try ensure_members_hydrated(mut e, room_id)
+    let members = (try e.store.load_members(room_id)).ok() ?? []
+    let roles = (try e.store.load_custom_roles(room_id)).ok() ?? []
+    let role_members = (try e.store.load_role_members_for_room(room_id)).ok() ?? Map.new()
+    let (sender_pl, can_send, can_room): (i64, bool, bool) = match (try lookup_room(mut e.store, room_id)).ok() {
+        .Some(.Some(r)) => (
+            r.power_levels.effective_level(me_id),
+            r.power_levels.can_send_message(me_id),
+            r.power_levels.can_notify_room(me_id),
+        )
+        _ => (0, true, false)
+    }
+    RoomMentionCtx {
+        members: move members,
+        roles: move roles,
+        role_members: move role_members,
+        sender_pl,
+        can_send_msg: can_send,
+        can_notify_room: can_room,
+    }
 }
 
 priv fn confirmed(mut store: plasma.store.PlasmaStore, mgr: E2eeManager, room: str, id: str, ts: i64,
@@ -348,8 +445,17 @@ pub fn PlasmaEngine.send_message_with_preview(
     link_preview: Option<plasma.model.LinkPreview>,
 ) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
     let me_id = match e.e2ee { .Some(m) => m.user_id.clone(), .None => "" }
-    let (members, can_room) = room_mention_context(mut e.store, room_id, me_id)
-    let fields = text_fields_with_mentions(body, members.view_of(), can_room)
+    let mctx = room_mention_context_full(mut e, room_id, me_id)
+    let (fields, _, _) = text_fields_with_mentions_full(
+        body,
+        mctx.members.view_of(),
+        mctx.roles.view_of(),
+        mctx.role_members,
+        me_id,
+        mctx.sender_pl,
+        mctx.can_send_msg,
+        mctx.can_notify_room,
+    )
     if link_preview is .Some(raw_lp)
         && plasma.model.is_safe_http_url(raw_lp.url)
         && plasma.model.url_matches_message_body(raw_lp.url, body)
@@ -371,8 +477,17 @@ pub fn PlasmaEngine.send_message_with_preview(
 pub fn PlasmaEngine.send_thread_reply(mut e: PlasmaEngine, room_id: str, thread_root_id: str, body: str) -> str
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
     let me_id = match e.e2ee { .Some(m) => m.user_id.clone(), .None => "" }
-    let (members, can_room) = room_mention_context(mut e.store, room_id, me_id)
-    let fields = text_fields_with_mentions(body, members.view_of(), can_room)
+    let mctx = room_mention_context_full(mut e, room_id, me_id)
+    let (fields, _, _) = text_fields_with_mentions_full(
+        body,
+        mctx.members.view_of(),
+        mctx.roles.view_of(),
+        mctx.role_members,
+        me_id,
+        mctx.sender_pl,
+        mctx.can_send_msg,
+        mctx.can_notify_room,
+    )
     fields.push(",\"m.relates_to\":{\"rel_type\":\"m.thread\",\"event_id\":${q(thread_root_id)},\"is_falling_back\":true,\"m.in_reply_to\":{\"event_id\":${q(thread_root_id)}}}")
     send_content(mut e, room_id, "m.room.message", "{$fields}")?
 }
@@ -414,9 +529,71 @@ pub fn PlasmaEngine.send_attachment(mut e: PlasmaEngine, req: AttachmentUpload) 
 
 pub fn PlasmaEngine.edit_message(mut e: PlasmaEngine, room_id: str, event_id: str, new_body: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
     let me_id = match e.e2ee { .Some(m) => m.user_id.clone(), .None => "" }
-    let (members, can_room) = room_mention_context(mut e.store, room_id, me_id)
+    let mctx = room_mention_context_full(mut e, room_id, me_id)
+    let (new_fields, new_uids, new_has_room) = text_fields_with_mentions_full(
+        new_body,
+        mctx.members.view_of(),
+        mctx.roles.view_of(),
+        mctx.role_members,
+        me_id,
+        mctx.sender_pl,
+        mctx.can_send_msg,
+        mctx.can_notify_room,
+    )
+    // Compute newly-added mention delta against prior stored message so typo edits never re-ping existing recipients.
+    let prev_uids: Set<str> = Set.new()
+    let prev_has_room = false
+    if (try e.store.load_recent_events(room_id, 200)) is .Ok(recent_evs) {
+        for ev in recent_evs {
+            if ev.event_id != event_id { continue }
+            let raw_c = ev.decrypted_json.clone() ?? ev.raw_json.clone()
+            if (try document(raw_c)) is .Ok(doc) {
+                let ev_root = doc.root()
+                let content_obj = match ev_root.get("content") {
+                    .Some(co) if co.is_object() => co
+                    _ => ev_root
+                }
+                let target_obj = match content_obj.get("m.new_content") {
+                    .Some(nc) if nc.is_object() => nc
+                    _ => content_obj
+                }
+                if target_obj.get("m.mentions") is .Some(mm) && mm.is_object() {
+                    if mm.get("user_ids") is .Some(uids) && uids.is_array() {
+                        let it = uids.elems()
+                        while it.next(uids) is .Some(el) {
+                            if el.as_str() is .Some(u) { let _ = prev_uids.insert(u.clone()) }
+                        }
+                    }
+                    if mm.get("room") is .Some(rm) && rm.as_bool() == .Some(true) { prev_has_room = true }
+                } else if target_obj.get("body") is .Some(bn) && bn.as_str() is .Some(old_body) {
+                    let (_, old_u, old_r) = text_fields_with_mentions_full(
+                        old_body,
+                        mctx.members.view_of(),
+                        mctx.roles.view_of(),
+                        mctx.role_members,
+                        me_id,
+                        mctx.sender_pl,
+                        mctx.can_send_msg,
+                        mctx.can_notify_room,
+                    )
+                    for u in old_u { let _ = prev_uids.insert(u.clone()) }
+                    prev_has_room = old_r
+                }
+            }
+            break
+        }
+    }
+    let delta_uids: Vec<str> = []
+    for uid in new_uids {
+        if !prev_uids.contains(uid) { delta_uids.push(uid.clone()) }
+    }
+    let delta_room = new_has_room && !prev_has_room
+
     let fields = "\"msgtype\":\"m.text\",\"body\":${q("* $new_body")}"
-    fields.push(",\"m.new_content\":{${text_fields_with_mentions(new_body, members.view_of(), can_room)}}")
+    if !delta_uids.is_empty() || delta_room {
+        fields.push(",\"m.mentions\":${build_mentions_json_object(delta_uids.view_of(), delta_room)}")
+    }
+    fields.push(",\"m.new_content\":{$new_fields}")
     fields.push(",\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":${q(event_id)}}")
     send_content(mut e, room_id, "m.room.message", "{$fields}")?
 }

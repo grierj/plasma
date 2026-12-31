@@ -89,34 +89,17 @@ priv fn bucket_scoped_rooms_by_category(
     let cats: Vec<str> = []
     let buckets: Map<str, Vec<u64>> = Map.new()
 
-    // Resolve allowed room IDs ONCE for this frame.
-    let mode: u8 = 0u8 // 0 = all channels in space, 1 = explicit Set<str> allowlist, 2 = channels with empty group_ids
+    // Raw Matrix Space sidebar shows all joined channels cleanly (no Kozachat group splitting).
+    let mode: u8 = 0u8 // 0 = all channels in space, 1 = explicit Set<str> allowlist
     let allowed: Set<str> = Set.new()
-    let target_gid: Option<str> = match explicit_group_id {
-        .Some(gid) => .Some(gid.clone())
-        .None => if space_has_groups(s.snapshot, space_id) { active_group_for_space(s, space_id) } else { .None }
-    }
-    let has_groups = explicit_group_id.is_some() || space_has_groups(s.snapshot, space_id)
-    if has_groups {
+    if explicit_group_id is .Some(gid) {
         for sp in s.snapshot.spaces {
             if sp.space_id != space_id { continue }
-            match target_gid {
-                .Some(gid) => {
-                    mode = 1u8
-                    for g in sp.groups {
-                        if g.group_id == gid && !g.archived {
-                            for cid in g.channel_ids { let _ = allowed.insert(cid.clone()) }
-                            break
-                        }
-                    }
-                }
-                .None => {
-                    if !sp.home_room_ids.is_empty() {
-                        mode = 1u8
-                        for hid in sp.home_room_ids { let _ = allowed.insert(hid.clone()) }
-                    } else {
-                        mode = 2u8
-                    }
+            mode = 1u8
+            for g in sp.groups {
+                if g.group_id == gid && !g.archived {
+                    for cid in g.channel_ids { let _ = allowed.insert(cid.clone()) }
+                    break
                 }
             }
             break
@@ -814,7 +797,7 @@ priv fn draw_compact_channel_row(
     let has_unread = r.unread_count > 0 || r.highlight_count > 0
     let has_draft = !selected && room_draft_preview(s, r.room_id).is_some()
     let has_voice = r.active_call_count > 0
-    let show_push_btn = selected || !(r.push_level is .All)
+    let show_push_btn = !s.mobile_mode && (selected || !(r.push_level is .All))
 
     let row_st = if selected {
         v.style(ui.Style {
@@ -826,7 +809,7 @@ priv fn draw_compact_channel_row(
         })
     } else {
         v.style(ui.Style {
-            hover_bg: .Some(p.hover_bg),
+            hover_bg: if s.mobile_mode { .None } else { .Some(p.hover_bg) },
             pressed_bg: .Some(p.active_bg),
             radius: R_MD,
             pad: ui.Insets.all(SPACE_4),
@@ -914,7 +897,8 @@ priv fn draw_compact_channel_row(
 
     let chan_img = lookup_image(s, r.avatar_mxc)
     let ctx_rid = r.room_id.clone()
-    v.row_at(key, r_ix, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: SPACE_6, style: row_st }) { mut v =>
+    let chan_row_h: f32 = if s.mobile_mode { 44.0 } else { 36.0 }
+    v.row_at(key, r_ix, ui.Box { w: .Fill, h: .Fixed { pt: chan_row_h }, align: .Center, gap: SPACE_6, style: row_st }) { mut v =>
         v.on_click(.SelectRoom { room_id: r.room_id.clone() })
         if selected {
             v.rect("active_bar", ui.Box { w: .Fixed { pt: SPACE_2 }, h: .Fixed { pt: SPACE_16 }, style: stripe_st })
@@ -1009,7 +993,7 @@ priv fn draw_rich_room_row(
         })
     } else {
         v.style(ui.Style {
-            hover_bg: .Some(p.hover_bg),
+            hover_bg: if s.mobile_mode { .None } else { .Some(p.hover_bg) },
             pressed_bg: .Some(p.active_bg),
             radius: R_MD,
             pad: ui.Insets { left: SPACE_4, right: SPACE_8, top: SPACE_4, bottom: SPACE_4, specified: true },
@@ -1094,7 +1078,9 @@ priv fn draw_rich_room_row(
     let preview_max: u64 = std.num.max<f32>(6.0, prev_avail / 6.8).to_u64()
 
     let ctx_rid = r.room_id.clone()
-    v.row_at(key, r_ix, ui.Box { w: .Fill, h: .Fixed { pt: SPACE_48 }, align: .Center, gap: SPACE_8, style: row_st }) { mut v =>
+    let rich_row_h: f32 = if s.mobile_mode { 56.0 } else { SPACE_48 }
+    let av_sz: f32 = if s.mobile_mode { 40.0 } else { CTRL_MD }
+    v.row_at(key, r_ix, ui.Box { w: .Fill, h: .Fixed { pt: rich_row_h }, align: .Center, gap: SPACE_8, style: row_st }) { mut v =>
         v.on_click(.SelectRoom { room_id: r.room_id.clone() })
         if selected {
             v.rect("active_bar", ui.Box { w: .Fixed { pt: SPACE_2 }, h: .Fixed { pt: SPACE_24 }, style: stripe_st })
@@ -1102,8 +1088,8 @@ priv fn draw_rich_room_row(
             v.spacer("bar_sp", .Fixed { pt: SPACE_2 }, .Fixed { pt: SPACE_4 })
         }
 
-        v.stack("av_wrap", ui.Box { w: .Fixed { pt: CTRL_MD }, h: .Fixed { pt: CTRL_MD } }) { mut v =>
-            draw_clipped_avatar("av", CTRL_MD, avatar_radius(CTRL_MD), false, av_bg, p.on_accent, r.name, TYPE_UI, room_img, mut v)
+        v.stack("av_wrap", ui.Box { w: .Fixed { pt: av_sz }, h: .Fixed { pt: av_sz } }) { mut v =>
+            draw_clipped_avatar("av", av_sz, avatar_radius(av_sz), false, av_bg, p.on_accent, r.name, TYPE_UI, room_img, mut v)
             if corner_dot_color is .Some(dot_c) {
                 let dot_st = v.style(ui.Style {
                     bg: .Some(dot_c),
@@ -1190,13 +1176,14 @@ priv fn draw_rich_room_row(
 pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>) {
     let thread_open = s.active_thread_root_id.is_some() || s.right_panel is .Thread { .. }
     let right_open = thread_open || s.right_panel is .RoomInfo || s.show_members
-    let lay = compute_workspace_layout_ex(
+    let lay = compute_workspace_layout_mobile(
         v.width(),
         s.workspace_view,
         right_open,
         s.compact_show_sidebar,
         s.prefs.sidebar_collapsed,
         s.prefs.sidebar_width,
+        s.mobile_mode,
     )
     let sb_fill = lay.tier is .Narrow | .Compact
     let sb_w = if lay.sidebar_w > 0.0 {
@@ -1270,11 +1257,37 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
         font: ui.Font.sized(TYPE_CAPTION, ui.FACE_BOLD),
     })
 
-    let (space_title, space_topic) = match active_space_index(s) {
-        .Some(ix) => (s.snapshot.spaces[ix].name.clone(), s.snapshot.spaces[ix].topic.clone())
-        .None => ("Home & Messages", "Direct messages and rooms")
+    let active_resolved_view: Option<plasma.model.ResolvedConversationView> = match s.active_view_id {
+        .Some(vid) => {
+            let found_rv: Option<plasma.model.ResolvedConversationView> = .None
+            for rv in s.snapshot.resolved_views {
+                if rv.view.id == vid {
+                    found_rv = .Some(rv.clone())
+                    break
+                }
+            }
+            found_rv
+        }
+        .None => .None
     }
-    let sb_hdr_btns: f32 = if sb_fill { CTRL_SM * 2.0 + SPACE_6 * 2.0 } else { CTRL_SM + SPACE_6 }
+    let (space_title, space_topic) = match active_resolved_view {
+        .Some(rv) => {
+            let cnt = rv.room_ids.len()
+            let sub = if cnt == 1 { "1 conversation" } else { "${cnt} conversations" }
+            (rv.view.name.clone(), sub)
+        }
+        .None => match active_space_index(s) {
+            .Some(ix) => (s.snapshot.spaces[ix].name.clone(), s.snapshot.spaces[ix].topic.clone())
+            .None => ("Home & Messages", "Direct messages and rooms")
+        }
+    }
+    let sb_hdr_btns: f32 = if sb_fill {
+        CTRL_SM * 2.0 + SPACE_6 * 2.0
+    } else if active_resolved_view.is_some() {
+        CTRL_SM + 48.0 + SPACE_6 * 2.0
+    } else {
+        CTRL_SM + SPACE_6
+    }
     let hdr_text_w = std.num.max<f32>(48.0, eff_sb_w - SPACE_32 - sb_hdr_btns)
     let title_max: u64 = std.num.max<f32>(6.0, hdr_text_w / 9.0).to_u64()
     let topic_max: u64 = std.num.max<f32>(8.0, hdr_text_w / 6.8).to_u64()
@@ -1342,7 +1355,7 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                         v.text("topic", ellipsize(space_topic, topic_max), header_topic_st)
                     }
                 }
-                if sb_fill {
+                if sb_fill && !s.mobile_mode {
                     v.col("sb_collapse_btn", ui.Box {
                         w: .Fixed { pt: CTRL_SM },
                         h: .Fixed { pt: CTRL_SM },
@@ -1356,7 +1369,16 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
                         }
                     }
                 }
-                v.button_box("new_channel_btn", "+", .Fixed { pt: CTRL_SM }, .Fixed { pt: CTRL_SM }, add_chan_btn_st, .OpenCreateRoom)
+                if active_resolved_view is .Some(rv) {
+                    let edit_view_btn_st = v.style(ui.Style {
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        ..pill_button_style(p.elevated_bg, p.hover_bg, p.text_secondary, R_MD, SPACE_8, SPACE_4, TYPE_CAPTION, ui.FACE_SEMIBOLD)
+                    })
+                    v.button_box("edit_view_btn", "Edit", .Hug, .Fixed { pt: CTRL_SM }, edit_view_btn_st, .OpenEditView { view_id: rv.view.id.clone() })
+                }
+                let add_btn_sz: f32 = if s.mobile_mode { CTRL_MD } else { CTRL_SM }
+                v.button_box("new_channel_btn", "+", .Fixed { pt: add_btn_sz }, .Fixed { pt: add_btn_sz }, add_chan_btn_st, .OpenCreateRoom)
             }
         }
 
@@ -1364,11 +1386,19 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
 
         // Search / Quick Switcher Pill
         v.col("search_wrap", ui.Box { w: .Fill, style: search_wrap_st }) { mut v =>
-            v.row("quick_switcher_btn", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_MD }, align: .Center, style: search_pill_st }) { mut v =>
+            let search_h: f32 = if s.mobile_mode { 40.0 } else { CTRL_MD }
+            v.row("quick_switcher_btn", ui.Box { w: .Fill, h: .Fixed { pt: search_h }, align: .Center, gap: SPACE_8, style: search_pill_st }) { mut v =>
                 v.on_click(.OpenQuickSwitcher)
-                v.text("lbl", if eff_sb_w < 216.0 { "Search…" } else { "Search or jump…" }, search_lbl_st)
+                if s.mobile_mode {
+                    v.canvas_static("srch_ico", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                        paint_search_icon(p.text_muted, 14.0, mut c)
+                    }
+                }
+                v.text("lbl", if eff_sb_w < 216.0 { "Search…" } else if s.mobile_mode { "Jump to room…" } else { "Search or jump…" }, search_lbl_st)
                 v.space()
-                v.text("kbd", "Ctrl+K", search_kbd_st)
+                if !s.mobile_mode {
+                    v.text("kbd", "Ctrl+K", search_kbd_st)
+                }
             }
         }
 
@@ -1420,100 +1450,76 @@ pub fn draw_sidebar(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg
             }
         }
 
-        // KozaChat-style Group Subs tab strip (in Space) OR cross-Space Favorite Groups strip (in Home)
-        if s.selected_space_id is .Some(sid) {
-            draw_group_strip(s, sid, p, eff_sb_w, mut v)
-        } else {
-            draw_home_favorite_groups_strip(s, p, eff_sb_w, mut v)
+        // Compact Space-Recommended Views entry inside raw Spaces when recommendations exist
+        if active_resolved_view.is_none() && s.selected_space_id is .Some(sid) {
+            if s.snapshot.recommended_views_by_space.get_view(sid) is .Some(recs) && !recs.is_empty() {
+                let rec_wrap_st = v.style(ui.Style {
+                    pad: ui.Insets { left: SPACE_12, top: SPACE_0, right: SPACE_12, bottom: SPACE_6, specified: true },
+                })
+                let rec_row_st = v.style(ui.Style {
+                    bg: .Some(p.elevated_bg),
+                    hover_bg: .Some(p.hover_bg),
+                    pressed_bg: .Some(p.active_bg),
+                    border_w: 1.0,
+                    border: .Some(p.border),
+                    radius: R_MD,
+                    pad: ui.Insets.xy(SPACE_12, SPACE_4),
+                })
+                let rec_lbl_st = v.style(ui.Style {
+                    color: .Some(p.text_primary),
+                    font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+                })
+                let rec_cnt_pill_st = v.style(ui.Style {
+                    bg: .Some(p.accent_tint),
+                    corners: .Capsule,
+                    radius: R_PILL,
+                    pad: ui.Insets.xy(SPACE_8, SPACE_2),
+                })
+                let rec_cnt_txt_st = v.style(ui.Style {
+                    color: .Some(p.accent),
+                    font: ui.Font.aligned(TYPE_MICRO, ui.FACE_BOLD, .Center),
+                    text_align: .Some(.Center),
+                })
+                v.col("sb_rec_views_wrap", ui.Box { w: .Fill, style: rec_wrap_st }) { mut v =>
+                    v.row("sb_rec_views_btn", ui.Box { w: .Fill, h: .Fixed { pt: CTRL_SM }, align: .Center, gap: SPACE_6, style: rec_row_st }) { mut v =>
+                        v.on_click(.OpenRecommendedViews { space_id: sid.clone() })
+                        v.text("lbl", if eff_sb_w < 216.0 { "Views" } else { "Recommended Views" }, rec_lbl_st)
+                        v.space()
+                        v.row("cnt", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: rec_cnt_pill_st }) { mut v =>
+                            v.text("n", "${recs.len()}", rec_cnt_txt_st)
+                        }
+                    }
+                }
+            }
         }
 
         if s.mode is .Slop {
             draw_slop_kpi_strip(p, mut v)
         }
 
-        // Determine if Home is currently view-swapped onto a Personal Collection or cross-Space Favorite Group
-        let active_home_pg: Option<plasma.model.PersonalGroup> = if s.selected_space_id is .None {
-            match s.active_home_personal_group_id {
-                .Some(pg_id) => {
-                    let found_pg: Option<plasma.model.PersonalGroup> = .None
-                    for pg in s.snapshot.personal_groups {
-                        if pg.id == pg_id {
-                            found_pg = .Some(pg.clone())
-                            break
-                        }
+        // Scrollable Invitations, Favourites, Channels & DMs (or unified Conversation View list)
+        let channels_scroll_st = v.style(ui.Style {
+            overscroll: if s.mobile_mode { .Stretch } else { .None },
+        })
+        v.scroll("channels_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(SPACE_8, SPACE_4), gap: SPACE_12, style: channels_scroll_st }) { mut v =>
+            if active_resolved_view is .Some(rv) {
+                let room_ix_by_id: Map<str, u64> = Map.new()
+                for ri in 0..s.snapshot.rooms.len() {
+                    room_ix_by_id.insert(s.snapshot.rooms[ri].room_id.clone(), ri)
+                }
+                if rv.room_ids.is_empty() {
+                    let empty_btn_st = v.style(pill_button_style(
+                        p.accent, p.accent_hover, p.on_accent, R_MD, SPACE_12, SPACE_6, TYPE_CAPTION, ui.FACE_BOLD
+                    ))
+                    v.col("empty_view_box", ui.Box { w: .Fill, gap: SPACE_8, pad: ui.Insets.xy(SPACE_8, SPACE_12) }) { mut v =>
+                        v.text_box("empty_view_lbl", "No joined conversations in this View yet.", .Fill, .Hug, header_topic_st)
+                        v.button_box("empty_edit_view_btn", "Add Spaces or chats…", .Hug, .Fixed { pt: CTRL_SM }, empty_btn_st, .OpenEditView { view_id: rv.view.id.clone() })
                     }
-                    found_pg
-                }
-                .None => .None
-            }
-        } else {
-            .None
-        }
-        let active_home_fav: Option<plasma.model.FavoriteGroupRef> = if s.selected_space_id is .None && active_home_pg.is_none() {
-            match s.active_home_favorite_group {
-                .Some(fg) => {
-                    let resolved = plasma.model.resolve_favorite_groups(s.snapshot.favorite_groups.view_of(), s.snapshot.spaces.view_of())
-                    let ok = for rf in resolved {
-                        if rf.space_id == fg.space_id && rf.group.group_id == fg.group_id { break true }
-                    } else {
-                        false
-                    }
-                    if ok { .Some(fg.clone()) } else { .None }
-                }
-                .None => .None
-            }
-        } else {
-            .None
-        }
-
-        // Scrollable Invitations, Favourites, Channels & DMs (or Pure View Swap for Collection / Favorite Group)
-        v.scroll("channels_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(SPACE_8, SPACE_4), gap: SPACE_12 }) { mut v =>
-            if active_home_pg is .Some(pg) {
-                v.row("pg_hdr_row", ui.Box { w: .Fill, h: .Fixed { pt: SPACE_24 }, align: .Center, gap: SPACE_6, style: cat_row_st }) { mut v =>
-                    v.on_click(.OpenManagePersonalGroups)
-                    v.text("lbl", "COLLECTION · ${std.text.upper(ellipsize(pg.name, 14))}", cat_txt_st)
-                    v.space()
-                    v.text("ed", "Edit", cat_txt_st)
-                }
-                let pg_room_set: Set<str> = Set.new()
-                for pid in pg.room_ids { let _ = pg_room_set.insert(pid.clone()) }
-                let shown_any = false
-                for r_ix in 0..s.snapshot.rooms.len() {
-                    let r = s.snapshot.rooms[r_ix]
-                    if pg_room_set.contains(r.room_id) {
-                        shown_any = true
-                        draw_rich_room_row("pg_room_row", r_ix, r, s, p, eff_sb_w, mut v)
-                    }
-                }
-                if !shown_any {
-                    v.text("empty_pg", "No rooms in this collection yet.", header_topic_st)
-                }
-            } else if active_home_fav is .Some(fg) {
-                // Pure view swap: single-pass O(R) category bucketing for this Favorite Group
-                let (categories, cat_buckets) = bucket_scoped_rooms_by_category(s, fg.space_id, .Some(fg.group_id.clone()))
-                if categories.is_empty() {
-                    v.text("empty_fav_grp", "No joined channels in this group yet.", header_topic_st)
-                }
-                for c_ix in 0..categories.len() {
-                    let cat_name = categories[c_ix]
-                    let cat_key = "${fg.space_id}:${fg.group_id}:${cat_name}"
-                    let is_collapsed = s.collapsed_categories.contains(cat_key) || s.collapsed_categories.contains(cat_name)
-                    let cat_label = ellipsize(cat_name, cat_max)
-
-                    v.col_at("fav_cat_block", c_ix, ui.Box { w: .Fill, gap: SPACE_2 }) { mut v =>
-                        v.row("cat_hdr", ui.Box { w: .Fill, h: .Fixed { pt: SPACE_24 }, align: .Center, gap: SPACE_6, style: cat_row_st }) { mut v =>
-                            v.on_click(.ToggleCategory { category: cat_key })
-                            v.canvas_static("chev", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
-                                paint_chevron_icon(p.text_muted, 10.0, is_collapsed, mut c)
-                            }
-                            v.text("cat_lbl", cat_label, cat_txt_st)
-                        }
-                        if !is_collapsed {
-                            if cat_buckets.get_view(cat_name) is .Some(r_indices) {
-                                for ri in 0..r_indices.len() {
-                                    let r_ix = r_indices[ri]
-                                    draw_compact_channel_row("fav_chan_row", r_ix, s.snapshot.rooms[r_ix], s, p, eff_sb_w, mut v)
-                                }
+                } else {
+                    v.col("view_rooms_list", ui.Box { w: .Fill, gap: SPACE_2 }) { mut v =>
+                        for vi in 0..rv.room_ids.len() {
+                            if room_ix_by_id.get_cloned(rv.room_ids[vi]) is .Some(r_ix) {
+                                draw_rich_room_row("view_room_row", r_ix, s.snapshot.rooms[r_ix], s, p, eff_sb_w, mut v)
                             }
                         }
                     }
