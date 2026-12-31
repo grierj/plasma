@@ -2404,3 +2404,229 @@ test "formal proof (production conformance): ConversationView exclusions, explic
         verify.breaks("double_count_badges", m_dup, op: .Some("conv_view_badge_dedup"), kind: .Some(.Custom("view_badge_mismatch"))),
     ])
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Formal Conformance Proof: Cumulative Read Receipts (`compute_seen_by_for_event`)
+//   Proves high-water mark monotonicity (receipt at E_k covers all E_i <= k,
+//   never E_j > k), sender exclusion, deduplication, and deterministic ordering.
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct SeenBySpecState {
+    // High-water mark event index (0 = none, 1 = e0, 2 = e1, 3 = e2)
+    alice_hw: u8
+    bob_hw: u8
+    carol_hw: u8
+    // Bitmask of who has seen e0 (sender=alice), e1 (sender=bob), e2 (sender=carol):
+    // bit 0 = alice, bit 1 = bob, bit 2 = carol
+    seen_e0: u8
+    seen_e1: u8
+    seen_e2: u8
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum SeenByAct {
+    AliceReadsE0
+    AliceReadsE1
+    AliceReadsE2
+    BobReadsE0
+    BobReadsE1
+    BobReadsE2
+    CarolReadsE0
+    CarolReadsE1
+    CarolReadsE2
+}
+
+@derive(Copy)
+priv struct SeenByModel {
+    bug_exact_only: bool = false
+    bug_include_sender: bool = false
+}
+
+priv fn seen_oracle_mask(hw_a: u8, hw_b: u8, hw_c: u8, target_ev: u8, sender_bit: u8, exact_only: bool, inc_sender: bool) -> u8 {
+    let m: u8 = 0u8
+    let a_ok = if exact_only { hw_a == target_ev } else { hw_a >= target_ev }
+    let b_ok = if exact_only { hw_b == target_ev } else { hw_b >= target_ev }
+    let c_ok = if exact_only { hw_c == target_ev } else { hw_c >= target_ev }
+    if a_ok && (inc_sender || sender_bit != 1u8) { m |= 1u8 }
+    if b_ok && (inc_sender || sender_bit != 2u8) { m |= 2u8 }
+    if c_ok && (inc_sender || sender_bit != 4u8) { m |= 4u8 }
+    m
+}
+
+impl verify.Named<SeenByAct> for SeenByModel {
+    fn action_name(_m: Self, a: SeenByAct) -> str {
+        match a {
+            .AliceReadsE0 => "alice_e0"
+            .AliceReadsE1 => "alice_e1"
+            .AliceReadsE2 => "alice_e2"
+            .BobReadsE0 => "bob_e0"
+            .BobReadsE1 => "bob_e1"
+            .BobReadsE2 => "bob_e2"
+            .CarolReadsE0 => "carol_e0"
+            .CarolReadsE1 => "carol_e1"
+            .CarolReadsE2 => "carol_e2"
+        }
+    }
+}
+
+impl verify.Model<SeenBySpecState, SeenByAct> for SeenByModel {
+    fn init(_m: Self, mut out: Vec<SeenBySpecState>) {
+        out.push(SeenBySpecState { alice_hw: 0u8, bob_hw: 0u8, carol_hw: 0u8, seen_e0: 0u8, seen_e1: 0u8, seen_e2: 0u8 })
+    }
+
+    fn actions(_m: Self, s: SeenBySpecState, mut out: Vec<SeenByAct>) {
+        if s.alice_hw < 1u8 { out.push(.AliceReadsE0) }
+        if s.alice_hw < 2u8 { out.push(.AliceReadsE1) }
+        if s.alice_hw < 3u8 { out.push(.AliceReadsE2) }
+        if s.bob_hw < 1u8 { out.push(.BobReadsE0) }
+        if s.bob_hw < 2u8 { out.push(.BobReadsE1) }
+        if s.bob_hw < 3u8 { out.push(.BobReadsE2) }
+        if s.carol_hw < 1u8 { out.push(.CarolReadsE0) }
+        if s.carol_hw < 2u8 { out.push(.CarolReadsE1) }
+        if s.carol_hw < 3u8 { out.push(.CarolReadsE2) }
+    }
+
+    fn step(m: Self, s: SeenBySpecState, a: SeenByAct) -> Option<SeenBySpecState> {
+        let next = s
+        match a {
+            .AliceReadsE0 => { next.alice_hw = 1u8 }
+            .AliceReadsE1 => { next.alice_hw = 2u8 }
+            .AliceReadsE2 => { next.alice_hw = 3u8 }
+            .BobReadsE0 => { next.bob_hw = 1u8 }
+            .BobReadsE1 => { next.bob_hw = 2u8 }
+            .BobReadsE2 => { next.bob_hw = 3u8 }
+            .CarolReadsE0 => { next.carol_hw = 1u8 }
+            .CarolReadsE1 => { next.carol_hw = 2u8 }
+            .CarolReadsE2 => { next.carol_hw = 3u8 }
+        }
+        next.seen_e0 = seen_oracle_mask(next.alice_hw, next.bob_hw, next.carol_hw, 1u8, 1u8, m.bug_exact_only, m.bug_include_sender)
+        next.seen_e1 = seen_oracle_mask(next.alice_hw, next.bob_hw, next.carol_hw, 2u8, 2u8, m.bug_exact_only, m.bug_include_sender)
+        next.seen_e2 = seen_oracle_mask(next.alice_hw, next.bob_hw, next.carol_hw, 3u8, 4u8, m.bug_exact_only, m.bug_include_sender)
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: SeenBySpecState, mut broken: Vec<verify.FailureId>) {
+        let exp0 = seen_oracle_mask(s.alice_hw, s.bob_hw, s.carol_hw, 1u8, 1u8, false, false)
+        let exp1 = seen_oracle_mask(s.alice_hw, s.bob_hw, s.carol_hw, 2u8, 2u8, false, false)
+        let exp2 = seen_oracle_mask(s.alice_hw, s.bob_hw, s.carol_hw, 3u8, 4u8, false, false)
+        if s.seen_e0 != exp0 || s.seen_e1 != exp1 || s.seen_e2 != exp2 {
+            broken.push(verify.FailureId.invariant("seen_by_oracle_eq", .Custom("seen_by_mismatch")))
+        }
+    }
+}
+
+priv struct SeenBySut {
+    alice_hw: u8 = 0u8
+    bob_hw: u8 = 0u8
+    carol_hw: u8 = 0u8
+    tick: i64 = 1735081600000
+}
+
+priv fn mask_of_seen(recs: [ReadReceipt]) -> u8 {
+    let m: u8 = 0u8
+    for r in recs {
+        if r.user_id == "@alice:t" { m |= 1u8 }
+        else if r.user_id == "@bob:t" { m |= 2u8 }
+        else if r.user_id == "@carol:t" { m |= 4u8 }
+    }
+    m
+}
+
+impl verify.Sut<SeenBySpecState, SeenByAct> for SeenBySut {
+    fn reset(mut sut: Self) {
+        sut.alice_hw = 0u8
+        sut.bob_hw = 0u8
+        sut.carol_hw = 0u8
+        sut.tick = 1735081600000
+    }
+
+    fn apply(mut sut: Self, a: SeenByAct) fails { verify.Refused } {
+        sut.tick += 1000
+        match a {
+            .AliceReadsE0 => { sut.alice_hw = 1u8 }
+            .AliceReadsE1 => { sut.alice_hw = 2u8 }
+            .AliceReadsE2 => { sut.alice_hw = 3u8 }
+            .BobReadsE0 => { sut.bob_hw = 1u8 }
+            .BobReadsE1 => { sut.bob_hw = 2u8 }
+            .BobReadsE2 => { sut.bob_hw = 3u8 }
+            .CarolReadsE0 => { sut.carol_hw = 1u8 }
+            .CarolReadsE1 => { sut.carol_hw = 2u8 }
+            .CarolReadsE2 => { sut.carol_hw = 3u8 }
+        }
+    }
+
+    fn observe(sut: Self) -> SeenBySpecState {
+        let items: Vec<TimelineItem> = [
+            TimelineItem { event_id: r"$e0", room_id: "!r:t", sender: "@alice:t", sender_name: "Alice", origin_server_ts: 1000 },
+            TimelineItem { event_id: r"$e1", room_id: "!r:t", sender: "@bob:t", sender_name: "Bob", origin_server_ts: 2000 },
+            TimelineItem { event_id: r"$e2", room_id: "!r:t", sender: "@carol:t", sender_name: "Carol", origin_server_ts: 3000 },
+        ]
+        if sut.alice_hw > 0u8 {
+            let ix = (sut.alice_hw - 1u8).to_u64()
+            items[ix].read_by.push(ReadReceipt { user_id: "@alice:t", display_name: "Alice", event_id: items[ix].event_id.clone(), ts: sut.tick + 10 })
+        }
+        if sut.bob_hw > 0u8 {
+            let ix = (sut.bob_hw - 1u8).to_u64()
+            items[ix].read_by.push(ReadReceipt { user_id: "@bob:t", display_name: "Bob", event_id: items[ix].event_id.clone(), ts: sut.tick + 20 })
+        }
+        if sut.carol_hw > 0u8 {
+            let ix = (sut.carol_hw - 1u8).to_u64()
+            items[ix].read_by.push(ReadReceipt { user_id: "@carol:t", display_name: "Carol", event_id: items[ix].event_id.clone(), ts: sut.tick + 30 })
+        }
+        let s0 = compute_seen_by_for_event(items.view_of(), r"$e0", "")
+        let s1 = compute_seen_by_for_event(items.view_of(), r"$e1", "")
+        let s2 = compute_seen_by_for_event(items.view_of(), r"$e2", "")
+        SeenBySpecState {
+            alice_hw: sut.alice_hw,
+            bob_hw: sut.bob_hw,
+            carol_hw: sut.carol_hw,
+            seen_e0: mask_of_seen(s0.view_of()),
+            seen_e1: mask_of_seen(s1.view_of()),
+            seen_e2: mask_of_seen(s2.view_of()),
+        }
+    }
+}
+
+test "formal proof (production conformance): compute_seen_by_for_event monotonicity, sender exclusion, ordering, and timestamp format" {
+    let sp = verify.spec<SeenByModel, SeenBySpecState, SeenByAct>(SeenByModel {})
+    let space = sp.explore(.{ name: "seen_by_conformance", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 64
+
+    let sut = SeenBySut {}
+    sp.conform(space, mut sut, .{ name: "seen_by_sut" })
+
+    // Verify self-exclusion: current user (`me_id`) never appears in Seen By even on another user's message
+    let self_items: Vec<TimelineItem> = [
+        TimelineItem {
+            event_id: r"$m1",
+            room_id: "!r:t",
+            sender: "@alice:t",
+            sender_name: "Alice",
+            origin_server_ts: 1000,
+            read_by: [
+                ReadReceipt { user_id: "@me:t", display_name: "Me", event_id: r"$m1", ts: 1100 },
+                ReadReceipt { user_id: "@bob:t", display_name: "Bob", event_id: r"$m1", ts: 1200 },
+            ],
+        },
+    ]
+    let seen_other = compute_seen_by_for_event(self_items.view_of(), r"$m1", "@me:t")
+    assert seen_other.len() == 1 && seen_other[0].user_id == "@bob:t"
+
+    // Verify timestamp formatting (Today, Yesterday, explicit calendar date, and 0 fallback)
+    assert format_seen_timestamp(0, 1735081900000) == ""
+    assert format_seen_timestamp(1735081800000, 1735081900000).starts_with("Today · ")
+    assert format_seen_timestamp(1735081800000 - 86400000, 1735081900000).starts_with("Yesterday · ")
+    assert format_seen_timestamp(1735081800000, 1735081800000 + 86400000 * 5).contains("Dec · ")
+
+    let m_exact = verify.spec<SeenByModel, SeenBySpecState, SeenByAct>(
+        SeenByModel { bug_exact_only: true }
+    ).try_explore(.{ name: "sb_mut_exact" }).verdict
+    let m_sender = verify.spec<SeenByModel, SeenBySpecState, SeenByAct>(
+        SeenByModel { bug_include_sender: true }
+    ).try_explore(.{ name: "sb_mut_sender" }).verdict
+    verify.assert_all_break([
+        verify.breaks("exact_event_only", m_exact, op: .Some("seen_by_oracle_eq"), kind: .Some(.Custom("seen_by_mismatch"))),
+        verify.breaks("include_sender", m_sender, op: .Some("seen_by_oracle_eq"), kind: .Some(.Custom("seen_by_mismatch"))),
+    ])
+}

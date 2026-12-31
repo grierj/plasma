@@ -139,6 +139,97 @@ pub struct ReadReceipt {
     pub ts: i64 = 0
 }
 
+/// Computes the cumulative list of OTHER users who have seen `event_id` in chronologically ordered `items`.
+/// Under Matrix high-water mark read receipts, a receipt on `items[j]` for any `j >= target_idx`
+/// means that user has seen `items[target_idx]`. Excludes both the message's own sender and `me_id`,
+/// deduplicates by `user_id` (keeping the latest `ts`), and orders most-recently-seen first.
+pub fn compute_seen_by_for_event(items: [TimelineItem], event_id: str, me_id: str) -> Vec<ReadReceipt> {
+    let target_idx: Option<u64> = .None
+    for i in 0u64..items.len() {
+        if items[i].event_id == event_id {
+            target_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(start_ix) = target_idx else { return [] }
+    let sender_id = items[start_ix].sender.clone()
+
+    let best_by_user: Map<str, ReadReceipt> = Map.new()
+    for j in start_ix..items.len() {
+        for r in items[j].read_by {
+            if r.user_id.is_empty() || r.user_id == sender_id || (!me_id.is_empty() && r.user_id == me_id) { continue }
+            match best_by_user.get_view(r.user_id) {
+                .Some(prev) => {
+                    if r.ts > prev.ts {
+                        best_by_user.insert(r.user_id.clone(), r.clone())
+                    }
+                }
+                .None => {
+                    best_by_user.insert(r.user_id.clone(), r.clone())
+                }
+            }
+        }
+    }
+
+    let out: Vec<ReadReceipt> = []
+    for uid in best_by_user.keys_view() {
+        if best_by_user.get_cloned(uid) is .Some(rec) {
+            out.push(move rec)
+        }
+    }
+    out.sort_by { a, b =>
+        if a.ts > b.ts { .Less }
+        else if a.ts < b.ts { .Greater }
+        else {
+            let an = if a.display_name.is_empty() { a.user_id } else { a.display_name }
+            let bn = if b.display_name.is_empty() { b.user_id } else { b.display_name }
+            if an < bn { .Less }
+            else if an > bn { .Greater }
+            else if a.user_id < b.user_id { .Less }
+            else if a.user_id > b.user_id { .Greater }
+            else { .Equal }
+        }
+    }
+    out
+}
+
+/// Formats a read-receipt timestamp (`ts_ms` UTC) relative to `now_ms`, e.g. `Today · 14:22`,
+/// `Yesterday · 21:05`, or `24 Dec · 23:18`. Returns `""` when `ts_ms <= 0`.
+pub fn format_seen_timestamp(ts_ms: i64, now_ms: i64) -> str {
+    if ts_ms <= 0i64 { return "" }
+    let secs = ts_ms / 1000i64
+    let day_num = if secs >= 0i64 { secs / 86400i64 } else { (secs - 86399i64) / 86400i64 }
+    let sod = secs - day_num * 86400i64
+    let hh = sod / 3600i64
+    let mm = (sod % 3600i64) / 60i64
+    let hs = if hh < 10i64 { "0${hh}" } else { "${hh}" }
+    let ms = if mm < 10i64 { "0${mm}" } else { "${mm}" }
+    let clock = "${hs}:${ms}"
+
+    if now_ms > 0i64 {
+        let now_day = (now_ms / 1000i64) / 86400i64
+        if day_num == now_day {
+            return "Today · ${clock}"
+        }
+        if day_num + 1i64 == now_day {
+            return "Yesterday · ${clock}"
+        }
+    }
+
+    // Howard Hinnant civil-from-days (exact proleptic Gregorian UTC date).
+    let z = day_num + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let m_idx = if m >= 1i64 && m <= 12i64 { (m - 1i64).to_u64() } else { 0u64 }
+    "${d} ${months[m_idx]} · ${clock}"
+}
+
 pub fn is_valid_theme_preset(raw: str) -> bool {
     raw == "obsidian"
         || raw == "alabaster"

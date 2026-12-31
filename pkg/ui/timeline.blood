@@ -1958,40 +1958,49 @@ priv fn draw_message_media_and_reactions(
         }
     }
 
-    // Read Receipt Strip (compact avatar chips + "+N" overflow + "read" suffix)
+    // Read Receipt Strip (compact avatar chips + "+N" overflow + "read" suffix — other users only)
     if show_read_receipts && !item.redacted && !item.read_by.is_empty() {
-        let rr_lbl_st = v.style(ui.Style {
-            color: .Some(p.text_muted),
-            font: ui.Font.sized(TYPE_MICRO, ui.FACE_REGULAR),
-        })
-        v.row("read_receipts_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_4 }) { mut v =>
-            let cap = if item.read_by.len() > 5 { 5 } else { item.read_by.len() }
-            for r_i in 0..cap {
-                let rr = item.read_by[r_i]
-                let rr_mxc: Option<str> = match rr.avatar_mxc {
-                    .Some(u) if !u.is_empty() => .Some(u.clone())
-                    _ => {
-                        let found_av: Option<str> = .None
-                        if s.snapshot.members_by_room.get_view(item.room_id) is .Some(mems) {
-                            for mi in 0..mems.len() {
-                                if mems[mi].user_id == rr.user_id {
-                                    found_av = mems[mi].avatar_mxc.clone()
-                                    break
+        let me_id = current_user_id(s)
+        let other_rrs: Vec<u64> = []
+        for r_i in 0..item.read_by.len() {
+            let uid = item.read_by[r_i].user_id
+            if uid == item.sender || (!me_id.is_empty() && uid == me_id) { continue }
+            other_rrs.push(r_i)
+        }
+        if !other_rrs.is_empty() {
+            let rr_lbl_st = v.style(ui.Style {
+                color: .Some(p.text_muted),
+                font: ui.Font.sized(TYPE_MICRO, ui.FACE_REGULAR),
+            })
+            v.row("read_receipts_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_4 }) { mut v =>
+                let cap = if other_rrs.len() > 5 { 5 } else { other_rrs.len() }
+                for ci in 0..cap {
+                    let rr = item.read_by[other_rrs[ci]]
+                    let rr_mxc: Option<str> = match rr.avatar_mxc {
+                        .Some(u) if !u.is_empty() => .Some(u.clone())
+                        _ => {
+                            let found_av: Option<str> = .None
+                            if s.snapshot.members_by_room.get_view(item.room_id) is .Some(mems) {
+                                for mi in 0..mems.len() {
+                                    if mems[mi].user_id == rr.user_id {
+                                        found_av = mems[mi].avatar_mxc.clone()
+                                        break
+                                    }
                                 }
                             }
+                            found_av
                         }
-                        found_av
                     }
+                    let disp = if rr.display_name.is_empty() { rr.user_id } else { rr.display_name }
+                    draw_clipped_avatar("rr_chip_${ci}", SPACE_20, avatar_radius(SPACE_20), true, user_color(p, rr.user_id), p.on_accent, disp, TYPE_MICRO, lookup_image(s, rr_mxc), mut v)
                 }
-                let disp = if rr.display_name.is_empty() { rr.user_id } else { rr.display_name }
-                draw_clipped_avatar("rr_chip_${r_i}", SPACE_20, avatar_radius(SPACE_20), true, user_color(p, rr.user_id), p.on_accent, disp, TYPE_MICRO, lookup_image(s, rr_mxc), mut v)
+                if other_rrs.len() > 5 {
+                    let extra: str = "+"
+                    std.text.push_u64(mut extra, other_rrs.len() - 5)
+                    v.text("rr_more", extra, rr_lbl_st)
+                }
+                v.text("rr_lbl", "read", rr_lbl_st)
             }
-            if item.read_by.len() > 5 {
-                let extra: str = "+"
-                std.text.push_u64(mut extra, item.read_by.len() - 5)
-                v.text("rr_more", extra, rr_lbl_st)
-            }
-            v.text("rr_lbl", "read", rr_lbl_st)
         }
     }
 }

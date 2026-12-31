@@ -237,6 +237,7 @@ pub fn draw_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMsg>)
             .ViewEditor => draw_view_editor_modal(s, p, mut v)
             .AddToView { target_id, is_space } => draw_add_to_view_modal(s, target_id, is_space, p, mut v)
             .RecommendedViews { space_id } => draw_recommended_views_modal(s, space_id, p, mut v)
+            .MessageSeenBy { room_id, event_id } => draw_message_seen_by_modal(s, room_id, event_id, p, mut v)
         }
     }
 }
@@ -1768,4 +1769,72 @@ test "Desktop Views: rail selection, ViewEditor, AddToView, and RecommendedViews
     }
     assert message_mentions_user(expl_role_item, "@grier:plasma.chat")
     assert !message_mentions_user(expl_role_item, "@aria:plasma.chat")
+
+    // 6. Desktop MessageSeenBy modal audits cleanly
+    on(mut s, .OpenMessageSeenBy { room_id: "!hq_general:plasma.chat", event_id: r"$ev_hq_1" }, mut cmds)
+    assert s.modal is .MessageSeenBy { .. }
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert ui.lint_layout(w, cfg).is_empty()
+}
+
+priv fn draw_message_seen_by_modal(
+    s: PlasmaUiState,
+    room_id: str,
+    event_id: str,
+    p: PlasmaPalette,
+    mut v: ui.View<PlasmaMsg>,
+) {
+    let card_st = modal_card_style(p, mut v)
+    let card_w = clamp_modal_w(v.width(), MODAL_SM)
+    let row_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: R_MD,
+        pad: ui.Insets.xy(SPACE_12, SPACE_8),
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(TYPE_CAPTION, ui.FACE_REGULAR),
+    })
+    let me_id = current_user_id(s)
+    let seen_list: Vec<plasma.model.ReadReceipt> = match s.snapshot.messages_by_room.get_view(room_id) {
+        .Some(msgs) => plasma.model.compute_seen_by_for_event(msgs.view_of(), event_id, me_id)
+        .None => []
+    }
+    let max_h = std.num.clamp<f32>(v.vp().h - 240.0, 160.0, 380.0)
+
+    v.col("modal_card", ui.Box { w: .Fixed { pt: card_w }, gap: SPACE_12, style: card_st }) { mut v =>
+        v.on_click(.Noop)
+        draw_modal_header("Seen by (${seen_list.len()})", "People who have read up to or past this message", p, mut v)
+        if seen_list.is_empty() {
+            v.text("sb_empty", "No read receipts for this message yet.", sub_st)
+        } else {
+            v.scroll("sb_scroll", ui.Box { w: .Fill, max_h }) { mut v =>
+                v.col("sb_list", ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                    for si in 0u64..seen_list.len() {
+                        let rec = seen_list[si]
+                        let disp = if rec.display_name.is_empty() { rec.user_id.clone() } else { rec.display_name.clone() }
+                        let av_img = lookup_image(s, rec.avatar_mxc.clone())
+                        let ts_lbl = plasma.model.format_seen_timestamp(rec.ts, s.now_ms)
+                        v.row_at("sb_row", si, ui.Box { w: .Fill, min_h: 44.0, align: .Center, gap: SPACE_8, style: row_st }) { mut v =>
+                            draw_clipped_avatar("av", 28.0, 14.0, true, user_color(p, rec.user_id), p.on_accent, disp, TYPE_MICRO, av_img, mut v)
+                            v.col("meta", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                                v.text("nm", ellipsize(disp, 22), name_st)
+                                v.text("uid", ellipsize(rec.user_id, 26), sub_st)
+                            }
+                            if !ts_lbl.is_empty() {
+                                v.text("ts", ts_lbl, sub_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

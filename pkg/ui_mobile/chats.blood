@@ -114,70 +114,22 @@ priv fn draw_chats_chip_row(
     v.row("chats_chips", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, style: row_st }) { mut v =>
         match nav.chat_scope.clone() {
             .AllChats => {
+                // Always show All / Unread / DMs / Starred in All chats so adding Views never hides them.
                 let used: f32 = 0.0
-                // 1. All chip
-                let all_w = v.measure_text("All", chip_font) + 28.0
-                draw_filter_chip("cf_0", "All", nav.chat_filter is .All, false, false, move .SetChatFilter { filter: .All }, p, mut v)
-                used += all_w + 8.0
-
-                // 2. Up to 3 named Views from `snap.resolved_views` (reserving `More` width when >3 Views)
-                let total_views = snap.resolved_views.len()
-                let max_views: u64 = if total_views <= 3u64 { total_views } else { 3u64 }
-                let more_w = v.measure_text("More", chip_font) + 28.0
-                let shown_views: u64 = 0
-                for vi in 0u64..max_views {
-                    let rv = snap.resolved_views[vi]
-                    let vlbl = mobile_ellipsize(rv.view.name, 11)
-                    let dot_extra: f32 = if rv.highlight_count > 0 || rv.unread_count > 0 { 12.0 } else { 0.0 }
-                    let vw = v.measure_text(vlbl, chip_font) + 28.0 + dot_extra
-                    let reserve: f32 = if total_views > vi + 1u64 { more_w + 8.0 } else { 0.0 }
-                    if used + vw + reserve > budget { break }
-                    draw_filter_chip(
-                        "vw_sc_${vi}",
-                        vlbl,
-                        false,
-                        rv.highlight_count > 0,
-                        rv.unread_count > 0,
-                        move .SetChatScope { scope: .View { view_id: rv.view.id.clone() } },
-                        p,
-                        mut v,
-                    )
-                    used += vw + 8.0
-                    shown_views += 1u64
-                }
-                if total_views > shown_views && used + more_w <= budget {
-                    draw_filter_chip("vw_more", "More", false, false, false, move .OpenSheet { sheet: .ScopePicker }, p, mut v)
-                    used += more_w + 8.0
-                }
-
-                // 3. Remaining budget: Unread / DMs / Starred quick filters
-                let extra_labels: [str; 3] = ["Unread", "DMs", "Starred"]
-                let extra_filters: [ChatFilter; 3] = [.Unread, .DirectMessages, .Favorites]
-                for i in 0u64..3u64 {
-                    let lbl = extra_labels[i]
-                    let w = v.measure_text(lbl, chip_font) + 28.0
-                    if used + w > budget { break }
-                    let active = nav.chat_filter == extra_filters[i]
-                    draw_filter_chip("cf_${i + 1u64}", lbl, active, false, false, move .SetChatFilter { filter: extra_filters[i] }, p, mut v)
-                    used += w + 8.0
-                }
-            }
-            .View { .. } => {
-                let used: f32 = 0.0
-                let back_w = v.measure_text("All chats", chip_font) + 28.0
-                draw_filter_chip("vw_all_chats", "All chats", false, false, false, move .SetChatScope { scope: .AllChats }, p, mut v)
-                used += back_w + 8.0
-
                 let base_labels: [str; 4] = ["All", "Unread", "DMs", "Starred"]
                 let base_filters: [ChatFilter; 4] = [.All, .Unread, .DirectMessages, .Favorites]
                 for i in 0u64..4u64 {
                     let lbl = base_labels[i]
                     let w = v.measure_text(lbl, chip_font) + 28.0
-                    if used + w > budget { break }
+                    if i > 0u64 && used + w > budget { break }
                     let active = nav.chat_filter == base_filters[i]
-                    draw_filter_chip("vw_f_${i}", lbl, active, false, false, move .SetChatFilter { filter: base_filters[i] }, p, mut v)
+                    draw_filter_chip("cf_${i}", lbl, active, false, false, move .SetChatFilter { filter: base_filters[i] }, p, mut v)
                     used += w + 8.0
                 }
+            }
+            .View { .. } => {
+                // Views show their unified list directly without Unread / DMs / Starred sub-filters.
+                draw_filter_chip("vw_all_chats", "← All chats", false, false, false, move .SetChatScope { scope: .AllChats }, p, mut v)
             }
             .Space { space_id } => {
                 let used: f32 = 0.0
@@ -291,6 +243,25 @@ pub fn draw_mobile_chats_root(
                 v.row("space_info_btn", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: info_pill_st }) { mut v =>
                     v.on_click(.OpenSpaceDetails { space_id: sid })
                     v.text("lbl", "Info", info_txt_st)
+                }
+            } else if !snap.resolved_views.is_empty() {
+                let any_vw_hl = false
+                let any_vw_un = false
+                for rv in snap.resolved_views {
+                    if rv.highlight_count > 0 { any_vw_hl = true }
+                    if rv.unread_count > 0 { any_vw_un = true }
+                }
+                v.row("views_hdr_btn", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, gap: 5.0, style: info_pill_st }) { mut v =>
+                    v.on_click(.OpenSheet { sheet: .ScopePicker })
+                    v.text("lbl", "Views", info_txt_st)
+                    if any_vw_hl || any_vw_un {
+                        let vdot_st = v.style(ui.Style {
+                            bg: .Some(if any_vw_hl { p.coral } else { p.accent }),
+                            corners: .Circle,
+                            radius: 3.5,
+                        })
+                        v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: vdot_st })
+                    }
                 }
             }
             v.col("new_chat_btn", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: icon_btn_st }) { mut v =>
@@ -602,6 +573,7 @@ pub fn draw_mobile_sheet(
     nav: MobileNavState,
     snap: plasma.model.UiSnapshot,
     image_ids: Map<str, ui.ImageId>,
+    now_ms: i64,
     sheet: MobileSheet,
     p: MobilePalette,
     mut v: ui.View<MobileMsg>,
@@ -1013,6 +985,36 @@ pub fn draw_mobile_sheet(
                         v.on_click(.TogglePinMessage { room_id: room_id.clone(), event_id: event_id.clone() })
                         v.text("l", if is_pinned { "Unpin Message" } else { "Pin Message" }, row_lbl_st)
                     }
+                    // Cumulative Matrix read receipts ("Seen by") right in long-press details (other users only)
+                    let seen_list: Vec<plasma.model.ReadReceipt> = match snap.messages_by_room.get_view(room_id) {
+                        .Some(msgs) => plasma.model.compute_seen_by_for_event(msgs.view_of(), event_id, me_id)
+                        .None => []
+                    }
+                    let seen_preview: str = if seen_list.is_empty() {
+                        "Not seen yet"
+                    } else if seen_list.len() == 1u64 {
+                        let r0 = seen_list[0]
+                        let nm0 = if r0.display_name.is_empty() { r0.user_id.clone() } else { r0.display_name.clone() }
+                        let ts0 = plasma.model.format_seen_timestamp(r0.ts, now_ms)
+                        if ts0.is_empty() {
+                            "${mobile_ellipsize(nm0, 18)}  >"
+                        } else {
+                            "${mobile_ellipsize(nm0, 12)} · ${ts0}  >"
+                        }
+                    } else {
+                        let r0 = seen_list[0]
+                        let nm0 = if r0.display_name.is_empty() { r0.user_id.clone() } else { r0.display_name.clone() }
+                        let extra = seen_list.len() - 1u64
+                        "${mobile_ellipsize(nm0, 14)} +${extra}  >"
+                    }
+                    v.row("ma_seen", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+                        if !seen_list.is_empty() {
+                            v.on_click(.OpenSheet { sheet: .MessageSeenBy { room_id: room_id.clone(), event_id: event_id.clone() } })
+                        }
+                        v.text("l", if seen_list.is_empty() { "Seen by" } else { "Seen by ${seen_list.len()}" }, row_lbl_st)
+                        v.space()
+                        v.text("s", seen_preview, row_sub_st)
+                    }
                     if is_mine {
                         if !in_thread {
                             v.row("ma_edit", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
@@ -1023,6 +1025,50 @@ pub fn draw_mobile_sheet(
                         v.row("ma_del", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, style: row_st }) { mut v =>
                             v.on_click(.OpenSheet { sheet: .ConfirmDeleteMessage { room_id: room_id.clone(), event_id: event_id.clone() } })
                             v.text("l", "Delete Message", danger_lbl_st)
+                        }
+                    }
+                }
+                .MessageSeenBy { room_id, event_id } => {
+                    let me_id = match snap.session {
+                        .Some(sess) => sess.user_id.clone()
+                        .None => ""
+                    }
+                    let seen_list: Vec<plasma.model.ReadReceipt> = match snap.messages_by_room.get_view(room_id) {
+                        .Some(msgs) => plasma.model.compute_seen_by_for_event(msgs.view_of(), event_id, me_id)
+                        .None => []
+                    }
+                    v.row("sb_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.col("m", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                            v.text("t", "Seen by (${seen_list.len()})", title_st)
+                            v.text("s", "People who have read up to or past this message", row_sub_st)
+                        }
+                        v.row("done", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, style: close_st }) { mut v =>
+                            v.on_click(.DismissSheet)
+                            v.text("l", "Done", close_txt_st)
+                        }
+                    }
+                    if seen_list.is_empty() {
+                        v.text("sb_empty", "No read receipts for this message yet.", row_sub_st)
+                    } else {
+                        v.scroll("sb_scroll", ui.Box { w: .Fill, max_h: nav.env.viewport_h * 0.48 }) { mut v =>
+                            v.col("sb_list", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                                for si in 0u64..seen_list.len() {
+                                    let rec = seen_list[si]
+                                    let disp = if rec.display_name.is_empty() { rec.user_id.clone() } else { rec.display_name.clone() }
+                                    let r_img = lookup_mobile_image(image_ids, rec.avatar_mxc.clone())
+                                    let ts_lbl = plasma.model.format_seen_timestamp(rec.ts, now_ms)
+                                    v.row_at("sb_row", si, ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                                        draw_mobile_avatar("av", 34.0, 17.0, true, mobile_avatar_color(rec.user_id), hex_color(0xffffff, 1.0), disp, r_img, mut v)
+                                        v.col("info", ui.Box { w: .Fill, min_w: 0.0, gap: 1.0 }) { mut v =>
+                                            v.text("nm", mobile_ellipsize(disp, 20), row_lbl_st)
+                                            v.text("id", mobile_ellipsize(rec.user_id, 24), row_sub_st)
+                                        }
+                                        if !ts_lbl.is_empty() {
+                                            v.text("ts", ts_lbl, row_sub_st)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
