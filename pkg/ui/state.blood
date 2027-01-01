@@ -160,6 +160,8 @@ pub struct PendingSend {
     pub body: str = ""
     pub attachment_path: Option<str> = .None
     pub link_preview: Option<plasma.model.LinkPreview> = .None
+    pub mentions: Vec<(str, str)> = []
+    pub pending_unfurl_url: Option<str> = .None
     pub status: plasma.model.SendDeliveryStatus = .Sending
     pub error: Option<str> = .None
     pub created_ts: i64 = 0
@@ -207,8 +209,16 @@ pub enum RolesTab {
 pub enum UiAction {
     Login { homeserver: str, username: str, password: str }
     Logout
-    SendMessage { room_id: str, body: str, reply_to_event_id: Option<str>, local_id: u64 = 0, link_preview: Option<plasma.model.LinkPreview> = .None }
-    EditMessage { room_id: str, event_id: str, new_body: str }
+    SendMessage {
+        room_id: str
+        body: str
+        reply_to_event_id: Option<str>
+        local_id: u64 = 0
+        link_preview: Option<plasma.model.LinkPreview> = .None
+        mentions: Vec<(str, str)> = []
+        pending_unfurl_url: Option<str> = .None
+    }
+    EditMessage { room_id: str, event_id: str, new_body: str, mentions: Vec<(str, str)> = [] }
     ToggleReaction { room_id: str, event_id: str, key: str, reacted_by_me: bool, my_event_id: Option<str> }
     RedactMessage { room_id: str, event_id: str }
     CreateRoom { name: str, topic: str, parent_space_id: Option<str>, is_encrypted: bool, is_public: bool }
@@ -226,7 +236,7 @@ pub enum UiAction {
     SendTyping { room_id: str, typing: bool }
     FetchMedia { mxc_uri: str }
     SendReadReceipt { room_id: str, event_id: str }
-    SendThreadReply { room_id: str, thread_root_id: str, body: str, local_id: u64 = 0 }
+    SendThreadReply { room_id: str, thread_root_id: str, body: str, local_id: u64 = 0, mentions: Vec<(str, str)> = [] }
     PinEvent { room_id: str, event_id: str }
     UnpinEvent { room_id: str, event_id: str }
     SearchMessages { query: str, room_id: Option<str> }
@@ -403,6 +413,7 @@ pub enum PlasmaMsg {
     ToggleCallDeafen
     ToggleCallVideo
     PickAutocomplete { item: str }
+    RemoveDraftMention { is_thread: bool, user_id: str }
     AutocompleteMoveSelection { delta: i64 }
     AutocompleteConfirm
     EditLastOwnMessage
@@ -755,7 +766,7 @@ pub struct PlasmaUiState {
     pub switcher_selected_ix: u64 = 0
     pub autocomplete_selected_ix: u64 = 0
     pub update_status: UpdateStatus = .Idle
-    pub app_version: str = "0.6.1"
+    pub app_version: str = "0.6.2"
     pub workspace_view: WorkspaceView = .Chat
     pub right_panel: RightPanel = .None
     pub settings_section: SettingsSection = .Appearance
@@ -792,7 +803,11 @@ pub struct PlasmaUiState {
     pub auto_fetched_link_preview_events: Set<str> = Set.new()
     pub cached_link_previews: Map<str, plasma.model.LinkPreview> = Map.new()
     pub draft_link_preview: Option<DraftLinkPreviewState> = .None
-    pub draft_link_preview_dismissed: Option<(str, str)> = .None
+    pub draft_link_preview_dismissed_by_room: Map<str, str> = Map.new()
+    pub draft_mentions: Vec<plasma.ui_core.DraftMention> = []
+    pub pre_edit_draft_mentions: Vec<plasma.ui_core.DraftMention> = []
+    pub thread_draft_mentions: Vec<plasma.ui_core.DraftMention> = []
+    pub draft_mentions_by_context: Map<str, Vec<plasma.ui_core.DraftMention>> = Map.new()
     pub verify_recovery_mode: bool = false
     pub verify_confirm_reset: bool = false
     pub compact_show_sidebar: bool = false
@@ -808,6 +823,7 @@ pub struct PlasmaUiState {
     pub thread_scroll_req_event_id: Option<str> = .None
     pub active_tooltip: Option<str> = .None
     pub now_ms: i64 = 0
+    pub local_tz_offset_secs: i64 = 0
     pub show_advanced_security_studio: bool = false
     pub selected_group_by_space: Map<str, str> = Map.new()
     pub last_room_by_group: Map<str, str> = Map.new()
@@ -1454,11 +1470,18 @@ pub fn switch_active_room(mut s: PlasmaUiState, room_id: str, sync_space: bool) 
     if prev_rid is .Some(prid) && s.active_thread_root_id is .Some(root_id) {
         let tdk = draft_key(prid, .Some(root_id.clone()))
         if !s.thread_composer.value.trim().is_empty() {
-            s.drafts_by_context.insert(tdk, s.thread_composer.value.clone())
+            s.drafts_by_context.insert(tdk.clone(), s.thread_composer.value.clone())
+            if !s.thread_draft_mentions.is_empty() {
+                s.draft_mentions_by_context.insert(tdk, s.thread_draft_mentions.clone())
+            } else {
+                let _ = s.draft_mentions_by_context.remove(tdk)
+            }
         } else {
-            let _ = s.drafts_by_context.remove(tdk)
+            let _ = s.drafts_by_context.remove(tdk.clone())
+            let _ = s.draft_mentions_by_context.remove(tdk)
         }
         s.thread_composer.set_multiline("")
+        s.thread_draft_mentions = []
     }
 
     if switched {
@@ -1471,10 +1494,16 @@ pub fn switch_active_room(mut s: PlasmaUiState, room_id: str, sync_space: bool) 
             if s.editing_event_id.is_none() {
                 if !s.composer.value.trim().is_empty() {
                     s.drafts_by_room.insert(prid.clone(), s.composer.value.clone())
-                    s.drafts_by_context.insert(dk, s.composer.value.clone())
+                    s.drafts_by_context.insert(dk.clone(), s.composer.value.clone())
+                    if !s.draft_mentions.is_empty() {
+                        s.draft_mentions_by_context.insert(dk, s.draft_mentions.clone())
+                    } else {
+                        let _ = s.draft_mentions_by_context.remove(dk)
+                    }
                 } else {
                     let _ = s.drafts_by_room.remove(prid)
-                    let _ = s.drafts_by_context.remove(dk)
+                    let _ = s.drafts_by_context.remove(dk.clone())
+                    let _ = s.draft_mentions_by_context.remove(dk)
                 }
             } else if s.pre_edit_draft is .Some(ped) {
                 if !ped.trim().is_empty() {
@@ -1482,23 +1511,32 @@ pub fn switch_active_room(mut s: PlasmaUiState, room_id: str, sync_space: bool) 
                     s.drafts_by_context.insert(dk, ped.clone())
                 } else {
                     let _ = s.drafts_by_room.remove(prid)
-                    let _ = s.drafts_by_context.remove(dk)
+                    let _ = s.drafts_by_context.remove(dk.clone())
+                    let _ = s.draft_mentions_by_context.remove(dk)
                 }
             }
         }
         if next_opt is .Some(nrid) {
             let dk_new = draft_key(nrid, .None)
-            let restored = match s.drafts_by_context.get_cloned(dk_new) {
+            let restored = match s.drafts_by_context.get_cloned(dk_new.clone()) {
                 .Some(v) => v
                 .None => s.drafts_by_room.get_cloned(nrid) ?? ""
             }
             s.composer.set_multiline(restored)
+            let restored_m = s.draft_mentions_by_context.get_cloned(dk_new) ?? []
+            plasma.ui_core.prune_draft_mentions(mut restored_m, s.composer.value)
+            s.draft_mentions = move restored_m
         } else {
             s.composer.set_multiline("")
+            s.draft_mentions = []
+        }
+        if s.draft_link_preview is .Some(dlp) && next_opt != .Some(dlp.room_id.clone()) {
+            s.draft_link_preview = .None
         }
     } else if s.editing_event_id.is_some() {
         let restored = s.pre_edit_draft.clone() ?? ""
         s.composer.set_multiline(restored)
+        s.draft_mentions = []
     }
 
     if sync_space {

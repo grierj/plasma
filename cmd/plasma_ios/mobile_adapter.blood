@@ -36,14 +36,27 @@ priv fn build_mobile_frame_meta(ui_state: plasma.ui.PlasmaUiState) -> plasma.ui_
         .ToEvent { event_id } => .ToEvent { event_id: event_id.clone() }
         _ => .Bottom
     }
+    let draft_lp: Option<plasma.ui_mobile.MobileDraftLinkPreview> = match ui_state.draft_link_preview {
+        .Some(dlp) => .Some(plasma.ui_mobile.MobileDraftLinkPreview {
+            room_id: dlp.room_id.clone(),
+            url: dlp.url.clone(),
+            loading: dlp.loading,
+            preview: dlp.preview.clone(),
+        })
+        .None => .None
+    }
     plasma.ui_mobile.MobileFrameMeta {
         now_ms: ui_state.now_ms,
+        tz_offset_secs: ui_state.local_tz_offset_secs,
         app_version: ui_state.app_version.clone(),
         search_loading: ui_state.search_loading,
         reply_to: ui_state.reply_to.clone(),
         editing_event_id: ui_state.editing_event_id.clone(),
         staged_attachment_name: staged_nm,
         staged_attachment_meta: staged_meta,
+        draft_link_preview: draft_lp,
+        draft_mentions: ui_state.draft_mentions.clone(),
+        thread_draft_mentions: ui_state.thread_draft_mentions.clone(),
         unread_divider_id: ui_state.active_unread_divider_id.clone(),
         unread_below_count: ui_state.unread_below_count,
         timeline_scrolled_up: ui_state.timeline_scrolled_up,
@@ -89,11 +102,12 @@ pub fn sync_ui_selection_to_nav(mut app: IosAppState) {
 
     match route {
         .Conversation { room_id } => {
+            if app.ui.active_thread_root_id.is_some() {
+                plasma.ui.save_thread_draft(mut app.ui)
+                app.ui.active_thread_root_id = .None
+            }
             if app.ui.selected_room_id != .Some(room_id.clone()) {
                 let _ = plasma.ui.switch_active_room(mut app.ui, room_id.clone(), true)
-            }
-            if app.ui.active_thread_root_id.is_some() {
-                app.ui.active_thread_root_id = .None
             }
             if app.ui.right_panel is .Thread { .. } {
                 app.ui.right_panel = .None
@@ -101,45 +115,71 @@ pub fn sync_ui_selection_to_nav(mut app: IosAppState) {
             app.ui.workspace_view = .Chat
         }
         .Thread { room_id, root_event_id } => {
+            let thread_changed = app.ui.selected_room_id != .Some(room_id.clone())
+                || app.ui.active_thread_root_id != .Some(root_event_id.clone())
+            if thread_changed {
+                plasma.ui.save_thread_draft(mut app.ui)
+            }
             if app.ui.selected_room_id != .Some(room_id.clone()) {
                 let _ = plasma.ui.switch_active_room(mut app.ui, room_id.clone(), true)
             }
             app.ui.active_thread_root_id = .Some(root_event_id.clone())
+            if thread_changed {
+                plasma.ui.restore_thread_draft(mut app.ui, room_id.clone(), root_event_id.clone())
+            }
             app.ui.right_panel = .Thread { root_id: root_event_id }
             app.ui.workspace_view = .Chat
         }
         .RoomInfo { room_id } => {
+            if app.ui.active_thread_root_id.is_some() {
+                plasma.ui.save_thread_draft(mut app.ui)
+                app.ui.active_thread_root_id = .None
+            }
             if app.ui.selected_room_id != .Some(room_id.clone()) {
                 let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
             }
-            app.ui.active_thread_root_id = .None
             app.ui.right_panel = .RoomInfo
             app.ui.show_members = true
             app.ui.workspace_view = .Chat
         }
         .Pins { room_id } => {
+            if app.ui.active_thread_root_id.is_some() {
+                plasma.ui.save_thread_draft(mut app.ui)
+                app.ui.active_thread_root_id = .None
+            }
             if app.ui.selected_room_id != .Some(room_id.clone()) {
                 let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
             }
-            app.ui.active_thread_root_id = .None
             app.ui.workspace_view = .Chat
         }
         .SpaceDetails { space_id } => {
+            if app.ui.active_thread_root_id.is_some() {
+                plasma.ui.save_thread_draft(mut app.ui)
+                app.ui.active_thread_root_id = .None
+            }
             app.ui.selected_space_id = .Some(space_id)
-            app.ui.active_thread_root_id = .None
         }
         .SettingsSection { section } => {
+            if app.ui.active_thread_root_id.is_some() {
+                plasma.ui.save_thread_draft(mut app.ui)
+                app.ui.active_thread_root_id = .None
+            }
             app.ui.settings_section = settings_section_from_key(section)
             app.ui.workspace_view = .Settings
-            app.ui.active_thread_root_id = .None
         }
         .Verification => {
+            if app.ui.active_thread_root_id.is_some() {
+                plasma.ui.save_thread_draft(mut app.ui)
+                app.ui.active_thread_root_id = .None
+            }
             app.ui.modal = .None
             app.ui.workspace_view = .Chat
-            app.ui.active_thread_root_id = .None
         }
         .Root => {
-            app.ui.active_thread_root_id = .None
+            if app.ui.active_thread_root_id.is_some() {
+                plasma.ui.save_thread_draft(mut app.ui)
+                app.ui.active_thread_root_id = .None
+            }
             if app.ui.right_panel is .Thread { .. } {
                 app.ui.right_panel = .None
             }
@@ -232,7 +272,7 @@ priv fn ios_draw_logged_in(
                     if route is .Root {
                         if ui_state.selected_room_id.clone() is .Some(rid) {
                             v.scope("m_conv", wrap_mobile) { mut mv =>
-                                plasma.ui_mobile.draw_mobile_conversation(rid, nav, ui_state.snapshot, ui_state.prefs, ui_state.image_ids, ui_state.composer, meta, det_w, back_badge, false, p, mut mv)
+                                plasma.ui_mobile.draw_mobile_conversation(rid, nav, ui_state.snapshot, ui_state.prefs, ui_state.image_ids, ui_state.cached_link_previews, ui_state.hidden_link_preview_set, ui_state.reveal_link_preview_events, ui_state.loading_link_preview_events, ui_state.failed_link_preview_events, ui_state.expanded_link_preview_events, ui_state.composer, meta, det_w, back_badge, false, p, mut mv)
                             }
                         } else {
                             let empty_bg = v.style(ui.Style { bg: .Some(p.bg) })
@@ -262,7 +302,7 @@ priv fn ios_draw_logged_in(
         // Overlays: new Mobile Bottom Sheets take priority, followed by legacy modals/composer sheets/context menus.
         if nav.active_sheet is .Some(sheet) {
             v.scope("m_sheet", wrap_mobile) { mut mv =>
-                plasma.ui_mobile.draw_mobile_sheet(nav, ui_state.snapshot, ui_state.image_ids, meta.now_ms, sheet, p, mut mv)
+                plasma.ui_mobile.draw_mobile_sheet(nav, ui_state.snapshot, ui_state.image_ids, meta.now_ms, sheet, p, mut mv, meta.tz_offset_secs)
             }
         } else if !(ui_state.modal is .None) {
             let legacy_p = plasma.ui.palette_for(ui_state)
@@ -346,12 +386,12 @@ priv fn draw_active_mobile_route(
         }
         .Conversation { room_id } => {
             v.scope("m_conv", wrap_mobile) { mut mv =>
-                plasma.ui_mobile.draw_mobile_conversation(room_id, nav, ui_state.snapshot, ui_state.prefs, ui_state.image_ids, ui_state.composer, meta, pane_w, back_badge, show_conv_back, p, mut mv)
+                plasma.ui_mobile.draw_mobile_conversation(room_id, nav, ui_state.snapshot, ui_state.prefs, ui_state.image_ids, ui_state.cached_link_previews, ui_state.hidden_link_preview_set, ui_state.reveal_link_preview_events, ui_state.loading_link_preview_events, ui_state.failed_link_preview_events, ui_state.expanded_link_preview_events, ui_state.composer, meta, pane_w, back_badge, show_conv_back, p, mut mv)
             }
         }
         .Thread { room_id, root_event_id } => {
             v.scope("m_thread", wrap_mobile) { mut mv =>
-                plasma.ui_mobile.draw_mobile_thread(room_id, root_event_id, nav, ui_state.snapshot, ui_state.prefs, ui_state.image_ids, ui_state.thread_composer, meta, pane_w, p, mut mv)
+                plasma.ui_mobile.draw_mobile_thread(room_id, root_event_id, nav, ui_state.snapshot, ui_state.prefs, ui_state.image_ids, ui_state.cached_link_previews, ui_state.hidden_link_preview_set, ui_state.reveal_link_preview_events, ui_state.loading_link_preview_events, ui_state.failed_link_preview_events, ui_state.expanded_link_preview_events, ui_state.thread_composer, meta, pane_w, p, mut mv)
             }
         }
         .RoomInfo { room_id } => {
@@ -727,8 +767,23 @@ priv fn apply_mobile_effects(
                     app.ui.modal = .ImageLightbox { mxc_uri, filename, w: 0u32, h: 0u32, event_id: "" }
                 }
             }
+            .OpenLinkPreviewLightbox { event_id, media_index } => {
+                dispatch_legacy(mut app, .OpenLinkPreviewLightbox { event_id, media_index }, mut cmds)
+            }
             .OpenUrl { url } => {
                 dispatch_legacy(mut app, .OpenExternalUrl { url }, mut cmds)
+            }
+            .ShowLinkPreview { room_id, event_id, url } => {
+                if app.ui.selected_room_id != .Some(room_id.clone()) {
+                    let _ = plasma.ui.switch_active_room(mut app.ui, room_id, true)
+                }
+                dispatch_legacy(mut app, .ShowHiddenLinkPreview { event_id, url }, mut cmds)
+            }
+            .HideLinkPreview { event_id } => {
+                dispatch_legacy(mut app, .HideLinkPreview { event_id }, mut cmds)
+            }
+            .ToggleExpandLinkPreview { event_id } => {
+                dispatch_legacy(mut app, .ToggleExpandLinkPreview { event_id }, mut cmds)
             }
             .JumpToEvent { room_id, event_id } => {
                 dispatch_legacy(mut app, .JumpToEvent { room_id, event_id }, mut cmds)
@@ -826,17 +881,48 @@ priv fn apply_mobile_effects(
             .JoinRecommendedRemaining { space_id, rec_id } => {
                 dispatch_legacy(mut app, .JoinRecommendedRemaining { space_id, rec_id }, mut cmds)
             }
-            .PickAutocomplete { is_thread, insert_text } => {
+            .PickAutocomplete { is_thread, insert_text, mention_user_id, mention_display_name, mention_avatar_mxc } => {
                 if is_thread {
                     let next_v = plasma.ui_core.apply_autocomplete_insert(app.ui.thread_composer.value, insert_text)
-                    app.ui.thread_composer.set_multiline(next_v)
+                    app.ui.thread_composer.set_multiline(next_v.clone())
+                    if mention_user_id is .Some(uid) {
+                        plasma.ui_core.add_or_update_draft_mention(
+                            mut app.ui.thread_draft_mentions,
+                            uid,
+                            mention_display_name,
+                            mention_avatar_mxc,
+                        )
+                    }
+                    plasma.ui_core.prune_draft_mentions(mut app.ui.thread_draft_mentions, next_v)
                 } else {
                     let next_v = plasma.ui_core.apply_autocomplete_insert(app.ui.composer.value, insert_text)
-                    app.ui.composer.set_multiline(next_v)
+                    app.ui.composer.set_multiline(next_v.clone())
+                    if mention_user_id is .Some(uid) {
+                        plasma.ui_core.add_or_update_draft_mention(
+                            mut app.ui.draft_mentions,
+                            uid,
+                            mention_display_name,
+                            mention_avatar_mxc,
+                        )
+                    }
+                    plasma.ui_core.prune_draft_mentions(mut app.ui.draft_mentions, next_v.clone())
+                    if app.ui.selected_room_id.clone() is .Some(rid) {
+                        if next_v.trim().is_empty() {
+                            let _ = app.ui.drafts_by_room.remove(rid)
+                        } else {
+                            app.ui.drafts_by_room.insert(rid, next_v)
+                        }
+                    }
                     app.ui.show_autocomplete = false
                     app.ui.autocomplete_items = []
                     app.ui.autocomplete_selected_ix = 0
                 }
+            }
+            .DismissDraftLinkPreview => {
+                dispatch_legacy(mut app, .DismissDraftLinkPreview, mut cmds)
+            }
+            .RemoveDraftMention { is_thread, user_id } => {
+                dispatch_legacy(mut app, .RemoveDraftMention { is_thread, user_id }, mut cmds)
             }
             .ToggleRoleMentionable { room_id, role_id } => {
                 dispatch_legacy(mut app, .ToggleRoleMentionable { room_id, role_id }, mut cmds)

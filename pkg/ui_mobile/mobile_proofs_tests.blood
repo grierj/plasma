@@ -469,6 +469,12 @@ priv struct MobileHarnessState {
     composer: ui.TextField
     thread_composer: ui.TextField
     meta: MobileFrameMeta
+    lp_cached: Map<str, plasma.model.LinkPreview> = Map.new()
+    lp_hidden: Set<str> = Set.new()
+    lp_revealed: Set<str> = Set.new()
+    lp_loading: Set<str> = Set.new()
+    lp_failed: Set<str> = Set.new()
+    lp_expanded: Set<str> = Set.new()
 }
 
 priv fn draw_mobile_harness(st: MobileHarnessState, mut v: ui.View<MobileMsg>) {
@@ -490,8 +496,8 @@ priv fn draw_mobile_harness(st: MobileHarnessState, mut v: ui.View<MobileMsg>) {
                 }
             } else {
                 match route {
-                    .Conversation { room_id } => draw_mobile_conversation(room_id, nav, st.snap, st.prefs, st.image_ids, st.composer, st.meta, v.width(), 2u64, true, p, mut v)
-                    .Thread { room_id, root_event_id } => draw_mobile_thread(room_id, root_event_id, nav, st.snap, st.prefs, st.image_ids, st.thread_composer, st.meta, v.width(), p, mut v)
+                    .Conversation { room_id } => draw_mobile_conversation(room_id, nav, st.snap, st.prefs, st.image_ids, st.lp_cached, st.lp_hidden, st.lp_revealed, st.lp_loading, st.lp_failed, st.lp_expanded, st.composer, st.meta, v.width(), 2u64, true, p, mut v)
+                    .Thread { room_id, root_event_id } => draw_mobile_thread(room_id, root_event_id, nav, st.snap, st.prefs, st.image_ids, st.lp_cached, st.lp_hidden, st.lp_revealed, st.lp_loading, st.lp_failed, st.lp_expanded, st.thread_composer, st.meta, v.width(), p, mut v)
                     .RoomInfo { room_id } => draw_mobile_room_info(room_id, nav, st.snap, st.image_ids, p, mut v)
                     .Pins { room_id } => draw_mobile_pins(room_id, nav, st.snap, st.meta, p, mut v)
                     .SettingsSection { section } => draw_mobile_settings_section(section, nav, st.snap, st.prefs, st.meta, p, mut v)
@@ -505,8 +511,8 @@ priv fn draw_mobile_harness(st: MobileHarnessState, mut v: ui.View<MobileMsg>) {
                 v.col("main", ui.Box { w: .Fill, h: .Fill, min_w: 0.0 }) { mut v =>
                     match route {
                         .Root => draw_mobile_tab_root(nav, st.snap, st.prefs, st.drafts, st.image_ids, st.meta, pw, p, mut v)
-                        .Conversation { room_id } => draw_mobile_conversation(room_id, nav, st.snap, st.prefs, st.image_ids, st.composer, st.meta, pw, 0u64, false, p, mut v)
-                        .Thread { room_id, root_event_id } => draw_mobile_thread(room_id, root_event_id, nav, st.snap, st.prefs, st.image_ids, st.thread_composer, st.meta, pw, p, mut v)
+                        .Conversation { room_id } => draw_mobile_conversation(room_id, nav, st.snap, st.prefs, st.image_ids, st.lp_cached, st.lp_hidden, st.lp_revealed, st.lp_loading, st.lp_failed, st.lp_expanded, st.composer, st.meta, pw, 0u64, false, p, mut v)
+                        .Thread { room_id, root_event_id } => draw_mobile_thread(room_id, root_event_id, nav, st.snap, st.prefs, st.image_ids, st.lp_cached, st.lp_hidden, st.lp_revealed, st.lp_loading, st.lp_failed, st.lp_expanded, st.thread_composer, st.meta, pw, p, mut v)
                         .RoomInfo { room_id } => draw_mobile_room_info(room_id, nav, st.snap, st.image_ids, p, mut v)
                         .Pins { room_id } => draw_mobile_pins(room_id, nav, st.snap, st.meta, p, mut v)
                         .SettingsSection { section } => draw_mobile_settings_section(section, nav, st.snap, st.prefs, st.meta, p, mut v)
@@ -516,7 +522,7 @@ priv fn draw_mobile_harness(st: MobileHarnessState, mut v: ui.View<MobileMsg>) {
             }
         }
         if nav.active_sheet is .Some(sh) {
-            draw_mobile_sheet(nav, st.snap, st.image_ids, st.meta.now_ms, sh, p, mut v)
+            draw_mobile_sheet(nav, st.snap, st.image_ids, st.meta.now_ms, sh, p, mut v, st.meta.tz_offset_secs)
         }
     }
 }
@@ -700,4 +706,224 @@ test "mobile UI layout lints cleanly across Phone (390/430/599pt), CompactRail (
     base.nav = MobileNavState.new(.Android)
     base.nav.chats_stack.push(.Conversation { room_id: "!hq_general:plasma.chat" })
     assert_mobile_layout_clean(base, 412.0, 915.0, true)
+}
+
+test "mobile local timezone clock formatting, clickable URLs, and encrypted media-only link preview cards" {
+    // 1. Local timezone clock formatting (UTC vs UTC-7 MST crossing midnight backwards vs UTC+5:30 IST)
+    // 2024-12-25 01:30:00 UTC = 1735090200000 ms
+    assert mobile_format_clock_time(1735090200000, 0i64) == "01:30"
+    assert mobile_format_clock_time(1735090200000, -25200i64) == "18:30"
+    assert mobile_format_clock_time(1735090200000, 19800i64) == "07:00"
+    // 2024-12-25 22:45:00 UTC = 1735166700000 ms -> UTC+5:30 crosses midnight forward to 04:15
+    assert mobile_format_clock_time(1735166700000, 19800i64) == "04:15"
+
+    // 2. Mobile link preview & URL reducer effects
+    let snap = plasma.model.build_demo_workspace()
+    let nav = MobileNavState.new(.Ios)
+    let cmds = ui.Cmds.new<MobileMsg>()
+    let eff_open = on_mobile(mut nav, snap, .OpenUrl { url: "https://example.com/demo" }, mut cmds)
+    assert eff_open.len() == 1 && (eff_open[0] is .OpenUrl { .. })
+    let eff_show = on_mobile(mut nav, snap, .ShowLinkPreview { room_id: "!hq_general:plasma.chat", event_id: r"$lp_e2ee", url: "https://x.com/plasma/status/99" }, mut cmds)
+    assert eff_show.len() == 1 && (eff_show[0] is .ShowLinkPreview { .. })
+    let eff_hide = on_mobile(mut nav, snap, .HideLinkPreview { event_id: r"$lp_e2ee" }, mut cmds)
+    assert eff_hide.len() == 1 && (eff_hide[0] is .HideLinkPreview { .. })
+    let eff_lb = on_mobile(mut nav, snap, .OpenLinkPreviewLightbox { event_id: r"$lp_e2ee", media_index: 0u64 }, mut cmds)
+    assert eff_lb.len() == 1 && (eff_lb[0] is .OpenLinkPreviewLightbox { .. })
+
+    // 3. Layout lint with clickable long URL, mixed inline URL, media-only encrypted link preview (empty title),
+    //    and collapsed external link preview pill across 390pt iOS, 430pt iOS, and 412pt Android!
+    let msgs = snap.messages_by_room.get_cloned("!hq_general:plasma.chat") ?? []
+    msgs.push(plasma.model.TimelineItem {
+        event_id: r"$lp_e2ee_media_only",
+        room_id: "!hq_general:plasma.chat",
+        sender: "@alice:plasma.chat",
+        sender_name: "Alice",
+        origin_server_ts: 1735090200000,
+        body: "Check out this post https://x.com/plasma/status/123456789012345678901234567890 and let me know!",
+        encrypted: true,
+        link_preview: .Some(plasma.model.LinkPreview {
+            url: "https://x.com/plasma/status/123456789012345678901234567890",
+            kind: .SocialPost,
+            source: .EmbeddedE2ee,
+            provider: "x",
+            site_name: "X",
+            title: "",
+            description: "Encrypted media preview card with empty title and attached encrypted thumbnail.",
+            author_name: "Plasma HQ",
+            author_handle: "@plasmahq",
+            metrics_label: "42 likes · 7 reposts",
+            media: [plasma.model.LinkPreviewMedia {
+                url: "mxc://plasma.chat/enc_preview_card_1",
+                encrypted_file_json: .Some("{\"url\":\"mxc://plasma.chat/enc_preview_card_1\"}"),
+                mime: "image/jpeg",
+                width: 1200u32,
+                height: 675u32,
+            }],
+            quote: .Some(plasma.model.LinkPreviewQuote {
+                author_name: "Milo",
+                author_handle: "@milo",
+                body: "Embedded previews decrypt directly from Megolm with zero third-party IP leaks.",
+            }),
+        }),
+    })
+    msgs.push(plasma.model.TimelineItem {
+        event_id: r"$lp_ext_collapsed",
+        room_id: "!hq_general:plasma.chat",
+        sender: "@bob:plasma.chat",
+        sender_name: "Bob",
+        origin_server_ts: 1735090260000,
+        body: "https://plasma.chat/very/long/url/path/that/must/wrap/cleanly/on/narrow/mobile/phones",
+        encrypted: true,
+    })
+    snap.messages_by_room.insert("!hq_general:plasma.chat", move msgs)
+
+    let st = MobileHarnessState {
+        nav: MobileNavState.new(.Ios),
+        snap: move snap,
+        prefs: plasma.model.UiPrefs { clickable_urls: true, link_previews_enabled: true },
+        drafts: Map.new(),
+        image_ids: Map.new(),
+        composer: ui.TextField {},
+        thread_composer: ui.TextField {},
+        meta: MobileFrameMeta { now_ms: 1735090300000, tz_offset_secs: -25200i64 },
+    }
+    st.nav.chats_stack.push(.Conversation { room_id: "!hq_general:plasma.chat" })
+    assert_mobile_layout_clean(st, 390.0, 844.0, true)
+    assert_mobile_layout_clean(st, 430.0, 932.0, true)
+    st.nav = MobileNavState.new(.Android)
+    st.nav.chats_stack.push(.Conversation { room_id: "!hq_general:plasma.chat" })
+    assert_mobile_layout_clean(st, 412.0, 915.0, true)
+}
+
+test "mobile layout lint: composer mention pills, draft link preview strip, and inline message mention pills" {
+    let snap = plasma.model.build_demo_workspace()
+    let msgs: Vec<plasma.model.TimelineItem> = []
+    msgs.push(plasma.model.TimelineItem {
+        event_id: r"$m_pill_1",
+        room_id: "!hq_general:plasma.chat",
+        sender: "@milo:plasma.chat",
+        sender_name: "Milo Reyes",
+        origin_server_ts: 1735090400000,
+        body: "Hey @Aria Chen and @grier:plasma.chat check https://youtube.com/@plasmahq!",
+        formatted_html: .Some("Hey <a href=\"https://matrix.to/#/@aria:plasma.chat\">Aria Chen</a> and <a href=\"https://matrix.to/#/@grier:plasma.chat\">Grier</a> check https://youtube.com/@plasmahq!"),
+        encrypted: true,
+        mentioned_user_ids: ["@aria:plasma.chat", "@grier:plasma.chat"],
+    })
+    msgs.push(plasma.model.TimelineItem {
+        event_id: r"$m_pill_2",
+        room_id: "!hq_general:plasma.chat",
+        sender: "@aria:plasma.chat",
+        sender_name: "Aria Chen",
+        origin_server_ts: 1735090460000,
+        body: "Fallback raw mention @milo:plasma.chat works too",
+        encrypted: true,
+    })
+    snap.messages_by_room.insert("!hq_general:plasma.chat", move msgs)
+
+    let draft_lp_ready = MobileDraftLinkPreview {
+        room_id: "!hq_general:plasma.chat",
+        url: "https://x.com/plasmahq/status/1900000000000000001?s=41",
+        loading: false,
+        preview: .Some(plasma.model.LinkPreview {
+            url: "https://x.com/plasmahq/status/1900000000000000001?s=41",
+            kind: .SocialPost,
+            source: .ClientUnfurl,
+            provider: "x",
+            site_name: "X",
+            title: "",
+            description: "Encrypted preview attached cleanly from mobile composer.",
+            author_name: "Plasma HQ",
+            author_handle: "@plasmahq",
+        }),
+    }
+    let comp = ui.TextField {}
+    comp.set_multiline("Hey @Aria Chen @Milo Reyes https://x.com/plasmahq/status/1900000000000000001?s=41")
+    let st = MobileHarnessState {
+        nav: MobileNavState.new(.Ios),
+        snap: move snap,
+        prefs: plasma.model.UiPrefs { clickable_urls: true, link_previews_enabled: true },
+        drafts: Map.new(),
+        image_ids: Map.new(),
+        composer: move comp,
+        thread_composer: ui.TextField {},
+        meta: MobileFrameMeta {
+            now_ms: 1735090500000,
+            tz_offset_secs: -25200i64,
+            draft_link_preview: .Some(draft_lp_ready),
+            draft_mentions: [
+                plasma.ui_core.DraftMention { user_id: "@aria:plasma.chat", display_name: "Aria Chen" },
+                plasma.ui_core.DraftMention { user_id: "@milo:plasma.chat", display_name: "Milo Reyes" },
+            ],
+        },
+    }
+    st.nav.chats_stack.push(.Conversation { room_id: "!hq_general:plasma.chat" })
+    assert_mobile_layout_clean(st, 390.0, 844.0, true)
+    assert_mobile_layout_clean(st, 430.0, 932.0, true)
+
+    // Loading state draft link preview strip + Android 412dp layout parity
+    st.meta.draft_link_preview = .Some(MobileDraftLinkPreview {
+        room_id: "!hq_general:plasma.chat",
+        url: "https://x.com/plasmahq/status/1900000000000000001?s=41",
+        loading: true,
+        preview: .None,
+    })
+    st.nav = MobileNavState.new(.Android)
+    st.nav.chats_stack.push(.Conversation { room_id: "!hq_general:plasma.chat" })
+    assert_mobile_layout_clean(st, 412.0, 915.0, true)
+}
+
+priv fn draw_ml_caret_harness(a: MobileHarnessState, mut v: ui.View<MobileMsg>) {
+    let p = mobile_palette_with_desat("obsidian", true, 0.0)
+    draw_mobile_conversation("!hq_general:plasma.chat", a.nav, a.snap, a.prefs, a.image_ids, Map.new(), Set.new(), Set.new(), Set.new(), Set.new(), Set.new(), a.composer, a.meta, 390.0, 0u64, true, p, mut v)
+}
+
+priv fn on_ml_caret_harness(mut a: MobileHarnessState, move msg: MobileMsg, move cmds: ui.Cmds<MobileMsg>) -> ui.Cmds<MobileMsg> {
+    match move msg {
+        .ComposerChanged(ch) => { let _ = a.composer.apply_change(ch) }
+        _ => {}
+    }
+    move cmds
+}
+
+test "multiline mobile composer caret tracks exact end of wrapped Twitter URL before and after Backspace" {
+    let url = "https://x.com/plasmahq/status/1900000000000000001?s=41"
+    let snap = plasma.model.build_demo_workspace()
+    let comp = ui.TextField {}
+    let st = MobileHarnessState {
+        nav: MobileNavState.new(.Ios),
+        snap: move snap,
+        prefs: plasma.model.UiPrefs { clickable_urls: true, link_previews_enabled: true },
+        drafts: Map.new(),
+        image_ids: Map.new(),
+        composer: move comp,
+        thread_composer: ui.TextField {},
+        meta: MobileFrameMeta { now_ms: 1735090500000 },
+    }
+    st.nav.chats_stack.push(.Conversation { room_id: "!hq_general:plasma.chat" })
+    let sc = ui.Scene.open<MobileMsg>(2048, 390.0, 844.0)
+    let sh = ui.FakeShell {}
+    let field_id = ui.key("m_conv_screen").child("m_comp_outer").child("m_comp_row").child("m_composer_input")
+
+    let _ = sc.step_with(st, mut sh, ui.OutlineText {}, draw_ml_caret_harness)
+    sc.input_with(mut st, .Focus { id: field_id }, draw_ml_caret_harness, on_ml_caret_harness)
+    let _ = sc.step_with(st, mut sh, ui.OutlineText {}, draw_ml_caret_harness)
+    sc.input_with(mut st, .Commit { text: url.clone(), composed: false }, draw_ml_caret_harness, on_ml_caret_harness)
+    let _ = sc.step_with(st, mut sh, ui.OutlineText {}, draw_ml_caret_harness)
+
+    assert st.composer.value == url
+    assert st.composer.selection.caret == url.len()
+    let cur_after_paste = sc.slab.shown.ime_cursor
+    assert cur_after_paste.active != 0u32
+    assert cur_after_paste.x > 0.0
+
+    // Backspace deletes the trailing '1' (not '?' or earlier chars) and shifts caret left on the same visual line.
+    sc.input_with(mut st, .Key { key: .Backspace, mods: ui.Mods {} }, draw_ml_caret_harness, on_ml_caret_harness)
+    let _ = sc.step_with(st, mut sh, ui.OutlineText {}, draw_ml_caret_harness)
+
+    assert st.composer.value == "https://x.com/plasmahq/status/1900000000000000001?s=4"
+    assert st.composer.selection.caret == st.composer.value.len()
+    let cur_after_bs = sc.slab.shown.ime_cursor
+    assert cur_after_bs.active != 0u32
+    assert cur_after_bs.y == cur_after_paste.y
+    assert cur_after_bs.x < cur_after_paste.x
 }

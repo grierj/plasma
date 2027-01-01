@@ -269,3 +269,63 @@ test "hidden selected room still emits notifications when VisibilityReport shows
     collect_snapshot_notifications_with_visibility(mut tracker, snap, conv_vis, mut notifs, prefs, 3000)
     assert notifs.is_empty()
 }
+
+test "ui_bridge fetches encrypted link preview media thumbnails and respects privacy policy" {
+    let s = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    s.selected_room_id = .Some("!hq_general:plasma.chat")
+    s.prefs.link_previews_enabled = true
+    let msgs = s.snapshot.messages_by_room.get_cloned("!hq_general:plasma.chat") ?? []
+    msgs.push(plasma.model.TimelineItem {
+        event_id: r"$enc_lp_card_1",
+        room_id: "!hq_general:plasma.chat",
+        sender: "@alice:plasma.chat",
+        sender_name: "Alice",
+        origin_server_ts: 1735090200000,
+        body: "https://x.com/plasma/status/777",
+        encrypted: true,
+        link_preview: .Some(plasma.model.LinkPreview {
+            url: "https://x.com/plasma/status/777",
+            kind: .SocialPost,
+            source: .EmbeddedE2ee,
+            provider: "x",
+            site_name: "X",
+            title: "",
+            description: "Encrypted media preview",
+            media: [plasma.model.LinkPreviewMedia {
+                url: "mxc://plasma.chat/enc_lp_thumb_777",
+                encrypted_file_json: .Some("{\"url\":\"mxc://plasma.chat/enc_lp_thumb_777\",\"v\":\"v2\"}"),
+                mime: "image/jpeg",
+                width: 800u32,
+                height: 600u32,
+            }],
+        }),
+    })
+    s.snapshot.messages_by_room.insert("!hq_general:plasma.chat", move msgs)
+
+    let vis_empty: Set<str> = Set.new()
+    let reqs: Set<str> = Set.new()
+    let cmds = collect_missing_room_media_prioritized(s, vis_empty, mut reqs, 48u64)
+    let found_lp_thumb = false
+    for c in cmds {
+        if c is .FetchDecryptedMedia { media } {
+            if media.url == "mxc://plasma.chat/enc_lp_thumb_777" && media.encrypted_file_json.is_some() {
+                found_lp_thumb = true
+            }
+        }
+    }
+    assert found_lp_thumb
+
+    // When link previews are disabled, encrypted preview media is NOT fetched
+    s.prefs.link_previews_enabled = false
+    let reqs2: Set<str> = Set.new()
+    let cmds2 = collect_missing_room_media_prioritized(s, vis_empty, mut reqs2, 48u64)
+    let found_when_off = false
+    for c in cmds2 {
+        if c is .FetchDecryptedMedia { media } {
+            if media.url == "mxc://plasma.chat/enc_lp_thumb_777" {
+                found_when_off = true
+            }
+        }
+    }
+    assert !found_when_off
+}

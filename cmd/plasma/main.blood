@@ -1,7 +1,7 @@
 namespace plasma
 
 priv const MAIN_WIN_ID: u8 = 0u8
-priv const APP_VERSION: str = "0.6.1"
+priv const APP_VERSION: str = "0.6.2"
 
 priv struct AppHost {
     ui: plasma.ui.PlasmaUiState
@@ -163,7 +163,17 @@ priv fn run_headless_render(args: CliArgs, out_path: str) -> u8 needs { std.sys.
     0u8
 }
 
-priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ui.WindowHost, std.tasks.Tasks, http.HostLookup, http.Client, http.ClientFetchCtrl, tls.Tls } {
+priv layer DesktopPublicUnfurlHttp: plasma.client.UnfurlHttp needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    fn execute(req: http.ClientRequest) -> Option<http.ClientResponse> {
+        provide {
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
+        } {
+            (try http.Client.execute(req)).ok()
+        }
+    }
+}
+
+priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ui.WindowHost, std.tasks.Tasks, http.HostLookup, http.Client, http.ClientFetchCtrl, plasma.client.UnfurlHttp, tls.Tls } {
     let data_dir = resolve_data_dir(args.data_dir)
     std.sys.Fs.make_dir_all(data_dir) catch {
         e => {
@@ -400,10 +410,20 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
         defer r.close()
         r.set_idle_wait_ms(50u64)
         let last_event_reminder_check_ms: i64 = 0
+        let last_tz_check_ms: i64 = 0
         loop {
             let dirty = false
-            let now_ms = std.sys.Clock.wall().ns / 1_000_000
+            let wall = std.sys.Clock.wall()
+            let now_ms = wall.ns / 1_000_000
             app.ui.now_ms = now_ms
+            if last_tz_check_ms == 0 || now_ms - last_tz_check_ms >= 10000 {
+                last_tz_check_ms = now_ms
+                let tz_off = std.sys.Clock.zone_offset(wall) catch { std.sys.IoError { .. } => 0i64 }
+                if app.ui.local_tz_offset_secs != tz_off {
+                    app.ui.local_tz_offset_secs = tz_off
+                    dirty = true
+                }
+            }
             if app.ui.flash_event_id.is_some() && app.ui.flash_until_ms > 0 && now_ms >= app.ui.flash_until_ms {
                 app.ui.flash_event_id = .None
                 app.ui.flash_until_ms = 0
@@ -902,10 +922,20 @@ priv fn run_demo(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
     let r = ui.app.Runner.open<u8, plasma.ui.PlasmaMsg>()
     defer r.close()
     r.set_idle_wait_ms(50u64)
+    let last_tz_check_ms: i64 = 0
     loop {
         let dirty = false
-        let now_ms = std.sys.Clock.wall().ns / 1_000_000
+        let wall = std.sys.Clock.wall()
+        let now_ms = wall.ns / 1_000_000
         app.ui.now_ms = now_ms
+        if last_tz_check_ms == 0 || now_ms - last_tz_check_ms >= 10000 {
+            last_tz_check_ms = now_ms
+            let tz_off = std.sys.Clock.zone_offset(wall) catch { std.sys.IoError { .. } => 0i64 }
+            if app.ui.local_tz_offset_secs != tz_off {
+                app.ui.local_tz_offset_secs = tz_off
+                dirty = true
+            }
+        }
         if app.ui.toast_text != last_toast_seen {
             last_toast_seen = app.ui.toast_text.clone()
             toast_shown_ms = now_ms
@@ -981,6 +1011,7 @@ pub fn main() -> u8 {
             tls.awslc.Live,
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            DesktopPublicUnfurlHttp,
         } {
             run_live(args)
         }

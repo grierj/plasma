@@ -1071,12 +1071,19 @@ priv fn parse_u32_simple(raw: str) -> u32 {
 
 // ── SSRF-Safe Bounded HTTP Fetcher ──────────────────────────────────────────
 
+/// Dedicated HTTP capability for external link-preview and thumbnail fetches.
+/// Production hosts MUST provide a layer backed by `http.ClientFetch` with `allow_private_ips: false`
+/// so external unfurls can NEVER inherit a homeserver's `allow_private_ips: true` LAN client.
+pub service UnfurlHttp {
+    fn execute(req: http.ClientRequest) -> Option<http.ClientResponse>
+}
+
 priv fn unfurl_http_get(
     url: str,
     accept: str,
     max_bytes: u64,
     timeout_ms: u64,
-) -> Option<(str, str, Vec<u8>)> needs { http.Client } {
+) -> Option<(str, str, Vec<u8>)> needs { UnfurlHttp } {
     let cur_url = url.trim()
     let hops: u64 = 0
     while hops <= UNFURLED_MAX_REDIRECTS {
@@ -1095,7 +1102,7 @@ priv fn unfurl_http_get(
         if !accept.is_empty() {
             let _ = try req.headers.set("Accept", accept)
         }
-        let .Ok(res) = try http.Client.execute(req) else { return .None }
+        let .Some(res) = UnfurlHttp.execute(req) else { return .None }
         if res.status == 301 || res.status == 302 || res.status == 303 || res.status == 307 || res.status == 308 {
             let .Some(loc) = res.headers.get("location") else { return .None }
             let next = resolve_relative_url(cur_url, loc)
@@ -1115,7 +1122,7 @@ priv fn unfurl_http_get(
 
 /// Fetches a validated public image thumbnail for a link preview (capped at 2 MiB).
 /// Returns `(mime, bytes, width, height)`.
-pub fn fetch_preview_image_bytes(url: str) -> Option<(str, Vec<u8>, u32, u32)> needs { http.Client } {
+pub fn fetch_preview_image_bytes(url: str) -> Option<(str, Vec<u8>, u32, u32)> needs { UnfurlHttp } {
     if !plasma.model.is_public_unfurl_url(url) { return .None }
     let (_, _, data) = unfurl_http_get(url, "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.5", UNFURLED_IMAGE_MAX_BYTES, UNFURLED_IMAGE_TIMEOUT_MS)?
     let mime = sniff_image_mime(data.view_of())?
@@ -1130,7 +1137,7 @@ pub fn fetch_preview_image_bytes(url: str) -> Option<(str, Vec<u8>, u32, u32)> n
 
 /// Client-side rich link unfurler with site-aware adapters (X/Twitter, Bluesky, YouTube,
 /// GitHub, Reddit) and bounded OpenGraph HTML fallback. Zero Plasma server required.
-pub fn unfurl_url_rich(url: str) -> Option<plasma.model.LinkPreview> needs { http.Client } {
+pub fn unfurl_url_rich(url: str) -> Option<plasma.model.LinkPreview> needs { UnfurlHttp } {
     let trimmed = url.trim()
     if !plasma.model.is_public_unfurl_url(trimmed) { return .None }
 
@@ -1229,7 +1236,7 @@ pub fn unfurl_url_rich(url: str) -> Option<plasma.model.LinkPreview> needs { htt
 /// Stateless client-side unfurl + thumbnail fetch suitable for running on a dedicated
 /// background task without blocking Matrix sync/send. Drops external media entries that
 /// fail to download so preview cards never stick on a permanent loading placeholder.
-pub fn unfurl_url_with_media(url: str) -> (Option<plasma.model.LinkPreview>, Vec<(str, Vec<u8>)>) needs { http.Client } {
+pub fn unfurl_url_with_media(url: str) -> (Option<plasma.model.LinkPreview>, Vec<(str, Vec<u8>)>) needs { UnfurlHttp } {
     let .Some(lp) = unfurl_url_rich(url) else { return (.None, []) }
     let blobs: Vec<(str, Vec<u8>)> = []
     let kept_media: Vec<plasma.model.LinkPreviewMedia> = []

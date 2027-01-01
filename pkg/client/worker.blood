@@ -5,8 +5,16 @@ pub enum EngineCmd {
     RestoreSession
     Logout
     SyncNow
-    SendMessage { local_id: u64 = 0, room_id: str, body: str, reply_to: Option<str>, link_preview: Option<plasma.model.LinkPreview> = .None }
-    EditMessage { room_id: str, event_id: str, new_body: str }
+    SendMessage {
+        local_id: u64 = 0
+        room_id: str
+        body: str
+        reply_to: Option<str>
+        link_preview: Option<plasma.model.LinkPreview> = .None
+        mentions: Vec<(str, str)> = []
+        pending_unfurl_url: Option<str> = .None
+    }
+    EditMessage { room_id: str, event_id: str, new_body: str, mentions: Vec<(str, str)> = [] }
     ToggleReaction { room_id: str, event_id: str, key: str, reacted_by_me: bool, my_event_id: Option<str> }
     RedactMessage { room_id: str, event_id: str }
     CreateRoom { name: str, topic: str, parent_space_id: Option<str>, is_encrypted: bool, is_public: bool }
@@ -27,7 +35,7 @@ pub enum EngineCmd {
     SendTyping { room_id: str, typing: bool }
     SendReadReceipt { room_id: str, event_id: str }
     SetPresence { presence: plasma.model.Presence, status_msg: str }
-    SendThreadReply { local_id: u64 = 0, room_id: str, thread_root_id: str, body: str }
+    SendThreadReply { local_id: u64 = 0, room_id: str, thread_root_id: str, body: str, mentions: Vec<(str, str)> = [] }
     PinEvent { room_id: str, event_id: str }
     UnpinEvent { room_id: str, event_id: str }
     SearchMessages { query: str, room_id: Option<str> }
@@ -205,7 +213,7 @@ priv fn load_attachment_from_path(room_id: str, file_path: str) -> AttachmentUpl
     load_attachment_from_path_with_limit(room_id, file_path, MAX_ATTACHMENT_BYTES)?
 }
 
-priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<EngineEvent> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<EngineEvent> needs { http.Client, UnfurlHttp, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
     let notice: Option<str> = .None
     let extra_events: Vec<EngineEvent> = []
     let sent_ok: Option<(u64, str, str)> = .None
@@ -225,12 +233,12 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
             let now = now_ms()
             let _ = try e.store.set_meta("last_clock_ms", "$now")
         }
-        .SendMessage { local_id, room_id, body, reply_to, link_preview } => {
-            let ev_id = e.send_message_with_preview(room_id, body, reply_to, link_preview)?
+        .SendMessage { local_id, room_id, body, reply_to, link_preview, mentions, pending_unfurl_url } => {
+            let ev_id = e.send_message_with_preview(room_id, body, reply_to, link_preview, mentions, pending_unfurl_url)?
             sent_ok = .Some((local_id, room_id.clone(), ev_id.clone()))
             extra_events.push(.SendResult { local_id, room_id: room_id.clone(), event_id: .Some(ev_id), error: .None })
         }
-        .EditMessage { room_id, event_id, new_body } => { let _ = e.edit_message(room_id, event_id, new_body)? }
+        .EditMessage { room_id, event_id, new_body, mentions } => { let _ = e.edit_message(room_id, event_id, new_body, mentions)? }
         .ToggleReaction { room_id, event_id, key, reacted_by_me, my_event_id } => {
             e.toggle_reaction(room_id, event_id, key, reacted_by_me, my_event_id)?
         }
@@ -272,8 +280,8 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
         }
         .SendReadReceipt { room_id, event_id } => e.send_read_receipt(room_id, event_id)?
         .SetPresence { presence, status_msg } => e.set_presence(presence, status_msg)?
-        .SendThreadReply { local_id, room_id, thread_root_id, body } => {
-            let ev_id = e.send_thread_reply(room_id, thread_root_id, body)?
+        .SendThreadReply { local_id, room_id, thread_root_id, body, mentions } => {
+            let ev_id = e.send_thread_reply(room_id, thread_root_id, body, mentions)?
             sent_ok = .Some((local_id, room_id.clone(), ev_id.clone()))
             extra_events.push(.SendResult { local_id, room_id: room_id.clone(), event_id: .Some(ev_id), error: .None })
         }
@@ -543,7 +551,7 @@ pub fn run_worker_with_key(
     sliding_sync: bool,
     cmd_rx: std.sync.Channel<EngineCmd>,
     evt_tx: std.sync.Sink<EngineEvent>,
-) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+) needs { http.Client, UnfurlHttp, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     defer { let _ = evt_tx.send(.Stopped) }
     let e = PlasmaEngine.open_with_key(db_path, default_homeserver, master_key) catch {
         err => {
@@ -650,6 +658,6 @@ pub fn run_worker_with_key(
 }
 
 pub fn run_worker(db_path: str, default_homeserver: str, cmd_rx: std.sync.Channel<EngineCmd>,
-    evt_tx: std.sync.Sink<EngineEvent>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    evt_tx: std.sync.Sink<EngineEvent>) needs { http.Client, UnfurlHttp, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     run_worker_with_key(db_path, default_homeserver, .None, false, cmd_rx, evt_tx)
 }

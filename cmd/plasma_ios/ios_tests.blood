@@ -89,15 +89,38 @@ test "iOS session lifecycle: demo open, iPhone 390x844 layout, touch focus keybo
                 assert (req_ac & ui.ios.REQ_WANTS_KEYBOARD) == ui.ios.REQ_WANTS_KEYBOARD
             }
 
-            // Type message via UIKit full-text commit event.
-            let msg_txt = "Hello from iPhone!"
+            // Type multiline message with carriage return via UIKit full-text commit event:
+            // newlines are preserved and auto-grow the composer without sending!
+            let msg_txt = "Hello from iPhone!\nLine 2 https://x.com/plasma/status/12345678901234567890?s=41"
             let msg_bytes: Vec<u8> = []
             for i in 0u64..msg_txt.len() { msg_bytes.push(msg_txt.byte(i)) }
             let _ = step_session_event(handle, mut sess, ui.engine.EV_COMMIT, 0u32, 0i32, 0i32, 4000u64, 0u32, msg_bytes.view_of())
-            assert sess.app.ui.composer.value == "Hello from iPhone!"
+            assert sess.app.ui.composer.value == msg_txt
+            if sess.surface.rect_of(comp_id) is .Some(cr_multi) {
+                assert cr_multi.h > cr.h
+            } else {
+                assert false
+            }
 
-            // Press Return to send message -> clears composer AND dismisses software keyboard on mobile.
-            let req_sent = step_session_event(handle, mut sess, ui.engine.EV_KEY, 0u32, ui.tokens.KEY_ENTER.to_i32(), 0i32, 5000u64, 0u32, empty)
+            // Plain Return on mobile does NOT send (so users can enter carriage returns);
+            // tapping the circular Send button sends, clears composer, and dismisses software keyboard!
+            let req_ret = step_session_event(handle, mut sess, ui.engine.EV_KEY, 0u32, ui.tokens.KEY_ENTER.to_i32(), 0i32, 4500u64, 0u32, empty)
+            assert !sess.app.ui.composer.value.is_empty()
+            assert (req_ret & ui.ios.REQ_WANTS_KEYBOARD) == ui.ios.REQ_WANTS_KEYBOARD
+
+            let send_id = ui.key("plasma_root").child("m_conv").child("m_conv_screen").child("m_comp_outer").child("m_comp_row").child("m_send_btn")
+            let send_rect_opt = sess.surface.rect_of(send_id)
+            assert send_rect_opt.is_some()
+            let req_sent: u32 = if send_rect_opt is .Some(sr) {
+                let sx = sr.x + sr.w * 0.5
+                let sy = sr.y + sr.h * 0.5
+                let (sdk, sda, sdb, sdt) = wire_pt(ui.engine.EV_DOWN, sx, sy, 4900u64)
+                let _ = step_session_event(handle, mut sess, sdk, 0u32, sda, sdb, sdt, 0u32, empty)
+                let (suk, sua, sub, sut) = wire_pt(ui.engine.EV_UP, sx, sy, 5000u64)
+                step_session_event(handle, mut sess, suk, 0u32, sua, sub, sut, 0u32, empty)
+            } else {
+                0xFFFFFFFFu32
+            }
             assert sess.app.ui.composer.value.is_empty()
             assert (req_sent & ui.ios.REQ_WANTS_KEYBOARD) == 0u32
 
@@ -395,6 +418,213 @@ test "reconcile_visible_read_receipt enforces fail-closed VisibilityReport and c
     for m in s.snapshot.mentions {
         if m.room_id == "!hq_e2ee:plasma.chat" {
             assert m.is_read
+        }
+    }
+}
+
+test "iOS parity: @mention autocomplete inserts display-name pill, removes cleanly, and emits local echo HTML + wire mentions" {
+    let ui_st = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    ui_st.mobile_mode = true
+    let app = IosAppState {
+        nav: plasma.ui_mobile.MobileNavState.new(.Ios),
+        ui: move ui_st,
+    }
+    let cmds = ui.Cmds.new<IosMsg>()
+    cmds = ios_on(mut app, .Mobile { msg: .OpenConversation { room_id: "!hq_general:plasma.chat" } }, move cmds)
+
+    // Type "@ar" and verify typed autocomplete produces human-readable `@DisplayName`, NOT raw MXID
+    let tmp_f = ui.TextField {}
+    tmp_f.set_multiline("Hey @ar")
+    let ch = ui.FieldChange {
+        operation: .Type,
+        selection: tmp_f.selection,
+        text: "Hey @ar",
+    }
+    cmds = ios_on(mut app, .Mobile { msg: .ComposerChanged(ch) }, move cmds)
+    let opts = plasma.ui_core.compute_typed_autocomplete(app.ui.snapshot, .Some("!hq_general:plasma.chat"), "@grier:plasma.chat", app.ui.composer.value, 5u64)
+    let found_aria = false
+    for o in opts {
+        if o.kind is .User { user_id, display_name, .. } && user_id == "@aria:matrix.org" {
+            assert display_name == "Aria Chen"
+            assert o.insert_text == "@Aria Chen"
+            found_aria = true
+        }
+    }
+    assert found_aria
+
+    // Pick autocomplete -> inserts `@Aria Chen ` and records DraftMention pill in mobile frame meta
+    cmds = ios_on(mut app, .Mobile {
+        msg: .PickAutocomplete {
+            is_thread: false,
+            insert_text: "@Aria Chen",
+            mention_user_id: .Some("@aria:matrix.org"),
+            mention_display_name: "Aria Chen",
+            mention_avatar_mxc: .None,
+        },
+    }, move cmds)
+    assert app.ui.composer.value == "Hey @Aria Chen "
+    assert app.ui.draft_mentions.len() == 1u64
+    let meta1 = build_mobile_frame_meta(app.ui)
+    assert meta1.draft_mentions.len() == 1u64 && meta1.draft_mentions[0].display_name == "Aria Chen"
+
+    // Tap '×' on draft mention pill -> removes both pill and `@Aria Chen` token
+    cmds = ios_on(mut app, .Mobile { msg: .RemoveDraftMention { is_thread: false, user_id: "@aria:matrix.org" } }, move cmds)
+    assert app.ui.draft_mentions.is_empty()
+    assert !app.ui.composer.value.contains("@Aria Chen")
+
+    // Re-pick, add trailing message, and Send -> verifies wire mentions AND immediate local-echo HTML mention pill
+    app.ui.composer.set_multiline("Ping @ar")
+    cmds = ios_on(mut app, .Mobile {
+        msg: .PickAutocomplete {
+            is_thread: false,
+            insert_text: "@Aria Chen",
+            mention_user_id: .Some("@aria:matrix.org"),
+            mention_display_name: "Aria Chen",
+            mention_avatar_mxc: .None,
+        },
+    }, move cmds)
+    let _ = app.ui.drain_actions()
+    cmds = ios_on(mut app, .Mobile { msg: .SendComposer }, move cmds)
+    assert app.ui.draft_mentions.is_empty()
+    let acts = app.ui.drain_actions()
+    let saw_wire_mention = false
+    for a in acts {
+        if a is .SendMessage { mentions, body, .. } {
+            assert body == "Ping @Aria Chen"
+            assert mentions.len() == 1u64 && mentions[0].0 == "@aria:matrix.org" && mentions[0].1 == "Aria Chen"
+            saw_wire_mention = true
+        }
+    }
+    assert saw_wire_mention
+    let saw_local_echo_pill = false
+    if app.ui.snapshot.messages_by_room.get_view("!hq_general:plasma.chat") is .Some(msgs) {
+        if !msgs.is_empty() {
+            let last = msgs[msgs.len() - 1u64]
+            if last.formatted_html is .Some(fh) {
+                saw_local_echo_pill = fh.contains("https://matrix.to/#/@aria:matrix.org") && fh.contains(">Aria Chen</a>")
+            }
+        }
+    }
+    assert saw_local_echo_pill
+}
+
+test "iOS parity: mobile draft link preview fetches, clears stale preview on URL edit, completes on fast send, and dismisses cleanly" {
+    let ui_st = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    ui_st.mobile_mode = true
+    let app = IosAppState {
+        nav: plasma.ui_mobile.MobileNavState.new(.Ios),
+        ui: move ui_st,
+    }
+    let cmds = ui.Cmds.new<IosMsg>()
+    cmds = ios_on(mut app, .Mobile { msg: .OpenConversation { room_id: "!hq_general:plasma.chat" } }, move cmds)
+    let _ = app.ui.drain_actions()
+
+    // 1. Paste a Twitter/X URL -> triggers FetchDraftLinkPreview and exposes loading state in MobileFrameMeta
+    let url1 = "https://x.com/plasmahq/status/1900000000000000001?s=41"
+    let tf1 = ui.TextField {}
+    tf1.set_multiline(url1.clone())
+    let ch1 = ui.FieldChange {
+        operation: .Paste,
+        selection: tf1.selection,
+        text: url1.clone(),
+    }
+    cmds = ios_on(mut app, .Mobile { msg: .ComposerChanged(ch1) }, move cmds)
+    assert app.ui.draft_link_preview is .Some(dlp) && dlp.loading && dlp.url == url1
+    let meta_load = build_mobile_frame_meta(app.ui)
+    assert meta_load.draft_link_preview is .Some(mdlp) && mdlp.loading && mdlp.url == url1
+    let acts1 = app.ui.drain_actions()
+    let saw_fetch1 = for a in acts1 { if a is .FetchDraftLinkPreview { url, .. } && url == url1 { break true } } else { false }
+    assert saw_fetch1
+
+    // 2. Backspace trailing '1' -> immediately replaces stale draft_link_preview (never left with old URL!)
+    let url2 = "https://x.com/plasmahq/status/1900000000000000001?s=4"
+    let ch2 = ui.FieldChange {
+        operation: .Backspace,
+        selection: app.ui.composer.selection,
+        text: "",
+    }
+    cmds = ios_on(mut app, .Mobile { msg: .ComposerChanged(ch2) }, move cmds)
+    assert app.ui.draft_link_preview is .Some(dlp2) && dlp2.url == url2
+    let _ = app.ui.drain_actions()
+
+    // 3. Fast Send while preview is still loading -> forwards pending_unfurl_url so engine embeds encrypted preview!
+    cmds = ios_on(mut app, .Mobile { msg: .SendComposer }, move cmds)
+    let acts_send = app.ui.drain_actions()
+    let saw_pending_unfurl = false
+    for a in acts_send {
+        if a is .SendMessage { link_preview, pending_unfurl_url, .. } {
+            assert link_preview.is_none()
+            assert pending_unfurl_url == .Some(url2.clone())
+            saw_pending_unfurl = true
+        }
+    }
+    assert saw_pending_unfurl
+
+    // 4. Paste URL, receive ready preview, dismiss via MobileMsg -> Send omits both link_preview and pending_unfurl_url
+    let tf3 = ui.TextField {}
+    tf3.set_multiline(url1.clone())
+    let ch3 = ui.FieldChange {
+        operation: .Paste,
+        selection: tf3.selection,
+        text: url1.clone(),
+    }
+    cmds = ios_on(mut app, .Mobile { msg: .ComposerChanged(ch3) }, move cmds)
+    app.ui.apply_draft_link_preview("!hq_general:plasma.chat", url1.clone(), .Some(plasma.model.LinkPreview {
+        url: url1.clone(),
+        provider: "x",
+        site_name: "X",
+        description: "Ready preview",
+    }))
+    let meta_ready = build_mobile_frame_meta(app.ui)
+    assert meta_ready.draft_link_preview is .Some(mr) && !mr.loading && mr.preview.is_some()
+
+    cmds = ios_on(mut app, .Mobile { msg: .DismissDraftLinkPreview }, move cmds)
+    assert app.ui.draft_link_preview.is_none()
+    let _ = app.ui.drain_actions()
+    cmds = ios_on(mut app, .Mobile { msg: .SendComposer }, move cmds)
+    let acts_dismissed = app.ui.drain_actions()
+    let saw_clean_send = false
+    for a in acts_dismissed {
+        if a is .SendMessage { link_preview, pending_unfurl_url, .. } {
+            assert link_preview.is_none() && pending_unfurl_url.is_none()
+            saw_clean_send = true
+        }
+    }
+    assert saw_clean_send
+
+    // 5. H4 privacy check: switching room to "always_ask" clears active draft preview & blocks fast-send;
+    //    and dismissing a URL in room A survives sending a message in room B!
+    let tf4 = ui.TextField {}
+    tf4.set_multiline(url1.clone())
+    cmds = ios_on(mut app, .Mobile { msg: .ComposerChanged(ui.FieldChange { operation: .Paste, selection: tf4.selection, text: url1.clone() }) }, move cmds)
+    assert app.ui.draft_link_preview is .Some(_)
+    let _ = app.ui.drain_actions()
+    let lcmds = ui.Cmds.new<plasma.ui.PlasmaMsg>()
+    plasma.ui.on(mut app.ui, .SetRoomLinkPreviewMode { room_id: "!hq_general:plasma.chat", mode: "always_ask" }, mut lcmds)
+    assert app.ui.draft_link_preview.is_none()
+    cmds = ios_on(mut app, .Mobile { msg: .SendComposer }, move cmds)
+    let acts_ask = app.ui.drain_actions()
+    for a in acts_ask {
+        if a is .SendMessage { link_preview, pending_unfurl_url, .. } {
+            assert link_preview.is_none() && pending_unfurl_url.is_none()
+        }
+    }
+    // Restore default room mode, dismiss in room A, send in room B, return to room A -> dismissal still active!
+    plasma.ui.on(mut app.ui, .SetRoomLinkPreviewMode { room_id: "!hq_general:plasma.chat", mode: "default" }, mut lcmds)
+    cmds = ios_on(mut app, .Mobile { msg: .ComposerChanged(ui.FieldChange { operation: .Paste, selection: tf4.selection, text: url1.clone() }) }, move cmds)
+    cmds = ios_on(mut app, .Mobile { msg: .DismissDraftLinkPreview }, move cmds)
+    cmds = ios_on(mut app, .Mobile { msg: .Back }, move cmds)
+    cmds = ios_on(mut app, .Mobile { msg: .OpenConversation { room_id: "!hq_e2ee:plasma.chat" } }, move cmds)
+    app.ui.composer.set_multiline("hello room B")
+    cmds = ios_on(mut app, .Mobile { msg: .SendComposer }, move cmds)
+    cmds = ios_on(mut app, .Mobile { msg: .Back }, move cmds)
+    cmds = ios_on(mut app, .Mobile { msg: .OpenConversation { room_id: "!hq_general:plasma.chat" } }, move cmds)
+    let _ = app.ui.drain_actions()
+    cmds = ios_on(mut app, .Mobile { msg: .SendComposer }, move cmds)
+    let acts_after_b = app.ui.drain_actions()
+    for a in acts_after_b {
+        if a is .SendMessage { link_preview, pending_unfurl_url, .. } {
+            assert link_preview.is_none() && pending_unfurl_url.is_none()
         }
     }
 }

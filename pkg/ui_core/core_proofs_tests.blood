@@ -256,3 +256,362 @@ test "shared presentation policy enforces E2EE anomalies, undisclosed polls, lin
     let gray = desaturate_color(vivid, 1.0)
     assert (gray.r - gray.g).abs() < 0.0001 && (gray.g - gray.b).abs() < 0.0001
 }
+
+test "shared body URL segmentation and encrypted media-only link preview resolution" {
+    // Plain text without URL stays a single non-URL segment
+    assert !body_might_contain_url("hello world")
+    let plain = split_body_url_segments("hello world")
+    assert plain.len() == 1 && plain[0].text == "hello world" && plain[0].url.is_none()
+
+    // Inline URL trims trailing punctuation while preserving balanced parens
+    let segs = split_body_url_segments("See https://en.wikipedia.org/wiki/Blood_(language) and https://example.com/post!")
+    assert segs.len() == 5
+    assert segs[0].text == "See " && segs[0].url.is_none()
+    assert segs[1].url == .Some("https://en.wikipedia.org/wiki/Blood_(language)")
+    assert segs[2].text == " and " && segs[2].url.is_none()
+    assert segs[3].url == .Some("https://example.com/post")
+    assert segs[4].text == "!" && segs[4].url.is_none()
+    assert extract_first_http_url("Check HTTPS://plasma.chat/docs.") == .Some("HTTPS://plasma.chat/docs")
+
+    // Unsafe schemes are never marked clickable
+    let bad = split_body_url_segments("javascript:alert(1) file:///etc/passwd")
+    assert bad.len() == 1 && bad[0].url.is_none()
+
+    // Media-only encrypted preview (empty title) resolves cleanly and passes E2EE verification
+    let media_lp = plasma.model.LinkPreview {
+        url: "https://x.com/plasma/status/12345",
+        kind: .SocialPost,
+        source: .EmbeddedE2ee,
+        provider: "x",
+        site_name: "X",
+        title: "",
+        description: "Check out this screenshot!",
+        author_name: "Plasma",
+        author_handle: "@plasmahq",
+        media: [plasma.model.LinkPreviewMedia {
+            url: "mxc://plasma.chat/enc_thumb_1",
+            encrypted_file_json: .Some("{\"url\":\"mxc://plasma.chat/enc_thumb_1\"}"),
+            mime: "image/jpeg",
+            width: 1200u32,
+            height: 675u32,
+        }],
+    }
+    let item = plasma.model.TimelineItem {
+        event_id: r"$lp_media_only",
+        room_id: "!sec:plasma.chat",
+        sender: "@alice:plasma.chat",
+        sender_name: "Alice",
+        origin_server_ts: 1735090200000,
+        body: "https://x.com/plasma/status/12345",
+        encrypted: true,
+        link_preview: .Some(move media_lp),
+    }
+    let empty_cache: Map<str, plasma.model.LinkPreview> = Map.new()
+    let resolved = resolve_link_preview_for_item(item, "!sec:plasma.chat", empty_cache)
+    assert resolved.is_some()
+    if resolved is .Some(rlp) {
+        assert rlp.title.is_empty() && rlp.media.len() == 1
+        assert is_link_preview_e2ee_verified(true, rlp)
+        assert !is_link_preview_e2ee_verified(false, rlp)
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3. Formal Conformance Proof: Display-Name DraftMention & Rich Body Pill Round-Trip
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct MentionState {
+    has_aria: bool
+    has_aria_chen: bool
+    has_url_with_at: bool
+    pill_aria: bool
+    pill_aria_chen: bool
+    url_seg_intact: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum MentionAct {
+    PickAria
+    PickAriaChen
+    ToggleUrlWithAt
+    RemoveAriaPill
+    RemoveAriaChenPill
+    ClearComposer
+}
+
+@derive(Copy)
+priv struct MentionModel {
+    bug_stale_pill_after_clear: bool = false
+    bug_prefix_split_clobber: bool = false
+    bug_url_at_false_mention: bool = false
+}
+
+priv fn compute_mention_model(m: MentionModel, s: MentionState) -> MentionState {
+    let next = s
+    next.pill_aria = next.has_aria || (m.bug_stale_pill_after_clear && !next.has_aria && !next.has_aria_chen)
+        || (m.bug_prefix_split_clobber && next.has_aria_chen)
+    next.pill_aria_chen = next.has_aria_chen
+    next.url_seg_intact = !next.has_url_with_at || !m.bug_url_at_false_mention
+    next
+}
+
+impl verify.Named<MentionAct> for MentionModel {
+    fn action_name(_m: Self, a: MentionAct) -> str {
+        match a {
+            .PickAria => "pick_aria"
+            .PickAriaChen => "pick_aria_chen"
+            .ToggleUrlWithAt => "toggle_url_with_at"
+            .RemoveAriaPill => "remove_aria_pill"
+            .RemoveAriaChenPill => "remove_aria_chen_pill"
+            .ClearComposer => "clear_composer"
+        }
+    }
+}
+
+impl verify.Model<MentionState, MentionAct> for MentionModel {
+    fn init(m: Self, mut out: Vec<MentionState>) {
+        out.push(compute_mention_model(m, MentionState {
+            has_aria: false,
+            has_aria_chen: false,
+            has_url_with_at: false,
+            pill_aria: false,
+            pill_aria_chen: false,
+            url_seg_intact: true,
+        }))
+    }
+
+    fn actions(_m: Self, _s: MentionState, mut out: Vec<MentionAct>) {
+        out.push(.PickAria)
+        out.push(.PickAriaChen)
+        out.push(.ToggleUrlWithAt)
+        out.push(.RemoveAriaPill)
+        out.push(.RemoveAriaChenPill)
+        out.push(.ClearComposer)
+    }
+
+    fn step(m: Self, s: MentionState, a: MentionAct) -> Option<MentionState> {
+        let next = s
+        match a {
+            .PickAria => { next.has_aria = true }
+            .PickAriaChen => { next.has_aria_chen = true }
+            .ToggleUrlWithAt => { next.has_url_with_at = !next.has_url_with_at }
+            .RemoveAriaPill => { next.has_aria = false }
+            .RemoveAriaChenPill => { next.has_aria_chen = false }
+            .ClearComposer => {
+                next.has_aria = false
+                next.has_aria_chen = false
+                next.has_url_with_at = false
+            }
+        }
+        .Some(compute_mention_model(m, next))
+    }
+
+    fn check(_m: Self, s: MentionState, mut broken: Vec<verify.FailureId>) {
+        if s.pill_aria != s.has_aria {
+            broken.push(verify.FailureId.invariant("mention_exact_set", .Custom("aria_pill_mismatch")))
+        }
+        if s.pill_aria_chen != s.has_aria_chen {
+            broken.push(verify.FailureId.invariant("mention_exact_set", .Custom("aria_chen_pill_mismatch")))
+        }
+        if !s.url_seg_intact {
+            broken.push(verify.FailureId.invariant("url_isolation", .Custom("url_at_corrupted")))
+        }
+    }
+}
+
+priv struct MentionSut {
+    text: str
+    draft_mentions: Vec<DraftMention>
+    has_url: bool
+    members: Vec<plasma.model.RoomMember>
+}
+
+priv fn rebuild_mention_sut_text(mut sut: MentionSut, has_aria: bool, has_aria_chen: bool, has_url: bool) {
+    let buf = ""
+    if has_aria_chen { buf.push("@Aria Chen ") }
+    if has_aria { buf.push("@Aria ") }
+    if has_url { buf.push("https://youtube.com/@Aria ") }
+    sut.text = buf
+    sut.has_url = has_url
+    prune_draft_mentions(mut sut.draft_mentions, sut.text)
+}
+
+impl verify.Sut<MentionState, MentionAct> for MentionSut {
+    fn reset(mut sut: Self) {
+        sut.text = ""
+        sut.draft_mentions = []
+        sut.has_url = false
+    }
+
+    fn apply(mut sut: Self, a: MentionAct) fails { verify.Refused } {
+        let cur_aria = for dm in sut.draft_mentions { if dm.user_id == "@aria:plasma.chat" { break true } } else { false }
+        let cur_ac = for dm in sut.draft_mentions { if dm.user_id == "@ariachen:plasma.chat" { break true } } else { false }
+        match a {
+            .PickAria => {
+                if !cur_aria {
+                    sut.text.push("@ar")
+                    sut.text = apply_autocomplete_insert(sut.text, composer_mention_token("Aria", "@aria:plasma.chat"))
+                    add_or_update_draft_mention(mut sut.draft_mentions, "@aria:plasma.chat", "Aria", .None)
+                }
+                prune_draft_mentions(mut sut.draft_mentions, sut.text)
+            }
+            .PickAriaChen => {
+                if !cur_ac {
+                    sut.text.push("@aria")
+                    sut.text = apply_autocomplete_insert(sut.text, composer_mention_token("Aria Chen", "@ariachen:plasma.chat"))
+                    add_or_update_draft_mention(mut sut.draft_mentions, "@ariachen:plasma.chat", "Aria Chen", .None)
+                }
+                prune_draft_mentions(mut sut.draft_mentions, sut.text)
+            }
+            .ToggleUrlWithAt => {
+                rebuild_mention_sut_text(mut sut, cur_aria, cur_ac, !sut.has_url)
+            }
+            .RemoveAriaPill => {
+                let target: Option<DraftMention> = .None
+                for dm in sut.draft_mentions {
+                    if dm.user_id == "@aria:plasma.chat" { target = .Some(dm.clone()); break }
+                }
+                if target is .Some(m) {
+                    sut.text = remove_draft_mention_from_text(sut.text, m, sut.draft_mentions.view_of())
+                }
+                prune_draft_mentions(mut sut.draft_mentions, sut.text)
+            }
+            .RemoveAriaChenPill => {
+                let target: Option<DraftMention> = .None
+                for dm in sut.draft_mentions {
+                    if dm.user_id == "@ariachen:plasma.chat" { target = .Some(dm.clone()); break }
+                }
+                if target is .Some(m) {
+                    sut.text = remove_draft_mention_from_text(sut.text, m, sut.draft_mentions.view_of())
+                }
+                prune_draft_mentions(mut sut.draft_mentions, sut.text)
+            }
+            .ClearComposer => {
+                sut.text = ""
+                sut.has_url = false
+                prune_draft_mentions(mut sut.draft_mentions, sut.text)
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> MentionState {
+        let has_aria = for dm in sut.draft_mentions { if dm.user_id == "@aria:plasma.chat" { break true } } else { false }
+        let has_ac = for dm in sut.draft_mentions { if dm.user_id == "@ariachen:plasma.chat" { break true } } else { false }
+        let wire = draft_mentions_wire_pairs(sut.text, sut.draft_mentions.view_of())
+        let html_opt = build_local_echo_mention_html(sut.text, wire.view_of())
+        let html_mentions: Vec<(str, str)> = match html_opt {
+            .Some(h) => extract_html_matrix_to_mentions(h)
+            .None => []
+        }
+        let segs = split_body_rich_segments(sut.text, html_mentions.view_of(), sut.members.view_of(), true)
+        let pill_aria = false
+        let pill_ac = false
+        let found_url = false
+        for sg in segs {
+            if sg.mention_user_id == .Some("@aria:plasma.chat") && sg.text == "Aria" {
+                pill_aria = true
+            }
+            if sg.mention_user_id == .Some("@ariachen:plasma.chat") && sg.text == "Aria Chen" {
+                pill_ac = true
+            }
+            if sg.url == .Some("https://youtube.com/@Aria") {
+                found_url = true
+            }
+        }
+        MentionState {
+            has_aria,
+            has_aria_chen: has_ac,
+            has_url_with_at: sut.has_url,
+            pill_aria,
+            pill_aria_chen: pill_ac,
+            url_seg_intact: !sut.has_url || found_url,
+        }
+    }
+}
+
+test "formal proof (production conformance): DraftMention lifecycle, longest-first HTML pills, and URL isolation" {
+    let sp = verify.spec<MentionModel, MentionState, MentionAct>(MentionModel {})
+    let space = sp.explore(.{ name: "ui_core_mentions", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 8
+
+    let sut = MentionSut {
+        text: "",
+        draft_mentions: [],
+        has_url: false,
+        members: [
+            plasma.model.RoomMember { user_id: "@aria:plasma.chat", display_name: "Aria" },
+            plasma.model.RoomMember { user_id: "@ariachen:plasma.chat", display_name: "Aria Chen" },
+        ],
+    }
+    sp.conform(space, mut sut, .{ name: "ui_core_mentions_conform" })
+
+    let m_stale = verify.spec<MentionModel, MentionState, MentionAct>(MentionModel { bug_stale_pill_after_clear: true }).try_explore(.{ name: "mut_stale" }).verdict
+    let m_prefix = verify.spec<MentionModel, MentionState, MentionAct>(MentionModel { bug_prefix_split_clobber: true }).try_explore(.{ name: "mut_prefix" }).verdict
+    let m_url = verify.spec<MentionModel, MentionState, MentionAct>(MentionModel { bug_url_at_false_mention: true }).try_explore(.{ name: "mut_url" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("stale_pill_after_clear", m_stale, op: .Some("mention_exact_set"), kind: .Some(.Custom("aria_pill_mismatch"))),
+        verify.breaks("prefix_split_clobber", m_prefix, op: .Some("mention_exact_set"), kind: .Some(.Custom("aria_pill_mismatch"))),
+        verify.breaks("url_at_false_mention", m_url, op: .Some("url_isolation"), kind: .Some(.Custom("url_at_corrupted"))),
+    ])
+}
+
+test "Astra review regressions: strict HTML anchor origin, single-pass entity decode, duplicate display-name disambiguation, empty-body spoof guard" {
+    // 1. Strict HTML anchor parser ignores non-anchor substrings and fake origins, and single-pass decodes entities
+    let fake_html = "plain matrix.to/#/@evil:example.org text <a href=\"https://evil-matrix.to/#/@spoof:x\">Spoof</a> <a href=\"https://matrix.to/#/@alice:plasma.chat\">Alice &amp;lt;Ops&amp;gt;</a>"
+    let extracted = extract_html_matrix_to_mentions(fake_html)
+    assert extracted.len() == 1u64
+    assert extracted[0].0 == "Alice &lt;Ops&gt;"
+    assert extracted[0].1 == "@alice:plasma.chat"
+
+    // 2. Unicode + multi-byte emoji around mentions never traps
+    let members: Vec<plasma.model.RoomMember> = [
+        plasma.model.RoomMember { user_id: "@alice:plasma.chat", display_name: "Alice" },
+        plasma.model.RoomMember { user_id: "@alex1:plasma.chat", display_name: "Alex" },
+        plasma.model.RoomMember { user_id: "@alex2:plasma.chat", display_name: "Alex" },
+    ]
+    let uni_segs = split_body_rich_segments("héllo 🚀 @Alice check https://youtube.com/@Alice", [("Alice", "@alice:plasma.chat")], members.view_of(), true)
+    let saw_alice = false
+    let saw_yt = false
+    for sg in uni_segs {
+        if sg.mention_user_id == .Some("@alice:plasma.chat") && sg.text == "Alice" { saw_alice = true }
+        if sg.url == .Some("https://youtube.com/@Alice") { saw_yt = true }
+    }
+    assert saw_alice && saw_yt
+
+    // 3. Duplicate display names disambiguate to MXIDs in autocomplete
+    let snap = plasma.model.UiSnapshot {}
+    snap.rooms.push(plasma.model.RoomSummary { room_id: "!dup:plasma.chat", name: "Dup" })
+    snap.members_by_room.insert("!dup:plasma.chat", move members)
+    let ac = compute_typed_autocomplete(snap, .Some("!dup:plasma.chat"), "@me:plasma.chat", "@al", 5u64)
+    let alex1_ins = ""
+    let alex2_ins = ""
+    let alice_ins = ""
+    for o in ac {
+        if o.kind is .User { user_id, .. } {
+            if user_id == "@alex1:plasma.chat" { alex1_ins = o.insert_text.clone() }
+            if user_id == "@alex2:plasma.chat" { alex2_ins = o.insert_text.clone() }
+            if user_id == "@alice:plasma.chat" { alice_ins = o.insert_text.clone() }
+        }
+    }
+    assert alice_ins == "@Alice"
+    assert alex1_ins == "@alex1:plasma.chat"
+    assert alex2_ins == "@alex2:plasma.chat"
+
+    // 4. Empty body MUST NEVER display a spoofed embedded or cached link preview
+    let spoof_item = plasma.model.TimelineItem {
+        event_id: r"$spoof",
+        room_id: "!dup:plasma.chat",
+        sender: "@mallory:x",
+        sender_name: "Mallory",
+        origin_server_ts: 1,
+        body: "",
+        link_preview: .Some(plasma.model.LinkPreview { url: "https://evil.example/phish", title: "Bank" }),
+    }
+    let empty_cache: Map<str, plasma.model.LinkPreview> = Map.new()
+    assert resolve_link_preview_for_item(spoof_item, "!dup:plasma.chat", empty_cache).is_none()
+
+    // 5. Unicode near 'h' in url_matches_message_body never traps on UTF-8 boundary
+    assert !plasma.model.url_matches_message_body("https://x.com/a", "h🚀 not a link")
+}

@@ -116,47 +116,20 @@ priv fn matrix_to_user_id_from_url(url: str) -> Option<str> {
     }
 }
 
-/// Extracts `(label, user_id)` mention pairs from Element/Matrix `formatted_body` HTML anchors
-/// (`<a href="https://matrix.to/#/@user:server">Display Name</a>`).
-pub fn extract_formatted_html_mentions(html: str) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    let n = html.len()
-    let needle = "https://matrix.to/#/"
-    let nlen = needle.len()
-    let i: u64 = 0
-    while i + nlen < n {
-        if html[i..i + nlen] == needle {
-            let href_end = i + nlen
-            while href_end < n {
-                let b = html.byte(href_end)
-                if b == '"' || b == '\'' || b == '>' || b <= 32u8 { break }
-                href_end += 1
-            }
-            let href_v: view str = html[i..href_end]
-            if matrix_to_user_id_from_url(href_v.to_owned()) is .Some(uid) {
-                let tag_close = href_end
-                while tag_close < n && html.byte(tag_close) != '>' { tag_close += 1 }
-                if tag_close < n {
-                    let lbl_start = tag_close + 1
-                    let lbl_end = lbl_start
-                    while lbl_end < n && html.byte(lbl_end) != '<' { lbl_end += 1 }
-                    if lbl_end > lbl_start {
-                        let lbl_v: view str = html[lbl_start..lbl_end]
-                        let label = lbl_v.to_owned().trim()
-                        if !label.is_empty() {
-                            out.push((move label, move uid))
-                        }
-                    }
-                    i = lbl_end
-                    continue
-                }
-            }
-            i = href_end
-            continue
-        }
-        i += 1
+priv fn timeline_bytes_match_at(s: str, off: u64, pat: str) -> bool {
+    let m = pat.len()
+    if off + m > s.len() { return false }
+    for k in 0u64..m {
+        if s.byte(off + k) != pat.byte(k) { return false }
     }
-    out
+    true
+}
+
+/// Extracts `(label, user_id)` mention pairs from Element/Matrix `formatted_body` HTML anchors
+/// (`<a href="https://matrix.to/#/@user:server">Display Name</a>`), sharing `plasma.ui_core`'s
+/// UTF-8-safe, single-pass anchor parser with Mobile.
+pub fn extract_formatted_html_mentions(html: str) -> Vec<(str, str)> {
+    plasma.ui_core.extract_html_matrix_to_mentions(html)
 }
 
 priv fn split_text_with_mentions(
@@ -202,25 +175,40 @@ priv fn split_text_with_mentions(
             }
         }
         if !html_mentions.is_empty() && (i == 0 || is_mention_boundary_byte(text.byte(i - 1))) {
-            let matched: Option<(str, str)> = .None
+            let best_len: u64 = 0u64
+            let best_lbl = ""
+            let best_uid = ""
             for hm_i in 0..html_mentions.len() {
                 let (lbl, uid) = html_mentions[hm_i]
                 let llen = lbl.len()
-                if llen > 0 && i + llen <= n && text[i..i + llen] == lbl
+                if llen == 0 { continue }
+                // Match `@Label` first so a leading `@` doesn't remain stray beside the mention pill.
+                // Byte-wise comparison avoids UTF-8 boundary traps on multi-byte Unicode text.
+                if b == '@' && !lbl.starts_with("@") {
+                    let alen = 1 + llen
+                    if alen > best_len && i + alen <= n && timeline_bytes_match_at(text, i + 1, lbl)
+                        && (i + alen == n || is_mention_boundary_byte(text.byte(i + alen))) {
+                        best_len = alen
+                        best_lbl = lbl.clone()
+                        best_uid = uid.clone()
+                    }
+                }
+                if llen > best_len && i + llen <= n && timeline_bytes_match_at(text, i, lbl)
                     && (i + llen == n || is_mention_boundary_byte(text.byte(i + llen))) {
-                    matched = .Some((lbl.clone(), uid.clone()))
-                    break
+                    best_len = llen
+                    best_lbl = lbl.clone()
+                    best_uid = uid.clone()
                 }
             }
-            if matched is .Some((lbl, uid)) {
+            if best_len > 0u64 {
                 if i > seg_start {
                     let pre_v: view str = text[seg_start..i]
                     push_seg_merged(mut out, pre_v.to_owned(), .None)
                 }
-                let disp = resolve_member_display_name(members, uid)
-                let shown_lbl = if disp == uid { lbl.clone() } else { disp }
-                out.push(TextSeg { text: move shown_lbl, url: .None, mention_user_id: .Some(move uid) })
-                seg_start = i + lbl.len()
+                let disp = resolve_member_display_name(members, best_uid)
+                let shown_lbl = if disp == best_uid { best_lbl } else { disp }
+                out.push(TextSeg { text: move shown_lbl, url: .None, mention_user_id: .Some(move best_uid) })
+                seg_start = i + best_len
                 i = seg_start
                 continue
             }
@@ -1871,7 +1859,7 @@ priv fn draw_message_media_and_reactions(
                         th_tail.push("· ")
                         th_tail.push(ellipsize(th.latest_sender_name, 16))
                     }
-                    let rel = format_relative_time(th.latest_ts, s.now_ms)
+                    let rel = format_relative_time(th.latest_ts, s.now_ms, s.local_tz_offset_secs)
                     if !rel.is_empty() {
                         if !th_tail.is_empty() { th_tail.push(" · ") } else { th_tail.push("· ") }
                         th_tail.push(rel)
@@ -2998,10 +2986,10 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
 
                 for i in 0..messages.len() {
                     let item = messages[i]
-                    let cur_day = utc_day_number(item.origin_server_ts)
-                    let prev_day = if i > 0 { utc_day_number(messages[i - 1].origin_server_ts) } else { 0i64 }
+                    let cur_day = utc_day_number(item.origin_server_ts, s.local_tz_offset_secs)
+                    let prev_day = if i > 0 { utc_day_number(messages[i - 1].origin_server_ts, s.local_tz_offset_secs) } else { 0i64 }
                     if cur_day > 0 && cur_day != prev_day {
-                        let date_lbl = format_date_header(item.origin_server_ts)
+                        let date_lbl = format_date_header(item.origin_server_ts, s.local_tz_offset_secs)
                         if !date_lbl.is_empty() {
                             v.row_at("date_divider", i, ui.Box { w: .Fill, h: .Fixed { pt: SPACE_24 }, align: .Center, gap: SPACE_8 }) { mut v =>
                                 v.rect("dl_l", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
@@ -3115,7 +3103,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                                                     v.text("rl", s_tier.label(), role_pill_txt)
                                                 }
                                             }
-                                            v.text("ts", format_timestamp(item.origin_server_ts), ts_st)
+                                            v.text("ts", format_timestamp(item.origin_server_ts, s.local_tz_offset_secs), ts_st)
                                             draw_e2ee_anomaly_badges(room, item, p, mut v)
                                             if item.pinned && !item.redacted {
                                                 v.row("pin_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: pinned_pill_st }) { mut v =>
@@ -3192,7 +3180,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
                             v.row("cont_row", ui.Box { w: .Fill, min_w: 0.0, min_h: 24.0, align: .Start, gap: cm.avatar_gap }) { mut v =>
                                 v.col("gutter", ui.Box { w: .Fixed { pt: tl_av_sz }, align: .Center, justify: .Start, style: gutter_st }) { mut v =>
                                     if is_hovered || is_selected {
-                                        v.text("ts", format_timestamp(item.origin_server_ts), ts_gutter_st)
+                                        v.text("ts", format_timestamp(item.origin_server_ts, s.local_tz_offset_secs), ts_gutter_st)
                                     }
                                 }
 
@@ -3259,7 +3247,7 @@ pub fn draw_timeline(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.View<PlasmaMs
             if show_jump_latest {
                 // Floating Sticky Date Pill when scrolled up through history
                 if !messages.is_empty() {
-                    let sticky_lbl = format_date_header(messages[0].origin_server_ts)
+                    let sticky_lbl = format_date_header(messages[0].origin_server_ts, s.local_tz_offset_secs)
                     if !sticky_lbl.is_empty() {
                         let sticky_pill_st = v.style(ui.Style {
                             overlay: true,

@@ -292,7 +292,15 @@ pub fn compute_typed_autocomplete(
                 }
             }
 
-            // 2. Joined room members (display name prefix first, then substring / MXID)
+            // 2. Joined room members (display name prefix first, then substring / MXID).
+            // Count trimmed display names so duplicate names disambiguate cleanly to their MXID.
+            let disp_counts: Map<str, u64> = Map.new()
+            for m in joined_members {
+                let disp = if m.display_name.trim().is_empty() { m.user_id.clone() } else { m.display_name.trim() }
+                let d_lo = core_ascii_lower(disp)
+                let cur_c = disp_counts.get_cloned(d_lo) ?? 0u64
+                disp_counts.insert(d_lo, cur_c + 1u64)
+            }
             let seen_uids: Set<str> = Set.new()
             for pass in 0u8..3u8 {
                 for m in joined_members {
@@ -315,8 +323,10 @@ pub fn compute_typed_autocomplete(
                     }
                     if matched {
                         let _ = seen_uids.insert(m.user_id.clone())
+                        let is_dup = (disp_counts.get_cloned(d_lo) ?? 0u64) > 1u64
+                        let ins = if is_dup { m.user_id.clone() } else { composer_mention_token(disp, m.user_id) }
                         out.push(AutocompleteOption {
-                            insert_text: m.user_id.clone(),
+                            insert_text: move ins,
                             kind: .User {
                                 user_id: m.user_id.clone(),
                                 display_name: disp,
@@ -385,4 +395,855 @@ pub fn apply_autocomplete_insert(composer_text: str, insert_text: str) -> str {
     out.push(insert_text)
     out.push(" ")
     out
+}
+
+// ── Shared Draft Mention Pills & Inline Mention + URL Segmentation (Desktop + Mobile) ──
+
+/// Active user mention resolved in the composer so the user sees a clean display-name pill
+/// instead of a raw `@user:server` Matrix ID while sending exact `m.mentions` + `matrix.to` HTML.
+@derive(Eq, Show)
+pub struct DraftMention {
+    pub user_id: str
+    pub display_name: str
+    pub avatar_mxc: Option<str> = .None
+}
+
+priv fn is_core_mention_boundary(b: u8) -> bool {
+    !((b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_' || b == '.' || b == '-')
+}
+
+priv fn is_core_mxid_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.' || b == '_' || b == '=' || b == '/' || b == '-' || b == '+' || b == ':' || b == '[' || b == ']'
+}
+
+priv fn core_bytes_match_at(hay: str, at: u64, needle: str) -> bool {
+    let m = needle.len()
+    if m == 0u64 || at + m > hay.len() { return false }
+    for k in 0u64..m {
+        if hay.byte(at + k) != needle.byte(k) { return false }
+    }
+    true
+}
+
+/// Human-friendly composer token for a user mention (`@DisplayName`, avoiding double `@@`).
+pub fn composer_mention_token(display_name: str, user_id: str) -> str {
+    let clean = display_name.trim()
+    if clean.is_empty() {
+        if user_id.starts_with("@") { return user_id.clone() }
+        return "@${user_id}"
+    }
+    if clean.starts_with("@") { clean } else { "@${clean}" }
+}
+
+/// True iff `body` contains `token` on valid mention word boundaries.
+pub fn body_contains_mention_token(body: str, token: str) -> bool {
+    let m = token.len()
+    let n = body.len()
+    if m == 0u64 || m > n { return false }
+    let i: u64 = 0u64
+    while i + m <= n {
+        if core_bytes_match_at(body, i, token)
+            && (i == 0u64 || is_core_mention_boundary(body.byte(i - 1u64)))
+            && (i + m == n || is_core_mention_boundary(body.byte(i + m)))
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Adds or refreshes a `DraftMention` keyed by `user_id` without duplicates.
+pub fn add_or_update_draft_mention(
+    mut list: Vec<DraftMention>,
+    user_id: str,
+    display_name: str,
+    avatar_mxc: Option<str>,
+) {
+    if user_id.is_empty() { return }
+    let clean_disp = if display_name.trim().is_empty() { user_id.clone() } else { display_name.trim() }
+    for i in 0u64..list.len() {
+        if list[i].user_id == user_id {
+            list[i].display_name = clean_disp
+            list[i].avatar_mxc = avatar_mxc.clone()
+            return
+        }
+    }
+    list.push(DraftMention {
+        user_id: user_id.clone(),
+        display_name: clean_disp,
+        avatar_mxc: avatar_mxc.clone(),
+    })
+}
+
+/// Returns the set of `user_id`s from `list` that win at least one longest-first,
+/// non-overlapping mention match in non-URL segments of `text`.
+priv fn active_draft_mention_ids(text: str, list: [DraftMention]) -> Set<str> {
+    let matched: Set<str> = Set.new()
+    if list.is_empty() || text.is_empty() { return matched }
+    let url_segs = split_body_url_segments(text)
+    for si in 0u64..url_segs.len() {
+        let sg = url_segs[si]
+        if sg.url.is_some() { continue }
+        let s = sg.text
+        let n = s.len()
+        let i: u64 = 0u64
+        while i < n {
+            if s.byte(i) == '@' && (i == 0u64 || is_core_mention_boundary(s.byte(i - 1u64))) {
+                let best_len: u64 = 0u64
+                let best_uid = ""
+                for mi in 0u64..list.len() {
+                    let m = list[mi]
+                    let tok = composer_mention_token(m.display_name, m.user_id)
+                    let tlen = tok.len()
+                    if tlen > best_len && i + tlen <= n && core_bytes_match_at(s, i, tok)
+                        && (i + tlen == n || is_core_mention_boundary(s.byte(i + tlen)))
+                    {
+                        best_len = tlen
+                        best_uid = m.user_id.clone()
+                    }
+                    let ulen = m.user_id.len()
+                    if ulen > best_len && i + ulen <= n && core_bytes_match_at(s, i, m.user_id)
+                        && (i + ulen == n || is_core_mention_boundary(s.byte(i + ulen)))
+                    {
+                        best_len = ulen
+                        best_uid = m.user_id.clone()
+                    }
+                }
+                if best_len > 0u64 {
+                    let _ = matched.insert(best_uid)
+                    i += best_len
+                    continue
+                }
+            }
+            i += 1u64
+        }
+    }
+    matched
+}
+
+/// Removes any `DraftMention` whose `@DisplayName` token is no longer present as an unshadowed
+/// non-URL mention in `composer_text`.
+pub fn prune_draft_mentions(mut list: Vec<DraftMention>, composer_text: str) {
+    if list.is_empty() { return }
+    let active = active_draft_mention_ids(composer_text, list.view_of())
+    let kept: Vec<DraftMention> = []
+    for i in 0u64..list.len() {
+        let m = list[i]
+        if active.contains(m.user_id) {
+            kept.push(m.clone())
+        }
+    }
+    list = move kept
+}
+
+/// Removes a `DraftMention`'s `@DisplayName` (or raw MXID) token cleanly from non-URL spans of
+/// `composer_text`, skipping occurrences shadowed by longer active mentions (e.g. `@Aria Chen`
+/// when removing `@Aria`).
+pub fn remove_draft_mention_from_text(
+    composer_text: str,
+    mention: DraftMention,
+    all_mentions: [DraftMention] = [],
+) -> str {
+    let url_segs = split_body_url_segments(composer_text)
+    let out = std.bytes.Bytes.new()
+    for si in 0u64..url_segs.len() {
+        let sg = url_segs[si]
+        if sg.url.is_some() {
+            out.push_str(sg.text)
+            continue
+        }
+        let s = sg.text
+        let n = s.len()
+        let i: u64 = 0u64
+        while i < n {
+            if s.byte(i) == '@' && (i == 0u64 || is_core_mention_boundary(s.byte(i - 1u64))) {
+                let best_len: u64 = 0u64
+                let best_uid = ""
+                let mt = composer_mention_token(mention.display_name, mention.user_id)
+                let mt_len = mt.len()
+                if mt_len > best_len && i + mt_len <= n && core_bytes_match_at(s, i, mt)
+                    && (i + mt_len == n || is_core_mention_boundary(s.byte(i + mt_len)))
+                {
+                    best_len = mt_len
+                    best_uid = mention.user_id.clone()
+                }
+                let mu_len = mention.user_id.len()
+                if mu_len > best_len && i + mu_len <= n && core_bytes_match_at(s, i, mention.user_id)
+                    && (i + mu_len == n || is_core_mention_boundary(s.byte(i + mu_len)))
+                {
+                    best_len = mu_len
+                    best_uid = mention.user_id.clone()
+                }
+                for mi in 0u64..all_mentions.len() {
+                    let other = all_mentions[mi]
+                    let ot = composer_mention_token(other.display_name, other.user_id)
+                    let ot_len = ot.len()
+                    if ot_len > best_len && i + ot_len <= n && core_bytes_match_at(s, i, ot)
+                        && (i + ot_len == n || is_core_mention_boundary(s.byte(i + ot_len)))
+                    {
+                        best_len = ot_len
+                        best_uid = other.user_id.clone()
+                    }
+                    let ou_len = other.user_id.len()
+                    if ou_len > best_len && i + ou_len <= n && core_bytes_match_at(s, i, other.user_id)
+                        && (i + ou_len == n || is_core_mention_boundary(s.byte(i + ou_len)))
+                    {
+                        best_len = ou_len
+                        best_uid = other.user_id.clone()
+                    }
+                }
+                if best_len > 0u64 {
+                    if best_uid == mention.user_id {
+                        let next_i = i + best_len
+                        if next_i < n && s.byte(next_i) == ' ' {
+                            next_i += 1u64
+                        } else if out.len() > 0u64 {
+                            let ov = out.view_of()
+                            if ov[ov.len() - 1u64] == ' ' {
+                                let rebuilt = std.bytes.Bytes.new()
+                                rebuilt.push_bytes(ov[0u64..ov.len() - 1u64])
+                                out = move rebuilt
+                            }
+                        }
+                        i = next_i
+                        continue
+                    } else {
+                        for k in i..(i + best_len) { out.push_byte(s.byte(k)) }
+                        i += best_len
+                        continue
+                    }
+                }
+            }
+            out.push_byte(s.byte(i))
+            i += 1u64
+        }
+    }
+    out.to_str() ?? composer_text.clone()
+}
+
+/// Returns deduplicated `(user_id, display_name)` pairs for all `DraftMention`s active in `body`.
+pub fn draft_mentions_wire_pairs(body: str, mentions: [DraftMention]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if mentions.is_empty() { return out }
+    let active = active_draft_mention_ids(body, mentions)
+    let seen: Set<str> = Set.new()
+    for i in 0u64..mentions.len() {
+        let m = mentions[i]
+        if seen.contains(m.user_id) || !active.contains(m.user_id) { continue }
+        let _ = seen.insert(m.user_id.clone())
+        out.push((m.user_id.clone(), m.display_name.clone()))
+    }
+    out
+}
+
+priv fn core_html_escape(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+/// Builds a lightweight Matrix `matrix.to` HTML string for local-echo messages containing
+/// explicit `mentions` (`(user_id, display_name)` pairs) so display-name pills render immediately.
+/// Skips URL spans so `@handle` inside `https://youtube.com/@foo` is never rewritten.
+pub fn build_local_echo_mention_html(body: str, mentions: [(str, str)]) -> Option<str> {
+    if mentions.is_empty() { return .None }
+    let url_segs = split_body_url_segments(body)
+    let out = std.bytes.Bytes.new()
+    let matched_any = false
+    for si in 0u64..url_segs.len() {
+        let sg = url_segs[si]
+        if sg.url.is_some() {
+            out.push_str(core_html_escape(sg.text))
+            continue
+        }
+        let s = sg.text
+        let n = s.len()
+        let i: u64 = 0u64
+        while i < n {
+            let b = s.byte(i)
+            if b == '@' && (i == 0u64 || is_core_mention_boundary(s.byte(i - 1u64))) {
+                // Longest-first match across active mentions (`@DisplayName` or raw `@user:server`).
+                let best_len: u64 = 0u64
+                let best_uid = ""
+                let best_disp = ""
+                for mi in 0u64..mentions.len() {
+                    let (uid, disp) = mentions[mi]
+                    let tok = composer_mention_token(disp, uid)
+                    if tok.len() > best_len
+                        && i + tok.len() <= n
+                        && core_bytes_match_at(s, i, tok)
+                        && (i + tok.len() == n || is_core_mention_boundary(s.byte(i + tok.len())))
+                    {
+                        best_len = tok.len()
+                        best_uid = uid.clone()
+                        best_disp = if disp.trim().is_empty() { uid.clone() } else { disp.trim() }
+                    }
+                    if uid.len() > best_len
+                        && i + uid.len() <= n
+                        && core_bytes_match_at(s, i, uid)
+                        && (i + uid.len() == n || is_core_mention_boundary(s.byte(i + uid.len())))
+                    {
+                        best_len = uid.len()
+                        best_uid = uid.clone()
+                        best_disp = if disp.trim().is_empty() { uid.clone() } else { disp.trim() }
+                    }
+                }
+                if best_len > 0u64 {
+                    matched_any = true
+                    out.push_str("<a href=\"https://matrix.to/#/")
+                    out.push_str(core_html_escape(best_uid))
+                    out.push_str("\">")
+                    out.push_str(core_html_escape(best_disp))
+                    out.push_str("</a>")
+                    i += best_len
+                    continue
+                }
+            }
+            if b == '&' { out.push_str("&amp;") }
+            else if b == '<' { out.push_str("&lt;") }
+            else if b == '>' { out.push_str("&gt;") }
+            else if b == '"' { out.push_str("&quot;") }
+            else { out.push_byte(b) }
+            i += 1u64
+        }
+    }
+    if matched_any {
+        (try out.to_str()).ok()
+    } else {
+        .None
+    }
+}
+
+/// Resolves a Matrix user ID to its trimmed room display name (falling back to the MXID).
+pub fn resolve_member_display_name(members: [plasma.model.RoomMember], uid: str) -> str {
+    for m in members {
+        if m.user_id == uid && !m.display_name.trim().is_empty() {
+            return m.display_name.trim()
+        }
+    }
+    uid.clone()
+}
+
+priv fn core_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn core_url_decode(raw: str) -> str {
+    if !raw.contains("%") { return raw.clone() }
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw.byte(i) == '%' && i + 2u64 < n {
+            if core_hex_nibble(raw.byte(i + 1u64)) is .Some(hi) {
+                if core_hex_nibble(raw.byte(i + 2u64)) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? raw.clone()
+}
+
+/// Single-pass HTML entity decoder (never double-decodes `&amp;lt;` into `<`).
+priv fn core_html_unescape_basic(raw: str) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == '&' {
+            if i + 5u64 <= n && core_bytes_match_at(raw, i, "&amp;") {
+                out.push_byte('&')
+                i += 5u64
+                continue
+            }
+            if i + 4u64 <= n && core_bytes_match_at(raw, i, "&lt;") {
+                out.push_byte('<')
+                i += 4u64
+                continue
+            }
+            if i + 4u64 <= n && core_bytes_match_at(raw, i, "&gt;") {
+                out.push_byte('>')
+                i += 4u64
+                continue
+            }
+            if i + 6u64 <= n && core_bytes_match_at(raw, i, "&quot;") {
+                out.push_byte('"')
+                i += 6u64
+                continue
+            }
+            if i + 5u64 <= n && (core_bytes_match_at(raw, i, "&#39;") || core_bytes_match_at(raw, i, "&#x27")) {
+                if core_bytes_match_at(raw, i, "&#39;") {
+                    out.push_byte('\'')
+                    i += 5u64
+                    continue
+                } else if i + 6u64 <= n && core_bytes_match_at(raw, i, "&#x27;") {
+                    out.push_byte('\'')
+                    i += 6u64
+                    continue
+                }
+            }
+            if i + 6u64 <= n && core_bytes_match_at(raw, i, "&apos;") {
+                out.push_byte('\'')
+                i += 6u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn core_bytes_match_ci_at(s: str, off: u64, lower_lit: str) -> bool {
+    let m = lower_lit.len()
+    if off + m > s.len() { return false }
+    for k in 0u64..m {
+        let b = s.byte(off + k)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != lower_lit.byte(k) { return false }
+    }
+    true
+}
+
+/// Strictly extracts `(label, user_id)` pairs from actual `<a ... href="https://matrix.to/#/@user:server">...</a>`
+/// HTML anchors in `formatted_html` (validating tag structure, exact `https://matrix.to/#/` origin,
+/// MXID syntax, and single-pass entity decoding). Shared by Desktop and Mobile.
+pub fn extract_html_matrix_to_mentions(html: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !html.contains("matrix.to/#/") { return out }
+    let n = html.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        // Only match actual `<a ` / `<a\t` / `<a\n` opening tags
+        if html.byte(i) == '<'
+            && (html.byte(i + 1u64) == 'a' || html.byte(i + 1u64) == 'A')
+            && (html.byte(i + 2u64) == ' ' || html.byte(i + 2u64) == '\t' || html.byte(i + 2u64) == '\n' || html.byte(i + 2u64) == '\r')
+        {
+            // Find end of opening `<a ...>` tag (respecting quotes)
+            let tag_end = i + 2u64
+            let quote: u8 = 0u8
+            while tag_end < n {
+                let tb = html.byte(tag_end)
+                if quote != 0u8 {
+                    if tb == quote { quote = 0u8 }
+                } else if tb == '"' || tb == '\'' {
+                    quote = tb
+                } else if tb == '>' {
+                    break
+                }
+                tag_end += 1u64
+            }
+            if tag_end >= n { break }
+
+            // Scan attributes inside `i+2 .. tag_end` for `href="..."` or `href='...'`
+            let href_val: Option<str> = .None
+            let a = i + 2u64
+            while a + 5u64 < tag_end {
+                let ab = html.byte(a)
+                if (ab == 'h' || ab == 'H')
+                    && core_bytes_match_ci_at(html, a, "href")
+                    && (html.byte(a - 1u64) == ' ' || html.byte(a - 1u64) == '\t' || html.byte(a - 1u64) == '\n' || html.byte(a - 1u64) == '\r')
+                {
+                    let eq = a + 4u64
+                    while eq < tag_end && (html.byte(eq) == ' ' || html.byte(eq) == '\t') { eq += 1u64 }
+                    if eq < tag_end && html.byte(eq) == '=' {
+                        let vs = eq + 1u64
+                        while vs < tag_end && (html.byte(vs) == ' ' || html.byte(vs) == '\t') { vs += 1u64 }
+                        if vs < tag_end && (html.byte(vs) == '"' || html.byte(vs) == '\'') {
+                            let qch = html.byte(vs)
+                            let v0 = vs + 1u64
+                            let v1 = v0
+                            while v1 < tag_end && html.byte(v1) != qch { v1 += 1u64 }
+                            if v1 < tag_end && v1 > v0 {
+                                let vv: view str = html[v0..v1]
+                                href_val = .Some(vv.to_owned())
+                            }
+                            break
+                        }
+                    }
+                }
+                a += 1u64
+            }
+
+            if href_val is .Some(raw_href) {
+                let href = core_html_unescape_basic(raw_href).trim()
+                let exact_prefix = "https://matrix.to/#/"
+                if core_bytes_match_ci_at(href, 0u64, exact_prefix) && href.len() > exact_prefix.len() {
+                    let tail_start = exact_prefix.len()
+                    let tail_end = tail_start
+                    while tail_end < href.len() {
+                        let hb = href.byte(tail_end)
+                        if hb == '?' || hb == '#' || hb == ' ' || hb == '/' { break }
+                        tail_end += 1u64
+                    }
+                    if tail_end > tail_start {
+                        let uid_v: view str = href[tail_start..tail_end]
+                        let uid = core_url_decode(uid_v.to_owned())
+                        let colon_ix = uid.find(":") catch { NotFound {} => 0u64 }
+                        if uid.starts_with("@") && colon_ix > 1u64 && colon_ix + 1u64 < uid.len() {
+                            // Extract inner text up to `</a>` (ignore nested tags safely)
+                            let lbl_start = tag_end + 1u64
+                            let lbl_end = lbl_start
+                            while lbl_end < n && html.byte(lbl_end) != '<' { lbl_end += 1u64 }
+                            if lbl_end > lbl_start {
+                                let lv: view str = html[lbl_start..lbl_end]
+                                let lbl = core_html_unescape_basic(lv.to_owned()).trim()
+                                if !lbl.is_empty() {
+                                    out.push((move lbl, move uid))
+                                }
+                            }
+                            i = lbl_end
+                            continue
+                        }
+                    }
+                }
+            }
+            i = tag_end + 1u64
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct BodyTextSeg {
+    pub text: str
+    pub url: Option<str>
+    pub mention_user_id: Option<str> = .None
+}
+
+/// Fast O(1) check for whether a message body needs inline rich segmentation (URLs or user mentions).
+pub fn body_might_contain_rich_seg(body: str, formatted_html: Option<str>, clickable_urls: bool) -> bool {
+    if clickable_urls && body_might_contain_url(body) { return true }
+    if body.contains("@") { return true }
+    if formatted_html is .Some(h) && h.contains("matrix.to/#/") { return true }
+    false
+}
+
+priv fn push_rich_seg_merged(mut out: Vec<BodyTextSeg>, move seg: BodyTextSeg) {
+    if seg.text.is_empty() { return }
+    if seg.url.is_none() && seg.mention_user_id.is_none() && !out.is_empty() {
+        let last = out.len() - 1u64
+        if out[last].url.is_none() && out[last].mention_user_id.is_none() {
+            out[last].text.push(seg.text)
+            return
+        }
+    }
+    out.push(move seg)
+}
+
+priv fn split_plain_span_with_mentions(
+    text: str,
+    html_mentions: [(str, str)],
+    members: [plasma.model.RoomMember],
+    mut out: Vec<BodyTextSeg>,
+) {
+    let n = text.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        // 1. Raw `@user:server` MXID
+        if b == '@' && (i == 0u64 || is_core_mention_boundary(text.byte(i - 1u64))) {
+            let end = i + 1u64
+            let colon_pos: Option<u64> = .None
+            while end < n && is_core_mxid_char(text.byte(end)) {
+                if text.byte(end) == ':' && colon_pos.is_none() {
+                    colon_pos = .Some(end)
+                }
+                end += 1u64
+            }
+            while end > i + 1u64 {
+                let lb = text.byte(end - 1u64)
+                if lb == '.' || lb == ':' || lb == ',' || lb == ';' {
+                    end -= 1u64
+                } else {
+                    break
+                }
+            }
+            if colon_pos is .Some(cp) && cp > i + 1u64 && end > cp + 1u64 {
+                if i > seg_start {
+                    let pv: view str = text[seg_start..i]
+                    push_rich_seg_merged(mut out, BodyTextSeg { text: pv.to_owned(), url: .None })
+                }
+                let uv: view str = text[i..end]
+                let uid = uv.to_owned()
+                let disp = resolve_member_display_name(members, uid)
+                out.push(BodyTextSeg { text: move disp, url: .None, mention_user_id: .Some(move uid) })
+                seg_start = end
+                i = end
+                continue
+            }
+        }
+        // 2. `matrix.to` HTML mention label (`@DisplayName` or bare `DisplayName`, longest match first)
+        if !html_mentions.is_empty() && (i == 0u64 || is_core_mention_boundary(text.byte(i - 1u64))) {
+            let best_span_len: u64 = 0u64
+            let best_lbl = ""
+            let best_uid = ""
+            for hi in 0u64..html_mentions.len() {
+                let (lbl, uid) = html_mentions[hi]
+                if lbl.is_empty() { continue }
+                // Try `@Label` first (consumes leading `@` so the pill has no stray `@` prefix).
+                if b == '@' && !lbl.starts_with("@") {
+                    let with_at_len = 1u64 + lbl.len()
+                    if with_at_len > best_span_len
+                        && i + with_at_len <= n
+                        && core_bytes_match_at(text, i + 1u64, lbl)
+                        && (i + with_at_len == n || is_core_mention_boundary(text.byte(i + with_at_len)))
+                    {
+                        best_span_len = with_at_len
+                        best_lbl = lbl.clone()
+                        best_uid = uid.clone()
+                    }
+                }
+                // Try bare `Label` (Element/Cinny/Matrix spec standard).
+                if lbl.len() > best_span_len
+                    && i + lbl.len() <= n
+                    && core_bytes_match_at(text, i, lbl)
+                    && (i + lbl.len() == n || is_core_mention_boundary(text.byte(i + lbl.len())))
+                {
+                    best_span_len = lbl.len()
+                    best_lbl = lbl.clone()
+                    best_uid = uid.clone()
+                }
+            }
+            if best_span_len > 0u64 {
+                if i > seg_start {
+                    let pv: view str = text[seg_start..i]
+                    push_rich_seg_merged(mut out, BodyTextSeg { text: pv.to_owned(), url: .None })
+                }
+                let disp = resolve_member_display_name(members, best_uid)
+                let shown_lbl = if disp == best_uid { best_lbl } else { disp }
+                out.push(BodyTextSeg { text: move shown_lbl, url: .None, mention_user_id: .Some(move best_uid) })
+                seg_start = i + best_span_len
+                i = seg_start
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if seg_start < n {
+        let tv: view str = text[seg_start..n]
+        push_rich_seg_merged(mut out, BodyTextSeg { text: tv.to_owned(), url: .None })
+    }
+}
+
+/// Splits a single message line into alternating plain text, clickable `http(s)://` URLs,
+/// and resolved user display-name mention pills (`mention_user_id: .Some(uid)`).
+/// URLs are extracted first so `@handle` inside URLs (e.g. `https://youtube.com/@user`)
+/// is never mistaken for a Matrix mention.
+pub fn split_body_rich_segments(
+    line: str,
+    html_mentions: [(str, str)],
+    members: [plasma.model.RoomMember],
+    clickable_urls: bool,
+) -> Vec<BodyTextSeg> {
+    let out: Vec<BodyTextSeg> = []
+    if line.is_empty() { return out }
+    let url_segs: Vec<BodyTextSeg> = split_body_url_segments(line)
+    for si in 0u64..url_segs.len() {
+        let sg = url_segs[si]
+        if sg.url.is_some() {
+            if clickable_urls {
+                out.push(sg.clone())
+            } else {
+                out.push(BodyTextSeg { text: sg.text.clone(), url: .None, mention_user_id: .None })
+            }
+        } else {
+            split_plain_span_with_mentions(sg.text, html_mentions, members, mut out)
+        }
+    }
+    out
+}
+
+priv fn core_ascii_matches_ci_at(s: str, at: u64, prefix_lower: str) -> bool {
+    if at + prefix_lower.len() > s.len() { return false }
+    for j in 0u64..prefix_lower.len() {
+        let b = s.byte(at + j)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lo != prefix_lower.byte(j) { return false }
+    }
+    true
+}
+
+priv fn core_trim_url_trailing_punct(raw: str) -> str {
+    let end = raw.len()
+    while end > 0u64 {
+        let b = raw.byte(end - 1u64)
+        if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' {
+            end -= 1u64
+        } else if b == ')' {
+            let opens: u64 = 0u64
+            let closes: u64 = 0u64
+            for j in 0u64..end {
+                let c = raw.byte(j)
+                if c == '(' { opens += 1u64 } else if c == ')' { closes += 1u64 }
+            }
+            if closes > opens { end -= 1u64 } else { break }
+        } else if b == ']' {
+            let opens: u64 = 0u64
+            let closes: u64 = 0u64
+            for j in 0u64..end {
+                let c = raw.byte(j)
+                if c == '[' { opens += 1u64 } else if c == ']' { closes += 1u64 }
+            }
+            if closes > opens { end -= 1u64 } else { break }
+        } else {
+            break
+        }
+    }
+    let v: view str = raw[0u64..end]
+    v.to_owned()
+}
+
+/// Fast check for whether `body` may contain any `http://` or `https://` URL (case-insensitive).
+pub fn body_might_contain_url(body: str) -> bool {
+    if body.len() < 10u64 || !body.contains("://") { return false }
+    let n = body.len()
+    let i: u64 = 0u64
+    while i + 7u64 <= n {
+        let b = body.byte(i)
+        if b == 'h' || b == 'H' {
+            if core_ascii_matches_ci_at(body, i, "https://") || core_ascii_matches_ci_at(body, i, "http://") {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Splits `body` into alternating plain-text and validated clickable `http(s)://` URL segments.
+/// Preserves exact UTF-8 boundaries and trims trailing sentence punctuation without breaking balanced parens.
+pub fn split_body_url_segments(body: str) -> Vec<BodyTextSeg> {
+    let out: Vec<BodyTextSeg> = []
+    if body.is_empty() { return out }
+    if !body_might_contain_url(body) {
+        out.push(BodyTextSeg { text: body.clone(), url: .None })
+        return out
+    }
+    let n = body.len()
+    let plain_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = body.byte(i)
+        if (b0 == 'h' || b0 == 'H')
+            && (core_ascii_matches_ci_at(body, i, "https://") || core_ascii_matches_ci_at(body, i, "http://"))
+        {
+            let url_end = i
+            while url_end < n {
+                let b = body.byte(url_end)
+                if b <= 32u8 || b == '<' || b == '>' || b == '"' || b == '\'' || b == '`' || b >= 128u8 {
+                    break
+                }
+                url_end += 1u64
+            }
+            let raw_v: view str = body[i..url_end]
+            let clean = core_trim_url_trailing_punct(raw_v.to_owned())
+            if plasma.model.is_safe_http_url(clean) {
+                let clean_end = i + clean.len()
+                if i > plain_start {
+                    let pv: view str = body[plain_start..i]
+                    out.push(BodyTextSeg { text: pv.to_owned(), url: .None })
+                }
+                out.push(BodyTextSeg { text: clean.clone(), url: .Some(clean) })
+                plain_start = clean_end
+                i = clean_end
+                continue
+            }
+            i = url_end
+            continue
+        }
+        i += 1u64
+    }
+    if plain_start < n {
+        let tail: view str = body[plain_start..n]
+        out.push(BodyTextSeg { text: tail.to_owned(), url: .None })
+    }
+    out
+}
+
+/// Extracts the first validated `http://` or `https://` URL from `body`, if any.
+pub fn extract_first_http_url(body: str) -> Option<str> {
+    if !body_might_contain_url(body) { return .None }
+    let segs = split_body_url_segments(body)
+    for seg in segs {
+        if seg.url is .Some(u) {
+            return .Some(u.clone())
+        }
+    }
+    .None
+}
+
+/// Canonical cache key shared between Desktop and Mobile for cached on-demand link previews.
+pub fn link_preview_cache_key(room_id: str, event_id: str) -> str {
+    "${room_id}\x00${event_id}"
+}
+
+/// Resolves the effective `LinkPreview` for `item` (embedded E2EE first, then cached on-demand),
+/// verifying `url_matches_message_body` so URL-removing edits immediately clear stale previews.
+pub fn resolve_link_preview_for_item(
+    item: plasma.model.TimelineItem,
+    room_id: str,
+    cached_link_previews: Map<str, plasma.model.LinkPreview>,
+) -> Option<plasma.model.LinkPreview> {
+    if item.redacted || (item.kind is .Redacted) { return .None }
+    match item.link_preview {
+        .Some(lp) => {
+            if !plasma.model.url_matches_message_body(lp.url, item.body) {
+                .None
+            } else {
+                .Some(lp.clone())
+            }
+        }
+        .None => if cached_link_previews.is_empty() {
+            .None
+        } else {
+            match cached_link_previews.get_cloned(link_preview_cache_key(room_id, item.event_id)) {
+                .Some(lp) => {
+                    if !plasma.model.url_matches_message_body(lp.url, item.body) {
+                        .None
+                    } else {
+                        .Some(lp)
+                    }
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+/// Returns true ONLY when the message event itself is encrypted, the preview came embedded
+/// inside the encrypted payload, and all attached preview media carry encrypted file descriptors.
+pub fn is_link_preview_e2ee_verified(item_encrypted: bool, lp: plasma.model.LinkPreview) -> bool {
+    if !item_encrypted || !(lp.source is .EmbeddedE2ee) { return false }
+    for m in lp.media {
+        if m.encrypted_file_json.is_none() { return false }
+    }
+    true
 }

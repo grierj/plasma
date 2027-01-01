@@ -36,7 +36,6 @@ priv fn mobile_msg_row_pad_y(prefs: plasma.model.UiPrefs) -> f32 {
 }
 
 /// Shared per-frame style table hoisted out of `draw_mobile_message_row` (cuts ~16 style allocations per row -> 1 per frame).
-@derive(Copy)
 priv struct MobileMsgStyles {
     row_plain: ui.StyleId
     row_plain_grouped: ui.StyleId
@@ -48,6 +47,13 @@ priv struct MobileMsgStyles {
     flash_rail: ui.StyleId
     time: ui.StyleId
     body: ui.StyleId
+    link: ui.StyleId
+    body_font: ui.Font
+    pill_font: ui.Font
+    mention_pill: ui.StyleId
+    mention_txt: ui.StyleId
+    self_mention_pill: ui.StyleId
+    self_mention_txt: ui.StyleId
     body_redacted: ui.StyleId
     meta: ui.StyleId
     warn_pill: ui.StyleId
@@ -67,6 +73,7 @@ priv struct MobileMsgStyles {
 
 priv fn make_mobile_msg_styles(p: MobilePalette, body_pt: f32, pad_y: f32, mut v: ui.View<MobileMsg>) -> MobileMsgStyles {
     let gpad = pad_y * 0.65
+    let pill_font = ui.Font.sized(std.num.max<f32>(12.5, body_pt - 1.5), ui.FACE_SEMIBOLD)
     MobileMsgStyles {
         row_plain: v.style(ui.Style { bg: .None, pressed_bg: .Some(p.pressed_bg), radius: 10.0, pad: ui.Insets.xy(10.0, pad_y) }),
         row_plain_grouped: v.style(ui.Style { bg: .None, pressed_bg: .Some(p.pressed_bg), radius: 10.0, pad: ui.Insets.xy(10.0, gpad) }),
@@ -78,6 +85,29 @@ priv fn make_mobile_msg_styles(p: MobilePalette, body_pt: f32, pad_y: f32, mut v
         flash_rail: v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule, radius: 2.0 }),
         time: v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) }),
         body: v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(body_pt, ui.FACE_REGULAR) }),
+        link: v.style(ui.Style { color: .Some(p.accent), pressed_bg: .Some(p.pressed_bg), radius: 4.0, font: ui.Font.sized(body_pt, ui.FACE_MEDIUM) }),
+        body_font: ui.Font.sized(body_pt, ui.FACE_REGULAR),
+        pill_font,
+        mention_pill: v.style(ui.Style {
+            bg: .Some(p.accent_tint),
+            pressed_bg: .Some(p.pressed_bg),
+            border_w: 1.0,
+            border: .Some(p.accent.with_alpha(0.45)),
+            corners: .Capsule,
+            radius: 10.0,
+            pad: ui.Insets { left: 4.0, right: 7.0, top: 1.0, bottom: 1.0, specified: true },
+        }),
+        mention_txt: v.style(ui.Style { color: .Some(p.accent), font: pill_font }),
+        self_mention_pill: v.style(ui.Style {
+            bg: .Some(p.amber_tint),
+            pressed_bg: .Some(p.pressed_bg),
+            border_w: 1.0,
+            border: .Some(p.amber.with_alpha(0.6)),
+            corners: .Capsule,
+            radius: 10.0,
+            pad: ui.Insets { left: 4.0, right: 7.0, top: 1.0, bottom: 1.0, specified: true },
+        }),
+        self_mention_txt: v.style(ui.Style { color: .Some(p.amber), font: pill_font }),
         body_redacted: v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(body_pt, ui.FACE_REGULAR) }),
         meta: v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }),
         warn_pill: v.style(ui.Style { bg: .Some(p.coral_tint), border_w: 1.0, border: .Some(p.coral.with_alpha(0.6)), corners: .Capsule, radius: 8.0, pad: ui.Insets.xy(6.0, 2.0) }),
@@ -96,12 +126,620 @@ priv fn make_mobile_msg_styles(p: MobilePalette, body_pt: f32, pad_y: f32, mut v
     }
 }
 
+priv fn mobile_lp_accent_color(provider: str, p: MobilePalette) -> ui.Color {
+    match provider {
+        "x" => p.text_secondary
+        "bluesky" => hex_color(0x1185FE, 1.0)
+        "youtube" => p.coral
+        "github" => p.accent
+        "reddit" => p.amber
+        _ => p.accent
+    }
+}
+
+priv fn mobile_lp_display_site(lp: plasma.model.LinkPreview) -> str {
+    let host = plasma.model.extract_url_host(lp.url)
+    let site = lp.site_name.trim()
+    if !site.is_empty() && !host.is_empty() {
+        let s_lo = std.text.ascii_lower_str(site)
+        let h_lo = std.text.ascii_lower_str(host)
+        if s_lo == h_lo || h_lo.ends_with(".${s_lo}") || (s_lo == "x" && (h_lo == "x.com" || h_lo == "twitter.com")) {
+            return site
+        }
+        return "${site} · ${host}"
+    }
+    if !host.is_empty() { host } else if !site.is_empty() { site } else { "Link" }
+}
+
+priv fn mobile_scaled_image_dims(w: u32, h: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let fw = if w > 0u32 { w.to_f32() } else { 16.0 }
+    let fh = if h > 0u32 { h.to_f32() } else { 9.0 }
+    let ratio = fw / fh
+    let cw = max_w
+    let ch = cw / ratio
+    if ch > max_h {
+        let sh = max_h
+        let sw = std.num.max<f32>(48.0, sh * ratio)
+        return (std.num.min<f32>(sw, max_w), sh)
+    }
+    if ch < 72.0 {
+        return (cw, 72.0)
+    }
+    (cw, ch)
+}
+
+priv fn paint_mobile_play_badge(col: ui.Color, sz: f32, mut c: ui.canvas.Ctx) {
+    let cx = sz * 0.5
+    let cy = sz * 0.5
+    let lx = cx - sz * 0.14
+    let rx = cx + sz * 0.22
+    let ty = cy - sz * 0.22
+    let by = cy + sz * 0.22
+    c.tri_solid(ui.canvas.Pt.new(lx, ty), ui.canvas.Pt.new(rx, cy), ui.canvas.Pt.new(lx, by), col, 0u32)
+}
+
+priv struct MobilePackedLine {
+    segs: Vec<plasma.ui_core.BodyTextSeg>
+    wrap_full: bool
+}
+
+priv fn mobile_push_merged_seg(mut cur: Vec<plasma.ui_core.BodyTextSeg>, move tok: plasma.ui_core.BodyTextSeg) {
+    if !cur.is_empty() {
+        let last = cur.len() - 1u64
+        if cur[last].url.is_none()
+            && cur[last].mention_user_id.is_none()
+            && tok.url.is_none()
+            && tok.mention_user_id.is_none()
+        {
+            cur[last].text.push(tok.text)
+            return
+        }
+    }
+    cur.push(move tok)
+}
+
+priv fn mobile_pack_body_lines(
+    body: str,
+    clickable_urls: bool,
+    html_mentions: [(str, str)],
+    members: [plasma.model.RoomMember],
+    avail_w: f32,
+    font: ui.Font,
+    pill_font: ui.Font,
+    mut v: ui.View<MobileMsg>,
+) -> Vec<MobilePackedLine> {
+    let out: Vec<MobilePackedLine> = []
+    let max_w = std.num.max<f32>(120.0, avail_w)
+    let raw_lines = body.split("\n")
+    for li in 0u64..raw_lines.len() {
+        let ln = raw_lines[li]
+        if ln.is_empty() {
+            out.push(MobilePackedLine { segs: [], wrap_full: false })
+            continue
+        }
+        let segs = plasma.ui_core.split_body_rich_segments(ln, html_mentions, members, clickable_urls)
+        if segs.is_empty() { continue }
+        if segs.len() == 1u64 {
+            let only = segs[0]
+            if only.mention_user_id.is_some() {
+                out.push(MobilePackedLine { segs: [only.clone()], wrap_full: false })
+            } else if only.url.is_none() || v.measure_text(only.text, font) > max_w {
+                out.push(MobilePackedLine { segs: [only.clone()], wrap_full: true })
+            } else {
+                out.push(MobilePackedLine { segs: [only.clone()], wrap_full: false })
+            }
+            continue
+        }
+        // Tokenize plain segments by spaces; keep URLs and mention pills intact as atomic inline tokens.
+        let tokens: Vec<plasma.ui_core.BodyTextSeg> = []
+        for si in 0u64..segs.len() {
+            let sg = segs[si]
+            if sg.url.is_some() || sg.mention_user_id.is_some() {
+                tokens.push(sg.clone())
+            } else {
+                let s = sg.text
+                let n = s.len()
+                let i: u64 = 0u64
+                while i < n {
+                    let start = i
+                    if s.byte(i) == ' ' {
+                        while i < n && s.byte(i) == ' ' { i += 1u64 }
+                    } else {
+                        while i < n && s.byte(i) != ' ' { i += 1u64 }
+                    }
+                    let tok_v: view str = s[start..i]
+                    tokens.push(plasma.ui_core.BodyTextSeg { text: tok_v.to_owned(), url: .None, mention_user_id: .None })
+                }
+            }
+        }
+        let cur: Vec<plasma.ui_core.BodyTextSeg> = []
+        let cur_w: f32 = 0.0
+        for ti in 0u64..tokens.len() {
+            let tok = tokens[ti]
+            let is_space = tok.url.is_none() && tok.mention_user_id.is_none() && !tok.text.is_empty() && tok.text.byte(0u64) == ' '
+            if cur.is_empty() && is_space { continue }
+            let tw = if tok.mention_user_id.is_some() {
+                let disp = mobile_ellipsize(tok.text, 22)
+                v.measure_text(disp, pill_font) + 34.0
+            } else {
+                v.measure_text(tok.text, font)
+            }
+            if !cur.is_empty() && cur_w + tw > max_w {
+                out.push(MobilePackedLine { segs: std.mem.replace(mut cur, []), wrap_full: false })
+                cur_w = 0.0
+                if is_space { continue }
+            }
+            if cur.is_empty() && tw > max_w {
+                out.push(MobilePackedLine { segs: [tok.clone()], wrap_full: tok.mention_user_id.is_none() })
+                continue
+            }
+            mobile_push_merged_seg(mut cur, move tok.clone())
+            cur_w += tw
+        }
+        if !cur.is_empty() {
+            out.push(MobilePackedLine { segs: move cur, wrap_full: false })
+        }
+    }
+    out
+}
+
+priv fn find_member_avatar_mxc(members: [plasma.model.RoomMember], user_id: str) -> Option<str> {
+    for m in members {
+        if m.user_id == user_id {
+            return m.avatar_mxc.clone()
+        }
+    }
+    .None
+}
+
+/// Renders mobile message body text with inline display-name `@mention` pills (with avatars)
+/// and clickable `http(s)://` URLs. Zero-overhead single `text_box` fast path for plain messages.
+priv fn draw_mobile_body_text(
+    key: str,
+    text: str,
+    room: plasma.model.RoomSummary,
+    members: [plasma.model.RoomMember],
+    item: plasma.model.TimelineItem,
+    me_id: str,
+    clickable_urls: bool,
+    image_ids: Map<str, ui.ImageId>,
+    body_st: ui.StyleId,
+    ms: MobileMsgStyles,
+    avail_w: f32,
+    mut v: ui.View<MobileMsg>,
+) {
+    let maybe_rich = plasma.ui_core.body_might_contain_rich_seg(text, item.formatted_html, clickable_urls)
+    if !maybe_rich {
+        v.text_box(key, text, .Fill, .Hug, body_st)
+        return
+    }
+    let html_mentions: Vec<(str, str)> = match item.formatted_html {
+        .Some(h) => plasma.ui_core.extract_html_matrix_to_mentions(h)
+        .None => []
+    }
+    let packed = mobile_pack_body_lines(text, clickable_urls, html_mentions.view_of(), members, avail_w, ms.body_font, ms.pill_font, mut v)
+    let has_rich = false
+    for pl in packed {
+        for sg in pl.segs {
+            if sg.url.is_some() || sg.mention_user_id.is_some() {
+                has_rich = true
+                break
+            }
+        }
+        if has_rich { break }
+    }
+    if !has_rich || packed.is_empty() {
+        v.text_box(key, text, .Fill, .Hug, body_st)
+        return
+    }
+    v.col(key, ui.Box { w: .Fill, min_w: 0.0, gap: 3.0 }) { mut v =>
+        for li in 0u64..packed.len() {
+            let pl = packed[li]
+            if pl.segs.is_empty() {
+                v.spacer("bl_${li}", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
+            } else if pl.wrap_full && pl.segs.len() == 1u64 {
+                let sg = pl.segs[0]
+                if sg.url is .Some(u) {
+                    v.col_at("ln", li, ui.Box { w: .Fill, min_w: 0.0 }) { mut v =>
+                        v.on_click(.OpenUrl { url: u.clone() })
+                        v.text_box("u", sg.text, .Fill, .Hug, ms.link)
+                    }
+                } else {
+                    v.text_box("ln_${li}", sg.text, .Fill, .Hug, body_st)
+                }
+            } else {
+                v.row_at("ln", li, ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 0.0 }) { mut v =>
+                    for si in 0u64..pl.segs.len() {
+                        let sg = pl.segs[si]
+                        if sg.mention_user_id is .Some(uid) {
+                            let is_self = !me_id.is_empty() && uid == me_id
+                            let av_mxc = find_member_avatar_mxc(members, uid)
+                            let av_img = lookup_mobile_image(image_ids, av_mxc)
+                            let disp = mobile_ellipsize(sg.text, 22)
+                            v.row_at("mp", si, ui.Box {
+                                w: .Hug,
+                                h: .Hug,
+                                align: .Center,
+                                gap: 4.0,
+                                style: if is_self { ms.self_mention_pill } else { ms.mention_pill },
+                            }) { mut v =>
+                                v.on_click(.OpenSheet { sheet: .MemberActions { room_id: room.room_id.clone(), user_id: uid.clone() } })
+                                draw_mobile_avatar("av", 16.0, 8.0, true, mobile_avatar_color(uid), hex_color(0xffffff, 1.0), sg.text, av_img, mut v)
+                                v.text("nm", disp, if is_self { ms.self_mention_txt } else { ms.mention_txt })
+                            }
+                        } else if sg.url is .Some(u) {
+                            v.text("s_${si}", sg.text, ms.link)
+                            v.on_click(.OpenUrl { url: u.clone() })
+                        } else {
+                            v.text("s_${si}", sg.text, body_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_mobile_lp_media_tile(
+    event_id: str,
+    target_url: str,
+    m: plasma.model.LinkPreviewMedia,
+    idx: u64,
+    max_w: f32,
+    max_h: f32,
+    clickable_urls: bool,
+    image_ids: Map<str, ui.ImageId>,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let cache_key = plasma.model.preview_media_cache_key(m.url)
+    let uploaded: Option<ui.ImageId> = if cache_key.is_empty() { .None } else { image_ids.get_cloned(cache_key) }
+    let (iw, ih) = mobile_scaled_image_dims(m.width, m.height, max_w, max_h)
+    let frame_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 10.0,
+        clip_children: true,
+    })
+    let ph_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+
+    v.stack_at("lp_mt", idx, ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: ih }, align: .Center, justify: .Center, style: frame_st }) { mut v =>
+        if m.is_video && clickable_urls && plasma.model.is_safe_http_url(target_url) {
+            v.on_click(.OpenUrl { url: target_url.clone() })
+        } else if uploaded.is_some() {
+            v.on_click(.OpenLinkPreviewLightbox { event_id: event_id.clone(), media_index: idx })
+        }
+        if uploaded is .Some(img_id) {
+            v.image("img", ui.Size { w: iw, h: ih }, img_id)
+        } else {
+            v.text("ph", if m.is_video { "Video preview" } else { "Loading image…" }, ph_st)
+        }
+        if m.is_video {
+            let play_bg_st = v.style(ui.Style {
+                bg: .Some(hex_color(0x0D0F14, 0.76)),
+                border_w: 1.5,
+                border: .Some(hex_color(0xFFFFFF, 0.55)),
+                corners: .Circle,
+                radius: 20.0,
+            })
+            v.row("play_w", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: play_bg_st }) { mut v =>
+                v.canvas("play", ui.Size.new(24.0, 24.0)) { mut c, _r =>
+                    paint_mobile_play_badge(hex_color(0xFFFFFF, 1.0), 24.0, mut c)
+                }
+            }
+        }
+    }
+}
+
+/// Renders rich encrypted & on-demand Link Preview cards on Mobile (full Desktop parity,
+/// including media-only/social cards with empty titles, decrypted image galleries, quotes,
+/// E2EE badges, Hide/Expand controls, and privacy-safe collapsed reveal pills).
+priv fn draw_mobile_link_preview(
+    room_id: str,
+    item: plasma.model.TimelineItem,
+    pane_w: f32,
+    prefs: plasma.model.UiPrefs,
+    image_ids: Map<str, ui.ImageId>,
+    lp_cached: Map<str, plasma.model.LinkPreview>,
+    lp_hidden: Set<str>,
+    lp_revealed: Set<str>,
+    lp_loading: Set<str>,
+    lp_failed: Set<str>,
+    lp_expanded: Set<str>,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    if !prefs.link_previews_enabled || item.redacted || (item.kind is .Redacted) { return }
+    if item.link_preview.is_none() && lp_cached.is_empty() && !plasma.ui_core.body_might_contain_url(item.body) {
+        return
+    }
+    let resolved_lp = plasma.ui_core.resolve_link_preview_for_item(item, room_id, lp_cached)
+    let target_url: Option<str> = match resolved_lp {
+        .Some(lp) if plasma.model.is_safe_http_url(lp.url) => .Some(lp.url.clone())
+        _ => plasma.ui_core.extract_first_http_url(item.body)
+    }
+    let .Some(lp_url) = target_url else { return }
+
+    let has_embedded = item.link_preview is .Some(elp) && (elp.source is .EmbeddedE2ee)
+    let has_cached = resolved_lp.is_some()
+    let is_hidden = lp_hidden.contains(item.event_id) || prefs.hidden_link_preview_events.contains(item.event_id)
+    let is_revealed = lp_revealed.contains(item.event_id)
+    let is_loading = lp_loading.contains(item.event_id)
+    let is_failed = lp_failed.contains(item.event_id)
+
+    let decision = plasma.model.resolve_link_preview_policy(
+        prefs,
+        room_id,
+        has_embedded,
+        is_hidden,
+        is_revealed,
+        has_cached,
+    )
+    if decision is .Suppress { return }
+
+    let domain = plasma.model.extract_url_host(lp_url)
+    let dom_lbl = if domain.is_empty() { "link" } else { mobile_ellipsize(domain, 22) }
+
+    // 1. Loading pill
+    if is_loading && !(decision is .ShowCard) {
+        let pill_st = v.style(ui.Style {
+            bg: .Some(p.elevated),
+            border_w: 1.0,
+            border: .Some(p.border),
+            radius: 10.0,
+            pad: ui.Insets.xy(10.0, 6.0),
+        })
+        let txt_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+        v.row("lp_loading", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, gap: 6.0, style: pill_st }) { mut v =>
+            v.text("l", "Loading preview · ${dom_lbl}…", txt_st)
+        }
+        return
+    }
+
+    // 2. Error pill (with Retry & Hide)
+    if is_failed && !is_hidden && !(decision is .ShowCard) {
+        let pill_st = v.style(ui.Style {
+            bg: .Some(p.elevated),
+            border_w: 1.0,
+            border: .Some(p.border),
+            radius: 10.0,
+            pad: ui.Insets.xy(10.0, 5.0),
+        })
+        let txt_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+        let retry_st = v.style(ui.Style {
+            bg: .Some(p.surface),
+            pressed_bg: .Some(p.pressed_bg),
+            radius: 8.0,
+            pad: ui.Insets.xy(8.0, 3.0),
+        })
+        let retry_txt = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(11.5, ui.FACE_BOLD) })
+        v.row("lp_failed", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, style: pill_st }) { mut v =>
+            v.text("l", "Preview unavailable · ${dom_lbl}", txt_st)
+            v.row("rt", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, style: retry_st }) { mut v =>
+                v.on_click(.ShowLinkPreview { room_id: room_id.clone(), event_id: item.event_id.clone(), url: lp_url.clone() })
+                v.text("t", "Retry", retry_txt)
+            }
+        }
+        return
+    }
+
+    // 3. Full Rich Link Preview Card (renders even when `lp.title` is empty — e.g. X/Bluesky/media posts!)
+    if decision is .ShowCard && resolved_lp is .Some(lp) {
+        let lp_clickable = prefs.clickable_urls && plasma.model.is_safe_http_url(lp.url)
+        let rail_col = mobile_lp_accent_color(lp.provider, p)
+        let site_lbl = mobile_ellipsize(mobile_lp_display_site(lp), 22)
+        let is_e2ee = plasma.ui_core.is_link_preview_e2ee_verified(item.encrypted, lp)
+        let is_social = lp.kind is .SocialPost
+
+        let card_st = v.style(ui.Style {
+            bg: .Some(p.elevated),
+            border_w: 1.0,
+            border: .Some(p.border),
+            radius: 12.0,
+            clip_children: true,
+        })
+        let rail_st = v.style(ui.Style { bg: .Some(rail_col) })
+        let inner_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0) })
+        let site_st = v.style(ui.Style {
+            color: .Some(if lp.provider == "x" { p.text_primary } else { rail_col }),
+            font: ui.Font.sized(12.0, ui.FACE_BOLD),
+        })
+        let e2ee_st = v.style(ui.Style { color: .Some(p.emerald), font: ui.Font.sized(10.5, ui.FACE_BOLD) })
+        let hide_btn_st = v.style(ui.Style {
+            bg: .None,
+            pressed_bg: .Some(p.pressed_bg),
+            radius: 8.0,
+        })
+        let hide_txt_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(12.5, ui.FACE_BOLD) })
+        let author_nm_st = v.style(ui.Style { color: .Some(p.text_primary), font: ui.Font.sized(13.5, ui.FACE_BOLD) })
+        let author_sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+        let title_st = v.style(ui.Style {
+            color: .Some(if lp_clickable { p.accent } else { p.text_primary }),
+            font: ui.Font.sized(14.5, ui.FACE_BOLD),
+        })
+        let desc_st = v.style(ui.Style {
+            color: .Some(if is_social { p.text_primary } else { p.text_secondary }),
+            font: ui.Font.sized(13.5, ui.FACE_REGULAR),
+        })
+        let exp_st = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+        let quote_st = v.style(ui.Style {
+            bg: .Some(p.surface),
+            border_w: 1.0,
+            border: .Some(p.border),
+            radius: 10.0,
+            pad: ui.Insets.xy(10.0, 8.0),
+        })
+        let metrics_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_MEDIUM) })
+
+        v.row("lp_c", ui.Box { w: .Fill, min_w: 0.0, align: .Start, style: card_st }) { mut v =>
+            v.rect("rail", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: rail_st })
+            v.col("in", ui.Box { w: .Fill, min_w: 0.0, gap: 6.0, style: inner_st }) { mut v =>
+                // Header: Site · E2EE · Hide
+                v.row("hdr", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 6.0 }) { mut v =>
+                    v.row("site_tap", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                        if lp_clickable {
+                            v.on_click(.OpenUrl { url: lp.url.clone() })
+                        }
+                        v.text("sn", site_lbl, site_st)
+                        if is_e2ee {
+                            v.text("ee", "E2EE", e2ee_st)
+                        }
+                    }
+                    v.space()
+                    v.col("hide", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: hide_btn_st }) { mut v =>
+                        v.on_click(.HideLinkPreview { event_id: item.event_id.clone() })
+                        v.text("x", "×", hide_txt_st)
+                    }
+                }
+
+                // Author row (social posts, videos, articles)
+                if !lp.author_name.is_empty() || !lp.author_handle.is_empty() {
+                    let disp_author = if !lp.author_name.is_empty() { lp.author_name } else { lp.author_handle }
+                    v.row("auth", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 5.0 }) { mut v =>
+                        if lp_clickable {
+                            v.on_click(.OpenUrl { url: lp.url.clone() })
+                        }
+                        v.text("an", mobile_ellipsize(disp_author, 22), author_nm_st)
+                        if !lp.author_handle.is_empty() && lp.author_handle != disp_author {
+                            v.text("ah", mobile_ellipsize(lp.author_handle, 18), author_sub_st)
+                        }
+                    }
+                }
+
+                // Title (when present)
+                if !lp.title.is_empty() {
+                    v.col("tt_w", ui.Box { w: .Fill, min_w: 0.0 }) { mut v =>
+                        if lp_clickable {
+                            v.on_click(.OpenUrl { url: lp.url.clone() })
+                        }
+                        v.text_box("tt", lp.title, .Fill, .Hug, title_st)
+                    }
+                }
+
+                // Description / Social post text with Show more / Show less toggle
+                if !lp.description.is_empty() {
+                    let max_desc: u64 = 320u64
+                    let is_long = lp.description.len() > max_desc
+                    let is_exp = lp_expanded.contains(item.event_id)
+                    let shown = if is_long && !is_exp {
+                        "${plasma.model.truncate_utf8_chars(lp.description, max_desc)}…"
+                    } else {
+                        lp.description.clone()
+                    }
+                    v.col("ds_w", ui.Box { w: .Fill, min_w: 0.0 }) { mut v =>
+                        if lp_clickable {
+                            v.on_click(.OpenUrl { url: lp.url.clone() })
+                        }
+                        v.text_box("ds", shown, .Fill, .Hug, desc_st)
+                    }
+                    if is_long {
+                        v.row("exp", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center }) { mut v =>
+                            v.on_click(.ToggleExpandLinkPreview { event_id: item.event_id.clone() })
+                            v.text("t", if is_exp { "Show less" } else { "Show more" }, exp_st)
+                        }
+                    }
+                }
+
+                // Nested Quote card (shows real destination hostname when clickable to prevent spoofing)
+                if lp.quote is .Some(qt) {
+                    let qt_has_url = lp_clickable && !qt.url.is_empty() && plasma.model.is_safe_http_url(qt.url)
+                    let qt_host = if qt_has_url { plasma.model.extract_url_host(qt.url) } else { "" }
+                    v.col("qt", ui.Box { w: .Fill, min_w: 0.0, gap: 3.0, style: quote_st }) { mut v =>
+                        if qt_has_url {
+                            v.on_click(.OpenUrl { url: qt.url.clone() })
+                        }
+                        if !qt.author_name.is_empty() || !qt.author_handle.is_empty() || !qt_host.is_empty() {
+                            v.row("qhdr", ui.Box { w: .Fill, min_w: 0.0, align: .Center, gap: 5.0 }) { mut v =>
+                                if !qt.author_name.is_empty() || !qt.author_handle.is_empty() {
+                                    let qn = if !qt.author_name.is_empty() { qt.author_name } else { qt.author_handle }
+                                    v.text("qn", mobile_ellipsize(qn, 20), author_nm_st)
+                                }
+                                if !qt_host.is_empty() {
+                                    v.text("qh", mobile_ellipsize(qt_host, 20), author_sub_st)
+                                }
+                            }
+                        }
+                        if !qt.body.is_empty() {
+                            v.text_box("qb", qt.body, .Fill, .Hug, author_sub_st)
+                        }
+                    }
+                }
+
+                // Media image / 2-column gallery (up to 4 images, decrypted via mxc:// or unfurl cache)
+                if !lp.media.is_empty() {
+                    let media_max_w = std.num.max<f32>(140.0, pane_w - 104.0)
+                    if lp.media.len() == 1u64 {
+                        draw_mobile_lp_media_tile(item.event_id, lp.url, lp.media[0], 0u64, media_max_w, 220.0, lp_clickable, image_ids, p, mut v)
+                    } else {
+                        let tile_w = std.num.max<f32>(72.0, (media_max_w - 6.0) * 0.5)
+                        let tile_h: f32 = 130.0
+                        let cap = if lp.media.len() > 4u64 { 4u64 } else { lp.media.len() }
+                        v.row("mg0", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                            draw_mobile_lp_media_tile(item.event_id, lp.url, lp.media[0], 0u64, tile_w, tile_h, lp_clickable, image_ids, p, mut v)
+                            draw_mobile_lp_media_tile(item.event_id, lp.url, lp.media[1], 1u64, tile_w, tile_h, lp_clickable, image_ids, p, mut v)
+                        }
+                        if cap > 2u64 {
+                            v.row("mg1", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                draw_mobile_lp_media_tile(item.event_id, lp.url, lp.media[2], 2u64, tile_w, tile_h, lp_clickable, image_ids, p, mut v)
+                                if cap > 3u64 {
+                                    draw_mobile_lp_media_tile(item.event_id, lp.url, lp.media[3], 3u64, tile_w, tile_h, lp_clickable, image_ids, p, mut v)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Metrics footer
+                if !lp.metrics_label.is_empty() {
+                    v.text("mt", mobile_ellipsize(lp.metrics_label, 42), metrics_st)
+                }
+            }
+        }
+        return
+    }
+
+    // 4. Collapsed "Show preview" pill (privacy-safe default for external links & hidden cards)
+    let chip_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let chip_txt_st = v.style(ui.Style { color: .Some(p.text_secondary), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let chip_dom_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let is_e2ee_emb = item.encrypted && has_embedded
+    let btn_lbl = if is_e2ee_emb {
+        "Show encrypted preview"
+    } else if has_embedded || has_cached {
+        "Show preview"
+    } else {
+        "Show link preview"
+    }
+    v.row("lp_reveal", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, gap: 6.0, style: chip_st }) { mut v =>
+        v.on_click(.ShowLinkPreview { room_id: room_id.clone(), event_id: item.event_id.clone(), url: lp_url.clone() })
+        if is_e2ee_emb {
+            v.canvas("lk", ui.Size.new(12.0, 12.0)) { mut c, _r =>
+                paint_lock_icon(p.emerald, 12.0, mut c)
+            }
+        }
+        v.text("l", btn_lbl, chip_txt_st)
+        v.text("d", "· ${dom_lbl}", chip_dom_st)
+    }
+}
+
 /// Shared zero-clone mobile message row used by Conversation and Thread screens.
 /// Enforces shared `plasma.ui_core` trust anomalies, poll disclosure, media encryption labels, and link preview privacy.
 priv fn draw_mobile_message_row(
     key: str,
     idx: u64,
     room: plasma.model.RoomSummary,
+    members: [plasma.model.RoomMember],
     item: plasma.model.TimelineItem,
     grouped: bool,
     thread_ctx_root: Option<str>,
@@ -109,6 +747,12 @@ priv fn draw_mobile_message_row(
     pane_w: f32,
     prefs: plasma.model.UiPrefs,
     image_ids: Map<str, ui.ImageId>,
+    lp_cached: Map<str, plasma.model.LinkPreview>,
+    lp_hidden: Set<str>,
+    lp_revealed: Set<str>,
+    lp_loading: Set<str>,
+    lp_failed: Set<str>,
+    lp_expanded: Set<str>,
     meta: MobileFrameMeta,
     p: MobilePalette,
     ms: MobileMsgStyles,
@@ -121,7 +765,7 @@ priv fn draw_mobile_message_row(
     let trust_badge = plasma.ui_core.message_trust_badge(room, item)
     let sender_name = if item.sender_name.is_empty() { item.sender.clone() } else { item.sender_name.clone() }
     let av_img = lookup_mobile_image(image_ids, item.sender_avatar)
-    let ts_str = mobile_format_clock_time(item.origin_server_ts)
+    let ts_str = mobile_format_clock_time(item.origin_server_ts, meta.tz_offset_secs)
     let max_chars_title: u64 = if pane_w < 380.0 { 16 } else { 22 }
 
     let row_st = if is_flash {
@@ -362,27 +1006,26 @@ priv fn draw_mobile_message_row(
                 } else {
                     item.body.clone()
                 }
-                v.text_box("bd", display_body, .Fill, .Hug, body_st)
+                let body_avail_w = std.num.max<f32>(160.0, pane_w - 76.0)
+                draw_mobile_body_text("bd", display_body, room, members, item, me_id, prefs.clickable_urls, image_ids, body_st, ms, body_avail_w, mut v)
             }
 
-            // Rich Link Preview card gated by shared `plasma.ui_core.message_link_preview_decision`
-            if item.link_preview is .Some(lp) && !lp.title.is_empty() {
-                let lp_dec = plasma.ui_core.message_link_preview_decision(prefs, room_id, item, false, false, true)
-                if lp_dec is .ShowCard {
-                    v.col("lp_c", ui.Box { w: .Fill, gap: 3.0, style: card_st }) { mut v =>
-                        if prefs.clickable_urls && !lp.url.is_empty() {
-                            v.on_click(.OpenUrl { url: lp.url.clone() })
-                        }
-                        if !lp.site_name.is_empty() {
-                            v.text("sn", mobile_ellipsize(lp.site_name, 26), quote_nm_st)
-                        }
-                        v.text_box("tt", mobile_ellipsize(lp.title, 72), .Fill, .Hug, card_title_st)
-                        if !lp.description.is_empty() {
-                            v.text_box("ds", mobile_ellipsize(lp.description, 100), .Fill, .Hug, meta_st)
-                        }
-                    }
-                }
-            }
+            // Rich Link Preview card (embedded E2EE media cards + privacy-safe on-demand unfurl)
+            draw_mobile_link_preview(
+                room_id,
+                item,
+                pane_w,
+                prefs,
+                image_ids,
+                lp_cached,
+                lp_hidden,
+                lp_revealed,
+                lp_loading,
+                lp_failed,
+                lp_expanded,
+                p,
+                mut v,
+            )
 
             // Reactions row (capped cleanly to 5 visible chips per row so zero horizontal clipping)
             if !item.reactions.is_empty() {
@@ -429,6 +1072,152 @@ priv fn draw_mobile_message_row(
             } else if item.pending_local_echo || (item.delivery_status is .Sending) {
                 v.text("st", "Sending…", time_st)
             }
+        }
+    }
+}
+
+priv fn draw_mobile_draft_link_preview(
+    room: plasma.model.RoomSummary,
+    draft: MobileDraftLinkPreview,
+    image_ids: Map<str, ui.ImageId>,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    let host = plasma.model.extract_url_host(draft.url)
+    let dom_lbl = if !host.is_empty() { host } else { "link" }
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 12.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let rail_st = v.style(ui.Style {
+        bg: .Some(if room.is_encrypted { p.emerald } else { p.accent }),
+        corners: .Capsule,
+        radius: 2.0,
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(p.text_primary),
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.text_secondary),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(if room.is_encrypted { p.emerald } else { p.text_muted }),
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(p.elevated),
+        pressed_bg: .Some(p.pressed_bg),
+        corners: .Circle,
+        radius: 14.0,
+    })
+    let close_txt = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(14.0, ui.FACE_BOLD),
+    })
+
+    v.row("m_dlp_card", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: card_st }) { mut v =>
+        v.rect("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 36.0 }, style: rail_st })
+        if draft.loading {
+            v.col("m_dlp_load", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                v.text("h", "Fetching preview for ${mobile_ellipsize(dom_lbl, 26)}…", hdr_st)
+                v.row("meta", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                    if room.is_encrypted {
+                        v.canvas("lk", ui.Size.new(11.0, 11.0)) { mut c, _r =>
+                            paint_lock_icon(p.emerald, 11.0, mut c)
+                        }
+                    }
+                    v.text("m", if room.is_encrypted { "Will embed encrypted preview on send" } else { "Will attach rich preview on send" }, meta_st)
+                }
+            }
+        } else if draft.preview is .Some(lp) {
+            if !lp.media.is_empty() {
+                let ck = plasma.model.preview_media_cache_key(lp.media[0].url)
+                if lookup_mobile_image(image_ids, .Some(ck)) is .Some(img_id) {
+                    let th_st = v.style(ui.Style { radius: 8.0, clip_children: true })
+                    v.col("m_dlp_th", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, style: th_st }) { mut v =>
+                        v.image("img", ui.Size { w: 44.0, h: 44.0 }, img_id)
+                    }
+                }
+            }
+            v.col("m_dlp_txt", ui.Box { w: .Fill, min_w: 0.0, gap: 2.0 }) { mut v =>
+                let headline = if !lp.title.is_empty() {
+                    lp.title.clone()
+                } else if !lp.author_name.is_empty() {
+                    "${lp.author_name} (${mobile_lp_display_site(lp)})"
+                } else {
+                    mobile_lp_display_site(lp)
+                }
+                v.text("h", mobile_ellipsize(headline, 36), hdr_st)
+                if !lp.description.is_empty() {
+                    v.text("s", mobile_ellipsize(lp.description, 52), sub_st)
+                }
+                v.row("meta", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                    if room.is_encrypted {
+                        v.canvas("lk", ui.Size.new(11.0, 11.0)) { mut c, _r =>
+                            paint_lock_icon(p.emerald, 11.0, mut c)
+                        }
+                    }
+                    v.text("m", if room.is_encrypted { "Encrypted preview · ${mobile_ellipsize(dom_lbl, 20)}" } else { "Rich preview · ${mobile_ellipsize(dom_lbl, 20)}" }, meta_st)
+                }
+            }
+        }
+        v.col("m_dlp_dismiss", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: close_st }) { mut v =>
+            v.on_click(.DismissDraftLinkPreview)
+            v.text("x", "×", close_txt)
+        }
+    }
+}
+
+priv fn draw_mobile_draft_mentions(
+    mentions: Vec<plasma.ui_core.DraftMention>,
+    is_thread: bool,
+    image_ids: Map<str, ui.ImageId>,
+    p: MobilePalette,
+    mut v: ui.View<MobileMsg>,
+) {
+    if mentions.is_empty() { return }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(p.accent_tint),
+        pressed_bg: .Some(p.pressed_bg),
+        border_w: 1.0,
+        border: .Some(p.accent.with_alpha(0.5)),
+        corners: .Capsule,
+        radius: 13.0,
+        pad: ui.Insets { left: 4.0, right: 8.0, top: 3.0, bottom: 3.0, specified: true },
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(p.accent),
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+    })
+    let x_st = v.style(ui.Style {
+        color: .Some(p.text_muted),
+        font: ui.Font.sized(13.0, ui.FACE_BOLD),
+    })
+    // Render up to 2 pills per row so narrow 390pt screens never overflow horizontally.
+    v.col("m_draft_mentions", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        let row_ix: u64 = 0u64
+        let i: u64 = 0u64
+        while i < mentions.len() {
+            let end_i = if i + 2u64 < mentions.len() { i + 2u64 } else { mentions.len() }
+            v.row_at("dm_row", row_ix, ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                for k in i..end_i {
+                    let dm = mentions[k]
+                    let av_img = lookup_mobile_image(image_ids, dm.avatar_mxc)
+                    v.row_at("dmp", k, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 5.0, style: pill_st }) { mut v =>
+                        v.on_click(.RemoveDraftMention { is_thread, user_id: dm.user_id.clone() })
+                        draw_mobile_avatar("av", 18.0, 9.0, true, mobile_avatar_color(dm.user_id), hex_color(0xffffff, 1.0), dm.display_name, av_img, mut v)
+                        v.text("nm", mobile_ellipsize(dm.display_name, 16), name_st)
+                        v.text("x", "×", x_st)
+                    }
+                }
+            }
+            row_ix += 1u64
+            i = end_i
         }
     }
 }
@@ -579,8 +1368,18 @@ pub fn draw_mobile_composer(
                 v.col("m_ac_popup", ui.Box { w: .Fill, gap: 2.0, style: ac_card_st }) { mut v =>
                     for ai in 0u64..ac_opts.len() {
                         let opt = ac_opts[ai]
+                        let (m_uid, m_disp, m_av): (Option<str>, str, Option<str>) = match opt.kind {
+                            .User { user_id, display_name, avatar_mxc } => (.Some(user_id.clone()), display_name.clone(), avatar_mxc.clone())
+                            _ => (.None, "", .None)
+                        }
                         v.row_at("m_ac_item", ai, ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 10.0, style: ac_row_st }) { mut v =>
-                            v.on_click(.PickAutocomplete { is_thread, insert_text: opt.insert_text.clone() })
+                            v.on_click(.PickAutocomplete {
+                                is_thread,
+                                insert_text: opt.insert_text.clone(),
+                                mention_user_id: m_uid,
+                                mention_display_name: m_disp,
+                                mention_avatar_mxc: m_av,
+                            })
                             match opt.kind {
                                 .Role { handle, name, color_rgb, member_count, .. } => {
                                     let rcol = hex_color(color_rgb, 1.0)
@@ -665,6 +1464,17 @@ pub fn draw_mobile_composer(
             }
         }
 
+        if !is_thread && meta.draft_link_preview is .Some(dlp) {
+            if dlp.room_id == room.room_id && (dlp.loading || dlp.preview.is_some()) {
+                draw_mobile_draft_link_preview(room, dlp, image_ids, p, mut v)
+            }
+        }
+
+        let active_mentions = if is_thread { meta.thread_draft_mentions } else { meta.draft_mentions }
+        if !active_mentions.is_empty() {
+            draw_mobile_draft_mentions(active_mentions, is_thread, image_ids, p, mut v)
+        }
+
         v.row(row_key, ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
             if !is_thread {
                 v.col("m_plus_btn", ui.Box { w: .Fixed { pt: st.min_touch_pt }, h: .Fixed { pt: st.min_touch_pt }, align: .Center, justify: .Center, style: plus_st }) { mut v =>
@@ -680,12 +1490,16 @@ pub fn draw_mobile_composer(
             if is_thread {
                 v.multiline_field(input_key, placeholder, active_field, spec, on_mobile_thread_composer_change)
                 if can_post {
-                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendThreadReply)
+                    // On mobile, Return inserts a newline; the circular Send button (or hardware Cmd/Ctrl+Return) sends.
+                    v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .SendThreadReply)
+                    v.on_key(ui.KeyIn.Enter, ui.Mods { ctrl: true }, .SendThreadReply)
                 }
             } else {
                 v.multiline_field(input_key, placeholder, active_field, spec, on_mobile_composer_change)
                 if can_post {
-                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendComposer)
+                    // On mobile, Return inserts a newline; the circular Send button (or hardware Cmd/Ctrl+Return) sends.
+                    v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .SendComposer)
+                    v.on_key(ui.KeyIn.Enter, ui.Mods { ctrl: true }, .SendComposer)
                 }
             }
 
@@ -708,6 +1522,12 @@ pub fn draw_mobile_conversation(
     snap: plasma.model.UiSnapshot,
     prefs: plasma.model.UiPrefs,
     image_ids: Map<str, ui.ImageId>,
+    lp_cached: Map<str, plasma.model.LinkPreview>,
+    lp_hidden: Set<str>,
+    lp_revealed: Set<str>,
+    lp_loading: Set<str>,
+    lp_failed: Set<str>,
+    lp_expanded: Set<str>,
     composer: ui.TextField,
     meta: MobileFrameMeta,
     pane_w: f32,
@@ -913,6 +1733,11 @@ pub fn draw_mobile_conversation(
                             v.text("s", if room.is_encrypted { "Messages are end-to-end encrypted." } else { "Send the first message below." }, sub_st)
                         }
                     } else if snap.messages_by_room.get_view(room_id) is .Some(all_msgs) {
+                        let empty_members: Vec<plasma.model.RoomMember> = []
+                        let room_members: [plasma.model.RoomMember] = match snap.members_by_room.get_view(room_id) {
+                            .Some(ms) => ms.view_of()
+                            .None => empty_members.view_of()
+                        }
                         let msg_styles = make_mobile_msg_styles(p, mobile_body_pt(prefs, st), mobile_msg_row_pad_y(prefs), mut v)
                         for mi in 0u64..main_indices.len() {
                             let idx = main_indices[mi]
@@ -937,7 +1762,7 @@ pub fn draw_mobile_conversation(
                                     && (item.origin_server_ts - prev.origin_server_ts) >= 0i64
                                     && (item.origin_server_ts - prev.origin_server_ts) < 300_000i64
                             }
-                            draw_mobile_message_row("msg", mi, room, item, grouped, .None, me_id, pane_w, prefs, image_ids, meta, p, msg_styles, mut v)
+                            draw_mobile_message_row("msg", mi, room, room_members, item, grouped, .None, me_id, pane_w, prefs, image_ids, lp_cached, lp_hidden, lp_revealed, lp_loading, lp_failed, lp_expanded, meta, p, msg_styles, mut v)
                         }
                     }
                 }

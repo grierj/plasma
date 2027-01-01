@@ -722,13 +722,14 @@ pub fn user_color(p: PlasmaPalette, user_id: str) -> ui.Color {
     color_hex(rgb, 1.0)
 }
 
-/// Formats epoch milliseconds as `HH:MM` UTC.
-pub fn format_timestamp(ts_ms: i64) -> str {
+/// Formats epoch milliseconds as `HH:MM` in local time (`tz_offset_secs` east of UTC, default 0/UTC).
+pub fn format_timestamp(ts_ms: i64, tz_offset_secs: i64 = 0i64) -> str {
     if ts_ms <= 0 { return "00:00" }
-    let total_mins = (ts_ms / 60000) % 1440
-    let mins_pos = if total_mins < 0 { total_mins + 1440 } else { total_mins }
-    let hh = (mins_pos / 60).to_u64()
-    let mm = (mins_pos % 60).to_u64()
+    let local_secs = (ts_ms / 1000i64) + tz_offset_secs
+    let sod = local_secs % 86400i64
+    let adj = if sod < 0i64 { sod + 86400i64 } else { sod }
+    let hh = (adj / 3600i64).to_u64()
+    let mm = ((adj % 3600i64) / 60i64).to_u64()
     let out: str = ""
     if hh < 10 { out.push("0") }
     std.text.push_u64(mut out, hh)
@@ -1418,10 +1419,11 @@ pub fn paint_eye_icon(ink: ui.Color, size: f32, hidden: bool, mut c: ui.canvas.C
     }
 }
 
-/// Returns the UTC calendar day index for `ts_ms` (`ts_ms / 86_400_000`), or `0` when invalid.
-pub fn utc_day_number(ts_ms: i64) -> i64 {
+/// Returns the calendar day index for `ts_ms` shifted by `tz_offset_secs` east of UTC (default 0/UTC), or `0` when invalid.
+pub fn utc_day_number(ts_ms: i64, tz_offset_secs: i64 = 0i64) -> i64 {
     if ts_ms <= 0 { return 0 }
-    ts_ms / 86400000
+    let local_secs = (ts_ms / 1000i64) + tz_offset_secs
+    if local_secs >= 0i64 { local_secs / 86400i64 } else { (local_secs - 86399i64) / 86400i64 }
 }
 
 priv fn civil_ymd_from_days(days: i64) -> (u64, u64, u64) {
@@ -1439,10 +1441,10 @@ priv fn civil_ymd_from_days(days: i64) -> (u64, u64, u64) {
     (yr, m, d)
 }
 
-/// Formats epoch milliseconds as `YYYY-MM-DD` UTC for timeline date divider pills.
-pub fn format_date_header(ts_ms: i64) -> str {
+/// Formats epoch milliseconds as `YYYY-MM-DD` in local time (`tz_offset_secs` east of UTC) for timeline date divider pills.
+pub fn format_date_header(ts_ms: i64, tz_offset_secs: i64 = 0i64) -> str {
     if ts_ms <= 0 { return "" }
-    let (yr, m, d) = civil_ymd_from_days(ts_ms / 86400000)
+    let (yr, m, d) = civil_ymd_from_days(utc_day_number(ts_ms, tz_offset_secs))
     let out: str = ""
     std.text.push_u64(mut out, yr)
     out.push("-")
@@ -1631,17 +1633,19 @@ priv fn short_month_name(m: u64) -> str {
     }
 }
 
-/// Formats `ts_ms` relative to `now_ms`: `HH:MM` on the same UTC day (or when `now_ms == 0`),
-/// `"Yesterday"` for the previous UTC day, and `"DD Mon"` otherwise.
-pub fn format_relative_time(ts_ms: i64, now_ms: i64) -> str {
+/// Formats `ts_ms` relative to `now_ms` in local time (`tz_offset_secs` east of UTC):
+/// `HH:MM` on the same local day (or when `now_ms == 0`), `"Yesterday"` for the previous local day,
+/// and `"DD Mon"` otherwise.
+pub fn format_relative_time(ts_ms: i64, now_ms: i64, tz_offset_secs: i64 = 0i64) -> str {
     if ts_ms <= 0 { return "" }
-    let ts_day = utc_day_number(ts_ms)
+    let shift_ms = tz_offset_secs * 1000i64
+    let ts_day = utc_day_number(ts_ms + shift_ms)
     if now_ms <= 0 {
-        return format_timestamp(ts_ms)
+        return format_timestamp(ts_ms, tz_offset_secs)
     }
-    let now_day = utc_day_number(now_ms)
+    let now_day = utc_day_number(now_ms + shift_ms)
     if ts_day == now_day {
-        return format_timestamp(ts_ms)
+        return format_timestamp(ts_ms, tz_offset_secs)
     }
     if now_day - ts_day == 1 {
         return "Yesterday"

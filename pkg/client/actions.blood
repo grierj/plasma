@@ -111,8 +111,143 @@ priv fn member_label_for(members: [plasma.model.RoomMember], uid: str) -> str {
     uid.clone()
 }
 
-priv fn replace_mxids_with_matrix_to_html(html: str, mentioned_uids: [str], members: [plasma.model.RoomMember]) -> str {
-    if mentioned_uids.is_empty() { return html.clone() }
+priv fn mention_token_for(disp: str, uid: str) -> str {
+    let clean = disp.trim()
+    if clean.is_empty() {
+        if uid.starts_with("@") { return uid.clone() }
+        return "@${uid}"
+    }
+    if clean.starts_with("@") { clean } else { "@${clean}" }
+}
+
+priv fn starts_http_url_at(s: str, i: u64) -> bool {
+    let n = s.len()
+    if i + 7u64 <= n && (bytes_match_at(s, i, "http://") || (i + 8u64 <= n && bytes_match_at(s, i, "https://"))) {
+        return i == 0u64 || is_word_boundary_byte(s.byte(i - 1u64))
+    }
+    false
+}
+
+priv fn scan_url_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '<' || b == '>' || b == '"' {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn scan_explicit_display_mentions(body: str, explicit_mentions: [(str, str)]) -> (Vec<(str, str)>, str) {
+    let matched: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    let masked = std.bytes.Bytes.new()
+    let n = body.len()
+    let i: u64 = 0u64
+    while i < n {
+        if starts_http_url_at(body, i) {
+            let end_u = scan_url_end(body, i)
+            for _ in i..end_u { masked.push_byte(' ') }
+            i = end_u
+            continue
+        }
+        if !explicit_mentions.is_empty() && body.byte(i) == '@' && (i == 0u64 || is_word_boundary_byte(body.byte(i - 1u64))) {
+            let best_len: u64 = 0u64
+            let best_uid = ""
+            let best_disp = ""
+            for mi in 0u64..explicit_mentions.len() {
+                let (uid, disp) = explicit_mentions[mi]
+                if uid.is_empty() { continue }
+                let tok = mention_token_for(disp, uid)
+                let m = tok.len()
+                if m > best_len && i + m <= n && bytes_match_at(body, i, tok)
+                    && (i + m == n || is_word_boundary_byte(body.byte(i + m)))
+                {
+                    best_len = m
+                    best_uid = uid.clone()
+                    best_disp = disp.clone()
+                }
+            }
+            if best_len > 0u64 {
+                if !seen.contains(best_uid) {
+                    let _ = seen.insert(best_uid.clone())
+                    matched.push((best_uid, best_disp))
+                }
+                for _ in 0u64..best_len { masked.push_byte(' ') }
+                i += best_len
+                continue
+            }
+        }
+        masked.push_byte(body.byte(i))
+        i += 1u64
+    }
+    let masked_str = (try masked.to_str()).ok() ?? body.clone()
+    (matched, masked_str)
+}
+
+/// Replaces explicit `@DisplayName` spans in `body` (outside URLs) with unique ASCII placeholders
+/// so Markdown conversion (`md.to_html`) treats display names with `*`, `_`, `[`, etc. as literal text.
+priv fn protect_explicit_mentions_for_markdown(
+    body: str,
+    explicit_mentions: [(str, str)],
+    members: [plasma.model.RoomMember],
+) -> (str, Vec<(str, str)>) {
+    if explicit_mentions.is_empty() { return (body.clone(), []) }
+    let out = std.bytes.Bytes.new()
+    let anchors: Vec<(str, str)> = []
+    let n = body.len()
+    let i: u64 = 0u64
+    while i < n {
+        if starts_http_url_at(body, i) {
+            let end_u = scan_url_end(body, i)
+            for k in i..end_u { out.push_byte(body.byte(k)) }
+            i = end_u
+            continue
+        }
+        if body.byte(i) == '@' && (i == 0u64 || is_word_boundary_byte(body.byte(i - 1u64))) {
+            let best_len: u64 = 0u64
+            let best_uid = ""
+            let best_label = ""
+            for ei in 0u64..explicit_mentions.len() {
+                let (uid, disp) = explicit_mentions[ei]
+                let tok = mention_token_for(disp, uid)
+                let tlen = tok.len()
+                if tlen > best_len && i + tlen <= n && bytes_match_at(body, i, tok)
+                    && (i + tlen == n || is_word_boundary_byte(body.byte(i + tlen)))
+                {
+                    best_len = tlen
+                    best_uid = uid.clone()
+                    let m_lbl = member_label_for(members, uid)
+                    best_label = if m_lbl == uid && !disp.trim().is_empty() { disp.trim() } else { m_lbl }
+                }
+            }
+            if best_len > 0u64 {
+                let idx = anchors.len()
+                let ph = "PLASMAMENTIONPH${idx}X"
+                let anchor = "<a href=\"https://matrix.to/#/${html_escape(best_uid)}\">${html_escape(best_label)}</a>"
+                anchors.push((ph.clone(), move anchor))
+                out.push_str(ph)
+                i += best_len
+                continue
+            }
+        }
+        out.push_byte(body.byte(i))
+        i += 1u64
+    }
+    let safe_body = (try out.to_str()).ok() ?? body.clone()
+    (safe_body, anchors)
+}
+
+priv fn replace_mentions_with_matrix_to_html(
+    html: str,
+    mentioned_uids: [str],
+    explicit_mentions: [(str, str)],
+    members: [plasma.model.RoomMember],
+) -> str {
+    if mentioned_uids.is_empty() && explicit_mentions.is_empty() { return html.clone() }
     let out = std.bytes.Bytes.new()
     let n = html.len()
     let i: u64 = 0
@@ -131,24 +266,45 @@ priv fn replace_mxids_with_matrix_to_html(html: str, mentioned_uids: [str], memb
             i += 1
             continue
         }
+        if !in_tag && starts_http_url_at(html, i) {
+            let end_u = scan_url_end(html, i)
+            for k in i..end_u { out.push_byte(html.byte(k)) }
+            i = end_u
+            continue
+        }
         if !in_tag && b == '@' && (i == 0 || is_word_boundary_byte(html.byte(i - 1))) {
-            let matched: Option<str> = .None
+            // Longest-first match across raw MXIDs and explicit `@DisplayName` tokens (HTML-escaped).
+            let best_len: u64 = 0u64
+            let best_uid = ""
+            let best_label = ""
             for uid in mentioned_uids {
                 let ulen = uid.len()
-                if i + ulen <= n && bytes_match_at(html, i, uid)
+                if ulen > best_len && i + ulen <= n && bytes_match_at(html, i, uid)
                     && (i + ulen == n || is_word_boundary_byte(html.byte(i + ulen))) {
-                    matched = .Some(uid.clone())
-                    break
+                    best_len = ulen
+                    best_uid = uid.clone()
+                    best_label = member_label_for(members, uid)
                 }
             }
-            if matched is .Some(uid) {
-                let label = html_escape(member_label_for(members, uid))
+            for ei in 0u64..explicit_mentions.len() {
+                let (uid, disp) = explicit_mentions[ei]
+                let tok_esc = html_escape(mention_token_for(disp, uid))
+                let tlen = tok_esc.len()
+                if tlen > best_len && i + tlen <= n && bytes_match_at(html, i, tok_esc)
+                    && (i + tlen == n || is_word_boundary_byte(html.byte(i + tlen))) {
+                    best_len = tlen
+                    best_uid = uid.clone()
+                    let m_lbl = member_label_for(members, uid)
+                    best_label = if m_lbl == uid && !disp.trim().is_empty() { disp.trim() } else { m_lbl }
+                }
+            }
+            if best_len > 0u64 {
                 out.push_str("<a href=\"https://matrix.to/#/")
-                out.push_str(html_escape(uid))
+                out.push_str(html_escape(best_uid))
                 out.push_str("\">")
-                out.push_str(label)
+                out.push_str(html_escape(best_label))
                 out.push_str("</a>")
-                i += uid.len()
+                i += best_len
                 continue
             }
         }
@@ -187,11 +343,15 @@ priv fn text_fields_with_mentions_full(
     sender_pl: i64,
     can_send_msg: bool,
     can_notify_room: bool,
+    explicit_mentions: [(str, str)] = [],
 ) -> (str, Vec<str>, bool) {
     let fields = "\"msgtype\":\"m.text\",\"body\":${q(body)}"
-    let direct_mentioned = scan_mxid_mentions(body)
+    // Mask URLs and explicit `@DisplayName` spans FIRST so a user named `room`, a role handle,
+    // or a URL containing `@user:host` can NEVER trigger unintended implicit notifications.
+    let (matched_explicit, masked_body) = scan_explicit_display_mentions(body, explicit_mentions)
+    let direct_mentioned = scan_mxid_mentions(masked_body)
     let role_res = plasma.model.resolve_role_mentions(
-        body,
+        masked_body,
         roles,
         role_members,
         members,
@@ -203,14 +363,29 @@ priv fn text_fields_with_mentions_full(
     for uid in direct_mentioned {
         if !mentioned.contains(uid) { mentioned.push(uid.clone()) }
     }
+    for ei in 0u64..matched_explicit.len() {
+        let uid = matched_explicit[ei].0
+        if !mentioned.contains(uid) { mentioned.push(uid.clone()) }
+    }
     for uid in role_res.user_ids {
         if !mentioned.contains(uid) { mentioned.push(uid.clone()) }
     }
-    let has_room = can_notify_room && body_has_room_mention(body)
-    let has_md = body.contains("*") || body.contains("_") || body.contains("[") || body.contains("\x60") || body.contains("\n") || body.starts_with("# ")
-    if has_md || !direct_mentioned.is_empty() || !role_res.roles.is_empty() {
-        let base_html = if has_md { md.to_html(body) } else { html_escape(body) }
-        let fmt_html = replace_mxids_with_matrix_to_html(base_html, direct_mentioned.view_of(), members)
+    let has_room = can_notify_room && body_has_room_mention(masked_body)
+    let has_md = masked_body.contains("*") || masked_body.contains("_") || masked_body.contains("[") || masked_body.contains("\x60") || body.contains("\n") || masked_body.starts_with("# ")
+    if has_md || !direct_mentioned.is_empty() || !matched_explicit.is_empty() || !role_res.roles.is_empty() {
+        let fmt_html = if has_md && !matched_explicit.is_empty() {
+            let (safe_md_body, ph_anchors) = protect_explicit_mentions_for_markdown(body, matched_explicit.view_of(), members)
+            let base_html = md.to_html(safe_md_body)
+            let with_direct = replace_mentions_with_matrix_to_html(base_html, direct_mentioned.view_of(), [], members)
+            let res_html = with_direct
+            for pi in 0u64..ph_anchors.len() {
+                res_html = res_html.replace(ph_anchors[pi].0, ph_anchors[pi].1)
+            }
+            res_html
+        } else {
+            let base_html = if has_md { md.to_html(body) } else { html_escape(body) }
+            replace_mentions_with_matrix_to_html(base_html, direct_mentioned.view_of(), matched_explicit.view_of(), members)
+        }
         fields.push(",\"format\":\"org.matrix.custom.html\",\"formatted_body\":${q(fmt_html)}")
     }
     if !mentioned.is_empty() || has_room {
@@ -365,7 +540,7 @@ priv fn prepare_embedded_link_preview(
     room_id: str,
     room_is_encrypted: bool,
     raw_lp: plasma.model.LinkPreview,
-) -> plasma.model.LinkPreview needs { http.Client, std.sys.Random } {
+) -> plasma.model.LinkPreview needs { http.Client, UnfurlHttp, std.sys.Random } {
     let uploaded_media: Vec<plasma.model.LinkPreviewMedia> = []
     for i in 0..raw_lp.media.len() {
         if uploaded_media.len() >= plasma.model.MAX_PREVIEW_MEDIA { break }
@@ -433,16 +608,13 @@ priv fn prepare_embedded_link_preview(
     }
 }
 
-pub fn PlasmaEngine.send_message(mut e: PlasmaEngine, room_id: str, body: str, reply_to: Option<str>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
-    e.send_message_with_preview(room_id, body, reply_to, .None)?
-}
-
-pub fn PlasmaEngine.send_message_with_preview(
+priv fn send_message_body_inner(
     mut e: PlasmaEngine,
     room_id: str,
     body: str,
     reply_to: Option<str>,
-    link_preview: Option<plasma.model.LinkPreview>,
+    prepared_lp: Option<plasma.model.LinkPreview>,
+    explicit_mentions: [(str, str)],
 ) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
     let me_id = match e.e2ee { .Some(m) => m.user_id.clone(), .None => "" }
     let mctx = room_mention_context_full(mut e, room_id, me_id)
@@ -455,16 +627,9 @@ pub fn PlasmaEngine.send_message_with_preview(
         mctx.sender_pl,
         mctx.can_send_msg,
         mctx.can_notify_room,
+        explicit_mentions,
     )
-    if link_preview is .Some(raw_lp)
-        && plasma.model.is_safe_http_url(raw_lp.url)
-        && plasma.model.url_matches_message_body(raw_lp.url, body)
-    {
-        let room_enc = match (try lookup_room(mut e.store, room_id)).ok() {
-            .Some(.Some(r)) => r.is_encrypted
-            _ => true
-        }
-        let prepared = prepare_embedded_link_preview(mut e, room_id, room_enc, raw_lp)
+    if prepared_lp is .Some(prepared) {
         let ext_json = plasma.model.encode_link_preview_ext(prepared)
         fields.push(",${q(plasma.model.LINK_PREVIEW_EXT_KEY)}:$ext_json")
     }
@@ -474,7 +639,52 @@ pub fn PlasmaEngine.send_message_with_preview(
     send_content(mut e, room_id, "m.room.message", "{$fields}")?
 }
 
-pub fn PlasmaEngine.send_thread_reply(mut e: PlasmaEngine, room_id: str, thread_root_id: str, body: str) -> str
+pub fn PlasmaEngine.send_message(mut e: PlasmaEngine, room_id: str, body: str, reply_to: Option<str>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    send_message_body_inner(mut e, room_id, body, reply_to, .None, [])?
+}
+
+pub fn PlasmaEngine.send_message_with_preview(
+    mut e: PlasmaEngine,
+    room_id: str,
+    body: str,
+    reply_to: Option<str>,
+    link_preview: Option<plasma.model.LinkPreview>,
+    explicit_mentions: Vec<(str, str)> = [],
+    pending_unfurl_url: Option<str> = .None,
+) -> str needs { http.Client, UnfurlHttp, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    // If the user hit Send while a non-dismissed draft unfurl was still in flight, complete the
+    // bounded SSRF-safe unfurl strictly via `UnfurlHttp` (`allow_private_ips: false`).
+    let eff_lp: Option<plasma.model.LinkPreview> = match link_preview {
+        .Some(lp) => .Some(lp.clone())
+        .None => match pending_unfurl_url {
+            .Some(u) if plasma.model.is_public_unfurl_url(u) && plasma.model.url_matches_message_body(u, body) => {
+                unfurl_url_rich(u)
+            }
+            _ => .None
+        }
+    }
+    let prepared_lp: Option<plasma.model.LinkPreview> = if eff_lp is .Some(raw_lp)
+        && plasma.model.is_safe_http_url(raw_lp.url)
+        && plasma.model.url_matches_message_body(raw_lp.url, body)
+    {
+        let room_enc = match (try lookup_room(mut e.store, room_id)).ok() {
+            .Some(.Some(r)) => r.is_encrypted
+            _ => true
+        }
+        .Some(prepare_embedded_link_preview(mut e, room_id, room_enc, raw_lp))
+    } else {
+        .None
+    }
+    send_message_body_inner(mut e, room_id, body, reply_to, prepared_lp, explicit_mentions.view_of())?
+}
+
+pub fn PlasmaEngine.send_thread_reply(
+    mut e: PlasmaEngine,
+    room_id: str,
+    thread_root_id: str,
+    body: str,
+    explicit_mentions: Vec<(str, str)> = [],
+) -> str
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
     let me_id = match e.e2ee { .Some(m) => m.user_id.clone(), .None => "" }
     let mctx = room_mention_context_full(mut e, room_id, me_id)
@@ -487,6 +697,7 @@ pub fn PlasmaEngine.send_thread_reply(mut e: PlasmaEngine, room_id: str, thread_
         mctx.sender_pl,
         mctx.can_send_msg,
         mctx.can_notify_room,
+        explicit_mentions.view_of(),
     )
     fields.push(",\"m.relates_to\":{\"rel_type\":\"m.thread\",\"event_id\":${q(thread_root_id)},\"is_falling_back\":true,\"m.in_reply_to\":{\"event_id\":${q(thread_root_id)}}}")
     send_content(mut e, room_id, "m.room.message", "{$fields}")?
@@ -527,7 +738,13 @@ pub fn PlasmaEngine.send_attachment(mut e: PlasmaEngine, req: AttachmentUpload) 
     send_content(mut e, req.room_id, "m.room.message", content)?
 }
 
-pub fn PlasmaEngine.edit_message(mut e: PlasmaEngine, room_id: str, event_id: str, new_body: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+pub fn PlasmaEngine.edit_message(
+    mut e: PlasmaEngine,
+    room_id: str,
+    event_id: str,
+    new_body: str,
+    explicit_mentions: Vec<(str, str)> = [],
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
     let me_id = match e.e2ee { .Some(m) => m.user_id.clone(), .None => "" }
     let mctx = room_mention_context_full(mut e, room_id, me_id)
     let (new_fields, new_uids, new_has_room) = text_fields_with_mentions_full(
@@ -539,6 +756,7 @@ pub fn PlasmaEngine.edit_message(mut e: PlasmaEngine, room_id: str, event_id: st
         mctx.sender_pl,
         mctx.can_send_msg,
         mctx.can_notify_room,
+        explicit_mentions.view_of(),
     )
     // Compute newly-added mention delta against prior stored message so typo edits never re-ping existing recipients.
     let prev_uids: Set<str> = Set.new()

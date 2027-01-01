@@ -85,16 +85,29 @@ pub enum MobileScrollMode {
     ToEvent { event_id: str }
 }
 
+/// Draft link preview status displayed above the mobile composer while fetching or attached.
+@derive(Eq, Show)
+pub struct MobileDraftLinkPreview {
+    pub room_id: str
+    pub url: str
+    pub loading: bool = true
+    pub preview: Option<plasma.model.LinkPreview> = .None
+}
+
 /// Lightweight per-frame metadata passed alongside borrowed `UiSnapshot`/`UiPrefs`/`Map` collections
 /// (eliminating per-frame deep clones of workspace state).
 pub struct MobileFrameMeta {
     pub now_ms: i64 = 0
-    pub app_version: str = "0.6.1"
+    pub tz_offset_secs: i64 = 0
+    pub app_version: str = "0.6.2"
     pub search_loading: bool = false
     pub reply_to: Option<plasma.model.ReplyRef> = .None
     pub editing_event_id: Option<str> = .None
     pub staged_attachment_name: Option<str> = .None
     pub staged_attachment_meta: str = ""
+    pub draft_link_preview: Option<MobileDraftLinkPreview> = .None
+    pub draft_mentions: Vec<plasma.ui_core.DraftMention> = []
+    pub thread_draft_mentions: Vec<plasma.ui_core.DraftMention> = []
     pub unread_divider_id: Option<str> = .None
     pub unread_below_count: u64 = 0
     pub timeline_scrolled_up: bool = false
@@ -231,7 +244,11 @@ pub enum MobileEffect {
     TogglePinMessage { room_id: str, event_id: str }
     DeleteMessage { room_id: str, event_id: str }
     OpenImageLightbox { mxc_uri: str, filename: str }
+    OpenLinkPreviewLightbox { event_id: str, media_index: u64 }
     OpenUrl { url: str }
+    ShowLinkPreview { room_id: str, event_id: str, url: str }
+    HideLinkPreview { event_id: str }
+    ToggleExpandLinkPreview { event_id: str }
     JumpToEvent { room_id: str, event_id: str }
     JumpToLatest
     LoadOlder { room_id: str }
@@ -245,7 +262,15 @@ pub enum MobileEffect {
     ReorderView { view_id: str, delta: i64 }
     AdoptRecommendedView { space_id: str, rec_id: str }
     JoinRecommendedRemaining { space_id: str, rec_id: str }
-    PickAutocomplete { is_thread: bool, insert_text: str }
+    PickAutocomplete {
+        is_thread: bool
+        insert_text: str
+        mention_user_id: Option<str> = .None
+        mention_display_name: str = ""
+        mention_avatar_mxc: Option<str> = .None
+    }
+    DismissDraftLinkPreview
+    RemoveDraftMention { is_thread: bool, user_id: str }
     ToggleRoleMentionable { room_id: str, role_id: str }
     ToggleRoleMember { room_id: str, role_id: str, user_id: str }
     CreateMentionableRole { room_id: str, name: str }
@@ -320,7 +345,11 @@ pub enum MobileMsg {
     TogglePinMessage { room_id: str, event_id: str }
     DeleteMessage { room_id: str, event_id: str }
     OpenImageLightbox { mxc_uri: str, filename: str }
+    OpenLinkPreviewLightbox { event_id: str, media_index: u64 }
     OpenUrl { url: str }
+    ShowLinkPreview { room_id: str, event_id: str, url: str }
+    HideLinkPreview { event_id: str }
+    ToggleExpandLinkPreview { event_id: str }
     JumpToEvent { room_id: str, event_id: str }
     JumpToLatest
     LoadOlder { room_id: str }
@@ -336,7 +365,15 @@ pub enum MobileMsg {
     ReorderView { view_id: str, delta: i64 }
     AdoptRecommendedView { space_id: str, rec_id: str }
     JoinRecommendedRemaining { space_id: str, rec_id: str }
-    PickAutocomplete { is_thread: bool, insert_text: str }
+    PickAutocomplete {
+        is_thread: bool
+        insert_text: str
+        mention_user_id: Option<str> = .None
+        mention_display_name: str = ""
+        mention_avatar_mxc: Option<str> = .None
+    }
+    DismissDraftLinkPreview
+    RemoveDraftMention { is_thread: bool, user_id: str }
     ToggleRoleMentionable { room_id: str, role_id: str }
     ToggleRoleMember { room_id: str, role_id: str, user_id: str }
     RoleNameInputChanged(ui.FieldChange)
@@ -769,9 +806,26 @@ pub fn on_mobile(
             effects.push(.OpenImageLightbox { mxc_uri, filename })
             cmds.focus(ui.Id.none())
         }
+        .OpenLinkPreviewLightbox { event_id, media_index } => {
+            nav.active_sheet = .None
+            effects.push(.OpenLinkPreviewLightbox { event_id, media_index })
+            cmds.focus(ui.Id.none())
+        }
         .OpenUrl { url } => {
             nav.active_sheet = .None
             effects.push(.OpenUrl { url })
+            cmds.focus(ui.Id.none())
+        }
+        .ShowLinkPreview { room_id, event_id, url } => {
+            effects.push(.ShowLinkPreview { room_id, event_id, url })
+            cmds.focus(ui.Id.none())
+        }
+        .HideLinkPreview { event_id } => {
+            effects.push(.HideLinkPreview { event_id })
+            cmds.focus(ui.Id.none())
+        }
+        .ToggleExpandLinkPreview { event_id } => {
+            effects.push(.ToggleExpandLinkPreview { event_id })
             cmds.focus(ui.Id.none())
         }
         .JumpToEvent { room_id, event_id } => {
@@ -866,13 +920,25 @@ pub fn on_mobile(
             effects.push(.JoinRecommendedRemaining { space_id, rec_id })
             cmds.focus(ui.Id.none())
         }
-        .PickAutocomplete { is_thread, insert_text } => {
-            effects.push(.PickAutocomplete { is_thread, insert_text })
+        .PickAutocomplete { is_thread, insert_text, mention_user_id, mention_display_name, mention_avatar_mxc } => {
+            effects.push(.PickAutocomplete {
+                is_thread,
+                insert_text,
+                mention_user_id,
+                mention_display_name,
+                mention_avatar_mxc,
+            })
             if is_thread {
                 cmds.focus(mobile_thread_input_id_for(nav))
             } else {
                 cmds.focus(mobile_composer_input_id_for(nav))
             }
+        }
+        .DismissDraftLinkPreview => {
+            effects.push(.DismissDraftLinkPreview)
+        }
+        .RemoveDraftMention { is_thread, user_id } => {
+            effects.push(.RemoveDraftMention { is_thread, user_id })
         }
         .ToggleRoleMentionable { room_id, role_id } => {
             effects.push(.ToggleRoleMentionable { room_id, role_id })

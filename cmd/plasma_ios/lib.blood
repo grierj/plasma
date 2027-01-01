@@ -1,6 +1,6 @@
 namespace plasma.ios
 
-priv const APP_VERSION: str = "0.6.1"
+priv const APP_VERSION: str = "0.6.2"
 priv const DEFAULT_HOMESERVER: str = "https://matrix.org"
 priv const IOS_EDITOR_MAX_BYTES: u32 = 16384u32
 
@@ -59,6 +59,7 @@ priv linear struct IosSession {
     needs_media_scan: bool
     last_toast_seen: Option<str>
     toast_shown_ms: i64
+    last_tz_check_ms: i64
     snapshot_dirty: bool
     last_saved_homeserver: str
     last_saved_demo: bool
@@ -120,6 +121,7 @@ priv fn drop_session(move sess: IosSession) {
         needs_media_scan: _,
         last_toast_seen: _,
         toast_shown_ms: _,
+        last_tz_check_ms: _,
         snapshot_dirty: _,
         last_saved_homeserver: _,
         last_saved_demo: _,
@@ -174,7 +176,7 @@ priv fn format_snapshot_hint(sess: IosSession) -> str {
     "plasma_ios_v1\nhomeserver=${hs_val}\ndemo=${demo_v}\ndark=${dark_v}\n"
 }
 
-priv fn open_session_with_host(snapshot: [u8]) -> u64 needs { PlatformBridge, std.sys.Env, std.sys.Fs, std.sys.Random } {
+priv fn open_session_with_host(snapshot: [u8]) -> u64 needs { PlatformBridge, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } {
     let hint = parse_snapshot_hint(snapshot)
     let sys_dark = ios_system_is_dark()
     let is_dark = match hint.dark_mode {
@@ -201,6 +203,9 @@ priv fn open_session_with_host(snapshot: [u8]) -> u64 needs { PlatformBridge, st
     }
     initial_ui.mobile_mode = true
     initial_ui.app_version = APP_VERSION
+    let init_wall = std.sys.Clock.wall()
+    initial_ui.now_ms = init_wall.ns / 1_000_000
+    initial_ui.local_tz_offset_secs = std.sys.Clock.zone_offset(init_wall) catch { std.sys.IoError { .. } => 0i64 }
 
     let data_dir = ios_data_dir()
     let downloads_dir = ios_downloads_dir()
@@ -255,6 +260,7 @@ priv fn open_session_with_host(snapshot: [u8]) -> u64 needs { PlatformBridge, st
         needs_media_scan: true,
         last_toast_seen: .None,
         toast_shown_ms: 0,
+        last_tz_check_ms: 0,
         snapshot_dirty: false,
         last_saved_homeserver: move saved_hs,
         last_saved_demo: saved_demo,
@@ -334,9 +340,18 @@ priv fn step_session_event(
         sess.surface.window.prefer(.Full)
     }
 
-    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let wall = std.sys.Clock.wall()
+    let now_ms = wall.ns / 1_000_000
     sess.app.ui.now_ms = now_ms
     let dirty = false
+    if sess.last_tz_check_ms == 0 || now_ms - sess.last_tz_check_ms >= 10000 {
+        sess.last_tz_check_ms = now_ms
+        let tz_off = std.sys.Clock.zone_offset(wall) catch { std.sys.IoError { .. } => 0i64 }
+        if sess.app.ui.local_tz_offset_secs != tz_off {
+            sess.app.ui.local_tz_offset_secs = tz_off
+            dirty = true
+        }
+    }
 
     // Drain any deferred iOS memory warning inside an active `send:` borrow so Metal textures release cleanly.
     if sess.pending_memory_warning {
@@ -380,6 +395,7 @@ priv fn step_session_event(
                     } else {
                         sess.app.ui.apply_link_preview(ures.room_id, ures.event_id, ures.preview)
                     }
+                    sess.needs_media_scan = true
                     dirty = true
                 }
             }
@@ -438,6 +454,7 @@ priv fn step_session_event(
     }
 
     // Route the UIKit wire event into ui.ios.Surface.
+    let prev_reveal_lp_len = sess.app.ui.reveal_link_preview_events.len()
     let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns }
     if kind == ui.engine.EV_COMMIT {
         let utf8 = std.bytes.Bytes.new()
@@ -478,6 +495,9 @@ priv fn step_session_event(
     } else {
         ui.ios.route_with(mut sess.surface.window, mut sess.app, ev, ios_draw, ios_on)
     }
+    if sess.app.ui.reveal_link_preview_events.len() != prev_reveal_lp_len {
+        sess.needs_media_scan = true
+    }
 
     // Release lightbox texture if lightbox closed.
     if !(sess.app.ui.modal is .ImageLightbox { .. }) && (sess.app.ui.lightbox_image_id.is_some() || sess.gpu_cache.lightbox_id.is_some()) {
@@ -507,6 +527,18 @@ priv fn step_session_event(
         let avatar_cmds = plasma.ui_bridge.collect_missing_avatars(sess.app.ui, mut sess.requested_media, 10u64, 48u64)
         for acmd in move avatar_cmds {
             let _ = sess.cmd_sink.try_send(move acmd)
+        }
+        let auto_lp_cmds = plasma.ui_bridge.collect_auto_link_previews(mut sess.app.ui, 3u64)
+        for lpcmd in move auto_lp_cmds {
+            if move lpcmd is .FetchLinkPreview { room_id, event_id, url } {
+                let _ = sess.unfurl_req_sink.try_send(UnfurlRequest {
+                    session_gen: sess.session_gen,
+                    is_draft: false,
+                    room_id,
+                    event_id,
+                    url,
+                })
+            }
         }
         if plasma.ui_bridge.should_auto_load_older(sess.app.ui, mut sess.auto_loaded_rooms) is .Some(rid) {
             let _ = sess.cmd_sink.try_send(.LoadOlder { room_id: rid })
@@ -581,7 +613,7 @@ priv fn step_session_event(
     if dirty {
         sess.surface.window.invalidate()
     }
-    sess.surface.frame_with(sess.app, handle, ios_draw)
+    sess.surface.frame_single_line_with(sess.app, handle, 4096.0, 4096u64, ios_draw)
 
     // Reconcile bottom read receipt AFTER `frame_with` using the fail-closed breakpoint-aware `VisibilityReport`.
     // Scope switches, Chats/Mentions/Search/You roots, overlays, backgrounded app, Threads, unobserved scroll layout,
@@ -626,7 +658,7 @@ priv fn step_session_event(
             || sess.app.ui.timeline_scrolled_up != prev_scrolled
         {
             sess.surface.window.invalidate()
-            sess.surface.frame_with(sess.app, handle, ios_draw)
+            sess.surface.frame_single_line_with(sess.app, handle, 4096.0, 4096u64, ios_draw)
         }
     } else {
         sess.last_vis = plasma.ui_core.VisibilityReport {}
@@ -670,6 +702,16 @@ pub fn plasma_ios_worker_handle(session_handle: u64) -> u64 {
     out
 }
 
+priv layer IosPublicUnfurlHttp: plasma.client.UnfurlHttp needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    fn execute(req: http.ClientRequest) -> Option<http.ClientResponse> {
+        provide {
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
+        } {
+            (try http.Client.execute(req)).ok()
+        }
+    }
+}
+
 /// Runs the Matrix sync + E2EE + link-unfurl workers on a background thread until shutdown.
 @export("plasma_ios_run_worker")
 pub fn plasma_ios_run_worker(worker_handle: u64) {
@@ -686,6 +728,7 @@ pub fn plasma_ios_run_worker(worker_handle: u64) {
             tls.Unaudited,
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            IosPublicUnfurlHttp,
         } {
         let IosWorkerStart {
             session_handle,
@@ -729,13 +772,38 @@ pub fn plasma_ios_run_worker(worker_handle: u64) {
                     loop {
                         match try unfurl_req_rx.recv() {
                             .Ok(req) => {
-                                let (pv, blobs) = plasma.client.unfurl_url_with_media(req.url)
+                                // Latest-wins draining for draft previews (desktop parity: never waste HTTP on obsolete drafts).
+                                let active = req
+                                if active.is_draft {
+                                    loop {
+                                        match unfurl_req_rx.try_recv() {
+                                            .Ok(newer) if newer.is_draft => {
+                                                active = newer
+                                            }
+                                            .Ok(other) => {
+                                                let (opv, oblobs) = plasma.client.unfurl_url_with_media(other.url)
+                                                let _ = unfurl_res_tx.try_send(UnfurlResult {
+                                                    session_gen: other.session_gen,
+                                                    is_draft: false,
+                                                    room_id: other.room_id,
+                                                    event_id: other.event_id,
+                                                    url: other.url,
+                                                    preview: move opv,
+                                                    blobs: move oblobs,
+                                                })
+                                                ios_wake_ui(session_handle)
+                                            }
+                                            .Err(_) => break
+                                        }
+                                    }
+                                }
+                                let (pv, blobs) = plasma.client.unfurl_url_with_media(active.url)
                                 let _ = unfurl_res_tx.try_send(UnfurlResult {
-                                    session_gen: req.session_gen,
-                                    is_draft: req.is_draft,
-                                    room_id: req.room_id,
-                                    event_id: req.event_id,
-                                    url: req.url,
+                                    session_gen: active.session_gen,
+                                    is_draft: active.is_draft,
+                                    room_id: active.room_id,
+                                    event_id: active.event_id,
+                                    url: active.url,
                                     preview: move pv,
                                     blobs: move blobs,
                                 })

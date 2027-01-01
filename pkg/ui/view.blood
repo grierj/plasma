@@ -1384,21 +1384,46 @@ priv fn latest_event_id_in_room(s: PlasmaUiState, room_id: str) -> Option<str> {
     latest_main_event_id_in_room(s.snapshot, room_id)
 }
 
-priv fn save_thread_draft(mut s: PlasmaUiState) {
+pub fn save_thread_draft(mut s: PlasmaUiState) {
     if s.selected_room_id is .Some(rid) && s.active_thread_root_id is .Some(root_id) {
         let dk = draft_key(rid, .Some(root_id.clone()))
         if !s.thread_composer.value.trim().is_empty() {
-            s.drafts_by_context.insert(dk, s.thread_composer.value.clone())
+            s.drafts_by_context.insert(dk.clone(), s.thread_composer.value.clone())
+            if !s.thread_draft_mentions.is_empty() {
+                s.draft_mentions_by_context.insert(dk, s.thread_draft_mentions.clone())
+            } else {
+                let _ = s.draft_mentions_by_context.remove(dk)
+            }
         } else {
-            let _ = s.drafts_by_context.remove(dk)
+            let _ = s.drafts_by_context.remove(dk.clone())
+            let _ = s.draft_mentions_by_context.remove(dk)
         }
     }
 }
 
-priv fn restore_thread_draft(mut s: PlasmaUiState, room_id: str, root_id: str) {
+pub fn restore_thread_draft(mut s: PlasmaUiState, room_id: str, root_id: str) {
     let dk = draft_key(room_id, .Some(root_id.clone()))
-    let restored = s.drafts_by_context.get_cloned(dk) ?? ""
+    let restored = s.drafts_by_context.get_cloned(dk.clone()) ?? ""
     s.thread_composer.set_multiline(restored)
+    let restored_m = s.draft_mentions_by_context.get_cloned(dk) ?? []
+    plasma.ui_core.prune_draft_mentions(mut restored_m, s.thread_composer.value)
+    s.thread_draft_mentions = move restored_m
+}
+
+/// Shared privacy gate for composer draft link previews (used by draft unfurl, SendComposer, and RetryPendingSend).
+priv fn composer_link_preview_allowed(s: PlasmaUiState, rid: str) -> bool {
+    if !s.prefs.link_previews_enabled || !s.prefs.link_preview_composer_enabled {
+        return false
+    }
+    let room_mode = plasma.model.room_link_preview_mode(s.prefs.link_preview_room_overrides.view_of(), rid)
+    room_mode != "off" && room_mode != "always_ask"
+}
+
+priv fn is_draft_preview_dismissed(s: PlasmaUiState, rid: str, url: str) -> bool {
+    match s.draft_link_preview_dismissed_by_room.get_cloned(rid) {
+        .Some(d_url) => d_url == url
+        .None => false
+    }
 }
 
 priv fn sync_draft_link_preview(mut s: PlasmaUiState, was_paste: bool) {
@@ -1406,16 +1431,10 @@ priv fn sync_draft_link_preview(mut s: PlasmaUiState, was_paste: bool) {
         s.draft_link_preview = .None
         return
     }
-    if !s.prefs.link_previews_enabled
-        || !s.prefs.link_preview_composer_enabled
+    if !composer_link_preview_allowed(s, rid)
         || s.editing_event_id.is_some()
         || s.composer.value.trim().starts_with("/")
     {
-        s.draft_link_preview = .None
-        return
-    }
-    let room_mode = plasma.model.room_link_preview_mode(s.prefs.link_preview_room_overrides.view_of(), rid)
-    if room_mode == "off" || room_mode == "always_ask" {
         s.draft_link_preview = .None
         return
     }
@@ -1427,17 +1446,24 @@ priv fn sync_draft_link_preview(mut s: PlasmaUiState, was_paste: bool) {
         s.draft_link_preview = .None
         return
     }
-    if s.draft_link_preview_dismissed is .Some((d_rid, d_url)) && d_rid == rid && d_url == url {
+    if is_draft_preview_dismissed(s, rid, url) {
         s.draft_link_preview = .None
         return
     }
-    if s.draft_link_preview is .Some(cur) && cur.room_id == rid && cur.url == url {
-        return
+    let had_same_room_preview = false
+    if s.draft_link_preview is .Some(cur) {
+        if cur.room_id == rid && cur.url == url {
+            return
+        }
+        // URL changed (e.g. user backspaced query params or edited the URL): drop stale preview immediately.
+        had_same_room_preview = cur.room_id == rid
+        s.draft_link_preview = .None
     }
-    // Avoid firing per-keystroke fetches while typing a URL; only unfurl on paste or after trailing whitespace/newline.
+    // Avoid firing per-keystroke fetches while typing a URL; unfurl on paste, trailing whitespace/newline,
+    // or when editing an already-active draft preview URL (latest-wins drained in the unfurl worker).
     let val = s.composer.value
     let ended_with_ws = !val.is_empty() && (val.ends_with(" ") || val.ends_with("\n") || val.ends_with("\t"))
-    if !was_paste && !ended_with_ws {
+    if !was_paste && !ended_with_ws && !had_same_room_preview {
         return
     }
     s.draft_link_preview = .Some(DraftLinkPreviewState {
@@ -1689,6 +1715,68 @@ priv fn append_local_message(
         request_timeline_scroll(mut s, .Bottom)
     }
     local_ev_id
+}
+
+priv fn apply_local_echo_mentions(
+    mut s: PlasmaUiState,
+    room_id: str,
+    event_id: str,
+    body: str,
+    mentions: [(str, str)],
+    clear_if_empty: bool = false,
+) {
+    if mentions.is_empty() && !clear_if_empty { return }
+    let html_opt = plasma.ui_core.build_local_echo_mention_html(body, mentions)
+    let uids: Vec<str> = []
+    for i in 0u64..mentions.len() {
+        let uid = mentions[i].0
+        if !uids.contains(uid) { uids.push(uid.clone()) }
+    }
+    if s.snapshot.messages_by_room.get_cloned(room_id) is .Some(msgs) {
+        for i in 0u64..msgs.len() {
+            if msgs[i].event_id == event_id {
+                msgs[i].formatted_html = html_opt
+                msgs[i].mentioned_user_ids = move uids
+                msgs[i].has_explicit_mentions = !mentions.is_empty()
+                s.snapshot.messages_by_room.insert(room_id.clone(), move msgs)
+                break
+            }
+        }
+    }
+}
+
+priv fn apply_desktop_autocomplete_pick(mut s: PlasmaUiState, picked: str) {
+    let insert_tok = picked.clone()
+    if picked.starts_with("@") && picked.contains(":") {
+        let disp = picked.clone()
+        let av: Option<str> = .None
+        let is_dup_disp = false
+        if s.selected_room_id is .Some(rid) {
+            if find_room_member(s, rid, picked) is .Some(m) {
+                if !m.display_name.trim().is_empty() {
+                    disp = m.display_name.trim()
+                }
+                av = m.avatar_mxc.clone()
+            }
+            // Disambiguate colliding display names in the same room with their MXID.
+            if s.snapshot.members_by_room.get_view(rid) is .Some(ms) {
+                let d_lo = ascii_lower(disp)
+                let cnt: u64 = 0u64
+                for mm in ms {
+                    if mm.membership is .Join {
+                        let md = if mm.display_name.trim().is_empty() { mm.user_id.clone() } else { mm.display_name.trim() }
+                        if ascii_lower(md) == d_lo { cnt += 1u64 }
+                    }
+                }
+                is_dup_disp = cnt > 1u64
+            }
+        }
+        insert_tok = if is_dup_disp { picked.clone() } else { plasma.ui_core.composer_mention_token(disp, picked) }
+        plasma.ui_core.add_or_update_draft_mention(mut s.draft_mentions, picked, disp, av)
+    }
+    let next_val = apply_autocomplete_pick(s.composer.value, insert_tok)
+    s.composer.set_multiline(next_val)
+    plasma.ui_core.prune_draft_mentions(mut s.draft_mentions, s.composer.value)
 }
 
 priv fn alloc_local_send_id(mut s: PlasmaUiState) -> u64 {
@@ -2238,6 +2326,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
 
         .ComposerChanged(ch) => {
             let prev_len = s.composer.value.len()
+            let prev_url = extract_first_message_url(s.composer.value)
             let was_empty = s.composer.value.trim().is_empty()
             let act = s.composer.apply_change_multiline(ch)
             // Power-user ergonomics: pasting >2,000 chars in one step offers sending as `message.txt`,
@@ -2247,9 +2336,11 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 if s.selected_room_id.clone() is .Some(cur_rid) {
                     s.pasted_large_text = .Some((cur_rid, s.composer.value.clone()))
                     s.composer.set_multiline("")
+                    s.draft_mentions = []
                     s.toast_text = .Some("Large paste staged as message.txt")
                 }
             }
+            plasma.ui_core.prune_draft_mentions(mut s.draft_mentions, s.composer.value)
             let now_empty = s.composer.value.trim().is_empty()
             s.typing_active = !now_empty
             if act is .Changed && was_empty != now_empty {
@@ -2262,7 +2353,10 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.autocomplete_items = move items
             s.autocomplete_selected_ix = 0
             refresh_composer_spellcheck(mut s)
-            let was_paste = new_len >= prev_len + 8u64
+            let new_url = extract_first_message_url(s.composer.value)
+            let pasted_new_url = prev_url.is_none() && (new_url is .Some(nu) && nu.len() >= 12u64) && new_len >= prev_len + 8u64
+            let replaced_with_url = prev_url != new_url && (new_url is .Some(nu2) && nu2.len() >= 12u64) && (ch.operation is .Paste | .Commit) && ch.text.len() >= 12u64
+            let was_paste = new_len >= prev_len + 8u64 || pasted_new_url || replaced_with_url
             sync_draft_link_preview(mut s, was_paste)
         }
         .ComposerNewline => {
@@ -2270,13 +2364,49 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             refresh_composer_spellcheck(mut s)
         }
         .PickAutocomplete { item } => {
-            let next_val = apply_autocomplete_pick(s.composer.value, item)
-            s.composer.set_multiline(next_val)
+            apply_desktop_autocomplete_pick(mut s, item)
             s.show_autocomplete = false
             s.autocomplete_items = []
             s.autocomplete_selected_ix = 0
             refresh_composer_spellcheck(mut s)
             cmds.focus(composer_field_id())
+        }
+        .RemoveDraftMention { is_thread, user_id } => {
+            if is_thread {
+                let target_opt: Option<plasma.ui_core.DraftMention> = .None
+                let next_m: Vec<plasma.ui_core.DraftMention> = []
+                for dm in s.thread_draft_mentions {
+                    if dm.user_id == user_id && target_opt.is_none() {
+                        target_opt = .Some(dm.clone())
+                    } else {
+                        next_m.push(dm.clone())
+                    }
+                }
+                s.thread_draft_mentions = move next_m
+                if target_opt is .Some(dm) {
+                    let cleaned = plasma.ui_core.remove_draft_mention_from_text(s.thread_composer.value, dm, s.thread_draft_mentions.view_of())
+                    s.thread_composer.set_multiline(cleaned)
+                    plasma.ui_core.prune_draft_mentions(mut s.thread_draft_mentions, s.thread_composer.value)
+                }
+                refresh_thread_spellcheck(mut s)
+            } else {
+                let target_opt: Option<plasma.ui_core.DraftMention> = .None
+                let next_m: Vec<plasma.ui_core.DraftMention> = []
+                for dm in s.draft_mentions {
+                    if dm.user_id == user_id && target_opt.is_none() {
+                        target_opt = .Some(dm.clone())
+                    } else {
+                        next_m.push(dm.clone())
+                    }
+                }
+                s.draft_mentions = move next_m
+                if target_opt is .Some(dm) {
+                    let cleaned = plasma.ui_core.remove_draft_mention_from_text(s.composer.value, dm, s.draft_mentions.view_of())
+                    s.composer.set_multiline(cleaned)
+                    plasma.ui_core.prune_draft_mentions(mut s.draft_mentions, s.composer.value)
+                }
+                refresh_composer_spellcheck(mut s)
+            }
         }
         .AutocompleteMoveSelection { delta } => {
             let cap = if s.autocomplete_items.len() > 5 { 5 } else { s.autocomplete_items.len() }
@@ -2294,8 +2424,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             if cap > 0 {
                 let ix = if s.autocomplete_selected_ix < cap { s.autocomplete_selected_ix } else { 0u64 }
                 let picked = s.autocomplete_items[ix].clone()
-                let next_val = apply_autocomplete_pick(s.composer.value, picked)
-                s.composer.set_multiline(next_val)
+                apply_desktop_autocomplete_pick(mut s, picked)
                 s.show_autocomplete = false
                 s.autocomplete_items = []
                 s.autocomplete_selected_ix = 0
@@ -2397,6 +2526,9 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.autocomplete_selected_ix = 0
             s.typing_active = false
 
+            let active_mentions = plasma.ui_core.draft_mentions_wire_pairs(body, s.draft_mentions.view_of())
+            s.draft_mentions = []
+
             if s.editing_event_id is .Some(edit_ev_id) {
                 let ev_copy = edit_ev_id.clone()
                 if s.snapshot.messages_by_room.get_cloned(rid) is .Some(msgs) {
@@ -2409,16 +2541,22 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                     }
                     s.snapshot.messages_by_room.insert(rid.clone(), move msgs)
                 }
-                s.actions.push(.EditMessage { room_id: rid, event_id: ev_copy, new_body: body })
+                apply_local_echo_mentions(mut s, rid.clone(), ev_copy.clone(), body, active_mentions.view_of(), true)
+                s.actions.push(.EditMessage { room_id: rid.clone(), event_id: ev_copy, new_body: body, mentions: move active_mentions })
                 s.editing_event_id = .None
                 let restored = std.mem.replace(mut s.pre_edit_draft, .None) ?? ""
-                s.composer.set_multiline(restored)
+                s.composer.set_multiline(restored.clone())
+                let restored_m = std.mem.replace(mut s.pre_edit_draft_mentions, [])
+                plasma.ui_core.prune_draft_mentions(mut restored_m, restored)
+                s.draft_mentions = move restored_m
                 focus_for_desktop_or_clear_mobile(s, composer_field_id(), mut cmds)
                 return
             }
 
+            let dk_main = draft_key(rid, .None)
             let _ = s.drafts_by_room.remove(rid)
-            let _ = s.drafts_by_context.remove(draft_key(rid, .None))
+            let _ = s.drafts_by_context.remove(dk_main.clone())
+            let _ = s.draft_mentions_by_context.remove(dk_main)
 
             // Secret local-only Slop Mode slash commands (never sent to Matrix)
             let low_body = ascii_lower(body)
@@ -2445,15 +2583,39 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 .None => .None
             }
 
-            let attached_lp: Option<plasma.model.LinkPreview> = match s.draft_link_preview.clone() {
-                .Some(dlp) if dlp.room_id == rid && !dlp.loading => match dlp.preview {
-                    .Some(lp) if plasma.model.url_matches_message_body(lp.url, body) => .Some(lp)
+            let lp_allowed = composer_link_preview_allowed(s, rid)
+            let attached_lp: Option<plasma.model.LinkPreview> = if lp_allowed {
+                match s.draft_link_preview.clone() {
+                    .Some(dlp) if dlp.room_id == rid && !dlp.loading => match dlp.preview {
+                        .Some(lp) if plasma.model.url_matches_message_body(lp.url, body)
+                            && !is_draft_preview_dismissed(s, rid, lp.url) => .Some(lp)
+                        _ => .None
+                    }
                     _ => .None
                 }
-                _ => .None
+            } else {
+                .None
+            }
+            // If the user hit Send while a non-dismissed composer unfurl was still in flight
+            // (or typed/edited a URL without a trailing space), forward the URL so the worker
+            // completes the encrypted preview before sending while respecting dismissal & room privacy prefs.
+            let pending_unfurl: Option<str> = if lp_allowed && attached_lp.is_none() {
+                match s.draft_link_preview.clone() {
+                    .Some(dlp) if dlp.room_id == rid && dlp.loading
+                        && plasma.model.url_matches_message_body(dlp.url, body)
+                        && !is_draft_preview_dismissed(s, rid, dlp.url) => {
+                        .Some(dlp.url.clone())
+                    }
+                    _ => match extract_first_message_url(body) {
+                        .Some(u) if plasma.model.is_public_unfurl_url(u) && !is_draft_preview_dismissed(s, rid, u) => .Some(u)
+                        _ => .None
+                    }
+                }
+            } else {
+                .None
             }
             s.draft_link_preview = .None
-            s.draft_link_preview_dismissed = .None
+            let _ = s.draft_link_preview_dismissed_by_room.remove(rid)
 
             let local_id = alloc_local_send_id(mut s)
             s.pending_sends.push(PendingSend {
@@ -2462,10 +2624,13 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 reply_to: rep.clone(),
                 body: body.clone(),
                 link_preview: attached_lp.clone(),
+                mentions: active_mentions.clone(),
+                pending_unfurl_url: pending_unfurl.clone(),
                 status: .Sending,
                 created_ts: s.now_ms,
             })
             let local_ev_id = append_local_message(mut s, rid.clone(), .Text, body.clone(), move rep, .None, .None, local_id)
+            apply_local_echo_mentions(mut s, rid.clone(), local_ev_id.clone(), body, active_mentions.view_of())
             if attached_lp is .Some(opt_lp) {
                 let echo_lp = opt_lp.clone()
                 echo_lp.source = .EmbeddedE2ee
@@ -2485,6 +2650,8 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 reply_to_event_id: rep_id,
                 local_id,
                 link_preview: move attached_lp,
+                mentions: move active_mentions,
+                pending_unfurl_url: move pending_unfurl,
             })
             if take_staged_attachment_for(mut s, rid) is .Some(att) {
                 dispatch_attachment_path(mut s, rid, att.file_path)
@@ -2545,13 +2712,30 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                     for i in 0..msgs.len() {
                         if msgs[i].event_id == event_id && msgs[i].sender == me_id && !msgs[i].redacted {
                             let old_body = msgs[i].body.clone()
+                            let old_html = msgs[i].formatted_html.clone()
                             if s.editing_event_id.is_none() {
                                 s.pre_edit_draft = .Some(s.composer.value.clone())
+                                s.pre_edit_draft_mentions = s.draft_mentions.clone()
                             }
                             s.reply_to = .None
                             s.selected_event_id = .Some(event_id.clone())
                             s.editing_event_id = .Some(event_id)
-                            s.composer.set_multiline(old_body)
+                            s.composer.set_multiline(old_body.clone())
+                            // Reconstruct original message mentions so editing preserves display-name pills.
+                            let edit_mentions: Vec<plasma.ui_core.DraftMention> = []
+                            if old_html is .Some(fh) {
+                                let pairs = plasma.ui_core.extract_html_matrix_to_mentions(fh)
+                                for pi in 0u64..pairs.len() {
+                                    let (lbl, uid) = pairs[pi]
+                                    let av: Option<str> = match find_room_member(s, rid, uid) {
+                                        .Some(mm) => mm.avatar_mxc.clone()
+                                        .None => .None
+                                    }
+                                    plasma.ui_core.add_or_update_draft_mention(mut edit_mentions, uid, lbl, av)
+                                }
+                            }
+                            plasma.ui_core.prune_draft_mentions(mut edit_mentions, old_body)
+                            s.draft_mentions = move edit_mentions
                             cmds.focus(composer_field_id())
                             break
                         }
@@ -2563,7 +2747,10 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             if s.editing_event_id is .Some(_) {
                 s.editing_event_id = .None
                 let restored = std.mem.replace(mut s.pre_edit_draft, .None) ?? ""
-                s.composer.set_multiline(restored)
+                s.composer.set_multiline(restored.clone())
+                let restored_m = std.mem.replace(mut s.pre_edit_draft_mentions, [])
+                plasma.ui_core.prune_draft_mentions(mut restored_m, restored)
+                s.draft_mentions = move restored_m
             }
             s.reply_to = .None
         }
@@ -3344,6 +3531,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
         .ThreadComposerChanged(ch) => {
             let _ = s.thread_composer.apply_change_multiline(ch)
+            plasma.ui_core.prune_draft_mentions(mut s.thread_draft_mentions, s.thread_composer.value)
             refresh_thread_spellcheck(mut s)
         }
         .ThreadComposerNewline => {
@@ -3361,18 +3549,24 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             }
             let .Some(rid) = s.selected_room_id.clone() else { return }
             let .Some(root_id) = s.active_thread_root_id.clone() else { return }
-            let _ = s.drafts_by_context.remove(draft_key(rid, .Some(root_id.clone())))
+            let active_mentions = plasma.ui_core.draft_mentions_wire_pairs(body, s.thread_draft_mentions.view_of())
+            s.thread_draft_mentions = []
+            let tdk = draft_key(rid, .Some(root_id.clone()))
+            let _ = s.drafts_by_context.remove(tdk.clone())
+            let _ = s.draft_mentions_by_context.remove(tdk)
             let local_id = alloc_local_send_id(mut s)
             s.pending_sends.push(PendingSend {
                 local_id,
                 room_id: rid.clone(),
                 thread_root_id: .Some(root_id.clone()),
                 body: body.clone(),
+                mentions: active_mentions.clone(),
                 status: .Sending,
                 created_ts: s.now_ms,
             })
-            let _ = append_local_message(mut s, rid.clone(), .Text, body.clone(), .None, .Some(root_id.clone()), .None, local_id)
-            s.actions.push(.SendThreadReply { room_id: rid, thread_root_id: root_id, body, local_id })
+            let local_ev_id = append_local_message(mut s, rid.clone(), .Text, body.clone(), .None, .Some(root_id.clone()), .None, local_id)
+            apply_local_echo_mentions(mut s, rid.clone(), local_ev_id, body, active_mentions.view_of())
+            s.actions.push(.SendThreadReply { room_id: rid, thread_root_id: root_id, body, local_id, mentions: move active_mentions })
             s.thread_composer.set("")
             focus_for_desktop_or_clear_mobile(s, thread_composer_id(), mut cmds)
         }
@@ -4144,7 +4338,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             plasma.model.set_room_link_preview_mode(mut next.link_preview_room_overrides, room_id.clone(), mode.clone())
             s.apply_prefs(next)
             let norm_m = plasma.model.normalize_room_link_preview_mode(mode)
-            if norm_m == "off" && s.draft_link_preview is .Some(dlp) && dlp.room_id == room_id {
+            if (norm_m == "off" || norm_m == "always_ask") && s.draft_link_preview is .Some(dlp) && dlp.room_id == room_id {
                 s.draft_link_preview = .None
             }
             s.actions.push(.SaveUiPrefs { prefs: s.prefs.clone() })
@@ -4209,18 +4403,27 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 if ps.attachment_path is .Some(ap) {
                     s.actions.push(.SendAttachment { room_id: ps.room_id, file_path: ap, local_id })
                 } else if ps.thread_root_id is .Some(tr) {
-                    s.actions.push(.SendThreadReply { room_id: ps.room_id, thread_root_id: tr, body: ps.body, local_id })
+                    s.actions.push(.SendThreadReply {
+                        room_id: ps.room_id,
+                        thread_root_id: tr,
+                        body: ps.body,
+                        local_id,
+                        mentions: ps.mentions,
+                    })
                 } else {
                     let rep_id: Option<str> = match ps.reply_to {
                         .Some(r) => .Some(r.event_id)
                         .None => .None
                     }
+                    let allow_lp = composer_link_preview_allowed(s, ps.room_id)
                     s.actions.push(.SendMessage {
                         room_id: ps.room_id,
                         body: ps.body,
                         reply_to_event_id: rep_id,
                         local_id,
-                        link_preview: ps.link_preview,
+                        link_preview: if allow_lp { ps.link_preview } else { .None },
+                        mentions: ps.mentions,
+                        pending_unfurl_url: if allow_lp { ps.pending_unfurl_url } else { .None },
                     })
                 }
             }
@@ -4259,6 +4462,12 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                         combined
                     }
                     s.thread_composer.set_multiline(next_val)
+                    for mi in 0u64..ps.mentions.len() {
+                        let (uid, disp) = ps.mentions[mi]
+                        let av: Option<str> = match find_room_member(s, ps.room_id, uid) { .Some(mm) => mm.avatar_mxc.clone(), .None => .None }
+                        plasma.ui_core.add_or_update_draft_mention(mut s.thread_draft_mentions, uid, disp, av)
+                    }
+                    plasma.ui_core.prune_draft_mentions(mut s.thread_draft_mentions, s.thread_composer.value)
                     cmds.focus(thread_composer_id())
                 } else {
                     let next_val = if s.composer.value.trim().is_empty() {
@@ -4270,6 +4479,12 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                         combined
                     }
                     s.composer.set_multiline(next_val)
+                    for mi in 0u64..ps.mentions.len() {
+                        let (uid, disp) = ps.mentions[mi]
+                        let av: Option<str> = match find_room_member(s, ps.room_id, uid) { .Some(mm) => mm.avatar_mxc.clone(), .None => .None }
+                        plasma.ui_core.add_or_update_draft_mention(mut s.draft_mentions, uid, disp, av)
+                    }
+                    plasma.ui_core.prune_draft_mentions(mut s.draft_mentions, s.composer.value)
                     if ps.reply_to is .Some(rep) && s.reply_to.is_none() {
                         s.reply_to = .Some(rep)
                     }
@@ -4433,7 +4648,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
         .DismissDraftLinkPreview => {
             if s.draft_link_preview is .Some(dlp) {
-                s.draft_link_preview_dismissed = .Some((dlp.room_id.clone(), dlp.url.clone()))
+                s.draft_link_preview_dismissed_by_room.insert(dlp.room_id.clone(), dlp.url.clone())
             }
             s.draft_link_preview = .None
         }
@@ -6937,7 +7152,11 @@ pub fn reset_sensitive_state_for_account_switch(mut s: PlasmaUiState) {
     s.expanded_link_preview_events.clear()
     s.auto_fetched_link_preview_events.clear()
     s.draft_link_preview = .None
-    s.draft_link_preview_dismissed = .None
+    s.draft_link_preview_dismissed_by_room.clear()
+    s.draft_mentions = []
+    s.pre_edit_draft_mentions = []
+    s.thread_draft_mentions = []
+    s.draft_mentions_by_context.clear()
     s.room_info_picking_link_preview = false
     s.image_ids.clear()
     s.lightbox_image_id = .None

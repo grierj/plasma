@@ -42,16 +42,17 @@ typedef struct {
 @implementation BloodA11ySnapshot
 @end
 
-@interface BloodSurface : UIView <UITextFieldDelegate>
+@interface BloodSurface : UIView <UITextViewDelegate>
 @property(nonatomic, weak) BloodViewController *ownerController;
 @property(nonatomic) uint64_t handle;
 @property(nonatomic) uint64_t field, mirrored;
+@property(nonatomic) BOOL fieldMultiline;
 @property(nonatomic, copy) NSString *fieldText;
 @property(nonatomic) NSRange fieldSelection;
 @property(nonatomic) UiMetal *renderer;
 @property(nonatomic) NSURL *snapshotURL;
 @property(nonatomic) CADisplayLink *link;
-@property(nonatomic) UITextField *input;
+@property(nonatomic, strong) UITextView *input;
 @property(nonatomic) NSUInteger editorBytes;
 @property(nonatomic) NSDictionary<NSNumber *, UIAccessibilityElement *> *elements;
 @property(nonatomic, weak) UITouch *finger;
@@ -268,10 +269,12 @@ uint64_t blood_ui_a11y_update(uint64_t h, const UiA11yNode *nodes, uint64_t coun
     (void)removed; (void)focus; (void)focusChanged;
     BloodSurface *s = surface(h);
     if (!s || count > UINT32_MAX || (count && !nodes) || (removedCount && !removed) || (n && !p)) return 0;
-    // Focused single-line editor sync: a lone zero-area TextField pushed after visible(), never exposed to VoiceOver.
+    // Focused editor sync: a lone zero-area TextField pushed after visible(), never exposed to VoiceOver.
+    // `flags & 4` signals a multiline Blood field (such as the chat composer) that preserves `\n`.
     BOOL editor = count == 1 && nodes[0].role == UI_A11Y_ROLE_TEXT_FIELD && nodes[0].w == 0.0f && nodes[0].h == 0.0f;
     if (editor) {
         s.field = nodes[0].id;
+        s.fieldMultiline = (nodes[0].flags & 4u) != 0;
         s.fieldText = nodes[0].value_len ? (span(p, n, nodes[0].value_at, nodes[0].value_len) ?: @"") : @"";
         uint32_t lo = nodes[0].pos_in_set;
         uint32_t hi = nodes[0].set_size >= lo ? nodes[0].set_size : lo;
@@ -279,6 +282,7 @@ uint64_t blood_ui_a11y_update(uint64_t h, const UiA11yNode *nodes, uint64_t coun
         return 1;
     }
     s.field = 0;
+    s.fieldMultiline = NO;
     s.fieldText = nil;
     s.fieldSelection = NSMakeRange(0, 0);
     NSMutableArray<BloodA11ySnapshot *> *snap = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
@@ -328,6 +332,14 @@ static NSString *sanitizeNewlines(NSString *raw) {
     return s;
 }
 
+static NSString *normalizeNewlines(NSString *raw, BOOL multiline) {
+    if (!raw.length) return @"";
+    if (!multiline) return sanitizeNewlines(raw);
+    NSString *s = [raw stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+    s = [s stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    return s;
+}
+
 @implementation BloodSurface {
     BloodTouchSample _velSamples[kTouchVelCap];
 }
@@ -351,17 +363,18 @@ static NSString *sanitizeNewlines(NSString *raw) {
     [_bloodThread start];
 
     // Only the system input session lives here. Blood paints the entire field.
-    // Keep a tiny invisible 1x1 rect inside bounds (top-left under status bar) so UIKit and
-    // TextInputUI always see a valid in-bounds coordinate frame without intercepting touches.
-    _input = [[UITextField alloc] initWithFrame:CGRectMake(0.0, 0.0, 1.0, 1.0)];
+    // Use a tiny invisible UITextView so multiline composers natively preserve `\n` on Return/Paste
+    // while keeping a valid in-bounds 1x1 rect for UIKit/TextInputUI without intercepting touches.
+    _input = [[UITextView alloc] initWithFrame:CGRectMake(0.0, 0.0, 1.0, 1.0)];
     _input.alpha = 0.01;
     _input.backgroundColor = UIColor.clearColor;
     _input.textColor = UIColor.clearColor;
     _input.tintColor = UIColor.clearColor;
+    _input.scrollEnabled = NO;
     _input.autocorrectionType = UITextAutocorrectionTypeDefault;
     _input.isAccessibilityElement = NO;
     _input.autocapitalizationType = UITextAutocapitalizationTypeSentences;
-    _input.returnKeyType = UIReturnKeySend;
+    _input.returnKeyType = UIReturnKeyDefault;
     _input.delegate = self;
 
     // Compact 32pt Paste + Done keyboard accessory bar (avoids oversized Liquid Glass UIToolbar pills).
@@ -413,7 +426,6 @@ static NSString *sanitizeNewlines(NSString *raw) {
     lp.cancelsTouchesInView = YES;
     [self addGestureRecognizer:lp];
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
-    [nc addObserver:self selector:@selector(edited:) name:UITextFieldTextDidChangeNotification object:_input];
     [nc addObserver:self selector:@selector(suspend:) name:UIApplicationWillResignActiveNotification object:nil];
     [nc addObserver:self selector:@selector(resume:) name:UIApplicationDidBecomeActiveNotification object:nil];
     [nc addObserver:self selector:@selector(keyboardDidShow:) name:UIKeyboardWillShowNotification object:nil];
@@ -476,7 +488,7 @@ static NSString *sanitizeNewlines(NSString *raw) {
     }
     NSString *clip = pb.string;
     if (!clip.length) return;
-    NSString *clean = sanitizeNewlines(clip);
+    NSString *clean = normalizeNewlines(clip, _fieldMultiline);
     NSString *current = _input.text ?: @"";
     NSRange sel = [self selection];
     NSUInteger start = MIN(sel.location, current.length);
@@ -491,7 +503,7 @@ static NSString *sanitizeNewlines(NSString *raw) {
     UITextPosition *pos = [_input positionFromPosition:_input.beginningOfDocument offset:(NSInteger)caret];
     if (pos) _input.selectedTextRange = [_input textRangeFromPosition:pos toPosition:pos];
     _mirroring = NO;
-    [self edited:nil];
+    [self textViewDidChange:_input];
 }
 
 - (void)applyChromeDark:(BOOL)isDark {
@@ -1104,9 +1116,9 @@ static NSString *sanitizeNewlines(NSString *raw) {
     UIAccessibilityPostNotification(UIAccessibilityPageScrolledNotification, nil);
     return YES;
 }
-- (void)textFieldDidChangeSelection:(UITextField *)field {
-    if (_mirroring || _inFlight || !_wantsKeyboard || _mirrored != _field || !_fieldText || field.markedTextRange) return;
-    NSString *current = field.text ?: @"";
+- (void)textViewDidChangeSelection:(UITextView *)textView {
+    if (_mirroring || _inFlight || !_wantsKeyboard || _mirrored != _field || !_fieldText || textView.markedTextRange) return;
+    NSString *current = textView.text ?: @"";
     if (![current isEqualToString:_fieldText]) return;
     NSRange r = [self selection];
     if (!NSEqualRanges(r, _fieldSelection)) {
@@ -1114,31 +1126,33 @@ static NSString *sanitizeNewlines(NSString *raw) {
         [self send:Select mods:0 a:(int32_t)r.location b:(int32_t)NSMaxRange(r) text:nil];
     }
 }
-- (void)edited:(NSNotification *)notification {
-    (void)notification;
+- (void)textViewDidChange:(UITextView *)textView {
     if (_mirroring || !_wantsKeyboard) return;
-    NSString *clean = sanitizeNewlines(_input.text ?: @"");
+    NSString *clean = normalizeNewlines(textView.text ?: @"", _fieldMultiline);
     NSData *text = [clean dataUsingEncoding:NSUTF8StringEncoding];
-    [self send:_input.markedTextRange ? UI_EV_PREEDIT : UI_EV_COMMIT mods:0 a:0 b:0 text:text];
-    [self textFieldDidChangeSelection:_input];
+    [self send:textView.markedTextRange ? UI_EV_PREEDIT : UI_EV_COMMIT mods:0 a:0 b:0 text:text];
+    [self textViewDidChangeSelection:textView];
 }
-- (BOOL)textField:(UITextField *)field shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)replacement {
-    NSString *current = field.text ?: @"";
+- (BOOL)textView:(UITextView *)textView shouldChangeTextInRange:(NSRange)range replacementText:(NSString *)replacement {
+    NSString *current = textView.text ?: @"";
     if (NSMaxRange(range) > current.length) return NO;
-    // Allow pasting strings that contain newlines by converting them to spaces cleanly.
-    if ([replacement rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) {
+    if (!_fieldMultiline && [replacement isEqualToString:@"\n"]) {
+        if (!textView.markedTextRange) [self send:Key mods:0 a:UI_KEY_ENTER b:0 text:nil];
+        return NO;
+    }
+    if (!_fieldMultiline && [replacement rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) {
         NSString *clean = sanitizeNewlines(replacement);
         NSString *updated = [current stringByReplacingCharactersInRange:range withString:clean];
         NSUInteger oldBytes = [current lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
         NSUInteger newBytes = [updated lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
         if (newBytes <= _editorBytes || newBytes < oldBytes) {
             _mirroring = YES;
-            field.text = updated;
+            textView.text = updated;
             NSUInteger caret = MIN(range.location + clean.length, updated.length);
-            UITextPosition *pos = [field positionFromPosition:field.beginningOfDocument offset:(NSInteger)caret];
-            if (pos) field.selectedTextRange = [field textRangeFromPosition:pos toPosition:pos];
+            UITextPosition *pos = [textView positionFromPosition:textView.beginningOfDocument offset:(NSInteger)caret];
+            if (pos) textView.selectedTextRange = [textView textRangeFromPosition:pos toPosition:pos];
             _mirroring = NO;
-            [self edited:nil];
+            [self textViewDidChange:textView];
         }
         return NO;
     }
@@ -1147,17 +1161,24 @@ static NSString *sanitizeNewlines(NSString *raw) {
     NSUInteger newBytes = [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
     return (newBytes <= _editorBytes || newBytes < oldBytes);
 }
-- (BOOL)textFieldShouldReturn:(UITextField *)field {
-    if (!field.markedTextRange) [self send:Key mods:0 a:UI_KEY_ENTER b:0 text:nil];
-    return NO;
-}
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     UIKey *key = presses.anyObject.key;
     if (key && (key.keyCode == UIKeyboardHIDUsageKeyboardEscape || key.keyCode == UIKeyboardHIDUsageKeyboardTab ||
                 key.keyCode == UIKeyboardHIDUsageKeyboardReturnOrEnter)) {
+        BOOL hasCmdOrCtrl = (key.modifierFlags & (UIKeyModifierCommand | UIKeyModifierControl)) != 0;
+        if (key.keyCode == UIKeyboardHIDUsageKeyboardReturnOrEnter && _fieldMultiline && !hasCmdOrCtrl) {
+            // Let hardware Return insert a newline into multiline composers (Cmd/Ctrl+Return still sends).
+            [super pressesBegan:presses withEvent:event];
+            return;
+        }
+        uint32_t mods = 0u;
+        if (key.modifierFlags & UIKeyModifierCommand) mods |= UI_MOD_CMD;
+        if (key.modifierFlags & UIKeyModifierShift) mods |= UI_MOD_SHIFT;
+        if (key.modifierFlags & UIKeyModifierAlternate) mods |= UI_MOD_OPT;
+        if (key.modifierFlags & UIKeyModifierControl) mods |= UI_MOD_CTRL;
         int code = key.keyCode == UIKeyboardHIDUsageKeyboardEscape ? UI_KEY_ESCAPE :
             key.keyCode == UIKeyboardHIDUsageKeyboardTab ? UI_KEY_TAB : UI_KEY_ENTER;
-        [self send:Key mods:key.modifierFlags & UIKeyModifierShift ? 2 : 0 a:code b:0 text:nil];
+        [self send:Key mods:mods a:code b:0 text:nil];
     } else [super pressesBegan:presses withEvent:event];
 }
 @end

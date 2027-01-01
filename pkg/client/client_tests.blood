@@ -2,6 +2,15 @@ namespace plasma.client
 
 priv const HOME: str = "https://matrix.test"
 
+priv layer TestUnfurlHttp: UnfurlHttp needs { http.Client } {
+    fn execute(req: http.ClientRequest) -> Option<http.ClientResponse> {
+        if !plasma.model.is_public_unfurl_url(req.url) {
+            return .None
+        }
+        (try http.Client.execute(req)).ok()
+    }
+}
+
 priv fn messages(mut engine: PlasmaEngine, room: str) -> Vec<plasma.model.TimelineItem> needs { std.sys.Fs } fails { Error } {
     let snapshot = engine.snapshot()?
     snapshot.messages_by_room.get_cloned(room) ?? []
@@ -241,14 +250,18 @@ test "worker delivers snapshots and closes the engine on shutdown and channel cl
             assert commands.send(.SyncNow).is_ok()
             assert commands.send(.Logout).is_ok()
             assert commands.send(.Shutdown).is_ok()
-            run_worker(path, HOME, commands, sink)
+            provide { TestUnfurlHttp } {
+                run_worker(path, HOME, commands, sink)
+            }
             assert events.recv()? is .LoggedOut
             assert events.recv()? is .Snapshot(_)
             assert events.recv()? is .Snapshot(_)
             assert events.recv()? is .LoggedOut
             assert events.recv()? is .Stopped
             commands.close()
-            run_worker(path, HOME, commands, sink)
+            provide { TestUnfurlHttp } {
+                run_worker(path, HOME, commands, sink)
+            }
             assert events.recv()? is .Stopped
         }
     }
@@ -497,7 +510,7 @@ test "encrypted v2 attachments, hoisted relates_to threads, pins, receipts, pres
             assert bob.snapshot()?.search_results.len() >= 2
 
             // Link preview
-            let preview = alice.fetch_link_preview("https://plasma.chat")?.get()?
+            let preview = provide { TestUnfurlHttp } { alice.fetch_link_preview("https://plasma.chat")? }.get()?
             assert preview.title.contains("plasma.chat")
         }
     }
@@ -681,7 +694,9 @@ test "sealed master-key persistence, sliding sync, room key forwarding, and work
             assert commands.send(.LeaveCall).is_ok()
             assert commands.send(.SearchDirectory { query: "" }).is_ok()
             assert commands.send(.Shutdown).is_ok()
-            run_worker_with_key(path_a, HOME, .Some(mk), true, commands, sink)
+            provide { TestUnfurlHttp } {
+                run_worker_with_key(path_a, HOME, .Some(mk), true, commands, sink)
+            }
             for _ in 0..6 {
                 let ev = events.recv()?
                 assert ev is .Snapshot(_)
@@ -1167,7 +1182,9 @@ test "load_event_context paginates older history and worker emits SendResult, Ro
             assert commands.send(.FetchLinkPreview { room_id: room_id.clone(), event_id: target_ev.clone(), url: "https://plasma.chat" }).is_ok()
             assert commands.send(.LoadEventContext { room_id: room_id.clone(), event_id: target_ev.clone() }).is_ok()
             assert commands.send(.Shutdown).is_ok()
-            run_worker(db_path, HOME, commands, sink)
+            provide { TestUnfurlHttp } {
+                run_worker(db_path, HOME, commands, sink)
+            }
 
             let saw_ok_send = false
             let saw_err_send = false
@@ -1305,7 +1322,9 @@ test "sliding sync preference persists across worker restarts and toggles cleanl
                 assert cmds.send(.Login { homeserver: HOME, username: "alice", password: "a" }).is_ok()
                 assert cmds.send(.SetSlidingSync { enabled: true }).is_ok()
                 assert cmds.send(.Shutdown).is_ok()
-                run_worker_with_key(db_path, HOME, .None, false, cmds, sink)
+                provide { TestUnfurlHttp } {
+                    run_worker_with_key(db_path, HOME, .None, false, cmds, sink)
+                }
 
                 let saw_sliding_snap = false
                 let saw_sliding_pref = false
@@ -1337,7 +1356,9 @@ test "sliding sync preference persists across worker restarts and toggles cleanl
                 assert cmds.send(.RestoreSession).is_ok()
                 assert cmds.send(.SetSlidingSync { enabled: false }).is_ok()
                 assert cmds.send(.Shutdown).is_ok()
-                run_worker_with_key(db_path, HOME, .None, false, cmds, sink)
+                provide { TestUnfurlHttp } {
+                    run_worker_with_key(db_path, HOME, .None, false, cmds, sink)
+                }
 
                 let first_pref_sliding: Option<bool> = .None
                 let first_snap_mode = ""
@@ -1378,7 +1399,9 @@ test "sliding sync preference persists across worker restarts and toggles cleanl
 
                 assert cmds.send(.RestoreSession).is_ok()
                 assert cmds.send(.Shutdown).is_ok()
-                run_worker_with_key(db_path, HOME, .None, false, cmds, sink)
+                provide { TestUnfurlHttp } {
+                    run_worker_with_key(db_path, HOME, .None, false, cmds, sink)
+                }
 
                 let restored_pref: Option<bool> = .None
                 let restored_mode = ""
@@ -1405,7 +1428,9 @@ test "sliding sync preference persists across worker restarts and toggles cleanl
 
                 assert cmds.send(.RestoreSession).is_ok()
                 assert cmds.send(.Shutdown).is_ok()
-                run_worker_with_key(db_path, HOME, .None, true, cmds, sink)
+                provide { TestUnfurlHttp } {
+                    run_worker_with_key(db_path, HOME, .None, true, cmds, sink)
+                }
 
                 let cli_pref: Option<bool> = .None
                 let cli_mode = ""
@@ -1884,6 +1909,7 @@ test "E2EE Option 3 round-trip: sender-embedded dev.plasmahq.link_preview encryp
         let hs = plasma.matrix.MockHomeserver.new("matrix.test")
         defer plasma.matrix.MockHomeserver.close(move hs)
         provide { plasma.matrix.MockMatrixHttp(hs) } {
+            provide { TestUnfurlHttp } {
             let alice = PlasmaEngine.open(td.join("a.db")?, HOME)?
             defer PlasmaEngine.close(move alice)
             let bob = PlasmaEngine.open(td.join("b.db")?, HOME)?
@@ -1971,6 +1997,93 @@ test "E2EE Option 3 round-trip: sender-embedded dev.plasmahq.link_preview encryp
                 }
             }
             assert found_edited
+            }
+        }
+    }
+}
+
+test "E2EE display-name @mention round-trip: emits m.mentions + matrix.to HTML while preserving URLs with @" {
+    // 1. Unit check on text_fields_with_mentions_full with explicit display-name mentions,
+    //    H2 safety: member named `room` does NOT trigger `@room`, role handle collision does NOT notify role,
+    //    URL containing `@Bob` or `@spoof:matrix.test` does NOT trigger mention, Markdown `_` in display name is literal!
+    let explicit: Vec<(str, str)> = [
+        ("@bob:matrix.test", "Bob"),
+        ("@roomuser:matrix.test", "room"),
+        ("@under:matrix.test", "foo_bar"),
+    ]
+    let roles: Vec<plasma.model.CustomRole> = [
+        plasma.model.CustomRole { id: "r1", name: "Bob Squad", handle: "bob", mentionable: true, assignable: true },
+    ]
+    let rm: Map<str, Vec<str>> = Map.new()
+    rm.insert("r1", ["@other:matrix.test"])
+    let members: Vec<plasma.model.RoomMember> = [
+        plasma.model.RoomMember { user_id: "@other:matrix.test", display_name: "Other" },
+    ]
+    let (fields, mentioned, has_room) = text_fields_with_mentions_full(
+        "Hey @Bob and @room and @foo_bar check https://youtube.com/@Bob and https://example.com/@spoof:matrix.test *bold*!",
+        members.view_of(),
+        roles.view_of(),
+        rm,
+        "@alice:matrix.test",
+        100i64,
+        true,
+        true,
+        explicit.view_of(),
+    )
+    assert !has_room
+    assert mentioned.contains("@bob:matrix.test")
+    assert mentioned.contains("@roomuser:matrix.test")
+    assert mentioned.contains("@under:matrix.test")
+    assert !mentioned.contains("@other:matrix.test")
+    assert !mentioned.contains("@spoof:matrix.test")
+    assert !fields.contains("\"room\":true")
+    assert fields.contains("<a href=\\\"https://matrix.to/#/@bob:matrix.test\\\">Bob</a>")
+    assert fields.contains("<a href=\\\"https://matrix.to/#/@under:matrix.test\\\">foo_bar</a>")
+    assert fields.contains("https://youtube.com/@Bob")
+    assert !fields.contains("https://youtube.com/<a")
+    assert !fields.contains("https://example.com/<a")
+
+    // 2. Full Megolm E2EE send -> Bob decrypts both mentioned_user_ids and formatted_html matrix.to pill
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_e2ee_mentions_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            provide { TestUnfurlHttp } {
+            let alice = PlasmaEngine.open(td.join("a.db")?, HOME)?
+            defer PlasmaEngine.close(move alice)
+            let bob = PlasmaEngine.open(td.join("b.db")?, HOME)?
+            defer PlasmaEngine.close(move bob)
+            let (_, room_id) = setup(mut alice, mut bob, HOME)?
+
+            let ev_id = alice.send_message_with_preview(
+                room_id,
+                "Hey @Bob Builder check https://youtube.com/@Bob",
+                .None,
+                .None,
+                [("@bob:matrix.test", "Bob Builder")],
+                .None,
+            )?
+            bob.sync_once(0)?
+            let b_snap = bob.snapshot()?
+            let msgs = b_snap.messages_by_room.get_cloned(room_id) ?? []
+            let verified = false
+            for m in msgs {
+                if m.event_id == ev_id {
+                    assert m.encrypted
+                    assert m.body == "Hey @Bob Builder check https://youtube.com/@Bob"
+                    assert m.mentioned_user_ids.contains("@bob:matrix.test")
+                    if m.formatted_html is .Some(fh) {
+                        assert fh.contains("https://matrix.to/#/@bob:matrix.test")
+                        assert fh.contains(">Bob Builder</a>")
+                        assert fh.contains("https://youtube.com/@Bob")
+                        verified = true
+                    }
+                }
+            }
+            assert verified
+            }
         }
     }
 }
