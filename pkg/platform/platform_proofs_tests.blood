@@ -434,3 +434,446 @@ test "formal proof: parse_file_picker_output preserves spaces, rejects ambiguous
         true
     }
 }
+
+test "formal proof: macOS Keychain account validation and security -i stdin command formatting reject injection and -U clobber" {
+    verify.property(.{ name: "macos_keychain_store_cmd_safety", seed: 402605, trials: 300 }) { mut t =>
+        let valid_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+        // Arbitrary UTF-8 fuzz on account: every accepted account satisfies strict allowlist and single-line cmd format
+        let fuzz_acct = t.utf8(160)
+        if is_safe_keychain_account(fuzz_acct) {
+            if fuzz_acct.is_empty() || fuzz_acct.len() > 128u64 || fuzz_acct.starts_with("-") { return false }
+            let .Some(cmd_line) = format_macos_keychain_store_cmd(fuzz_acct, valid_hex) else { return false }
+            if !cmd_line.starts_with("add-generic-password -s plasma -a ") { return false }
+            if !cmd_line.ends_with(" -w $valid_hex\n") { return false }
+            if cmd_line.contains(" -U ") { return false }
+            // Must contain exactly one newline (strictly at the very end, no command injection)
+            let nl_count: u64 = 0u64
+            for i in 0u64..cmd_line.len() {
+                if cmd_line.byte(i) == '\n' { nl_count += 1u64 }
+            }
+            if nl_count != 1u64 { return false }
+        } else {
+            if format_macos_keychain_store_cmd(fuzz_acct, valid_hex).is_some() { return false }
+        }
+
+        // Arbitrary UTF-8 fuzz on hex_key: malformed keys ALWAYS rejected
+        let fuzz_hex = t.utf8(96)
+        if parse_hex_key(fuzz_hex).is_none() {
+            if format_macos_keychain_store_cmd("default", fuzz_hex).is_some() { return false }
+        }
+
+        // Explicit injection & flag-smuggling attacks MUST ALWAYS be rejected
+        if format_macos_keychain_store_cmd("acct -U -w evil", valid_hex).is_some() { return false }
+        if format_macos_keychain_store_cmd("acct\ndelete-generic-password -s plasma", valid_hex).is_some() { return false }
+        if format_macos_keychain_store_cmd("-a", valid_hex).is_some() { return false }
+        if format_macos_keychain_store_cmd("\"quoted\"", valid_hex).is_some() { return false }
+        if format_macos_keychain_store_cmd("a\\nb", valid_hex).is_some() { return false }
+        if format_macos_keychain_store_cmd("", valid_hex).is_some() { return false }
+        true
+    }
+}
+
+priv fn has_balanced_applescript_string(script: str) -> bool {
+    if !script.starts_with("display notification \"") || !script.ends_with("\"\n") {
+        return false
+    }
+    let quote_count: u64 = 0u64
+    let i: u64 = 0u64
+    let n = script.len() - 1u64 // exclude trailing '\n'
+    while i < n {
+        let b = script.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        if b == '\\' {
+            if i + 1u64 >= n { return false }
+            let next = script.byte(i + 1u64)
+            if next != '\\' && next != '"' { return false }
+            i += 2u64
+            continue
+        }
+        if b == '"' {
+            quote_count += 1u64
+        }
+        i += 1u64
+    }
+    quote_count == 4u64
+}
+
+test "formal proof (property): format_macos_notification_script never allows unescaped quotes or control bytes" {
+    verify.property(.{ name: "macos_notification_script_escaping", seed: 402606, trials: 300 }) { mut t =>
+        let title = t.utf8(64)
+        let body = t.utf8(96)
+        let script = format_macos_notification_script(title, body)
+        if !has_balanced_applescript_string(script) { return false }
+        let adv = format_macos_notification_script(
+            "Alice \"$(whoami)\" \\ `id`\nnewline",
+            "\" & do shell script \"evil\" & \" \\ \r\t\0",
+        )
+        has_balanced_applescript_string(adv)
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum EnvKeyState { Unset, Valid, Invalid }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum TargetOsState { Linux, MacOs }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum LookupKind { Found, Missing, Corrupt, Unavailable }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum StoreKind { Stored, Duplicate, Failed }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum KeyIdentity { None, Env, Existing, Candidate, RacedWinner }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum BackendTag { Env, LinuxBackend, MacBackend, Corrupt, None }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct KeyringConformState {
+    env: EnvKeyState
+    target: TargetOsState
+    initial: LookupKind
+    store_res: StoreKind
+    reread: LookupKind
+    returned_key: KeyIdentity
+    returned_backend: BackendTag
+    writes: u8
+    lookups: u8
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum KeyringConformAct {
+    CycleEnv
+    ToggleTarget
+    CycleInitial
+    CycleStore
+    CycleReread
+}
+
+@derive(Copy)
+priv struct KeyringConformModel {
+    bug_invalid_env_falls_through: bool = false
+    bug_corrupt_overwrites: bool = false
+    bug_dup_returns_candidate: bool = false
+    bug_wrong_platform_backend: bool = false
+}
+
+priv fn make_key_bytes(tag: u8) -> [u8; 32] {
+    let k: [u8; 32] = [tag; 32]
+    k
+}
+
+priv fn classify_key(k: Option<[u8; 32]>) -> KeyIdentity {
+    match k {
+        .None => .None
+        .Some(bytes) => {
+            if bytes[0] == 0x11u8 { .Env }
+            else if bytes[0] == 0x22u8 { .Existing }
+            else if bytes[0] == 0x33u8 { .Candidate }
+            else if bytes[0] == 0x44u8 { .RacedWinner }
+            else { .None }
+        }
+    }
+}
+
+priv fn classify_backend(b: str) -> BackendTag {
+    if b == "env" { .Env }
+    else if b == "secret-tool" { .LinuxBackend }
+    else if b == "macos-keychain" { .MacBackend }
+    else if b == "corrupt" { .Corrupt }
+    else { .None }
+}
+
+priv fn to_lookup_outcome(kind: LookupKind, key_tag: u8) -> LookupOutcome {
+    match kind {
+        .Found => .Found(make_key_bytes(key_tag))
+        .Missing => .Missing
+        .Corrupt => .Corrupt
+        .Unavailable => .Unavailable
+    }
+}
+
+priv fn to_store_outcome(kind: StoreKind) -> StoreOutcome {
+    match kind {
+        .Stored => .Stored
+        .Duplicate => .Duplicate
+        .Failed => .Failed
+    }
+}
+
+priv fn eval_keyring_conform(
+    m: KeyringConformModel,
+    env: EnvKeyState,
+    target: TargetOsState,
+    initial: LookupKind,
+    store_res: StoreKind,
+    reread: LookupKind,
+) -> KeyringConformState {
+    let platform_tag = if m.bug_wrong_platform_backend {
+        if target is .MacOs { BackendTag.LinuxBackend } else { BackendTag.MacBackend }
+    } else {
+        if target is .MacOs { BackendTag.MacBackend } else { BackendTag.LinuxBackend }
+    }
+    let returned_key = KeyIdentity.None
+    let returned_backend = BackendTag.None
+    let writes: u8 = 0u8
+    let lookups: u8 = 0u8
+
+    match env {
+        .Valid => {
+            returned_key = .Env
+            returned_backend = .Env
+        }
+        .Invalid => {
+            if m.bug_invalid_env_falls_through && (initial is .Found) {
+                lookups = 1u8
+                returned_key = .Existing
+                returned_backend = platform_tag
+            }
+        }
+        .Unset => {
+            lookups = 1u8
+            match initial {
+                .Found => {
+                    returned_key = .Existing
+                    returned_backend = platform_tag
+                }
+                .Corrupt => {
+                    if m.bug_corrupt_overwrites {
+                        writes = 1u8
+                        returned_key = .Candidate
+                        returned_backend = platform_tag
+                    } else {
+                        returned_backend = .Corrupt
+                    }
+                }
+                .Unavailable => {
+                    returned_backend = .None
+                }
+                .Missing => {
+                    writes = 1u8
+                    match store_res {
+                        .Stored => {
+                            returned_key = .Candidate
+                            returned_backend = platform_tag
+                        }
+                        .Failed => {
+                            returned_backend = .None
+                        }
+                        .Duplicate => {
+                            lookups = 2u8
+                            match reread {
+                                .Found => {
+                                    returned_key = if m.bug_dup_returns_candidate { .Candidate } else { .RacedWinner }
+                                    returned_backend = platform_tag
+                                }
+                                .Corrupt => {
+                                    returned_backend = .Corrupt
+                                }
+                                .Missing | .Unavailable => {
+                                    returned_backend = .None
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    KeyringConformState { env, target, initial, store_res, reread, returned_key, returned_backend, writes, lookups }
+}
+
+impl verify.Named<KeyringConformAct> for KeyringConformModel {
+    fn action_name(_m: Self, a: KeyringConformAct) -> str {
+        match a {
+            .CycleEnv => "cycle_env"
+            .ToggleTarget => "toggle_target"
+            .CycleInitial => "cycle_initial"
+            .CycleStore => "cycle_store"
+            .CycleReread => "cycle_reread"
+        }
+    }
+}
+
+priv fn next_env(e: EnvKeyState) -> EnvKeyState {
+    match e { .Unset => .Valid, .Valid => .Invalid, .Invalid => .Unset }
+}
+
+priv fn next_lookup(l: LookupKind) -> LookupKind {
+    match l { .Found => .Missing, .Missing => .Corrupt, .Corrupt => .Unavailable, .Unavailable => .Found }
+}
+
+priv fn next_store(s: StoreKind) -> StoreKind {
+    match s { .Stored => .Duplicate, .Duplicate => .Failed, .Failed => .Stored }
+}
+
+impl verify.Model<KeyringConformState, KeyringConformAct> for KeyringConformModel {
+    fn init(m: Self, mut out: Vec<KeyringConformState>) {
+        out.push(eval_keyring_conform(m, .Unset, .MacOs, .Missing, .Stored, .Found))
+    }
+
+    fn actions(_m: Self, _s: KeyringConformState, mut out: Vec<KeyringConformAct>) {
+        out.push(.CycleEnv)
+        out.push(.ToggleTarget)
+        out.push(.CycleInitial)
+        out.push(.CycleStore)
+        out.push(.CycleReread)
+    }
+
+    fn step(m: Self, s: KeyringConformState, a: KeyringConformAct) -> Option<KeyringConformState> {
+        let (ne, nt, ni, ns, nr): (EnvKeyState, TargetOsState, LookupKind, StoreKind, LookupKind) = match a {
+            .CycleEnv => (next_env(s.env), s.target, s.initial, s.store_res, s.reread)
+            .ToggleTarget => (s.env, if s.target is .MacOs { TargetOsState.Linux } else { TargetOsState.MacOs }, s.initial, s.store_res, s.reread)
+            .CycleInitial => (s.env, s.target, next_lookup(s.initial), s.store_res, s.reread)
+            .CycleStore => (s.env, s.target, s.initial, next_store(s.store_res), s.reread)
+            .CycleReread => (s.env, s.target, s.initial, s.store_res, next_lookup(s.reread))
+        }
+        .Some(eval_keyring_conform(m, ne, nt, ni, ns, nr))
+    }
+
+    fn check(_m: Self, s: KeyringConformState, mut broken: Vec<verify.FailureId>) {
+        if (s.env is .Invalid) && (!(s.returned_key is .None) || s.writes > 0u8 || s.lookups > 0u8) {
+            broken.push(verify.FailureId.invariant("fail_closed_invalid_env", .Custom("invalid_env_fell_through")))
+        }
+        if (s.env is .Unset) && (s.initial is .Found | .Corrupt | .Unavailable) && s.writes > 0u8 {
+            broken.push(verify.FailureId.invariant("never_overwrite_existing_or_error", .Custom("overwrote_protected_key")))
+        }
+        if (s.env is .Unset) && (s.initial is .Missing) && (s.store_res is .Duplicate) && (s.reread is .Found) && !(s.returned_key is .RacedWinner) {
+            broken.push(verify.FailureId.invariant("duplicate_race_returns_winner", .Custom("duplicate_returned_wrong_key")))
+        }
+        if (s.env is .Unset) && !(s.returned_key is .None) {
+            let expected_b = if s.target is .MacOs { BackendTag.MacBackend } else { BackendTag.LinuxBackend }
+            if s.returned_backend != expected_b {
+                broken.push(verify.FailureId.invariant("stable_platform_backend", .Custom("wrong_platform_backend")))
+            }
+        }
+    }
+}
+
+priv layer MockKeyringOps(
+    lookup_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    write_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    initial_lookup: LookupOutcome,
+    store_outcome: StoreOutcome,
+    reread_lookup: LookupOutcome,
+): KeyringOps {
+    fn lookup(_account: str) -> LookupOutcome {
+        let prev = lookup_calls.with { a => a.fetch_add(1u64, .SeqCst) }
+        if prev == 0u64 { initial_lookup } else { reread_lookup }
+    }
+    fn store(_account: str, _hex_key: str) -> StoreOutcome {
+        let _ = write_calls.with { a => a.fetch_add(1u64, .SeqCst) }
+        store_outcome
+    }
+    fn generate() -> Option<[u8; 32]> {
+        .Some(make_key_bytes(0x33u8))
+    }
+}
+
+@derive(Copy)
+priv struct KeyringConformSut {
+    env: EnvKeyState
+    target: TargetOsState
+    initial: LookupKind
+    store_res: StoreKind
+    reread: LookupKind
+    returned_key: KeyIdentity
+    returned_backend: BackendTag
+    writes: u8
+    lookups: u8
+}
+
+priv fn run_sut_eval(mut sut: KeyringConformSut) {
+    let env_opt: Option<str> = match sut.env {
+        .Unset => .None
+        .Valid => .Some(std.enc.hex_32(make_key_bytes(0x11u8)))
+        .Invalid => .Some("not-valid-64-hex")
+    }
+    let os_target: std.os.Os = if sut.target is .MacOs { .MacOs } else { .Linux }
+    let lookup_calls = std.sync.Shared.new_atomic(0u64)
+    let write_calls = std.sync.Shared.new_atomic(0u64)
+    let init_out = to_lookup_outcome(sut.initial, 0x22u8)
+    let st_out = to_store_outcome(sut.store_res)
+    let reread_out = to_lookup_outcome(sut.reread, 0x44u8)
+    let res = provide { MockKeyringOps(lookup_calls, write_calls, init_out, st_out, reread_out) } {
+        resolve_master_key(env_opt, os_target, "default")
+    }
+    sut.returned_key = classify_key(res.key)
+    sut.returned_backend = classify_backend(res.backend)
+    sut.writes = write_calls.with { a => a.load(.SeqCst) }.to_u8()
+    sut.lookups = lookup_calls.with { a => a.load(.SeqCst) }.to_u8()
+    std.sync.Shared.release_atomic(move lookup_calls)
+    std.sync.Shared.release_atomic(move write_calls)
+}
+
+impl verify.Sut<KeyringConformState, KeyringConformAct> for KeyringConformSut {
+    fn reset(mut sut: Self) {
+        sut.env = .Unset
+        sut.target = .MacOs
+        sut.initial = .Missing
+        sut.store_res = .Stored
+        sut.reread = .Found
+        run_sut_eval(mut sut)
+    }
+
+    fn apply(mut sut: Self, a: KeyringConformAct) fails { verify.Refused } {
+        match a {
+            .CycleEnv => { sut.env = next_env(sut.env) }
+            .ToggleTarget => { sut.target = if sut.target is .MacOs { .Linux } else { .MacOs } }
+            .CycleInitial => { sut.initial = next_lookup(sut.initial) }
+            .CycleStore => { sut.store_res = next_store(sut.store_res) }
+            .CycleReread => { sut.reread = next_lookup(sut.reread) }
+        }
+        run_sut_eval(mut sut)
+    }
+
+    fn observe(sut: Self) -> KeyringConformState {
+        KeyringConformState {
+            env: sut.env,
+            target: sut.target,
+            initial: sut.initial,
+            store_res: sut.store_res,
+            reread: sut.reread,
+            returned_key: sut.returned_key,
+            returned_backend: sut.returned_backend,
+            writes: sut.writes,
+            lookups: sut.lookups,
+        }
+    }
+}
+
+test "formal proof (production conformance): resolve_master_key obeys fail-closed env, no-overwrite, duplicate race winner, and stable platform backend" {
+    let sp = verify.spec<KeyringConformModel, KeyringConformState, KeyringConformAct>(KeyringConformModel {})
+    let space = sp.explore(.{ name: "keyring_resolution_conform", deadlock: false })
+    assert space.is_exhausted() && space.states_len() == 288
+
+    let sut = KeyringConformSut {
+        env: .Unset,
+        target: .MacOs,
+        initial: .Missing,
+        store_res: .Stored,
+        reread: .Found,
+        returned_key: .None,
+        returned_backend: .None,
+        writes: 0u8,
+        lookups: 0u8,
+    }
+    sp.conform(space, mut sut, .{ name: "keyring_production_sut" })
+
+    let m_env = verify.spec<KeyringConformModel, KeyringConformState, KeyringConformAct>(KeyringConformModel { bug_invalid_env_falls_through: true }).try_explore(.{ name: "mut_env" }).verdict
+    let m_ovr = verify.spec<KeyringConformModel, KeyringConformState, KeyringConformAct>(KeyringConformModel { bug_corrupt_overwrites: true }).try_explore(.{ name: "mut_ovr" }).verdict
+    let m_dup = verify.spec<KeyringConformModel, KeyringConformState, KeyringConformAct>(KeyringConformModel { bug_dup_returns_candidate: true }).try_explore(.{ name: "mut_dup" }).verdict
+    let m_plt = verify.spec<KeyringConformModel, KeyringConformState, KeyringConformAct>(KeyringConformModel { bug_wrong_platform_backend: true }).try_explore(.{ name: "mut_plt" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("invalid_env_falls_through", m_env, op: .Some("fail_closed_invalid_env"), kind: .Some(.Custom("invalid_env_fell_through"))),
+        verify.breaks("corrupt_overwrites", m_ovr, op: .Some("never_overwrite_existing_or_error"), kind: .Some(.Custom("overwrote_protected_key"))),
+        verify.breaks("duplicate_returns_candidate", m_dup, op: .Some("duplicate_race_returns_winner"), kind: .Some(.Custom("duplicate_returned_wrong_key"))),
+        verify.breaks("wrong_platform_backend", m_plt, op: .Some("stable_platform_backend"), kind: .Some(.Custom("wrong_platform_backend"))),
+    ])
+}

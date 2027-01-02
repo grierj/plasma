@@ -143,10 +143,16 @@ priv struct GithubLatestRelease {
     assets: Vec<GithubReleaseAsset> = []
 }
 
+/// Returns `true` only on platforms where atomic in-app binary replacement is supported (Linux).
+/// macOS `.app` bundles require whole-bundle replacement and must open the GitHub release page instead.
+pub fn can_self_install_for_target(target_os: std.os.Os) -> bool {
+    target_os is .Linux
+}
+
 /// Parses a `Location` redirect URL from `https://github.com/grierj/plasma/releases/latest`
 /// (e.g. `https://github.com/grierj/plasma/releases/tag/v0.4.0`) into a verified `ReleaseInfo`.
 /// Avoids the 60 req/hr unauthenticated `api.github.com` IP rate limit.
-pub fn parse_github_release_redirect(location: str) -> Option<ReleaseInfo> {
+priv fn parse_github_release_redirect_for(target_os: std.os.Os, location: str) -> Option<ReleaseInfo> {
     let t = location.trim()
     if !has_clean_url_chars(t) { return .None }
     let raw_tail: str = if t.starts_with(ALLOWED_RELEASE_TAG_PREFIX) {
@@ -169,6 +175,17 @@ pub fn parse_github_release_redirect(location: str) -> Option<ReleaseInfo> {
     }
     if parse_semver(tag_name).is_none() { return .None }
     let version = strip_leading_v(tag_name)
+    let release_url = "${ALLOWED_RELEASE_TAG_PREFIX}${tag_name}"
+    if !can_self_install_for_target(target_os) {
+        return .Some(ReleaseInfo {
+            version,
+            tag_name,
+            release_url,
+            tarball_url: "",
+            tarball_name: "",
+            checksums_url: "",
+        })
+    }
     let tarball_name = "plasma-v${version}-linux-x86_64.tar.gz"
     let tarball_url = "${ALLOWED_DOWNLOAD_PREFIX}${tag_name}/${tarball_name}"
     let checksums_url = "${ALLOWED_DOWNLOAD_PREFIX}${tag_name}/SHA256SUMS"
@@ -177,16 +194,21 @@ pub fn parse_github_release_redirect(location: str) -> Option<ReleaseInfo> {
     }
     .Some(ReleaseInfo {
         version,
-        tag_name: tag_name.clone(),
-        release_url: "${ALLOWED_RELEASE_TAG_PREFIX}${tag_name}",
+        tag_name,
+        release_url,
         tarball_url,
         tarball_name,
         checksums_url,
     })
 }
 
-/// Parses a GitHub `/releases/latest` JSON payload into a verified `ReleaseInfo`.
-pub fn parse_github_release_json(body: str) -> Option<ReleaseInfo> {
+/// Parses a `Location` redirect URL for the current target OS (Linux self-install or release-page notice).
+pub fn parse_github_release_redirect(location: str) -> Option<ReleaseInfo> {
+    parse_github_release_redirect_for(.Linux, location)
+}
+
+/// Parses a GitHub `/releases/latest` JSON payload into a verified `ReleaseInfo` for `target_os`.
+priv fn parse_github_release_json_for(target_os: std.os.Os, body: str) -> Option<ReleaseInfo> {
     let doc = (try std.json.decode<GithubLatestRelease>(body)).ok()?
     let tag_name = doc.tag_name
     if parse_semver(tag_name).is_none() { return .None }
@@ -196,6 +218,16 @@ pub fn parse_github_release_json(body: str) -> Option<ReleaseInfo> {
         raw_html
     } else {
         "https://github.com/grierj/plasma/releases/tag/${tag_name}"
+    }
+    if !can_self_install_for_target(target_os) {
+        return .Some(ReleaseInfo {
+            version,
+            tag_name,
+            release_url,
+            tarball_url: "",
+            tarball_name: "",
+            checksums_url: "",
+        })
     }
 
     let tarball_url = ""
@@ -222,6 +254,11 @@ pub fn parse_github_release_json(body: str) -> Option<ReleaseInfo> {
         tarball_name,
         checksums_url,
     })
+}
+
+/// Parses a GitHub `/releases/latest` JSON payload into a verified Linux `ReleaseInfo`.
+pub fn parse_github_release_json(body: str) -> Option<ReleaseInfo> {
+    parse_github_release_json_for(.Linux, body)
 }
 
 priv fn is_hex_64(s: str) -> bool {
@@ -307,8 +344,10 @@ priv fn parent_dir_of(path: str) -> str {
     if p.is_empty() { "." } else { p }
 }
 
-/// Probes whether the current executable's directory is user-writable for atomic self-updates.
-pub fn can_self_install_path(exec_path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+/// Probes whether `exec_path` supports atomic self-updates on `target_os`.
+/// Always returns `false` on macOS/non-Linux so a `.app` bundle can never be overwritten by a Linux ELF binary.
+pub fn can_self_install_path_for(target_os: std.os.Os, exec_path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !can_self_install_for_target(target_os) { return false }
     let clean = exec_path.trim()
     if clean.is_empty() || !clean.starts_with("/") { return false }
     let dir = parent_dir_of(clean)
@@ -324,6 +363,11 @@ pub fn can_self_install_path(exec_path: str) -> bool needs { std.sys.Fs, std.sys
         let _ = try std.sys.Fs.remove(probe)
     }
     wrote
+}
+
+/// Probes whether the current executable's directory is user-writable for atomic self-updates.
+pub fn can_self_install_path(exec_path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    can_self_install_path_for(std.os.target(), exec_path)
 }
 
 priv fn http_get_github(
@@ -375,7 +419,7 @@ priv fn http_get_github(
     fail BridgeError { message: "Too many redirects while fetching release" }
 }
 
-priv fn check_github_latest_via_redirect() -> Option<ReleaseInfo> needs { http.Client } {
+priv fn check_github_latest_via_redirect(target_os: std.os.Os) -> Option<ReleaseInfo> needs { http.Client } {
     let req = http.ClientRequest.new(.Get, GITHUB_LATEST_RELEASE_WEB_URL)
     req.timeout = http.ClientTimeout { connect_ms: 10000, headers_ms: 15000, total_ms: 15000, idle_ms: 15000 }
     req.max_response_bytes = 64 * 1024
@@ -383,7 +427,10 @@ priv fn check_github_latest_via_redirect() -> Option<ReleaseInfo> needs { http.C
     let res = (try http.Client.execute(req)).ok()?
     if res.status == 301 || res.status == 302 || res.status == 303 || res.status == 307 || res.status == 308 {
         let loc = res.headers.get("location")?
-        return parse_github_release_redirect(loc)
+        if target_os is .Linux {
+            return parse_github_release_redirect(loc)
+        }
+        return parse_github_release_redirect_for(target_os, loc)
     }
     .None
 }
@@ -402,13 +449,18 @@ priv fn verify_release_has_linux_asset(info: ReleaseInfo) -> bool needs { http.C
 /// Primary path probes `https://github.com/grierj/plasma/releases/latest` (302 Location redirect)
 /// to avoid the 60 req/hr unauthenticated `api.github.com` IP rate limit, falling back to
 /// `api.github.com` JSON only if the redirect probe does not resolve.
+/// On macOS/non-Linux, always returns `can_self_install: false` so users are directed to the release page.
 pub fn check_github_latest_release(current_version: str, exec_path: str) -> UpdateEvent needs { http.Client, std.sys.Fs, std.sys.Process } {
-    if check_github_latest_via_redirect() is .Some(info) {
+    let target_os = std.os.target()
+    if check_github_latest_via_redirect(target_os) is .Some(info) {
         if !is_newer_version(info.version, current_version) {
             return .UpToDate { checked_version: info.version }
         }
-        if verify_release_has_linux_asset(info.clone()) {
-            let writable = can_self_install_path(exec_path)
+        if !can_self_install_for_target(target_os) {
+            return .Available { info, can_self_install: false }
+        }
+        if verify_release_has_linux_asset(info) {
+            let writable = can_self_install_path_for(target_os, exec_path)
             return .Available { info, can_self_install: writable }
         }
         return .Failed { message: "No Linux x86_64 release asset found for v${info.version}" }
@@ -426,11 +478,16 @@ pub fn check_github_latest_release(current_version: str, exec_path: str) -> Upda
     let body = std.text.from_utf8(bytes) catch {
         std.Malformed { .. } => return .Failed { message: "Invalid UTF-8 in GitHub release response" }
     }
-    let .Some(info) = parse_github_release_json(body) else {
-        return .Failed { message: "No Linux x86_64 release asset found" }
+    let parsed_info = if target_os is .Linux {
+        parse_github_release_json(body)
+    } else {
+        parse_github_release_json_for(target_os, body)
+    }
+    let .Some(info) = parsed_info else {
+        return .Failed { message: "No compatible release asset found" }
     }
     if is_newer_version(info.version, current_version) {
-        let writable = can_self_install_path(exec_path)
+        let writable = can_self_install_path_for(target_os, exec_path)
         .Available { info, can_self_install: writable }
     } else {
         .UpToDate { checked_version: info.version }
@@ -474,18 +531,23 @@ priv fn install_binary_atomic(src_path: str, dest_path: str, pid: u32) -> bool n
 }
 
 /// Downloads, SHA-256 verifies, extracts, and atomically installs `info` over `exec_path`.
-pub fn download_and_install_release(
+/// Refuses non-Linux targets unconditionally so macOS `.app` bundles cannot be replaced by a Linux binary.
+pub fn download_and_install_release_for(
+    target_os: std.os.Os,
     info: ReleaseInfo,
     exec_path: str,
     data_dir: str,
 ) -> str needs { http.Client, std.sys.Fs, std.sys.Process } fails { BridgeError } {
+    if !can_self_install_for_target(target_os) {
+        fail BridgeError { message: "In-app self-update is only supported on Linux; open the release page to download the latest build" }
+    }
     if !is_newer_version(info.version, APP_VERSION) {
         fail BridgeError { message: "Release v${info.version} is not newer than installed v${APP_VERSION}" }
     }
     if !is_trusted_download_url(info.tarball_url) || !is_trusted_download_url(info.checksums_url) {
         fail BridgeError { message: "Untrusted release download URL" }
     }
-    if !can_self_install_path(exec_path) {
+    if !can_self_install_path_for(target_os, exec_path) {
         fail BridgeError { message: "Install directory is not writable; open the release page to update manually" }
     }
 
@@ -550,6 +612,14 @@ pub fn download_and_install_release(
     }
 
     info.version.clone()
+}
+
+pub fn download_and_install_release(
+    info: ReleaseInfo,
+    exec_path: str,
+    data_dir: str,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Process } fails { BridgeError } {
+    download_and_install_release_for(std.os.target(), info, exec_path, data_dir)?
 }
 
 /// Spawns a detached relaunch of `exec_path` after a short 0.3s delay so the current instance can exit cleanly.

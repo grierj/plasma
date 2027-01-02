@@ -13,8 +13,61 @@ priv enum LookupOutcome {
     Corrupt
 }
 
+@derive(Copy, Eq, Show)
+priv enum StoreOutcome {
+    Stored
+    Duplicate
+    Failed
+}
+
+priv service KeyringOps {
+    fn lookup(account: str) -> LookupOutcome
+    fn store(account: str, hex_key: str) -> StoreOutcome
+    fn generate() -> Option<[u8; 32]>
+}
+
 priv const KEYRING_ENV_VAR: str = "PLASMA_KEYRING_KEY_HEX"
 priv const SECRET_TOOL_TIMEOUT_NS: u64 = 5_000_000_000
+priv const MACOS_KEYCHAIN_ERR_NOT_FOUND: u8 = 44u8
+priv const MACOS_KEYCHAIN_ERR_DUPLICATE: u8 = 45u8
+
+/// Validates a keyring account name for safe passing to `security -i` stdin (no whitespace,
+/// quotes, backslashes, control characters, or leading `-`).
+pub fn is_safe_keychain_account(account: str) -> bool {
+    let n = account.len()
+    if n == 0u64 || n > 128u64 || account.byte(0u64) == '-' {
+        return false
+    }
+    for i in 0u64..n {
+        let b = account.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == ':'
+            || b == '@'
+            || b == '/'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Formats a single non-overwriting `security -i` stdin command line so the 32-byte master key
+/// never appears in process `argv` (`ps aux`). Omits `-U` to prevent TOCTOU clobbering.
+pub fn format_macos_keychain_store_cmd(account: str, hex_key: str) -> Option<str> {
+    if !is_safe_keychain_account(account) {
+        return .None
+    }
+    if parse_hex_key(hex_key).is_none() {
+        return .None
+    }
+    let clean_hex = hex_key.trim()
+    .Some("add-generic-password -s plasma -a $account -w $clean_hex\n")
+}
 
 pub fn parse_hex_key(hex: str) -> Option<[u8; 32]> {
     let trimmed = hex.trim()
@@ -68,7 +121,6 @@ priv fn secret_tool_lookup(account: str) -> LookupOutcome needs { std.sys.Proces
 }
 
 priv fn secret_tool_store(account: str, hex_key: str) -> bool needs { std.sys.Process } {
-    std.sys.Process.ignore_sigpipe()
     let cmd = std.sys.command("secret-tool")
     std.sys.arg(mut cmd, "store")
     std.sys.arg(mut cmd, "--label=Plasma Keyring")
@@ -97,6 +149,76 @@ priv fn secret_tool_store(account: str, hex_key: str) -> bool needs { std.sys.Pr
     }
 }
 
+priv fn macos_keychain_lookup(account: str) -> LookupOutcome needs { std.sys.Process } {
+    if !is_safe_keychain_account(account) {
+        return .Unavailable
+    }
+    let cmd = std.sys.command("/usr/bin/security")
+    std.sys.arg(mut cmd, "find-generic-password")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, "plasma")
+    std.sys.arg(mut cmd, "-a")
+    std.sys.arg(mut cmd, account)
+    std.sys.arg(mut cmd, "-w")
+    std.sys.timeout(mut cmd, SECRET_TOOL_TIMEOUT_NS)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Unavailable
+    }
+    if out.timed_out {
+        return .Unavailable
+    }
+    if !exit_is_zero(out.status) {
+        if exit_code(out.status) == .Some(MACOS_KEYCHAIN_ERR_NOT_FOUND) {
+            return .Missing
+        }
+        return .Unavailable
+    }
+    // Exit 0 means a matching Keychain item exists; empty or non-64-hex output is corrupt (never Missing).
+    if parse_hex_key(out.stdout) is .Some(k) {
+        .Found(k)
+    } else {
+        .Corrupt
+    }
+}
+
+priv fn macos_keychain_store(account: str, hex_key: str) -> StoreOutcome needs { std.sys.Process } {
+    let .Some(line) = format_macos_keychain_store_cmd(account, hex_key) else {
+        return .Failed
+    }
+    let cmd = std.sys.command("/usr/bin/security")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.timeout(mut cmd, SECRET_TOOL_TIMEOUT_NS)
+    try {
+        let child = std.sys.spawn_stdin(cmd)?
+        let payload = std.bytes.of_str(line)
+        let write_ok = try {
+            child.write_all(payload.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !write_ok {
+            std.sys.PipeChild.abort(move child)
+            return .Failed
+        }
+        let out = std.sys.PipeChild.close(move child)?
+        if out.timed_out {
+            return .Failed
+        }
+        if exit_is_zero(out.status) && out.stderr.trim().is_empty() {
+            return .Stored
+        }
+        if exit_code(out.status) == .Some(MACOS_KEYCHAIN_ERR_DUPLICATE) {
+            return .Duplicate
+        }
+        .Failed
+    } catch {
+        std.sys.IoError { .. } => .Failed
+    }
+}
+
 priv fn generate_master_key() -> Option<[u8; 32]> needs { std.sys.Random } {
     let raw = try {
         std.sys.Random.bytes(32)?
@@ -113,51 +235,111 @@ priv fn generate_master_key() -> Option<[u8; 32]> needs { std.sys.Random } {
     .Some(key)
 }
 
-/// Read-only keyring probe (never creates or overwrites a master key; safe for diagnostics).
-pub fn lookup_master_key_readonly(profile: str) -> KeyringResult needs { std.sys.Env, std.sys.Process } {
+priv layer LiveKeyringOps(target_os: std.os.Os): KeyringOps needs { std.sys.Process, std.sys.Random } {
+    fn lookup(account: str) -> LookupOutcome {
+        if target_os is .MacOs {
+            macos_keychain_lookup(account)
+        } else {
+            secret_tool_lookup(account)
+        }
+    }
+    fn store(account: str, hex_key: str) -> StoreOutcome {
+        if target_os is .MacOs {
+            macos_keychain_store(account, hex_key)
+        } else if secret_tool_store(account, hex_key) {
+            .Stored
+        } else {
+            .Failed
+        }
+    }
+    fn generate() -> Option<[u8; 32]> {
+        generate_master_key()
+    }
+}
+
+priv fn backend_name_for(target_os: std.os.Os) -> str {
+    if target_os is .MacOs { "macos-keychain" } else { "secret-tool" }
+}
+
+priv fn backend_empty_name_for(target_os: std.os.Os) -> str {
+    if target_os is .MacOs { "macos-keychain-empty" } else { "secret-tool-empty" }
+}
+
+priv fn normalize_account(profile: str) -> str {
+    let trimmed = profile.trim()
+    if trimmed.is_empty() { "default" } else { trimmed }
+}
+
+/// Core production state machine for resolving or creating a master key (shared by live execution
+/// and `verify.Sut` conformance verification).
+priv fn resolve_master_key(env_val: Option<str>, target_os: std.os.Os, profile: str) -> KeyringResult needs { KeyringOps } {
+    if env_val is .Some(raw_hex) {
+        if parse_hex_key(raw_hex) is .Some(bytes) {
+            return KeyringResult { key: .Some(bytes), backend: "env" }
+        }
+        // Reject malformed env override explicitly instead of falling through and mutating the keyring.
+        return KeyringResult { key: .None, backend: "none" }
+    }
+    let account = normalize_account(profile)
+    let backend = backend_name_for(target_os)
+    match KeyringOps.lookup(account) {
+        .Found(existing) => return KeyringResult { key: .Some(existing), backend }
+        .Corrupt => return KeyringResult { key: .None, backend: "corrupt" }
+        .Unavailable => return KeyringResult { key: .None, backend: "none" }
+        .Missing => {}
+    }
+    let .Some(fresh) = KeyringOps.generate() else {
+        return KeyringResult { key: .None, backend: "none" }
+    }
+    let hex_key = std.enc.hex_32(fresh)
+    match KeyringOps.store(account, hex_key) {
+        .Stored => KeyringResult { key: .Some(fresh), backend }
+        .Duplicate => {
+            // Concurrent Plasma instance raced and created the item first: read it back without clobbering.
+            match KeyringOps.lookup(account) {
+                .Found(raced) => KeyringResult { key: .Some(raced), backend }
+                .Corrupt => KeyringResult { key: .None, backend: "corrupt" }
+                .Missing | .Unavailable => KeyringResult { key: .None, backend: "none" }
+            }
+        }
+        .Failed => KeyringResult { key: .None, backend: "none" }
+    }
+}
+
+priv fn lookup_master_key_readonly_for(target_os: std.os.Os, profile: str) -> KeyringResult needs { std.sys.Env, std.sys.Process } {
     if std.sys.Env.var(KEYRING_ENV_VAR) is .Some(raw_hex) {
         if parse_hex_key(raw_hex) is .Some(bytes) {
             return KeyringResult { key: .Some(bytes), backend: "env" }
         }
         return KeyringResult { key: .None, backend: "env-invalid" }
     }
-    let account = {
-        let trimmed = profile.trim()
-        if trimmed.is_empty() { "default" } else { trimmed }
+    let account = normalize_account(profile)
+    let outcome = if target_os is .MacOs {
+        macos_keychain_lookup(account)
+    } else {
+        secret_tool_lookup(account)
     }
-    match secret_tool_lookup(account) {
-        .Found(existing) => KeyringResult { key: .Some(existing), backend: "secret-tool" }
-        .Missing => KeyringResult { key: .None, backend: "secret-tool-empty" }
-        .Unavailable => KeyringResult { key: .None, backend: "unavailable" }
+    match outcome {
+        .Found(existing) => KeyringResult { key: .Some(existing), backend: backend_name_for(target_os) }
+        .Missing => KeyringResult { key: .None, backend: backend_empty_name_for(target_os) }
         .Corrupt => KeyringResult { key: .None, backend: "corrupt" }
+        .Unavailable => KeyringResult { key: .None, backend: "unavailable" }
+    }
+}
+
+/// Read-only keyring probe (never creates or overwrites a master key; safe for diagnostics).
+pub fn lookup_master_key_readonly(profile: str) -> KeyringResult needs { std.sys.Env, std.sys.Process } {
+    lookup_master_key_readonly_for(std.os.target(), profile)
+}
+
+priv fn load_or_create_master_key_for(target_os: std.os.Os, profile: str) -> KeyringResult needs { std.sys.Env, std.sys.Process, std.sys.Random } {
+    let env_val = std.sys.Env.var(KEYRING_ENV_VAR)
+    provide { LiveKeyringOps(target_os) } {
+        resolve_master_key(env_val, target_os, profile)
     }
 }
 
 /// Loads an existing master key or creates a fresh one ONLY when confirmed missing (never overwrites on transient error/corrupt).
 pub fn load_or_create_master_key(profile: str) -> KeyringResult needs { std.sys.Env, std.sys.Process, std.sys.Random } {
-    if std.sys.Env.var(KEYRING_ENV_VAR) is .Some(raw_hex) {
-        if parse_hex_key(raw_hex) is .Some(bytes) {
-            return KeyringResult { key: .Some(bytes), backend: "env" }
-        }
-        // Reject malformed env override explicitly instead of falling through and mutating secret-tool.
-        return KeyringResult { key: .None, backend: "none" }
-    }
-    let account = {
-        let trimmed = profile.trim()
-        if trimmed.is_empty() { "default" } else { trimmed }
-    }
-    match secret_tool_lookup(account) {
-        .Found(existing) => return KeyringResult { key: .Some(existing), backend: "secret-tool" }
-        .Unavailable => return KeyringResult { key: .None, backend: "none" }
-        .Corrupt => return KeyringResult { key: .None, backend: "corrupt" }
-        .Missing => {}
-    }
-    let .Some(fresh) = generate_master_key() else {
-        return KeyringResult { key: .None, backend: "none" }
-    }
-    let hex_key = std.enc.hex_32(fresh)
-    if secret_tool_store(account, hex_key) {
-        return KeyringResult { key: .Some(fresh), backend: "secret-tool" }
-    }
-    KeyringResult { key: .None, backend: "none" }
+    load_or_create_master_key_for(std.os.target(), profile)
 }

@@ -19,7 +19,7 @@ Commands:
   --xcode          Invoked automatically by Xcode's "Build Blood iOS Static Library" build phase
 
 Environment overrides:
-  BLOOD_BIN        Path to Blood 0.0.28 binary (default: `blood` on PATH)
+  BLOOD_BIN        Path to Blood 0.0.30 binary (default: `blood` on PATH)
   BLOOD_PROFILE    `--dev` or `--release` (default: `--dev` for Debug, `--release` for Release)
   SIM_DEVICE       Simulator device name for `run-sim` (default: first available iPhone)
 EOF
@@ -28,7 +28,7 @@ EOF
 require_blood() {
     BLOOD_BIN="${BLOOD_BIN:-$(command -v blood || true)}"
     if [ -z "$BLOOD_BIN" ] || [ ! -x "$BLOOD_BIN" ]; then
-        echo "error: blood 0.0.28 not found on PATH (set BLOOD_BIN or install to ~/.local/bin/blood)" >&2
+        echo "error: blood 0.0.30 not found on PATH (set BLOOD_BIN or install to ~/.local/bin/blood)" >&2
         exit 1
     fi
 }

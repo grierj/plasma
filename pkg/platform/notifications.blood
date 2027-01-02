@@ -54,11 +54,63 @@ pub fn format_notification(req: NotificationRequest) -> (str, str)
     (title, body)
 }
 
-pub fn send_notification(req: NotificationRequest) -> bool needs { std.sys.Process } {
+priv fn push_applescript_escaped(mut out: std.bytes.Bytes, text: str) {
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b < 32u8 || b == 127u8 {
+            continue
+        }
+        if b == '\\' || b == '"' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+}
+
+/// Builds a single-line AppleScript `display notification` command delivered over stdin to
+/// `/usr/bin/osascript` so notification content never appears in process `argv` (`ps`).
+pub fn format_macos_notification_script(title: str, body: str) -> str {
+    let clean_title = sanitize_single_line(title)
+    let clean_body = sanitize_single_line(body)
+    let out = std.bytes.Bytes.new()
+    out.push_str("display notification \"")
+    push_applescript_escaped(mut out, clean_body)
+    out.push_str("\" with title \"")
+    push_applescript_escaped(mut out, clean_title)
+    out.push_str("\"\n")
+    out.into_str_lossy()
+}
+
+priv fn send_notification_for(target_os: std.os.Os, req: NotificationRequest) -> bool needs { std.sys.Process } {
     if !should_notify(req.push_level, req.is_mention) {
         return false
     }
     let (title, body) = format_notification(req)
+    if target_os is .MacOs {
+        // macOS: stream escaped AppleScript over stdin to `/usr/bin/osascript` (zero argv exposure,
+        // no PATH lookup, scoped SIGPIPE guard handled automatically by `spawn_stdin`).
+        let script = format_macos_notification_script(title, body)
+        let mac_cmd = std.sys.command("/usr/bin/osascript")
+        std.sys.timeout(mut mac_cmd, NOTIFY_SEND_TIMEOUT_NS)
+        return try {
+            let child = std.sys.spawn_stdin(mac_cmd)?
+            let payload = std.bytes.of_str(script)
+            let write_ok = try {
+                child.write_all(payload.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !write_ok {
+                std.sys.PipeChild.abort(move child)
+                return false
+            }
+            let out = std.sys.PipeChild.close(move child)?
+            !out.timed_out && exit_is_zero(out.status)
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
     let cmd = std.sys.command("notify-send")
     std.sys.arg(mut cmd, "--app-name=Plasma")
     std.sys.arg(mut cmd, "--")
@@ -71,4 +123,8 @@ pub fn send_notification(req: NotificationRequest) -> bool needs { std.sys.Proce
         std.sys.IoError { .. } => return false
     }
     !out.timed_out && exit_is_zero(out.status)
+}
+
+pub fn send_notification(req: NotificationRequest) -> bool needs { std.sys.Process } {
+    send_notification_for(std.os.target(), req)
 }

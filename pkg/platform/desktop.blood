@@ -105,12 +105,18 @@ pub fn is_http_url(url: str) -> bool {
     host_first != '/' && host_first != '?' && host_first != '#'
 }
 
-pub fn open_external(target: str) -> bool needs { std.sys.Process } {
+priv fn open_external_for(target_os: std.os.Os, target: str) -> bool needs { std.sys.Process } {
     let trimmed = target.trim()
     if !is_valid_external_target(trimmed) {
         return false
     }
-    let cmd = std.sys.command("xdg-open")
+    let cmd = if target_os is .MacOs {
+        // macOS: invoke system `/usr/bin/open` directly (never PATH lookup; `is_valid_external_target` rejects leading `-`).
+        std.sys.command("/usr/bin/open")
+    } else {
+        // Linux / BSD: invoke `xdg-open` only (never fall back to `open`, which may be OpenVT on Linux).
+        std.sys.command("xdg-open")
+    }
     std.sys.arg(mut cmd, trimmed)
     std.sys.timeout(mut cmd, OPEN_EXTERNAL_TIMEOUT_NS)
     let out = try {
@@ -121,9 +127,17 @@ pub fn open_external(target: str) -> bool needs { std.sys.Process } {
     !out.timed_out && exit_is_zero(out.status)
 }
 
-pub fn open_external_url(url: str) -> bool needs { std.sys.Process } {
+pub fn open_external(target: str) -> bool needs { std.sys.Process } {
+    open_external_for(std.os.target(), target)
+}
+
+priv fn open_external_url_for(target_os: std.os.Os, url: str) -> bool needs { std.sys.Process } {
     if !is_http_url(url) {
         return false
     }
-    open_external(url.trim())
+    open_external_for(target_os, url.trim())
+}
+
+pub fn open_external_url(url: str) -> bool needs { std.sys.Process } {
+    open_external_url_for(std.os.target(), url)
 }

@@ -699,3 +699,61 @@ test "formal proof (production conformance): 10-minute event reminder engine not
         verify.breaks("notify_duplicate", m_dup, op: .Some("once_only"), kind: .Some(.Custom("duplicate_event_reminder"))),
     ])
 }
+
+priv layer RefusingHttpClient(calls: std.sync.Shared<std.sync.Atomic<u64>>): http.Client {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let _ = calls.with { a => a.fetch_add(1u64, .SeqCst) }
+        fail http.invalid_body_handle_error(.Get, req.url, "unexpected http open")
+    }
+    fn read_body(mut _handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let _ = calls.with { a => a.fetch_add(1u64, .SeqCst) }
+        fail http.invalid_body_handle_error(.Get, "", "unexpected read_body")
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let cap = http.next_client_issuer()
+        let _ = http.BodyHandle.unpack(cap, move handle)
+    }
+    fn execute_all(_reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = calls.with { a => a.fetch_add(1u64, .SeqCst) }
+        []
+    }
+}
+
+test "updater never self-installs Linux ELF over macOS bundle and offers release page instead" {
+    assert can_self_install_for_target(.Linux)
+    assert !can_self_install_for_target(.MacOs)
+
+    let redir_mac = parse_github_release_redirect_for(.MacOs, "https://github.com/grierj/plasma/releases/tag/v9.9.9")
+    assert redir_mac is .Some(info) && info.version == "9.9.9" && info.tarball_url.is_empty() && info.release_url == "https://github.com/grierj/plasma/releases/tag/v9.9.9"
+
+    let json_body = r#"{"tag_name":"v9.9.9","html_url":"https://github.com/grierj/plasma/releases/tag/v9.9.9","assets":[]}"#
+    let json_mac = parse_github_release_json_for(.MacOs, json_body)
+    assert json_mac is .Some(jinfo) && jinfo.version == "9.9.9" && jinfo.tarball_url.is_empty() && jinfo.release_url == "https://github.com/grierj/plasma/releases/tag/v9.9.9"
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_upd_mac_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let fake_bin = td.join("plasma")?
+        assert can_self_install_path_for(.Linux, fake_bin)
+        assert !can_self_install_path_for(.MacOs, fake_bin)
+
+        // Even with a valid newer Linux tarball URL and writable directory, macOS install MUST fail closed
+        // BEFORE making any HTTP request (verified by RefusingHttpClient).
+        let fake_info = ReleaseInfo {
+            version: "9.9.9",
+            tag_name: "v9.9.9",
+            release_url: "https://github.com/grierj/plasma/releases/tag/v9.9.9",
+            tarball_url: "https://github.com/grierj/plasma/releases/download/v9.9.9/plasma-v9.9.9-linux-x86_64.tar.gz",
+            tarball_name: "plasma-v9.9.9-linux-x86_64.tar.gz",
+            checksums_url: "https://github.com/grierj/plasma/releases/download/v9.9.9/SHA256SUMS",
+        }
+        let http_calls = std.sync.Shared.new_atomic(0u64)
+        provide { RefusingHttpClient(http_calls) } {
+            let err_res = try download_and_install_release_for(.MacOs, fake_info, fake_bin, td.path())
+            assert err_res.is_err()
+        }
+        let total_calls = http_calls.with { a => a.load(.SeqCst) }
+        std.sync.Shared.release_atomic(move http_calls)
+        assert total_calls == 0u64
+    }
+}

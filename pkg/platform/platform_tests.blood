@@ -56,7 +56,9 @@ test "load_or_create_master_key uses PLASMA_KEYRING_KEY_HEX when valid" {
 test "load_or_create_master_key falls back gracefully when env is unset or invalid" {
     provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
         let res = load_or_create_master_key("bob")
-        assert res.backend == "none"
+        // Under std.sys.Process.Test (exit 0 + empty stdout): Linux sees Missing -> store fails ("none");
+        // macOS treats exit 0 + empty stdout as an existing empty/corrupt Keychain item ("corrupt").
+        assert res.backend == "none" || res.backend == "corrupt"
         assert res.key.is_none()
 
         std.sys.Env.Test.set("PLASMA_KEYRING_KEY_HEX", "not-valid-hex")
@@ -129,7 +131,10 @@ test "send_notification respects PushLevel and does not crash under test process
             push_level: .MentionsOnly
             is_mention: true
         }
-        assert send_notification(allowed)
+        assert send_notification_for(.Linux, allowed)
+        // macOS delivers notifications over stdin to `/usr/bin/osascript` (no argv leak), so under
+        // `Process.Test` (which rejects `spawn_stdin`) it fails cleanly without crashing.
+        assert !send_notification_for(.MacOs, allowed)
     }
 }
 
@@ -318,8 +323,10 @@ test "collect_diagnostics formats fields cleanly and redacts home directory" {
 
 test "lookup_master_key_readonly never creates a key when backend is empty or unavailable" {
     provide { std.sys.Env.Test, std.sys.Process.Test } {
-        let res = lookup_master_key_readonly("default")
-        assert res.key.is_none() && (res.backend == "secret-tool-empty" || res.backend == "none")
+        let res_linux = lookup_master_key_readonly_for(.Linux, "default")
+        assert res_linux.key.is_none() && res_linux.backend == "secret-tool-empty"
+        let res_mac = lookup_master_key_readonly_for(.MacOs, "default")
+        assert res_mac.key.is_none() && res_mac.backend == "corrupt"
     }
 }
 
@@ -431,4 +438,152 @@ test "load_system_theme_colors loads Omarchy colors.toml from XDG_CONFIG_HOME an
             assert load_system_theme_colors().is_none()
         }
     }
+}
+
+priv layer StrictMacProcess(keychain_mode: str, bad_calls: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        // Strict macOS isolation: must ONLY invoke absolute /usr/bin/* macOS tools (never Linux tools or bare PATH names).
+        if cmd.program == "/usr/bin/open" {
+            if cmd.args.len() == 1u64 && cmd.args[0].starts_with("https://") {
+                return std.sys.Output { status: .Code { code: 0u8 }, stdout: "", stderr: "", timed_out: false }
+            }
+            return std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "bad arg", timed_out: false }
+        }
+        if cmd.program == "/usr/bin/osascript" {
+            if cmd.args.len() == 2u64 && cmd.args[0] == "-e" && cmd.args[1].contains("choose file") {
+                return std.sys.Output { status: .Code { code: 0u8 }, stdout: "/Users/alice/My Photos/shot 1.png\n", stderr: "", timed_out: false }
+            }
+            return std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "unexpected osascript", timed_out: false }
+        }
+        if cmd.program == "/usr/bin/security" {
+            if cmd.args.len() == 6u64 && cmd.args[0] == "find-generic-password" && cmd.args[5] == "-w" {
+                if keychain_mode == "found" {
+                    return std.sys.Output {
+                        status: .Code { code: 0u8 },
+                        stdout: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+                        stderr: "",
+                        timed_out: false,
+                    }
+                }
+                if keychain_mode == "missing" {
+                    return std.sys.Output { status: .Code { code: 44u8 }, stdout: "", stderr: "could not be found", timed_out: false }
+                }
+                if keychain_mode == "empty_exit0" {
+                    return std.sys.Output { status: .Code { code: 0u8 }, stdout: "\n", stderr: "", timed_out: false }
+                }
+                if keychain_mode == "corrupt" {
+                    return std.sys.Output { status: .Code { code: 0u8 }, stdout: "not-a-valid-hex-key\n", stderr: "", timed_out: false }
+                }
+                return std.sys.Output { status: .Code { code: 36u8 }, stdout: "", stderr: "keychain locked", timed_out: false }
+            }
+            return std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "unexpected security", timed_out: false }
+        }
+        if cmd.program == "/usr/bin/defaults" {
+            return std.sys.Output { status: .Code { code: 0u8 }, stdout: "Dark\n", stderr: "", timed_out: false }
+        }
+        let _ = bad_calls.with { a => a.fetch_add(1u64, .SeqCst) }
+        fail std.sys.io(.NotFound, cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "self") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv layer StrictLinuxAbsentProcess(bad_calls: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        // Strict Linux isolation: missing Linux tools must NEVER fall back to macOS commands (`open`, `/usr/bin/open`, `osascript`, `security`, `defaults`).
+        if cmd.program == "open"
+            || cmd.program == "/usr/bin/open"
+            || cmd.program == "osascript"
+            || cmd.program == "/usr/bin/osascript"
+            || cmd.program == "security"
+            || cmd.program == "/usr/bin/security"
+            || cmd.program == "defaults"
+            || cmd.program == "/usr/bin/defaults"
+        {
+            let _ = bad_calls.with { a => a.fetch_add(1u64, .SeqCst) }
+        }
+        fail std.sys.io(.NotFound, cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "self") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "strict OS isolation: macOS uses pinned /usr/bin/* tools and Linux never invokes macOS binaries" {
+    let mac_bad = std.sync.Shared.new_atomic(0u64)
+    provide { std.sys.Env.Test, StrictMacProcess("found", mac_bad) } {
+        assert open_external_url_for(.MacOs, "https://matrix.org/docs")
+        assert !open_external_url_for(.MacOs, "file:///etc/passwd")
+        assert !open_external_for(.MacOs, "-a")
+        assert pick_attachment_file_for(.MacOs) == .Some("/Users/alice/My Photos/shot 1.png")
+        assert detect_system_is_dark_for(.MacOs)
+
+        let kr = lookup_master_key_readonly_for(.MacOs, "default")
+        assert kr.backend == "macos-keychain" && kr.key.is_some()
+        provide { std.sys.Random.Fixed } {
+            let kr2 = load_or_create_master_key_for(.MacOs, "default")
+            assert kr2.backend == "macos-keychain" && kr2.key.is_some()
+        }
+    }
+
+    // Keychain missing (rc=44) -> macos-keychain-empty in readonly mode
+    provide { std.sys.Env.Test, StrictMacProcess("missing", mac_bad) } {
+        let kr = lookup_master_key_readonly_for(.MacOs, "default")
+        assert kr.backend == "macos-keychain-empty" && kr.key.is_none()
+    }
+
+    // Keychain exit 0 with empty stdout -> corrupt (NEVER misclassified as Missing!)
+    provide { std.sys.Env.Test, std.sys.Random.Fixed, StrictMacProcess("empty_exit0", mac_bad) } {
+        let kr_ro = lookup_master_key_readonly_for(.MacOs, "default")
+        assert kr_ro.backend == "corrupt" && kr_ro.key.is_none()
+        let kr_rw = load_or_create_master_key_for(.MacOs, "default")
+        assert kr_rw.backend == "corrupt" && kr_rw.key.is_none()
+    }
+
+    // Keychain corrupt -> corrupt (NEVER overwritten!)
+    provide { std.sys.Env.Test, std.sys.Random.Fixed, StrictMacProcess("corrupt", mac_bad) } {
+        let kr = load_or_create_master_key_for(.MacOs, "default")
+        assert kr.backend == "corrupt" && kr.key.is_none()
+    }
+
+    // Keychain locked (rc=36) -> unavailable / none (NEVER overwritten!)
+    provide { std.sys.Env.Test, std.sys.Random.Fixed, StrictMacProcess("locked", mac_bad) } {
+        let kr_ro = lookup_master_key_readonly_for(.MacOs, "default")
+        assert kr_ro.backend == "unavailable" && kr_ro.key.is_none()
+        let kr_rw = load_or_create_master_key_for(.MacOs, "default")
+        assert kr_rw.backend == "none" && kr_rw.key.is_none()
+    }
+    let mac_bad_count = mac_bad.with { a => a.load(.SeqCst) }
+    std.sync.Shared.release_atomic(move mac_bad)
+    assert mac_bad_count == 0u64
+
+    // Linux with absent xdg-open / notify-send / zenity / kdialog / secret-tool / gsettings
+    // MUST NEVER invoke `open` (OpenVT), `osascript`, `security`, or `defaults`!
+    let linux_bad = std.sync.Shared.new_atomic(0u64)
+    provide { std.sys.Env.Test, std.sys.Random.Fixed, StrictLinuxAbsentProcess(linux_bad) } {
+        assert !open_external_url_for(.Linux, "https://matrix.org/docs")
+        assert !send_notification_for(.Linux, NotificationRequest {
+            room_name: "General",
+            sender_name: "Alice",
+            body: "Hi",
+            push_level: .All,
+            is_mention: true,
+        })
+        assert pick_attachment_file_for(.Linux).is_none()
+        assert lookup_master_key_readonly_for(.Linux, "default").backend == "unavailable"
+        assert load_or_create_master_key_for(.Linux, "default").backend == "none"
+        assert detect_system_is_dark_for(.Linux)
+    }
+    let linux_bad_count = linux_bad.with { a => a.load(.SeqCst) }
+    std.sync.Shared.release_atomic(move linux_bad)
+    assert linux_bad_count == 0u64
+
+    // macOS notification stdin script formatting escapes quotes and backslashes cleanly
+    let script = format_macos_notification_script("Alice \"Admin\" \\ Ops", "Check \"this\" $(whoami)")
+    assert script == "display notification \"Check \\\"this\\\" $(whoami)\" with title \"Alice \\\"Admin\\\" \\\\ Ops\"\n"
 }

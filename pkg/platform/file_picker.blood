@@ -126,14 +126,27 @@ priv fn run_picker_command(cmd: std.sys.Command) -> PickerAttempt needs { std.sy
         }
         return .Cancelled
     }
-    match exit_code(out.status) {
-        .Some(126u8) => .Unavailable
-        .Some(127u8) => .Unavailable
-        _ => .Cancelled
+    if is_command_unavailable(out.status) {
+        .Unavailable
+    } else {
+        .Cancelled
     }
 }
 
-pub fn pick_attachment_file() -> Option<str> needs { std.sys.Process } {
+priv fn pick_attachment_file_for(target_os: std.os.Os) -> Option<str> needs { std.sys.Process } {
+    if target_os is .MacOs {
+        // macOS: native open-file panel via system `/usr/bin/osascript` (no PATH lookup, static script).
+        let mac_cmd = std.sys.command("/usr/bin/osascript")
+        std.sys.arg(mut mac_cmd, "-e")
+        std.sys.arg(mut mac_cmd, "POSIX path of (choose file with prompt \"Attach file to Plasma\")")
+        std.sys.timeout(mut mac_cmd, FILE_PICKER_TIMEOUT_NS)
+        return match run_picker_command(mac_cmd) {
+            .Selected(path) => .Some(path)
+            .Cancelled => .None
+            .Unavailable => .None
+        }
+    }
+
     let zenity_cmd = std.sys.command("zenity")
     std.sys.arg(mut zenity_cmd, "--file-selection")
     std.sys.arg(mut zenity_cmd, "--title=Attach file to Plasma")
@@ -154,4 +167,8 @@ pub fn pick_attachment_file() -> Option<str> needs { std.sys.Process } {
         .Cancelled => .None
         .Unavailable => .None
     }
+}
+
+pub fn pick_attachment_file() -> Option<str> needs { std.sys.Process } {
+    pick_attachment_file_for(std.os.target())
 }
