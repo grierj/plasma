@@ -133,6 +133,10 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .BootstrapCrossSigning { password } => .Some(.BootstrapCrossSigning { password })
         .BackupSessions => .Some(.BackupSessions)
         .RestoreRecoveryKey { recovery_key } => .Some(.RestoreRecoveryKey { recovery_key })
+        .UnlockSsss { key_or_passphrase } => .Some(.UnlockSsss { key_or_passphrase })
+        .LockSsss => .Some(.LockSsss)
+        .RotateSsssKey => .Some(.RotateSsssKey)
+        .UploadViewIconPath { view_id, file_path } => .Some(.UploadViewIconPath { view_id, file_path })
         .SaveCustomRoles { room_id, roles } => .Some(.SaveCustomRoles { room_id, roles })
         .SaveRoleMembers { room_id, role_id, members } => .Some(.SaveRoleMembers { room_id, role_id, members })
         .ApplyRoleTemplate { space_id, template, include_nested_groups, target_room_ids } =>
@@ -224,6 +228,12 @@ pub fn action_to_cmd(move act: plasma.ui.UiAction) -> Option<plasma.client.Engin
         .MarkMentionRead { room_id, event_id } =>
             .Some(.MarkMentionRead { room_id, event_id })
         .MarkAllMentionsRead => .Some(.MarkAllMentionsRead)
+        .RetryUnlockSession => .None
+        .SaveStatusPrefs { prefs } => .Some(.SaveStatusPrefs { prefs })
+        .SetManualStatus { manual } => .Some(.SetManualStatus { manual })
+        .ClearManualStatus => .Some(.ClearManualStatus)
+        .SaveLocalActivityPrefs { local } => .Some(.SaveLocalActivityPrefs { local })
+        .SetOwnPresenceAndDnd { presence, dnd } => .Some(.SetOwnPresenceAndDnd { presence, dnd })
     }
 }
 
@@ -401,8 +411,19 @@ pub fn apply_engine_event(
                 s.logged_in = true
                 s.login_busy = false
                 s.login_error = .None
+                s.session_locked_message = .None
             }
             s.apply_snapshot(move snap)
+            if s.snapshot.cross_signing.ssss_state != .Unlocked {
+                s.evict_private_view_icons()
+                let kept_media: Vec<PendingMedia> = []
+                for pm in move std.mem.take(mut pending_media) {
+                    if !pm.mxc_uri.starts_with(plasma.model.VIEW_ICON_TEXTURE_PREFIX) {
+                        kept_media.push(move pm)
+                    }
+                }
+                pending_media = move kept_media
+            }
             if s.snapshot.search_stats is .Some(stats) {
                 let submitted = s.search_submitted_query.trim()
                 if submitted.is_empty() || stats.query == s.search_submitted_query || stats.query.trim() == submitted {
@@ -415,6 +436,13 @@ pub fn apply_engine_event(
         .LoginFailed { message } => {
             s.login_busy = false
             s.login_error = .Some(message)
+            true
+        }
+        .SessionLocked { message } => {
+            s.logged_in = false
+            s.login_busy = false
+            s.login_error = .None
+            s.session_locked_message = .Some(message)
             true
         }
         .Error { message } => {
@@ -436,6 +464,15 @@ pub fn apply_engine_event(
         }
         .AvatarReady { mxc_uri, data } => {
             pending_media.push(PendingMedia { mxc_uri, data, is_avatar: true, is_lightbox: false })
+            true
+        }
+        .ViewIconReady { mxc_uri, secret_id, data } => {
+            // Reject stale private View icon completions when SSSS is locked or not configured.
+            if s.snapshot.cross_signing.ssss_state != .Unlocked {
+                return false
+            }
+            let key = plasma.model.view_icon_texture_key(mxc_uri, secret_id)
+            pending_media.push(PendingMedia { mxc_uri: key, data, is_avatar: true, is_lightbox: false })
             true
         }
         .UiPrefsLoaded { prefs } => {
@@ -728,6 +765,30 @@ pub fn collect_missing_avatars(
     for sp in s.snapshot.spaces {
         if out.len() >= max_batch { return out }
         maybe_queue_avatar(s, sp.avatar_mxc, mut requested_uris, max_batch, mut out)
+    }
+    if s.snapshot.cross_signing.ssss_state == .Unlocked {
+        for rv in s.snapshot.resolved_views {
+            if out.len() >= max_batch { return out }
+            if rv.view.icon is .Image { mxc_uri, secret_id } {
+                if !mxc_uri.is_empty() && plasma.model.is_safe_view_icon_secret_id(secret_id) {
+                    let key = plasma.model.view_icon_texture_key(mxc_uri, secret_id)
+                    if !s.image_ids.contains(key) && !requested_uris.contains(key) {
+                        let _ = requested_uris.insert(key)
+                        out.push(.FetchViewIcon { mxc_uri: mxc_uri.clone(), secret_id: secret_id.clone() })
+                    }
+                }
+            }
+        }
+    } else {
+        let drop_req: Vec<str> = []
+        for k in requested_uris.items_view() {
+            if k.starts_with(plasma.model.VIEW_ICON_TEXTURE_PREFIX) {
+                drop_req.push(k.clone())
+            }
+        }
+        for k in drop_req {
+            let _ = requested_uris.remove(k)
+        }
     }
     if s.selected_room_id is .Some(rid) {
         for r in s.snapshot.rooms {
@@ -1287,6 +1348,44 @@ pub fn release_lightbox_image(
     s.lightbox_image_mxc = .None
 }
 
+/// Returns `true` when `cache` holds any private SSSS View image icon GPU textures.
+pub fn has_private_view_icon_gpu_images(cache: GpuImageCache) -> bool {
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].mxc_uri.starts_with(plasma.model.VIEW_ICON_TEXTURE_PREFIX) {
+            return true
+        }
+    }
+    false
+}
+
+/// Releases all private SSSS View image icon GPU textures from `cache` and updates byte accounting
+/// (called on SSSS lock so decrypted icon textures do not remain resident in GPU memory).
+pub fn release_private_view_icon_gpu_images(
+    mut s: plasma.ui.PlasmaUiState,
+    mut sh: ui.Window,
+    mut cache: GpuImageCache,
+    mut requested_media: Set<str>,
+) needs { ui.WindowHost } {
+    let kept: Vec<GpuImageEntry> = []
+    for i in 0..cache.entries.len() {
+        let entry = cache.entries[i].clone()
+        if entry.mxc_uri.starts_with(plasma.model.VIEW_ICON_TEXTURE_PREFIX) {
+            sh.release_image(entry.id)
+            if cache.total_bytes >= entry.bytes {
+                cache.total_bytes -= entry.bytes
+            } else {
+                cache.total_bytes = 0
+            }
+            let _ = s.image_ids.remove(entry.mxc_uri)
+            let _ = requested_media.remove(entry.mxc_uri)
+        } else {
+            kept.push(move entry)
+        }
+    }
+    cache.entries = move kept
+    s.evict_private_view_icons()
+}
+
 /// Releases all uploaded GPU textures owned by `cache` (e.g. on logout).
 pub fn release_all_gpu_images(
     mut s: plasma.ui.PlasmaUiState,
@@ -1338,6 +1437,11 @@ pub fn upload_pending_media_cached_visible(
                     }
                 }
             }
+            continue
+        }
+        if item.mxc_uri.starts_with(plasma.model.VIEW_ICON_TEXTURE_PREFIX)
+            && s.snapshot.cross_signing.ssss_state != .Unlocked
+        {
             continue
         }
         if s.image_ids.contains(item.mxc_uri) { continue }

@@ -247,6 +247,10 @@ pub enum UiAction {
     BootstrapCrossSigning { password: Option<str> }
     BackupSessions
     RestoreRecoveryKey { recovery_key: str }
+    UnlockSsss { key_or_passphrase: str }
+    LockSsss
+    RotateSsssKey
+    UploadViewIconPath { view_id: str, file_path: str }
     SaveCustomRoles { room_id: str, roles: Vec<plasma.model.CustomRole> }
     SaveRoleMembers { room_id: str, role_id: str, members: Vec<str> }
     ApplyRoleTemplate { space_id: str, template: plasma.model.SpaceRoleTemplate, include_nested_groups: bool = true, target_room_ids: Vec<str> = [] }
@@ -310,6 +314,12 @@ pub enum UiAction {
     SwitchAccountProfile { profile_id: str }
     MarkMentionRead { room_id: str, event_id: str }
     MarkAllMentionsRead
+    RetryUnlockSession
+    SaveStatusPrefs { prefs: plasma.model.StatusPrefs }
+    SetManualStatus { manual: plasma.model.ManualStatus }
+    ClearManualStatus
+    SaveLocalActivityPrefs { local: plasma.model.LocalActivityPrefs }
+    SetOwnPresenceAndDnd { presence: plasma.model.Presence, dnd: bool }
 }
 
 /// Interactive UI messages handled by `plasma.ui.on`.
@@ -320,6 +330,7 @@ pub enum PlasmaMsg {
     LoginPasswordChanged(ui.FieldChange)
     TogglePasswordVisibility
     SubmitLogin
+    RetryUnlockSession
     EnterDemoMode
     SelectHome
     SelectSpace { space_id: str }
@@ -384,6 +395,11 @@ pub enum PlasmaMsg {
     BootstrapCrossSigning
     BackupSessions
     RestoreRecoveryKey
+    UnlockSsss
+    LockSsss
+    RotateSsssKey
+    ViewIconPathChanged(ui.FieldChange)
+    SubmitViewIconUpload
     ToggleSlidingSync
     ToggleTheme
     InviteFieldChanged(ui.FieldChange)
@@ -679,6 +695,21 @@ pub enum PlasmaMsg {
     SetEventsHubFilter { filter: plasma.model.EventsFilter }
     RsvpEventInRoom { room_id: str, event_id: str, status: plasma.model.RsvpStatus }
     ExportEventIcsInRoom { room_id: str, event_id: str }
+    StatusEmojiChanged(ui.FieldChange)
+    StatusTextChanged(ui.FieldChange)
+    SetStatusTtlPreset { ttl_ms: Option<i64> }
+    ToggleStatusClearOnOffline
+    SubmitManualStatus
+    ClearManualStatus
+    ToggleMirrorManualPresence
+    SetStatusAudienceMode { mode: plasma.model.StatusAudienceMode }
+    ToggleStatusSuppressDnd
+    ToggleLocalGameDetection
+    ToggleLocalMusicDetection
+    ToggleShareActivityFromDevice
+    SetOwnPresence { presence: plasma.model.Presence }
+    ToggleStatusAllowedSpace { space_id: str }
+    ToggleStatusAllowedDm { room_id: str }
 }
 
 /// Retained application UI state for Plasma.
@@ -691,6 +722,7 @@ pub struct PlasmaUiState {
     pub login_password: ui.TextField = ui.TextField {}
     pub login_password_visible: bool = false
     pub login_error: Option<str> = .None
+    pub session_locked_message: Option<str> = .None
     pub login_busy: bool = false
     pub snapshot: plasma.model.UiSnapshot = plasma.model.UiSnapshot {}
     pub selected_space_id: Option<str> = .None
@@ -766,7 +798,7 @@ pub struct PlasmaUiState {
     pub switcher_selected_ix: u64 = 0
     pub autocomplete_selected_ix: u64 = 0
     pub update_status: UpdateStatus = .Idle
-    pub app_version: str = "0.6.3"
+    pub app_version: str = "0.7.0"
     pub workspace_view: WorkspaceView = .Chat
     pub right_panel: RightPanel = .None
     pub settings_section: SettingsSection = .Appearance
@@ -867,6 +899,7 @@ pub struct PlasmaUiState {
     pub view_edit_id: Option<str> = .None
     pub view_name_field: ui.TextField = ui.TextField {}
     pub view_icon_text_field: ui.TextField = ui.TextField {}
+    pub view_icon_path_field: ui.TextField = ui.TextField {}
     pub view_draft_icon: plasma.model.ViewIcon = .Monogram { text: "", accent_rgb: 0x6c72ff }
     pub view_draft_spaces: Vec<str> = []
     pub view_draft_rooms: Vec<str> = []
@@ -896,6 +929,10 @@ pub struct PlasmaUiState {
     pub acct_uid_field: ui.TextField = ui.TextField {}
     pub acct_name_field: ui.TextField = ui.TextField {}
     pub events_hub_filter: plasma.model.EventsFilter = .Upcoming
+    pub status_emoji_field: ui.TextField = ui.TextField {}
+    pub status_text_field: ui.TextField = ui.TextField {}
+    pub status_ttl_preset_ms: Option<i64> = .None
+    pub status_clear_on_offline_draft: bool = false
 }
 
 /// Rebuilds the O(1) `hidden_image_set` cache from `s.prefs.hidden_image_events`.
@@ -2045,6 +2082,19 @@ pub fn PlasmaUiState.set_image(mut s: PlasmaUiState, mxc_uri: str, id: ui.ImageI
 /// Free-function alias for `PlasmaUiState.set_image`.
 pub fn set_image(mut s: PlasmaUiState, mxc_uri: str, id: ui.ImageId) {
     s.set_image(mxc_uri, id)
+}
+
+/// Evicts all private SSSS View image icon textures from UI state (called on SSSS lock or logout).
+pub fn PlasmaUiState.evict_private_view_icons(mut s: PlasmaUiState) {
+    let drop_keys: Vec<str> = []
+    for k in s.image_ids.keys_view() {
+        if k.starts_with(plasma.model.VIEW_ICON_TEXTURE_PREFIX) {
+            drop_keys.push(k.clone())
+        }
+    }
+    for k in drop_keys {
+        let _ = s.image_ids.remove(k)
+    }
 }
 
 /// Looks up an uploaded `ui.ImageId` for `mxc_uri` when present and non-empty.

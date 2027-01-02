@@ -23,6 +23,10 @@ pub shareable extern service IosHost {
     fn system_is_dark() -> u64 = "plasma_ios_host_system_is_dark"
     /// Copies the bundled CA root certificates PEM into `out`. Returns total byte length.
     fn tls_roots_pem(mut out: [u8]) -> u64 = "plasma_ios_host_tls_roots_pem"
+    /// Applies iOS backup exclusion and NSFileProtectionCompleteUntilFirstUserAuthentication to DB + WAL/SHM files.
+    fn protect_db_files(db_path: [u8]) -> u64 = "plasma_ios_host_protect_db_files"
+    /// Reads foreground-only Apple Music/MediaPlayer now-playing metadata (`playing\ttitle\tartist\talbum`).
+    fn now_playing(mut out: [u8]) -> u64 = "plasma_ios_host_now_playing"
 }
 
 /// Abstract platform bridge so `plasma.ios` can run live against `IosHost` and offline tests
@@ -38,6 +42,8 @@ pub shareable service PlatformBridge {
     fn downloads_dir(mut out: [u8]) -> u64
     fn system_is_dark() -> u64
     fn tls_roots_pem(mut out: [u8]) -> u64
+    fn protect_db_files(db_path: [u8]) -> u64
+    fn now_playing(mut out: [u8]) -> u64
 }
 
 pub layer PlatformBridge.Live: PlatformBridge needs { IosHost } {
@@ -51,6 +57,8 @@ pub layer PlatformBridge.Live: PlatformBridge needs { IosHost } {
     fn downloads_dir(mut out: [u8]) -> u64 { IosHost.downloads_dir(mut out) }
     fn system_is_dark() -> u64 { IosHost.system_is_dark() }
     fn tls_roots_pem(mut out: [u8]) -> u64 { IosHost.tls_roots_pem(mut out) }
+    fn protect_db_files(db_path: [u8]) -> u64 { IosHost.protect_db_files(db_path) }
+    fn now_playing(mut out: [u8]) -> u64 { IosHost.now_playing(mut out) }
 }
 
 /// Pure-Blood mock layer for offline tests.
@@ -65,6 +73,8 @@ pub layer PlatformBridge.Mock: PlatformBridge {
     fn downloads_dir(mut _out: [u8]) -> u64 { 0u64 }
     fn system_is_dark() -> u64 { 1u64 }
     fn tls_roots_pem(mut _out: [u8]) -> u64 { 0u64 }
+    fn protect_db_files(_db_path: [u8]) -> u64 { 1u64 }
+    fn now_playing(mut _out: [u8]) -> u64 { 0u64 }
 }
 
 /// iOS TLS root-certificate provider replacing macOS-only `std.sys.TlsRoots.Live`
@@ -160,6 +170,36 @@ pub fn ios_system_is_dark() -> bool needs { PlatformBridge } {
     PlatformBridge.system_is_dark() != 0u64
 }
 
+pub fn ios_protect_db_files(db_path: str) -> bool needs { PlatformBridge } {
+    let trimmed = db_path.trim()
+    if trimmed.is_empty() { return false }
+    let bytes = str_bytes(trimmed)
+    PlatformBridge.protect_db_files(bytes.view_of()) == 1u64
+}
+
+/// Foreground-only opt-in iOS MusicKit / `MPMusicPlayerController` poller.
+/// Zero FFI calls when backgrounded or when music detection is disabled.
+pub fn ios_poll_now_playing(
+    local: plasma.model.LocalActivityPrefs,
+    app_suspended: bool,
+) -> Option<plasma.model.RichActivity> needs { PlatformBridge } {
+    if app_suspended || !local.enable_music_detection {
+        return .None
+    }
+    let buf: [u8; 512] = [0u8; 512]
+    let n = PlatformBridge.now_playing(mut buf)
+    if n == 0u64 { return .None }
+    let raw = bytes_to_str(buf, n)
+    let parts = raw.split("\t")
+    if parts.len() < 2u64 || parts[0u64].trim() != "playing" {
+        return .None
+    }
+    let title = parts[1u64]
+    let artist = if parts.len() > 2u64 { parts[2u64] } else { "" }
+    let album = if parts.len() > 3u64 { parts[3u64] } else { "" }
+    plasma.platform.sanitize_ios_now_playing(title, artist, album, true)
+}
+
 /// Loads or creates the 32-byte E2EE at-rest master key using the iOS Keychain
 /// (with `PLASMA_KEYRING_KEY_HEX` override for deterministic testing).
 pub fn ios_load_or_create_master_key(profile: str) -> plasma.platform.KeyringResult needs { PlatformBridge, std.sys.Env, std.sys.Random } {
@@ -190,10 +230,10 @@ pub fn ios_load_or_create_master_key(profile: str) -> plasma.platform.KeyringRes
     let raw = try {
         std.sys.Random.bytes(32)?
     } catch {
-        std.os.Errno { .. } => return plasma.platform.KeyringResult { key: .None, backend: "none" }
+        std.os.Errno { .. } => return plasma.platform.KeyringResult { key: .None, backend: "ios-keychain-error" }
     }
     if raw.len() != 32u64 {
-        return plasma.platform.KeyringResult { key: .None, backend: "none" }
+        return plasma.platform.KeyringResult { key: .None, backend: "ios-keychain-error" }
     }
     let key: [u8; 32] = [0u8; 32]
     for i in 0u64..32u64 {
@@ -204,5 +244,5 @@ pub fn ios_load_or_create_master_key(profile: str) -> plasma.platform.KeyringRes
     if PlatformBridge.keychain_set(acc_bytes.view_of(), hex_bytes.view_of()) == 1u64 {
         return plasma.platform.KeyringResult { key: .Some(key), backend: "ios-keychain" }
     }
-    plasma.platform.KeyringResult { key: .None, backend: "none" }
+    plasma.platform.KeyringResult { key: .None, backend: "ios-keychain-error" }
 }

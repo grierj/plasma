@@ -1,0 +1,1239 @@
+namespace plasma.platform
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Formal Proofs, Zero-Syscall / Zero-Alloc Budgets, Provider Integration Tests,
+// and Idle Fast-Path Benchmark for `pkg/platform/activity.blood` (Issue #2)
+// ═════════════════════════════════════════════════════════════════════════════
+
+// ── 1. Spy Layers for Zero-Syscall & Isolation Proofs ────────────────────────
+
+priv fn bump_atomic(c: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = c.with { a => a.fetch_add(1u64, .SeqCst) }
+}
+
+priv layer SpyZeroFs(calls: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        bump_atomic(calls)
+        fail std.sys.io(.Denied, dir)
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        bump_atomic(calls)
+        fail std.sys.io(.Denied, path)
+    }
+    fn read_into(path: str, mut _into: std.bytes.Bytes) fails { std.sys.IoError } {
+        bump_atomic(calls)
+        fail std.sys.io(.Denied, path)
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        bump_atomic(calls)
+        fail std.sys.io(.Denied, path)
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        bump_atomic(calls)
+        fail std.sys.io(.Denied, path)
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        bump_atomic(calls)
+        fail std.sys.io(.Denied, path)
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        bump_atomic(calls)
+        fail std.sys.io(.Denied, path)
+    }
+    fn open(path: str, _how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        bump_atomic(calls)
+        fail std.sys.io(.Denied, path)
+    }
+    ..
+}
+
+priv layer SpyZeroProcess(calls: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        bump_atomic(calls)
+        fail std.sys.io(.Denied, cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } {
+        bump_atomic(calls)
+        fail std.sys.io(.Denied, "self")
+    }
+    fn pid() -> u32 {
+        bump_atomic(calls)
+        1u32
+    }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {
+        bump_atomic(calls)
+    }
+    fn ignore_sigpipe() {
+        bump_atomic(calls)
+    }
+    fn exit(_code: u8) {
+        bump_atomic(calls)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn assert_zero_alloc_disabled_or_suspended() -> bool needs { std.sys.Fs, std.sys.Process } {
+    let off = plasma.model.LocalActivityPrefs {}
+    let all_on = plasma.model.LocalActivityPrefs {
+        enable_game_detection: true,
+        enable_music_detection: true,
+        share_activity_from_this_device: true,
+    }
+    if detect_local_activity(off, false).is_some() { return false }
+    if detect_local_activity(all_on, true).is_some() { return false }
+    if detect_local_activity_for(.Linux, off, false).is_some() { return false }
+    if detect_local_activity_for(.MacOs, off, false).is_some() { return false }
+    if detect_local_activity_for(.Windows, off, false).is_some() { return false }
+    if detect_local_activity_for(.Wasm, off, false).is_some() { return false }
+    if detect_local_activity_for(.Linux, all_on, true).is_some() { return false }
+    if detect_local_activity_for(.MacOs, all_on, true).is_some() { return false }
+    if detect_local_activity_for(.Windows, all_on, true).is_some() { return false }
+    if detect_local_activity_for(.Wasm, all_on, true).is_some() { return false }
+    // Lowercase allowlist lookups and paused iOS metadata also perform 0 heap allocations.
+    if match_linux_game_exe("factorio").is_none() { return false }
+    if match_linux_game_exe("firefox").is_some() { return false }
+    if match_windows_game_exe("eldenring.exe").is_none() { return false }
+    if match_macos_game_bundle("com.larian.bg3").is_none() { return false }
+    if sanitize_ios_now_playing("Midnight City", "M83", "Hurry Up", false).is_some() { return false }
+    true
+}
+
+test "zero-overhead invariant: disabled prefs or app_suspended performs 0 syscalls, 0 spawns, 0 FS reads, and 0 heap allocs" {
+    let fs_calls = std.sync.Shared.new_atomic(0u64)
+    let proc_calls = std.sync.Shared.new_atomic(0u64)
+
+    provide { std.sys.Fs.Empty, SpyZeroFs(fs_calls), SpyZeroProcess(proc_calls) } {
+        assert assert_zero_alloc_disabled_or_suspended()
+    }
+
+    let total_fs = fs_calls.with { a => a.load(.SeqCst) }
+    let total_proc = proc_calls.with { a => a.load(.SeqCst) }
+    std.sync.Shared.release_atomic(move fs_calls)
+    std.sync.Shared.release_atomic(move proc_calls)
+    assert total_fs == 0u64
+    assert total_proc == 0u64
+}
+
+// ── 2. Formal State-Machine Proof (`verify.Model` + `verify.breaks`) ─────────
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct ActivityPrivacyState {
+    enable_game: bool
+    enable_music: bool
+    app_suspended: bool
+    game_running: bool
+    music_app_running: bool
+    music_playing: bool
+    os_kind: u8                   // 0 = Linux, 1 = MacOs, 2 = Windows
+    violated_zero_overhead: bool
+    violated_cmdline_read: bool
+    violated_launched_music: bool
+    violated_paused_leak: bool
+    violated_priority: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum ActivityPrivacyAct {
+    ToggleGamePref
+    ToggleMusicPref
+    ToggleSuspended
+    ToggleGameRunning
+    ToggleMusicAppRunning
+    ToggleMusicPlaying
+    PollActivity
+}
+
+@derive(Copy)
+priv struct ActivityPrivacyModel {
+    os_kind: u8 = 0u8
+    bug_ignore_suspended: bool = false
+    bug_poll_when_disabled: bool = false
+    bug_read_cmdline: bool = false
+    bug_launch_macos_music: bool = false
+    bug_emit_paused_music: bool = false
+}
+
+impl verify.Named<ActivityPrivacyAct> for ActivityPrivacyModel {
+    fn action_name(_m: Self, a: ActivityPrivacyAct) -> str {
+        match a {
+            .ToggleGamePref => "toggle_game_pref"
+            .ToggleMusicPref => "toggle_music_pref"
+            .ToggleSuspended => "toggle_suspended"
+            .ToggleGameRunning => "toggle_game_running"
+            .ToggleMusicAppRunning => "toggle_music_app_running"
+            .ToggleMusicPlaying => "toggle_music_playing"
+            .PollActivity => "poll_activity"
+        }
+    }
+}
+
+impl verify.Model<ActivityPrivacyState, ActivityPrivacyAct> for ActivityPrivacyModel {
+    fn init(m: Self, mut out: Vec<ActivityPrivacyState>) {
+        out.push(ActivityPrivacyState {
+            enable_game: false,
+            enable_music: false,
+            app_suspended: false,
+            game_running: false,
+            music_app_running: false,
+            music_playing: false,
+            os_kind: m.os_kind,
+            violated_zero_overhead: false,
+            violated_cmdline_read: false,
+            violated_launched_music: false,
+            violated_paused_leak: false,
+            violated_priority: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: ActivityPrivacyState, mut out: Vec<ActivityPrivacyAct>) {
+        out.push(.ToggleGamePref)
+        out.push(.ToggleMusicPref)
+        out.push(.ToggleSuspended)
+        out.push(.ToggleGameRunning)
+        out.push(.ToggleMusicAppRunning)
+        out.push(.ToggleMusicPlaying)
+        out.push(.PollActivity)
+    }
+
+    fn step(m: Self, s: ActivityPrivacyState, a: ActivityPrivacyAct) -> Option<ActivityPrivacyState> {
+        let next = s
+        match a {
+            .ToggleGamePref => { next.enable_game = !s.enable_game; .Some(next) }
+            .ToggleMusicPref => { next.enable_music = !s.enable_music; .Some(next) }
+            .ToggleSuspended => { next.app_suspended = !s.app_suspended; .Some(next) }
+            .ToggleGameRunning => { next.game_running = !s.game_running; .Some(next) }
+            .ToggleMusicAppRunning => {
+                next.music_app_running = !s.music_app_running
+                if !next.music_app_running { next.music_playing = false }
+                .Some(next)
+            }
+            .ToggleMusicPlaying => {
+                if !s.music_app_running { return .None }
+                next.music_playing = !s.music_playing
+                .Some(next)
+            }
+            .PollActivity => {
+                let any_enabled = s.enable_game || s.enable_music
+                let should_skip = s.app_suspended || !any_enabled
+                let did_skip = (s.app_suspended && !m.bug_ignore_suspended)
+                    || (!any_enabled && !m.bug_poll_when_disabled)
+
+                if should_skip && !did_skip {
+                    next.violated_zero_overhead = true
+                    return .Some(next)
+                }
+                if did_skip {
+                    return .Some(next)
+                }
+
+                // Linux `/proc` scan never touches `/proc/<pid>/cmdline`.
+                if s.os_kind == 0u8 && s.enable_game && m.bug_read_cmdline {
+                    next.violated_cmdline_read = true
+                }
+
+                let emitted_game = s.enable_game && s.game_running
+                let emitted_music = false
+                if !emitted_game && s.enable_music && s.os_kind != 2u8 {
+                    if s.os_kind == 1u8 && !s.music_app_running {
+                        // macOS must NEVER invoke osascript / launch Music if not running.
+                        if m.bug_launch_macos_music {
+                            next.violated_launched_music = true
+                        }
+                    } else if s.music_playing {
+                        emitted_music = true
+                    } else if s.music_app_running && m.bug_emit_paused_music {
+                        emitted_music = true
+                        next.violated_paused_leak = true
+                    }
+                }
+                if emitted_game && emitted_music {
+                    next.violated_priority = true
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ActivityPrivacyState, mut broken: Vec<verify.FailureId>) {
+        if s.violated_zero_overhead {
+            broken.push(verify.FailureId.invariant("zero_overhead", .Custom("syscall_while_disabled_or_suspended")))
+        }
+        if s.violated_cmdline_read {
+            broken.push(verify.FailureId.invariant("no_cmdline", .Custom("read_proc_cmdline")))
+        }
+        if s.violated_launched_music {
+            broken.push(verify.FailureId.invariant("no_music_launch", .Custom("launched_stopped_macos_music")))
+        }
+        if s.violated_paused_leak {
+            broken.push(verify.FailureId.invariant("no_paused_music", .Custom("emitted_paused_music")))
+        }
+        if s.violated_priority {
+            broken.push(verify.FailureId.invariant("game_priority", .Custom("music_overrode_game")))
+        }
+    }
+}
+
+priv layer StandaloneMockProcFs(
+    deny_all: bool,
+    spec: MockLinuxProcSpec,
+    bad_reads: std.sync.Shared<std.sync.Atomic<u64>>,
+    read_cnt: std.sync.Shared<std.sync.Atomic<u64>>,
+): std.sys.Fs {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        bump_atomic(bad_reads)
+        fail std.sys.io(.Denied, path)
+    }
+    fn read_into(path: str, mut _into: std.bytes.Bytes) fails { std.sys.IoError } {
+        bump_atomic(bad_reads)
+        fail std.sys.io(.Denied, path)
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if deny_all {
+            bump_atomic(bad_reads)
+            fail std.sys.io(.Denied, path)
+        }
+        bump_atomic(read_cnt)
+        if path.contains("cmdline") || path.contains("environ") || path.contains("status") {
+            bump_atomic(bad_reads)
+            fail std.sys.io(.Denied, path)
+        }
+        if spec.comms.lookup(path) is .Some(val) { return val }
+        fail std.sys.io(.NotFound, path)
+    }
+    fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if deny_all {
+            bump_atomic(bad_reads)
+            fail std.sys.io(.Denied, dir)
+        }
+        if dir == "/proc" { return spec.entries.clone() }
+        bump_atomic(bad_reads)
+        fail std.sys.io(.Denied, dir)
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { fail std.sys.io(.NotFound, path) }
+    fn stat_fd(_fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn remove(path: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    fn rename(r#from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, r#from) }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        if deny_all {
+            bump_atomic(bad_reads)
+            fail std.sys.io(.Denied, path)
+        }
+        bump_atomic(read_cnt)
+        if !path.ends_with("/exe") {
+            bump_atomic(bad_reads)
+            fail std.sys.io(.Denied, path)
+        }
+        if spec.exes.lookup(path) is .Some(val) { return val }
+        fail std.sys.io(.NotFound, path)
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, path) }
+    fn exists(_path: str) -> bool fails { std.sys.IoError } { false }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    fn remove_tree(path: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    fn open(path: str, _how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        bump_atomic(bad_reads)
+        fail std.sys.io(.Denied, path)
+    }
+    fn read_some(_fd: std.os.Fd, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn lock(_fd: std.os.Fd, _how: std.os.FlockMode) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn size(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn read_at(_fd: std.os.Fd, _at: u64, _len: u64, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn temp_seed(_leaf: str) -> (i32, u64) { (0, 0u64) }
+    fn copy_file_with(_from: str, to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Denied, to) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        fail std.sys.io(.Invalid, "")
+    }
+    fn open_mode_os(path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(.Denied, path.display_safe()) }
+    fn read_into_os(path: std.path.OsPath, mut _into: std.bytes.Bytes) fails { std.sys.IoError } { fail std.sys.io(.Denied, path.display_safe()) }
+    fn write_os(path: std.path.OsPath, _bytes: Vec<u8>) fails { std.sys.IoError } { fail std.sys.io(.Denied, path.display_safe()) }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { fail std.sys.io(.NotFound, path.display_safe()) }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { fail std.sys.io(.NotFound, path.display_safe()) }
+    fn exists_os(_path: std.path.OsPath) -> bool fails { std.sys.IoError } { false }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, path.display_safe()) }
+    fn rename_os(r#from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, r#from.display_safe()) }
+    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, to.display_safe()) }
+    fn create_dir_mode_os(path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } { fail std.sys.io(.Denied, path.display_safe()) }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, dir.display_safe()) }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { fail std.sys.io(.Denied, path.display_safe()) }
+    fn mmap_ro_fd(_fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn mmap_shm_ro_fd(_fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+}
+
+priv struct ActivityPrivacySut {
+    os_kind: u8 = 0u8
+    enable_game: bool = false
+    enable_music: bool = false
+    app_suspended: bool = false
+    game_running: bool = false
+    music_app_running: bool = false
+    music_playing: bool = false
+    violated_zero_overhead: bool = false
+    violated_cmdline_read: bool = false
+    violated_launched_music: bool = false
+    violated_paused_leak: bool = false
+    violated_priority: bool = false
+}
+
+impl verify.Sut<ActivityPrivacyState, ActivityPrivacyAct> for ActivityPrivacySut {
+    fn reset(mut sut: Self) {
+        sut.enable_game = false
+        sut.enable_music = false
+        sut.app_suspended = false
+        sut.game_running = false
+        sut.music_app_running = false
+        sut.music_playing = false
+        sut.violated_zero_overhead = false
+        sut.violated_cmdline_read = false
+        sut.violated_launched_music = false
+        sut.violated_paused_leak = false
+        sut.violated_priority = false
+    }
+
+    fn apply(mut sut: Self, a: ActivityPrivacyAct) fails { verify.Refused } {
+        match a {
+            .ToggleGamePref => { sut.enable_game = !sut.enable_game }
+            .ToggleMusicPref => { sut.enable_music = !sut.enable_music }
+            .ToggleSuspended => { sut.app_suspended = !sut.app_suspended }
+            .ToggleGameRunning => { sut.game_running = !sut.game_running }
+            .ToggleMusicAppRunning => {
+                sut.music_app_running = !sut.music_app_running
+                if !sut.music_app_running { sut.music_playing = false }
+            }
+            .ToggleMusicPlaying => {
+                if !sut.music_app_running { fail verify.Refused {} }
+                sut.music_playing = !sut.music_playing
+            }
+            .PollActivity => {
+                let prefs = plasma.model.LocalActivityPrefs {
+                    enable_game_detection: sut.enable_game,
+                    enable_music_detection: sut.enable_music,
+                    share_activity_from_this_device: true,
+                }
+                let target_os: std.os.Os = match sut.os_kind {
+                    0u8 => .Linux
+                    1u8 => .MacOs
+                    _ => .Windows
+                }
+                let should_skip = sut.app_suspended || !prefs.any_provider_enabled()
+                if should_skip {
+                    let fs_c = std.sync.Shared.new_atomic(0u64)
+                    let dummy_c = std.sync.Shared.new_atomic(0u64)
+                    let proc_c = std.sync.Shared.new_atomic(0u64)
+                    let empty_spec = MockLinuxProcSpec { entries: [], comms: Map.new(), exes: Map.new() }
+                    let res = provide { StandaloneMockProcFs(true, empty_spec, fs_c, dummy_c), SpyZeroProcess(proc_c) } {
+                        detect_local_activity_for(target_os, prefs, sut.app_suspended)
+                    }
+                    let tot = fs_c.with { x => x.load(.SeqCst) } + proc_c.with { x => x.load(.SeqCst) }
+                    std.sync.Shared.release_atomic(move fs_c)
+                    std.sync.Shared.release_atomic(move dummy_c)
+                    std.sync.Shared.release_atomic(move proc_c)
+                    if tot > 0u64 || res.is_some() {
+                        sut.violated_zero_overhead = true
+                    }
+                    return
+                }
+                match sut.os_kind {
+                    0u8 => {
+                        let comms: Map<str, str> = Map.new()
+                        let exes: Map<str, str> = Map.new()
+                        let entries: Vec<std.sys.DirEntry> = []
+                        if sut.game_running {
+                            entries.push(std.sys.DirEntry { name: "400", kind: .Dir })
+                            comms.insert("/proc/400/comm", "factorio\n")
+                            exes.insert("/proc/400/exe", "/opt/factorio/bin/factorio")
+                        } else {
+                            entries.push(std.sys.DirEntry { name: "100", kind: .Dir })
+                            comms.insert("/proc/100/comm", "firefox\n")
+                            exes.insert("/proc/100/exe", "/usr/bin/firefox")
+                        }
+                        let spec = MockLinuxProcSpec { entries: move entries, comms: move comms, exes: move exes }
+                        let bad_reads = std.sync.Shared.new_atomic(0u64)
+                        let read_cnt = std.sync.Shared.new_atomic(0u64)
+                        let spawns = std.sync.Shared.new_atomic(0u64)
+                        let bad_procs = std.sync.Shared.new_atomic(0u64)
+                        let mpris_mode = if sut.music_app_running && sut.music_playing { "playerctl_playing" } else { "none" }
+                        let res = provide { StandaloneMockProcFs(false, spec, bad_reads, read_cnt), MockLinuxMprisProcess(mpris_mode, spawns, bad_procs) } {
+                            detect_local_activity_for(.Linux, prefs, sut.app_suspended)
+                        }
+                        let br = bad_reads.with { x => x.load(.SeqCst) }
+                        if br > 0u64 {
+                            sut.violated_cmdline_read = true
+                        }
+                        if sut.enable_game && sut.game_running {
+                            if !(res is .Some(a) && a.kind == .Playing) { sut.violated_priority = true }
+                        } else if sut.enable_music && sut.music_playing {
+                            if !(res is .Some(a) && a.kind == .Listening) { sut.violated_priority = true }
+                        } else if res.is_some() {
+                            sut.violated_paused_leak = true
+                        }
+                        std.sync.Shared.release_atomic(move bad_reads)
+                        std.sync.Shared.release_atomic(move read_cnt)
+                        std.sync.Shared.release_atomic(move spawns)
+                        std.sync.Shared.release_atomic(move bad_procs)
+                    }
+                    1u8 => {
+                        let ls = ""
+                        if sut.game_running {
+                            ls.push("1) \"BG3\" ASN:0x0-0x1:\n    bundleID=\"com.larian.bg3\"\n")
+                        }
+                        if sut.music_app_running {
+                            ls.push("2) \"Music\" ASN:0x0-0x2:\n    bundleID=\"com.apple.Music\"\n")
+                        }
+                        let osa_out = if sut.music_playing { "playing\tReckoner\tRadiohead\tIn Rainbows\n" } else { "paused\tReckoner\tRadiohead\tIn Rainbows\n" }
+                        let osa_calls = std.sync.Shared.new_atomic(0u64)
+                        let bad_calls = std.sync.Shared.new_atomic(0u64)
+                        let res = provide { std.sys.Fs.Empty, MockMacActivityProcess(ls, osa_out, osa_calls, bad_calls) } {
+                            detect_local_activity_for(.MacOs, prefs, sut.app_suspended)
+                        }
+                        let osa_n = osa_calls.with { x => x.load(.SeqCst) }
+                        if !sut.music_app_running && osa_n > 0u64 {
+                            sut.violated_launched_music = true
+                        }
+                        if sut.enable_game && sut.game_running {
+                            if !(res is .Some(a) && a.kind == .Playing) || osa_n > 0u64 { sut.violated_priority = true }
+                        } else if sut.enable_music && sut.music_playing {
+                            if !(res is .Some(a) && a.kind == .Listening) { sut.violated_priority = true }
+                        } else if res.is_some() {
+                            sut.violated_paused_leak = true
+                        }
+                        std.sync.Shared.release_atomic(move osa_calls)
+                        std.sync.Shared.release_atomic(move bad_calls)
+                    }
+                    _ => {
+                        let csv = if sut.game_running { "\"eldenring.exe\",\"8812\",\"Console\",\"1\",\"4,200,000 K\"\r\n" } else { "\"explorer.exe\",\"1024\",\"Console\",\"1\",\"90,000 K\"\r\n" }
+                        let bad_calls = std.sync.Shared.new_atomic(0u64)
+                        let res = provide { std.sys.Fs.Empty, MockWindowsTasklistProcess(csv, bad_calls) } {
+                            detect_local_activity_for(.Windows, prefs, sut.app_suspended)
+                        }
+                        let bc = bad_calls.with { x => x.load(.SeqCst) }
+                        if bc > 0u64 {
+                            sut.violated_zero_overhead = true
+                        }
+                        if sut.enable_game && sut.game_running {
+                            if !(res is .Some(a) && a.kind == .Playing) { sut.violated_priority = true }
+                        } else if res.is_some() {
+                            sut.violated_paused_leak = true
+                        }
+                        std.sync.Shared.release_atomic(move bad_calls)
+                    }
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> ActivityPrivacyState {
+        ActivityPrivacyState {
+            enable_game: sut.enable_game,
+            enable_music: sut.enable_music,
+            app_suspended: sut.app_suspended,
+            game_running: sut.game_running,
+            music_app_running: sut.music_app_running,
+            music_playing: sut.music_playing,
+            os_kind: sut.os_kind,
+            violated_zero_overhead: sut.violated_zero_overhead,
+            violated_cmdline_read: sut.violated_cmdline_read,
+            violated_launched_music: sut.violated_launched_music,
+            violated_paused_leak: sut.violated_paused_leak,
+            violated_priority: sut.violated_priority,
+        }
+    }
+}
+
+test "formal proof (production conformance): activity provider state machine upholds privacy, zero-overhead, and priority invariants" {
+    for os_k in [0u8, 1u8, 2u8] {
+        let sp = verify.spec<ActivityPrivacyModel, ActivityPrivacyState, ActivityPrivacyAct>(ActivityPrivacyModel { os_kind: os_k })
+        let space = sp.explore(.{ name: "activity_privacy_os_${os_k}", deadlock: false })
+        assert space.is_exhausted() && space.states_len() >= 32
+        let sut = ActivityPrivacySut { os_kind: os_k }
+        sp.conform(space, mut sut, .{ name: "activity_privacy_conform_os_${os_k}" })
+    }
+
+    let m_susp = verify.spec<ActivityPrivacyModel, ActivityPrivacyState, ActivityPrivacyAct>(ActivityPrivacyModel { os_kind: 0u8, bug_ignore_suspended: true })
+        .try_explore(.{ name: "act_mut_suspended" }).verdict
+    let m_dis = verify.spec<ActivityPrivacyModel, ActivityPrivacyState, ActivityPrivacyAct>(ActivityPrivacyModel { os_kind: 0u8, bug_poll_when_disabled: true })
+        .try_explore(.{ name: "act_mut_disabled" }).verdict
+    let m_cmd = verify.spec<ActivityPrivacyModel, ActivityPrivacyState, ActivityPrivacyAct>(ActivityPrivacyModel { os_kind: 0u8, bug_read_cmdline: true })
+        .try_explore(.{ name: "act_mut_cmdline" }).verdict
+    let m_launch = verify.spec<ActivityPrivacyModel, ActivityPrivacyState, ActivityPrivacyAct>(ActivityPrivacyModel { os_kind: 1u8, bug_launch_macos_music: true })
+        .try_explore(.{ name: "act_mut_macos_launch" }).verdict
+    let m_paused = verify.spec<ActivityPrivacyModel, ActivityPrivacyState, ActivityPrivacyAct>(ActivityPrivacyModel { os_kind: 0u8, bug_emit_paused_music: true })
+        .try_explore(.{ name: "act_mut_paused_music" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("ignore_suspended", m_susp, op: .Some("zero_overhead"), kind: .Some(.Custom("syscall_while_disabled_or_suspended"))),
+        verify.breaks("poll_when_disabled", m_dis, op: .Some("zero_overhead"), kind: .Some(.Custom("syscall_while_disabled_or_suspended"))),
+        verify.breaks("read_proc_cmdline", m_cmd, op: .Some("no_cmdline"), kind: .Some(.Custom("read_proc_cmdline"))),
+        verify.breaks("launch_macos_music", m_launch, op: .Some("no_music_launch"), kind: .Some(.Custom("launched_stopped_macos_music"))),
+        verify.breaks("emit_paused_music", m_paused, op: .Some("no_paused_music"), kind: .Some(.Custom("emitted_paused_music"))),
+    ])
+}
+
+// ── 3. Formal Property Proofs for Parsers & Allowlist Safety ─────────────────
+
+test "formal proof: parse_linux_proc_exe_basename strips paths, deleted suffix, and control chars" {
+    verify.property(.{ name: "proc_exe_basename_safety", seed: 702101, trials: 180 }) { mut t =>
+        let raw = t.utf8(120)
+        let base = parse_linux_proc_exe_basename(raw)
+        if base == "." || base == ".." { return false }
+        for i in 0u64..base.len() {
+            let b = base.byte(i)
+            if b < 32u8 || b == 127u8 || b == '/' || b == '\\' {
+                return false
+            }
+        }
+        // Any full path ending in a known allowlisted binary (with or without ` (deleted)`) resolves cleanly
+        let dir_seg = t.ascii(16)
+        let with_deleted = "/opt/$dir_seg/bin/factorio (deleted)\n"
+        if parse_linux_proc_exe_basename(with_deleted) != "factorio" {
+            return false
+        }
+        // Full paths and CLI arguments MUST be rejected directly by match_linux_game_exe / match_windows_game_exe
+        if match_linux_game_exe("/usr/bin/factorio").is_some() { return false }
+        if match_linux_game_exe("factorio --password=secret").is_some() { return false }
+        if match_windows_game_exe("C:\\Games\\eldenring.exe").is_some() { return false }
+        if match_windows_game_exe("eldenring.exe -token=xyz").is_some() { return false }
+        if match_macos_game_bundle("com.larian.bg3 --arg").is_some() { return false }
+        if match_macos_game_bundle("/Applications/BG3.app").is_some() { return false }
+        true
+    }
+}
+
+test "formal proof: music parsers never leak artUrl, URLs, paths, or control chars and obey length bounds" {
+    let rt = verify.ReachTracker.new()
+    verify.property(.{ name: "music_data_minimization", seed: 702102, trials: 160 }) { mut t =>
+        let title = t.utf8(140)
+        let artist = t.utf8(140)
+        let album = t.utf8(140)
+
+        // Paused iOS metadata must ALWAYS yield .None
+        let paused_none = sanitize_ios_now_playing(title, artist, album, false).is_none()
+        if !rt.always("ios_paused_is_none", paused_none) { return false }
+
+        // Playing iOS metadata must obey all model length/safety invariants and never contain URLs
+        let ios_res = sanitize_ios_now_playing(title, artist, album, true)
+        let _ = rt.sometimes("ios_playing_accepted", ios_res.is_some())
+        let _ = rt.sometimes("ios_playing_rejected_empty_or_unsafe", ios_res.is_none())
+        if ios_res is .Some(act) {
+            if act.kind != .Listening || act.source != "musickit" { return false }
+            if act.name.is_empty() || plasma.model.utf8_char_count(act.name) > plasma.model.STATUS_MAX_FIELD_LEN || act.name.len() > plasma.model.STATUS_MAX_FIELD_LEN * 4u64 { return false }
+            if plasma.model.utf8_char_count(act.details) > plasma.model.STATUS_MAX_FIELD_LEN || act.details.len() > plasma.model.STATUS_MAX_FIELD_LEN * 4u64 { return false }
+            if plasma.model.utf8_char_count(act.state) > plasma.model.STATUS_MAX_FIELD_LEN || act.state.len() > plasma.model.STATUS_MAX_FIELD_LEN * 4u64 { return false }
+            if !plasma.model.is_valid_asset_key(act.large_asset) { return false }
+            if act.name.contains("http://") || act.name.contains("https://") || act.name.contains("file://") {
+                return false
+            }
+        }
+
+        // MPRIS with Paused or Stopped must ALWAYS yield .None
+        let paused_mpris = "Paused\t$title\t$artist\t$album\n"
+        if !rt.always("mpris_paused_ignored", parse_mpris_metadata_output(paused_mpris).is_none()) { return false }
+        let stopped_mpris = "Stopped\t$title\t$artist\t$album\n"
+        if !rt.always("mpris_stopped_ignored", parse_mpris_metadata_output(stopped_mpris).is_none()) { return false }
+
+        // URLs or absolute file paths in title must be rejected across all music parsers
+        let tok = t.ascii(16)
+        let no_urls = sanitize_ios_now_playing("https://secret.example/$tok", "Artist", "Album", true).is_none()
+            && sanitize_ios_now_playing("file:///home/alice/$tok.mp3", "Artist", "Album", true).is_none()
+            && sanitize_ios_now_playing("/Users/alice/Music/$tok.flac", "Artist", "Album", true).is_none()
+            && parse_macos_music_output("playing\t/Users/alice/$tok.mp3\tArtist\tAlbum\n", "apple_music").is_none()
+        if !rt.always("urls_and_paths_rejected", no_urls) { return false }
+        true
+    }
+    rt.assert_all()
+}
+
+// ── 4. Curated Allowlist Consistency & Exact Matching Tests ──────────────────
+
+test "game_allowlist entries have valid asset keys, unique entries, and match every matcher cleanly" {
+    let entries = game_allowlist()
+    assert entries.len() >= 18u64
+
+    let seen_assets: Set<str> = Set.new()
+    let seen_mac: Set<str> = Set.new()
+    let seen_linux: Set<str> = Set.new()
+    let seen_win: Set<str> = Set.new()
+
+    for e in entries {
+        assert !e.canonical_name.is_empty()
+        assert plasma.model.is_valid_asset_key(e.asset_key)
+        assert !seen_assets.contains(e.asset_key)
+        let _ = seen_assets.insert(e.asset_key.clone())
+
+        if !e.macos_bundle_id.is_empty() {
+            let lower_bid = std.text.ascii_lower_str(e.macos_bundle_id)
+            assert !seen_mac.contains(lower_bid)
+            let _ = seen_mac.insert(move lower_bid)
+            assert match_macos_game_bundle(e.macos_bundle_id) == .Some((e.canonical_name.clone(), e.asset_key.clone()))
+            assert match_macos_game_bundle(std.text.ascii_lower_str(e.macos_bundle_id)) == .Some((e.canonical_name.clone(), e.asset_key.clone()))
+        }
+
+        assert !e.linux_exe_names.is_empty()
+        for exe in e.linux_exe_names {
+            let lower = std.text.ascii_lower_str(exe)
+            assert !seen_linux.contains(lower)
+            let _ = seen_linux.insert(move lower)
+            assert match_linux_game_exe(exe) == .Some((e.canonical_name.clone(), e.asset_key.clone()))
+        }
+
+        assert !e.windows_exe_names.is_empty()
+        for exe in e.windows_exe_names {
+            let lower = std.text.ascii_lower_str(exe)
+            assert !seen_win.contains(lower)
+            let _ = seen_win.insert(move lower)
+            assert match_windows_game_exe(exe) == .Some((e.canonical_name.clone(), e.asset_key.clone()))
+        }
+    }
+
+    // Unknown or non-game applications and paths/args MUST NEVER match
+    assert match_linux_game_exe("firefox").is_none()
+    assert match_linux_game_exe("bash").is_none()
+    assert match_linux_game_exe("java").is_none()
+    assert match_linux_game_exe("/usr/bin/cs2").is_none()
+    assert match_linux_game_exe("cs2 -novid").is_none()
+    assert match_windows_game_exe("chrome.exe").is_none()
+    assert match_windows_game_exe("C:\\Steam\\cs2.exe").is_none()
+    assert match_macos_game_bundle("com.apple.Safari").is_none()
+    assert match_macos_game_bundle("com.larian.bg3 --flag").is_none()
+
+    // Case-insensitive matching works for mixed-case executable basenames & bundle IDs
+    assert match_linux_game_exe("EldenRing.EXE") == .Some(("Elden Ring", "game_elden_ring"))
+    assert match_windows_game_exe("BG3_DX11.EXE") == .Some(("Baldur's Gate 3", "game_bg3"))
+    assert match_macos_game_bundle("COM.LARIAN.BG3") == .Some(("Baldur's Gate 3", "game_bg3"))
+}
+
+// ── 5. Pure Parser Unit Tests (MPRIS, lsappinfo, macOS Music, iOS, /proc) ────
+
+test "parse_mpris_metadata_output handles playerctl, gdbus, and dbus-send while stripping artUrl and paused players" {
+    // 1. playerctl tab-delimited: skips Paused player and picks Playing player
+    let pctl_raw = "Paused\tOld Track\tOld Artist\tOld Album\nPlaying\tMidnight City\tM83\tHurry Up, We're Dreaming\n"
+    assert parse_mpris_metadata_output(pctl_raw) == .Some(plasma.model.RichActivity {
+        kind: .Listening,
+        name: "Midnight City",
+        details: "M83",
+        state: "Hurry Up, We're Dreaming",
+        large_asset: "music_mpris",
+        source: "mpris",
+    })
+
+    // 2. gdbus GVariant GetAll output: strips mpris:artUrl and xesam:url, handles escaped quotes & artist array
+    let gdbus_raw = "({'PlaybackStatus': <'Playing'>, 'Metadata': <{'mpris:trackid': <objectpath '/org/mpris/track/1'>, 'mpris:artUrl': <'https://i.scdn.co/image/tracking_pixel.jpg'>, 'xesam:url': <'file:///home/alice/secret.mp3'>, 'xesam:album': <'Hurry Up, We\\'re Dreaming'>, 'xesam:artist': <['M83', 'Morgan Kibby']>, 'xesam:title': <'Midnight City'>}>},)"
+    assert parse_mpris_metadata_output(gdbus_raw) == .Some(plasma.model.RichActivity {
+        kind: .Listening,
+        name: "Midnight City",
+        details: "M83, Morgan Kibby",
+        state: "Hurry Up, We're Dreaming",
+        large_asset: "music_mpris",
+        source: "mpris",
+    })
+
+    // 2b. gdbus GVariant with `@as` type annotations (`<@as ['Artist']>` and `<@as []>`)
+    let gdbus_typed = "({'PlaybackStatus': <'Playing'>, 'Metadata': <{'xesam:artist': <@as ['Boards of Canada']>, 'xesam:title': <'Roygbiv'>}>},)"
+    assert parse_mpris_metadata_output(gdbus_typed) == .Some(plasma.model.RichActivity {
+        kind: .Listening,
+        name: "Roygbiv",
+        details: "Boards of Canada",
+        state: "",
+        large_asset: "music_mpris",
+        source: "mpris",
+    })
+    let gdbus_empty_artist = "({'PlaybackStatus': <'Playing'>, 'Metadata': <{'xesam:artist': <@as []>, 'xesam:title': <'Roygbiv'>}>},)"
+    assert parse_mpris_metadata_output(gdbus_empty_artist) == .Some(plasma.model.RichActivity {
+        kind: .Listening,
+        name: "Roygbiv",
+        details: "",
+        state: "",
+        large_asset: "music_mpris",
+        source: "mpris",
+    })
+
+    // 3. gdbus key-spoofing resistance: Paused player with malicious title containing PlaybackStatus must NOT match!
+    let spoof_gdbus = "({'Metadata': <{'xesam:title': <'Fake \\'PlaybackStatus\\': <\\'Playing\\'>'>}>, 'PlaybackStatus': <'Paused'>},)"
+    assert parse_mpris_metadata_output(spoof_gdbus).is_none()
+
+    // 4. dbus-send --print-reply format: ignores mpris:artUrl, parses Playing metadata
+    let dbus_send_raw = """
+   dict entry(
+      string "PlaybackStatus"
+      variant          string "Playing"
+   )
+   dict entry(
+      string "Metadata"
+      variant          array [
+            dict entry(
+               string "mpris:artUrl"
+               variant                   string "file:///home/alice/private_cover.png"
+            )
+            dict entry(
+               string "xesam:title"
+               variant                   string "Digital Love"
+            )
+            dict entry(
+               string "xesam:artist"
+               variant                   array [
+                     string "Daft Punk"
+                  ]
+            )
+            dict entry(
+               string "xesam:album"
+               variant                   string "Discovery"
+            )
+         ]
+   )
+"""
+    assert parse_mpris_metadata_output(dbus_send_raw) == .Some(plasma.model.RichActivity {
+        kind: .Listening,
+        name: "Digital Love",
+        details: "Daft Punk",
+        state: "Discovery",
+        large_asset: "music_mpris",
+        source: "mpris",
+    })
+
+    // 5. Key-value / `playerctl metadata` format with artUrl & control chars scrubbed
+    let kv_raw = "PlaybackStatus: Playing\nspotify mpris:artUrl https://evil.example/pixel.png\nspotify xesam:title   Resonance\u{0007}\nspotify xesam:artist  HOME\nspotify xesam:album   https://evil.example/album\n"
+    let kv_act = parse_mpris_metadata_output(kv_raw)
+    assert kv_act == .Some(plasma.model.RichActivity {
+        kind: .Listening,
+        name: "Resonance",
+        details: "HOME",
+        state: "",
+        large_asset: "music_mpris",
+        source: "mpris",
+    })
+
+    // 6. Paused / Stopped / missing PlaybackStatus / empty title all fail closed to .None
+    assert parse_mpris_metadata_output("({'PlaybackStatus': <'Paused'>, 'Metadata': <{'xesam:title': <'Song'>}>},)").is_none()
+    assert parse_mpris_metadata_output("({'PlaybackStatus': <'Stopped'>, 'Metadata': <{'xesam:title': <'Song'>}>},)").is_none()
+    assert parse_mpris_metadata_output("xesam:title=Song\nxesam:artist=Artist\n").is_none()
+    assert parse_mpris_metadata_output("Playing\t\tArtist\tAlbum\n").is_none()
+    assert parse_mpris_metadata_output("Playing\tfile:///home/alice/secret.flac\tArtist\tAlbum\n").is_none()
+}
+
+test "parse_macos_lsappinfo_bundles extracts only valid bundle IDs and ignores window titles and paths" {
+    let sample = """
+1) "Secret Tax Return 2026 - Preview" ASN:0x0-0x12012:
+    bundleID="com.apple.Preview"
+    bundle path="/System/Applications/Preview.app"
+    executable path="/System/Applications/Preview.app/Contents/MacOS/Preview"
+2) "Baldur's Gate 3" ASN:0x0-0x45045:
+    bundleID="com.larian.bg3"
+    bundle path="/Applications/Baldur's Gate 3.app"
+3) "Helper" ASN:0x0-0x55055:
+    bundleID=[ NULL ]
+4) "Duplicate BG3" ASN:0x0-0x56056:
+    bundleID="COM.LARIAN.BG3"
+5) "Music" ASN:0x0-0x66066:
+    "CFBundleIdentifier"="com.apple.Music"
+6) "Malicious" ASN:0x0-0x77077:
+    bundleID="com.evil.app; rm -rf /"
+"""
+    let bundles = parse_macos_lsappinfo_bundles(sample)
+    assert bundles == ["com.apple.Preview", "com.larian.bg3", "com.apple.Music"]
+}
+
+test "parse_macos_music_output and sanitize_ios_now_playing enforce playing-only and strip unsafe data" {
+    let mac_spotify = parse_macos_music_output("playing\tNightcall\tKavinsky\tOutRun\n", "spotify")
+    assert mac_spotify == .Some(plasma.model.RichActivity {
+        kind: .Listening,
+        name: "Nightcall",
+        details: "Kavinsky",
+        state: "OutRun",
+        large_asset: "music_spotify",
+        source: "spotify",
+    })
+
+    let mac_music = parse_macos_music_output("PLAYING\tStarlight\tMuse\tBlack Holes\n", "Music")
+    assert mac_music == .Some(plasma.model.RichActivity {
+        kind: .Listening,
+        name: "Starlight",
+        details: "Muse",
+        state: "Black Holes",
+        large_asset: "music_apple",
+        source: "apple_music",
+    })
+
+    assert parse_macos_music_output("paused\tNightcall\tKavinsky\tOutRun\n", "spotify").is_none()
+    assert parse_macos_music_output("stopped\tNightcall\tKavinsky\tOutRun\n", "apple_music").is_none()
+    assert parse_macos_music_output("", "spotify").is_none()
+
+    let ios_ok = sanitize_ios_now_playing("  Time / Breathe\n", "Pink Floyd", "Dark Side", true)
+    assert ios_ok == .Some(plasma.model.RichActivity {
+        kind: .Listening,
+        name: "Time / Breathe",
+        details: "Pink Floyd",
+        state: "Dark Side",
+        large_asset: "music_musickit",
+        source: "musickit",
+    })
+    assert sanitize_ios_now_playing("Time", "Pink Floyd", "Dark Side", false).is_none()
+    assert sanitize_ios_now_playing("   ", "Pink Floyd", "Dark Side", true).is_none()
+}
+
+test "parse_linux_proc_exe_basename strips paths, deleted markers, NULs, and control chars" {
+    assert parse_linux_proc_exe_basename("factorio\n") == "factorio"
+    assert parse_linux_proc_exe_basename("/home/alice/.local/share/Steam/cs2 (deleted)\n") == "cs2"
+    assert parse_linux_proc_exe_basename("/opt/games/hollow_knight.x86_64 (deleted)") == "hollow_knight.x86_64"
+    assert parse_linux_proc_exe_basename("bg3_dx11.exe\u{0000}--secret=123") == "bg3_dx11.exe"
+    assert parse_linux_proc_exe_basename("C:\\Games\\eldenring.exe\r\n") == "eldenring.exe"
+    assert parse_linux_proc_exe_basename("/usr/bin/") == ""
+    assert parse_linux_proc_exe_basename("..") == ""
+    assert parse_linux_proc_exe_basename("") == ""
+}
+
+// ── 6. Live Provider Integration Tests (Linux /proc & MPRIS, macOS, Windows) ─
+
+priv struct MockLinuxProcSpec {
+    entries: Vec<std.sys.DirEntry>
+    comms: Map<str, str>
+    exes: Map<str, str>
+}
+
+priv layer MockLinuxProcFs(
+    spec: MockLinuxProcSpec,
+    forbidden_reads: std.sync.Shared<std.sync.Atomic<u64>>,
+    read_count: std.sync.Shared<std.sync.Atomic<u64>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir == "/proc" {
+            return spec.entries.clone()
+        }
+        bump_atomic(forbidden_reads)
+        fail std.sys.io(.NotFound, dir)
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        bump_atomic(read_count)
+        if !path.starts_with("/proc/") || !path.ends_with("/comm") {
+            bump_atomic(forbidden_reads)
+            fail std.sys.io(.Denied, path)
+        }
+        if spec.comms.lookup(path) is .Some(val) {
+            return val
+        }
+        fail std.sys.io(.NotFound, path)
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        bump_atomic(read_count)
+        if !path.starts_with("/proc/") || !path.ends_with("/exe") {
+            bump_atomic(forbidden_reads)
+            fail std.sys.io(.Denied, path)
+        }
+        if spec.exes.lookup(path) is .Some(val) {
+            return val
+        }
+        fail std.sys.io(.NotFound, path)
+    }
+    ..
+}
+
+priv layer MockLinuxMprisProcess(
+    mode: str,
+    spawns: std.sync.Shared<std.sync.Atomic<u64>>,
+    bad_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        bump_atomic(spawns)
+        if cmd.program == "playerctl" {
+            if mode == "playerctl_playing" {
+                return std.sys.Output {
+                    status: .Code { code: 0u8 },
+                    stdout: "Paused\tOld\tBand\tOld\nPlaying\tResonance\tHOME\tOdyssey\n",
+                    stderr: "",
+                    timed_out: false,
+                }
+            }
+            if mode == "playerctl_missing_gdbus_playing" {
+                fail std.sys.io(.NotFound, "playerctl")
+            }
+            return std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "No players found", timed_out: false }
+        }
+        if cmd.program == "gdbus" {
+            if mode == "playerctl_missing_gdbus_playing" {
+                if cmd.args.contains("org.freedesktop.DBus.ListNames") {
+                    return std.sys.Output {
+                        status: .Code { code: 0u8 },
+                        stdout: "(['org.freedesktop.DBus', ':1.12', 'org.mpris.MediaPlayer2.spotify'],)\n",
+                        stderr: "",
+                        timed_out: false,
+                    }
+                }
+                if cmd.args.contains("org.mpris.MediaPlayer2.spotify") {
+                    return std.sys.Output {
+                        status: .Code { code: 0u8 },
+                        stdout: "({'PlaybackStatus': <'Playing'>, 'Metadata': <{'mpris:artUrl': <'https://cdn.example/secret.jpg'>, 'xesam:title': <'Intro'>, 'xesam:artist': <['The xx']>, 'xesam:album': <'xx'>}>},)\n",
+                        stderr: "",
+                        timed_out: false,
+                    }
+                }
+            }
+            return std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "", timed_out: false }
+        }
+        bump_atomic(bad_calls)
+        fail std.sys.io(.NotFound, cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "self") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "Linux /proc scanner matches allowlisted games via comm and exe fallback, never reads cmdline, and ignores unknown processes" {
+    // Case 1: Only non-game processes running -> returns .None, 0 forbidden reads, 0 process spawns
+    let comms_unknown: Map<str, str> = Map.new()
+    comms_unknown.insert("/proc/100/comm", "firefox\n")
+    comms_unknown.insert("/proc/200/comm", "keepassxc\n")
+    let exes_unknown: Map<str, str> = Map.new()
+    exes_unknown.insert("/proc/100/exe", "/usr/lib/firefox/firefox")
+    exes_unknown.insert("/proc/200/exe", "/usr/bin/keepassxc")
+    let spec_unknown = MockLinuxProcSpec {
+        entries: [
+            std.sys.DirEntry { name: "self", kind: .Symlink },
+            std.sys.DirEntry { name: "cpuinfo", kind: .File },
+            std.sys.DirEntry { name: "100", kind: .Dir },
+            std.sys.DirEntry { name: "200", kind: .Dir },
+        ],
+        comms: move comms_unknown,
+        exes: move exes_unknown,
+    }
+
+    let bad_reads = std.sync.Shared.new_atomic(0u64)
+    let read_cnt = std.sync.Shared.new_atomic(0u64)
+    let proc_spawns = std.sync.Shared.new_atomic(0u64)
+    let bad_procs = std.sync.Shared.new_atomic(0u64)
+
+    let game_only = plasma.model.LocalActivityPrefs { enable_game_detection: true }
+    provide { std.sys.Fs.Empty, MockLinuxProcFs(spec_unknown, bad_reads, read_cnt), MockLinuxMprisProcess("playerctl_playing", proc_spawns, bad_procs) } {
+        assert detect_local_activity_for(.Linux, game_only, false).is_none()
+    }
+    assert bad_reads.with { a => a.load(.SeqCst) } == 0u64
+    assert proc_spawns.with { a => a.load(.SeqCst) } == 0u64
+
+    // Case 2: Allowlisted game with truncated comm -> matched via `/proc/<pid>/exe` basename (with ` (deleted)` suffix)
+    let comms_game: Map<str, str> = Map.new()
+    comms_game.insert("/proc/300/comm", "bash\n")
+    comms_game.insert("/proc/400/comm", "hollow_knight.x\n")
+    let exes_game: Map<str, str> = Map.new()
+    exes_game.insert("/proc/300/exe", "/usr/bin/bash")
+    exes_game.insert("/proc/400/exe", "/home/alice/.steam/hollow_knight.x86_64 (deleted)")
+    let spec_game = MockLinuxProcSpec {
+        entries: [
+            std.sys.DirEntry { name: "300", kind: .Dir },
+            std.sys.DirEntry { name: "400", kind: .Dir },
+        ],
+        comms: move comms_game,
+        exes: move exes_game,
+    }
+
+    // Even with BOTH game and music enabled, game wins and music subprocess is NOT spawned!
+    let both_on = plasma.model.LocalActivityPrefs {
+        enable_game_detection: true,
+        enable_music_detection: true,
+    }
+    provide { std.sys.Fs.Empty, MockLinuxProcFs(spec_game, bad_reads, read_cnt), MockLinuxMprisProcess("playerctl_playing", proc_spawns, bad_procs) } {
+        let act = detect_local_activity_for(.Linux, both_on, false)
+        assert act == .Some(plasma.model.RichActivity {
+            kind: .Playing,
+            name: "Hollow Knight",
+            large_asset: "game_hollow_knight",
+            source: "proc",
+        })
+    }
+    assert bad_reads.with { a => a.load(.SeqCst) } == 0u64
+    assert proc_spawns.with { a => a.load(.SeqCst) } == 0u64
+
+    // Case 3: No game running + music enabled -> playerctl succeeds, and gdbus fallback works when playerctl missing
+    let music_only = plasma.model.LocalActivityPrefs { enable_music_detection: true }
+    provide { std.sys.Fs.Empty, MockLinuxMprisProcess("playerctl_playing", proc_spawns, bad_procs) } {
+        let act = detect_local_activity_for(.Linux, music_only, false)
+        assert act == .Some(plasma.model.RichActivity {
+            kind: .Listening,
+            name: "Resonance",
+            details: "HOME",
+            state: "Odyssey",
+            large_asset: "music_mpris",
+            source: "mpris",
+        })
+    }
+    provide { std.sys.Fs.Empty, MockLinuxMprisProcess("playerctl_missing_gdbus_playing", proc_spawns, bad_procs) } {
+        let act = detect_local_activity_for(.Linux, music_only, false)
+        assert act == .Some(plasma.model.RichActivity {
+            kind: .Listening,
+            name: "Intro",
+            details: "The xx",
+            state: "xx",
+            large_asset: "music_mpris",
+            source: "mpris",
+        })
+    }
+    assert bad_procs.with { a => a.load(.SeqCst) } == 0u64
+
+    // Case 4: Verify MAX_PROC_SCAN_ENTRIES cap (600 numeric PIDs -> stops at 512)
+    let many_entries: Vec<std.sys.DirEntry> = []
+    for i in 1u64..601u64 {
+        many_entries.push(std.sys.DirEntry { name: "$i", kind: .Dir })
+    }
+    let cap_reads = std.sync.Shared.new_atomic(0u64)
+    let cap_spec = MockLinuxProcSpec {
+        entries: move many_entries,
+        comms: Map.new(),
+        exes: Map.new(),
+    }
+    provide { std.sys.Fs.Empty, MockLinuxProcFs(cap_spec, bad_reads, cap_reads), MockLinuxMprisProcess("none", proc_spawns, bad_procs) } {
+        assert detect_local_activity_for(.Linux, game_only, false).is_none()
+    }
+    // At most 2 reads per PID (comm + exe fallback) * 512 PIDs = 1024 reads (never 1200).
+    assert cap_reads.with { a => a.load(.SeqCst) } <= 1024u64
+    assert bad_reads.with { a => a.load(.SeqCst) } == 0u64
+
+    std.sync.Shared.release_atomic(move cap_reads)
+    std.sync.Shared.release_atomic(move bad_reads)
+    std.sync.Shared.release_atomic(move read_cnt)
+    std.sync.Shared.release_atomic(move proc_spawns)
+    std.sync.Shared.release_atomic(move bad_procs)
+}
+
+priv layer MockMacActivityProcess(
+    lsappinfo_stdout: str,
+    osascript_stdout: str,
+    osascript_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    bad_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "/usr/bin/lsappinfo" && cmd.args.len() == 1u64 && cmd.args[0u64] == "list" {
+            return std.sys.Output { status: .Code { code: 0u8 }, stdout: lsappinfo_stdout.clone(), stderr: "", timed_out: false }
+        }
+        if cmd.program == "/usr/bin/osascript" && cmd.args.len() == 2u64 && cmd.args[0u64] == "-e" {
+            bump_atomic(osascript_calls)
+            let script = cmd.args[1u64]
+            // Must NEVER reference private MediaRemote APIs and MUST guard `is running`.
+            if script.contains("MediaRemote") || !script.contains("is running") {
+                bump_atomic(bad_calls)
+            }
+            return std.sys.Output { status: .Code { code: 0u8 }, stdout: osascript_stdout.clone(), stderr: "", timed_out: false }
+        }
+        bump_atomic(bad_calls)
+        fail std.sys.io(.NotFound, cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "self") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "macOS provider matches lsappinfo game bundles, never launches stopped Music/Spotify, and never uses MediaRemote" {
+    let osa_calls = std.sync.Shared.new_atomic(0u64)
+    let bad_calls = std.sync.Shared.new_atomic(0u64)
+    let both_on = plasma.model.LocalActivityPrefs {
+        enable_game_detection: true,
+        enable_music_detection: true,
+    }
+
+    // 1. Neither game nor Music/Spotify running -> returns .None with ZERO osascript spawns!
+    let idle_list = "1) \"Finder\" ASN:0x0-0x1:\n    bundleID=\"com.apple.finder\"\n2) \"Safari\" ASN:0x0-0x2:\n    bundleID=\"com.apple.Safari\"\n"
+    provide { std.sys.Fs.Empty, MockMacActivityProcess(idle_list, "", osa_calls, bad_calls) } {
+        assert detect_local_activity_for(.MacOs, both_on, false).is_none()
+    }
+    assert osa_calls.with { a => a.load(.SeqCst) } == 0u64
+
+    // 2. Allowlisted game running alongside Spotify -> game wins with ZERO osascript spawns!
+    let game_list = "1) \"BG3\" ASN:0x0-0x1:\n    bundleID=\"com.larian.bg3\"\n2) \"Spotify\" ASN:0x0-0x2:\n    bundleID=\"com.spotify.client\"\n"
+    provide { std.sys.Fs.Empty, MockMacActivityProcess(game_list, "playing\tSong\tArtist\tAlbum\n", osa_calls, bad_calls) } {
+        let act = detect_local_activity_for(.MacOs, both_on, false)
+        assert act == .Some(plasma.model.RichActivity {
+            kind: .Playing,
+            name: "Baldur's Gate 3",
+            large_asset: "game_bg3",
+            source: "lsappinfo",
+        })
+    }
+    assert osa_calls.with { a => a.load(.SeqCst) } == 0u64
+
+    // 3. Music.app IS running -> consented osascript queried (with `is running` guard, zero MediaRemote)
+    let music_list = "1) \"Music\" ASN:0x0-0x1:\n    bundleID=\"com.apple.Music\"\n"
+    provide { std.sys.Fs.Empty, MockMacActivityProcess(music_list, "playing\tReckoner\tRadiohead\tIn Rainbows\n", osa_calls, bad_calls) } {
+        let act = detect_local_activity_for(.MacOs, both_on, false)
+        assert act == .Some(plasma.model.RichActivity {
+            kind: .Listening,
+            name: "Reckoner",
+            details: "Radiohead",
+            state: "In Rainbows",
+            large_asset: "music_apple",
+            source: "apple_music",
+        })
+    }
+    assert osa_calls.with { a => a.load(.SeqCst) } == 1u64
+    assert bad_calls.with { a => a.load(.SeqCst) } == 0u64
+
+    std.sync.Shared.release_atomic(move osa_calls)
+    std.sync.Shared.release_atomic(move bad_calls)
+}
+
+priv layer MockWindowsTasklistProcess(
+    csv_stdout: str,
+    bad_calls: std.sync.Shared<std.sync.Atomic<u64>>,
+): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        // Must ONLY invoke `tasklist /FO CSV /NH` (never `/V` window-title mode!).
+        if cmd.program == "tasklist"
+            && cmd.args.len() == 3u64
+            && cmd.args[0u64] == "/FO"
+            && cmd.args[1u64] == "CSV"
+            && cmd.args[2u64] == "/NH"
+        {
+            return std.sys.Output { status: .Code { code: 0u8 }, stdout: csv_stdout.clone(), stderr: "", timed_out: false }
+        }
+        bump_atomic(bad_calls)
+        fail std.sys.io(.NotFound, cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "self") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "Windows provider parses tasklist CSV basenames only and returns None safely for music" {
+    let bad_calls = std.sync.Shared.new_atomic(0u64)
+    let sample_csv = "\"explorer.exe\",\"1024\",\"Console\",\"1\",\"90,000 K\"\r\n\"eldenring.exe\",\"8812\",\"Console\",\"1\",\"4,200,000 K\"\r\n"
+
+    let game_on = plasma.model.LocalActivityPrefs { enable_game_detection: true }
+    let music_only = plasma.model.LocalActivityPrefs { enable_music_detection: true }
+
+    provide { std.sys.Fs.Empty, MockWindowsTasklistProcess(sample_csv, bad_calls) } {
+        let act = detect_local_activity_for(.Windows, game_on, false)
+        assert act == .Some(plasma.model.RichActivity {
+            kind: .Playing,
+            name: "Elden Ring",
+            large_asset: "game_elden_ring",
+            source: "tasklist",
+        })
+        // Windows music detection without SMTC bridge is a zero-spawn no-op.
+        assert detect_local_activity_for(.Windows, music_only, false).is_none()
+    }
+    assert bad_calls.with { a => a.load(.SeqCst) } == 0u64
+    std.sync.Shared.release_atomic(move bad_calls)
+}
+
+// ── 7. Idle Fast-Path Benchmark ──────────────────────────────────────────────
+
+pub fn bench_activity_disabled_idle(mut b: std.perf.Bencher) -> u64 {
+    let prefs = plasma.model.LocalActivityPrefs {}
+    let acc: u64 = 0u64
+    provide { std.sys.Fs.Empty, std.sys.Process.Test } {
+        while b.step() {
+            if detect_local_activity(prefs, false).is_some() {
+                acc = acc.wrapping_add(1u64)
+            }
+        }
+    }
+    acc
+}

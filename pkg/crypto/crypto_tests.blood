@@ -654,3 +654,57 @@ test "attachment v2 IV zeroing and encrypted file JSON roundtrip" {
     assert (try decode_encrypted_file_json(file_json.replace("true", "false"))).is_err()
     assert (try decode_encrypted_file_json(file_json.replace(mxc, ""))).is_err()
 }
+
+test "Issue #3: Matrix m.secret_storage.v1.aes-hmac-sha2 arbitrary JSON secrets, strict validation & domain separation" {
+    let key: [u8; 32] = [0x44u8; 32]
+    let other_key: [u8; 32] = [0x55u8; 32]
+    let iv: [u8; 16] = [0x80u8, 1, 2, 3, 4, 5, 6, 7, 0xffu8, 9, 10, 11, 12, 13, 14, 15]
+    let name = "dev.plasmahq.view_icon.deadbeef01"
+    let payload_str = r#"{"url":"mxc://example.org/enc123","v":"v2","key":{"kty":"oct","key_ops":["encrypt","decrypt"],"alg":"A256CTR","k":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","ext":true},"iv":"AQIDBAUGBwgAAAAAAAAAAA","hashes":{"sha256":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"}}"#
+    let payload = std.bytes.of_str(payload_str)
+
+    // 1. Encrypt & decrypt arbitrary JSON payload; verify bit 63 cleared in IV counter per Matrix spec.
+    let enc = encrypt_secret_checked(key, name, payload.view_of(), iv)?
+    let dec_iv = unb64(enc.iv)?
+    assert dec_iv.len() == 16 && (dec_iv[8] & 128u8) == 0u8
+    let pt = decrypt_secret_strict(key, name, enc)?
+    assert std.text.from_utf8_slice(pt.view_of())? == payload_str
+
+    // 2. Domain separation: decrypting under a different secret_name MUST fail MAC verification.
+    assert (try decrypt_secret_strict(key, "dev.plasmahq.view_icon.other", enc)).err() is .Some(.InvalidMac)
+    assert (try decrypt_secret_strict(other_key, name, enc)).err() is .Some(.InvalidMac)
+
+    // 3. Empty plaintext round-trip works cleanly when MAC is authentic.
+    let empty_bytes: [u8; 0] = []
+    let enc_empty = encrypt_secret_checked(key, name, empty_bytes, iv)?
+    assert decrypt_secret_strict(key, name, enc_empty)?.is_empty()
+
+    // 4. Strict bounds and validation rejections: empty name, oversized payload (>64 KiB), short/empty IV or MAC, bit flip.
+    assert (try encrypt_secret_checked(key, "", payload.view_of(), iv)).err() is .Some(.InvalidMessage)
+    let huge = Vec.filled<u8>(SSSS_MAX_SECRET_BYTES + 1u64, 0x41u8)
+    assert (try encrypt_secret_checked(key, name, huge.view_of(), iv)).err() is .Some(.InvalidLength)
+    assert (try decrypt_secret_strict(key, "", enc)).err() is .Some(.InvalidMessage)
+    let bad_iv = SsssSecret { iv: "AAAA", ciphertext: enc.ciphertext.clone(), mac: enc.mac.clone() }
+    assert (try decrypt_secret_strict(key, name, bad_iv)).err() is .Some(.InvalidLength)
+    let bad_mac = SsssSecret { iv: enc.iv.clone(), ciphertext: enc.ciphertext.clone(), mac: "AAAA" }
+    assert (try decrypt_secret_strict(key, name, bad_mac)).err() is .Some(.InvalidMac)
+    let ct_bytes = unb64(enc.ciphertext)?
+    ct_bytes[0] ^= 1u8
+    let flipped = SsssSecret { iv: enc.iv.clone(), ciphertext: b64(ct_bytes), mac: enc.mac.clone() }
+    assert (try decrypt_secret_strict(key, name, flipped)).err() is .Some(.InvalidMac)
+}
+
+pub fn bench_ssss_arbitrary_secret_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let key: [u8; 32] = [0x44u8; 32]
+    let iv: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let payload = std.bytes.of_str(r#"{"url":"mxc://example.org/enc123","v":"v2","key":{"kty":"oct","key_ops":["encrypt","decrypt"],"alg":"A256CTR","k":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","ext":true},"iv":"AQIDBAUGBwgAAAAAAAAAAA","hashes":{"sha256":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"}}"#)
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try encrypt_secret_checked(key, "dev.plasmahq.view_icon.bench", payload.view_of(), iv)) is .Ok(sec) {
+            if (try decrypt_secret_strict(key, "dev.plasmahq.view_icon.bench", sec)) is .Ok(pt) {
+                acc = acc.wrapping_add(pt.len())
+            }
+        }
+    }
+    acc
+}

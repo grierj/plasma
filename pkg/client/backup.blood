@@ -124,41 +124,20 @@ pub fn PlasmaEngine.backup_inbound_sessions(mut e: PlasmaEngine) -> u64
     total
 }
 
-priv fn fetch_and_decrypt_ssss_secret_any(
+priv fn fetch_and_decrypt_ssss_seed(
+    mut store: plasma.store.PlasmaStore,
     mc: plasma.matrix.MatrixClient,
     ssss_key: [u8; 32],
-    preferred_key_id: str,
+    exact_key_id: str,
     secret_name: str,
-) -> Option<[u8; 32]> needs { http.Client } fails { Error } {
-    let raw_opt = plasma.matrix.get_account_data(mc, secret_name) catch { err => fail Error.Matrix { err } }
+) -> Option<[u8; 32]> needs { http.Client, std.sys.Fs } fails { Error } {
+    let raw_opt = fetch_account_data_cached(mut store, mc, secret_name, true)?
     let .Some(raw) = raw_opt else { return .None }
-    let .Ok(doc) = try document(raw) else { return .None }
-    let .Some(enc_map) = doc.root().get("encrypted") else { return .None }
-    if !preferred_key_id.is_empty() {
-        if enc_map.get(preferred_key_id) is .Some(entry) {
-            let sec = plasma.crypto.SsssSecret {
-                iv: value(entry, "iv"),
-                ciphertext: value(entry, "ciphertext"),
-                mac: value(entry, "mac"),
-            }
-            if (try plasma.crypto.decrypt_secret(ssss_key, secret_name, sec)) is .Ok(plain) {
-                if decode_secret_32(plain) is .Some(seed) { return .Some(seed) }
-            }
-        }
+    let .Some(plain) = decrypt_ssss_raw_with_exact_key_id(raw, ssss_key, exact_key_id, secret_name) else {
+        return .None
     }
-    let it = enc_map.fields()
-    while it.next(enc_map) is .Some(f) {
-        if !preferred_key_id.is_empty() && f.key_str() == preferred_key_id { continue }
-        let sec = plasma.crypto.SsssSecret {
-            iv: value(f.value, "iv"),
-            ciphertext: value(f.value, "ciphertext"),
-            mac: value(f.value, "mac"),
-        }
-        if (try plasma.crypto.decrypt_secret(ssss_key, secret_name, sec)) is .Ok(plain) {
-            if decode_secret_32(plain) is .Some(seed) { return .Some(seed) }
-        }
-    }
-    .None
+    defer plain.zeroize()
+    decode_secret_32(plain.view_of())
 }
 
 priv fn backup_version_pubkey_matches(ver_info: plasma.matrix.BackupVersionInfo, backup_key: plasma.crypto.BackupKey) -> bool {
@@ -259,77 +238,34 @@ pub fn PlasmaEngine.restore_from_recovery_key(mut e: PlasmaEngine, recovery_key:
         fail Error.InvalidState { message: "Recovery key or passphrase is empty" }
     }
 
-    // 1. Fetch SSSS default key ID and metadata (if present on server).
+    // 1. Fetch SSSS default key ID and metadata (mirroring locally so offline state knows SSSS is configured).
     let key_id = ""
-    let def_opt = plasma.matrix.get_account_data(e.mc, "m.secret_storage.default_key") catch { err => fail Error.Matrix { err } }
+    let def_opt = fetch_account_data_cached(mut e.store, e.mc, "m.secret_storage.default_key", true)?
     if def_opt is .Some(def_raw) {
         if (try document(def_raw)) is .Ok(def_doc) {
             key_id = value(def_doc.root(), "key")
         }
     }
     let key_meta_raw: Option<str> = if !key_id.is_empty() {
-        plasma.matrix.get_account_data(e.mc, "m.secret_storage.key.$key_id") catch { err => fail Error.Matrix { err } }
+        fetch_account_data_cached(mut e.store, e.mc, "m.secret_storage.key.$key_id", true)?
     } else {
         .None
     }
 
     // 2. Decode as Base58 recovery key (trimmed), or derive via m.pbkdf2 security passphrase (preserving exact whitespace).
-    let decoded_as_rk = false
-    let ssss_key: [u8; 32] = match try plasma.crypto.decode_recovery_key(trimmed) {
-        .Ok(k) => {
-            decoded_as_rk = true
-            k
-        }
-        .Err(_) => {
-            let derived: Option<[u8; 32]> = .None
-            if key_meta_raw is .Some(meta_raw) {
-                if (try document(meta_raw)) is .Ok(meta_doc) {
-                    if meta_doc.root().get("passphrase") is .Some(pp) {
-                        if value(pp, "algorithm") == "m.pbkdf2" {
-                            let salt = value(pp, "salt")
-                            let iters_u64: u64 = if pp.get("iterations") is .Some(iv_node) {
-                                iv_node.as_u64() ?? 500000
-                            } else {
-                                500000
-                            }
-                            if !salt.is_empty() && iters_u64 > 0 && iters_u64 <= 2000000 {
-                                let pk = plasma.crypto.derive_key_from_passphrase(raw_input, salt, iters_u64.to_u32()) catch {
-                                    err => fail crypto_error(err)
-                                }
-                                derived = .Some(pk)
-                            }
-                        }
-                    }
-                }
-            }
-            match derived {
-                .Some(pk) => pk
-                .None => fail Error.InvalidState { message: "Invalid recovery key format (and no passphrase metadata found on server)" }
-            }
-        }
-    }
+    let (ssss_key, decoded_as_rk) = derive_ssss_key_from_input(raw_input, key_meta_raw)?
+    defer std.mem.volatile_zero(mut ssss_key)
 
-    // 3. Validate derived key against SSSS metadata MAC (or standalone legacy backup pubkey).
-    let mac_checked = false
-    let mac_ok = true
-    if key_meta_raw is .Some(meta_raw) {
-        if (try document(meta_raw)) is .Ok(meta_doc) {
-            let iv_b64 = value(meta_doc.root(), "iv")
-            let mac_b64 = value(meta_doc.root(), "mac")
-            if !iv_b64.is_empty() && !mac_b64.is_empty() {
-                mac_checked = true
-                mac_ok = plasma.crypto.verify_ssss_key_mac(ssss_key, iv_b64, mac_b64)
-            }
-        }
-    }
+    // 3. Strictly validate derived key against SSSS metadata MAC (or standalone legacy backup pubkey).
+    let (meta_verified, is_legacy_no_mac) = verify_ssss_key_strict(mut e.store, key_id, ssss_key, key_meta_raw)
 
     let standalone_backup_match = false
-    if mac_checked && !mac_ok {
+    if !meta_verified {
         let ver_opt = plasma.matrix.get_key_backup_version(e.mc, .None) catch { err => fail Error.Matrix { err } }
         if ver_opt is .Some(ver_info) {
             standalone_backup_match = backup_version_pubkey_matches(ver_info, plasma.crypto.BackupKey.new(ssss_key))
         }
-        if !standalone_backup_match {
+        if !standalone_backup_match && !is_legacy_no_mac {
             fail Error.InvalidState { message: "Incorrect recovery key or security passphrase" }
         }
     }
@@ -337,8 +273,10 @@ pub fn PlasmaEngine.restore_from_recovery_key(mut e: PlasmaEngine, recovery_key:
     // 4. Decrypt SSSS secrets (resilient to missing optional secrets or alternate key IDs).
     let backup_secret_opt: Option<[u8; 32]> = .None
     let recovered_msk_pub: Option<str> = .None
+    let decrypted_any_ssss = false
     if !standalone_backup_match {
-        if fetch_and_decrypt_ssss_secret_any(e.mc, ssss_key, key_id, SECRET_MSK)? is .Some(msk_seed) {
+        if fetch_and_decrypt_ssss_seed(mut e.store, e.mc, ssss_key, key_id, SECRET_MSK)? is .Some(msk_seed) {
+            decrypted_any_ssss = true
             let n_msk = nonce12()?
             e.store.save_secret_sealed(SECRET_MSK, msk_seed, e.master_key, n_msk) catch { err => fail Error.Store { err } }
             let msk = plasma.crypto.CrossSigningKeyPair.from_seed(msk_seed)
@@ -352,20 +290,32 @@ pub fn PlasmaEngine.restore_from_recovery_key(mut e: PlasmaEngine, recovery_key:
                 verified: true,
             }) catch { err => fail Error.Store { err } }
         }
-        if fetch_and_decrypt_ssss_secret_any(e.mc, ssss_key, key_id, SECRET_SSK)? is .Some(ssk_seed) {
+        if fetch_and_decrypt_ssss_seed(mut e.store, e.mc, ssss_key, key_id, SECRET_SSK)? is .Some(ssk_seed) {
+            decrypted_any_ssss = true
             let n_ssk = nonce12()?
             e.store.save_secret_sealed(SECRET_SSK, ssk_seed, e.master_key, n_ssk) catch { err => fail Error.Store { err } }
             let ssk = plasma.crypto.CrossSigningKeyPair.from_seed(ssk_seed)
             self_sign_own_device_with_ssk(mgr, mut e.mc, mut e.store, ssk)?
         }
-        if fetch_and_decrypt_ssss_secret_any(e.mc, ssss_key, key_id, SECRET_USK)? is .Some(usk_seed) {
+        if fetch_and_decrypt_ssss_seed(mut e.store, e.mc, ssss_key, key_id, SECRET_USK)? is .Some(usk_seed) {
+            decrypted_any_ssss = true
             let n_usk = nonce12()?
             e.store.save_secret_sealed(SECRET_USK, usk_seed, e.master_key, n_usk) catch { err => fail Error.Store { err } }
         }
-        if fetch_and_decrypt_ssss_secret_any(e.mc, ssss_key, key_id, SECRET_BACKUP)? is .Some(bk_seed) {
+        if fetch_and_decrypt_ssss_seed(mut e.store, e.mc, ssss_key, key_id, SECRET_BACKUP)? is .Some(bk_seed) {
+            decrypted_any_ssss = true
             let n_bk = nonce12()?
             e.store.save_secret_sealed(SECRET_BACKUP, bk_seed, e.master_key, n_bk) catch { err => fail Error.Store { err } }
             backup_secret_opt = .Some(bk_seed)
+        }
+        if !meta_verified && !decrypted_any_ssss {
+            fail Error.InvalidState { message: "Incorrect recovery key or unverified Secret Storage metadata" }
+        }
+        // Only persist unlocked SSSS session AFTER strict key authentication succeeds!
+        if !key_id.is_empty() {
+            e.ssss.default_key_id = key_id.clone()
+            e.ssss.keys.insert(key_id.clone(), ssss_key)
+            persist_ssss_session_local(mut e.store, e.master_key, e.ssss)?
         }
         // Pull public cross-signing keys for own user from server, verifying strictly against the recovered master key.
         let _ = (try query_and_store_devices(mut mgr, mut e.mc, mut e.store, [mgr.user_id.clone()])).ok()
@@ -395,6 +345,7 @@ pub fn PlasmaEngine.restore_from_recovery_key(mut e: PlasmaEngine, recovery_key:
     if decoded_as_rk {
         e.recovery_key_display = trimmed
     }
+    e.inbound_allowed_senders_valid = false
     restored
 }
 

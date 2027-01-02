@@ -670,8 +670,9 @@ test "sealed master-key persistence, sliding sync, room key forwarding, and work
                 let a2_sess = alice2.login_password(HOME, "alice", "alice-pass", "Alice 2")?
                 good.sync_once(0)?
                 alice2.sync_once(0)?
-                // Mark devices mutually verified
-                let a1_sess = good.store.load_session()?.get()?
+                // Mark devices mutually verified (session is sealed under mk; plaintext load fails closed)
+                assert (try good.store.load_session()).is_err()
+                let a1_sess = good.store.load_session_sealed(.Some(mk))?.get()?
                 good.store.set_device_verified(a2_sess.user_id, a2_sess.device_id, true)?
                 alice2.store.set_device_verified(a1_sess.user_id, a1_sess.device_id, true)?
                 alice2.request_room_key(room, orig_in[0].sender_key, orig_in[0].session_id)?
@@ -2083,6 +2084,133 @@ test "E2EE display-name @mention round-trip: emits m.mentions + matrix.to HTML w
                 }
             }
             assert verified
+            }
+        }
+    }
+}
+
+test "Issue #1: sealed session round-trip, legacy migration, and locked-keyring fail-closed worker restore" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_sealed_eng_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = td.join("sealed_client.db")?
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        let mk: [u8; 32] = [0x7au8; 32]
+
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            provide { TestUnfurlHttp } {
+                // 1. Login with master_key -> kv_meta['session'] is sealed and never stores plaintext access_token
+                let token_plain = ""
+                {
+                    let eng = PlasmaEngine.open_with_keyring(db_path, HOME, .Some(mk), "secret-tool")?
+                    defer PlasmaEngine.close(move eng)
+                    let sess = eng.login_password(HOME, "alice", "alice-pw", "Desktop")?
+                    token_plain = sess.access_token.clone()
+                    assert !token_plain.is_empty()
+                    let raw = eng.store.get_meta("session")?.get()?
+                    assert raw.contains("\"sealed_access_token\"")
+                    assert !raw.contains(token_plain)
+                    assert !raw.contains("\"access_token\"")
+                    let snap = eng.snapshot()?
+                    assert snap.session.is_some()
+                }
+
+                // 2. Reopen with ios-keychain-locked -> worker emits SessionLocked (NOT LoggedOut!) and preserves kv_meta['session']
+                let raw_before_locked = ""
+                {
+                    let eng_locked = PlasmaEngine.open_with_keyring(db_path, HOME, .None, "ios-keychain-locked")?
+                    defer PlasmaEngine.close(move eng_locked)
+                    raw_before_locked = eng_locked.store.get_meta("session")?.get()?
+                    let evs_locked = dispatch(mut eng_locked, .RestoreSession, 0)?
+                    assert evs_locked.len() == 1
+                    assert evs_locked[0] is EngineEvent.SessionLocked { .. }
+                    assert eng_locked.store.get_meta("session")? == .Some(raw_before_locked.clone())
+
+                    // Login attempt while locked with an existing session refuses to overwrite it
+                    let overwrite_try = try eng_locked.login_password(HOME, "alice", "alice-pw", "Desktop")
+                    assert overwrite_try is .Err(Error.Store { err: plasma.store.Error.Locked { .. } })
+                    assert eng_locked.store.get_meta("session")? == .Some(raw_before_locked.clone())
+
+                    // 3. UnlockAndRestore with master_key resumes session cleanly!
+                    let evs_resumed = dispatch(mut eng_locked, .UnlockAndRestore {
+                        master_key: .Some(mk),
+                        keyring_backend: "ios-keychain",
+                    }, 0)?
+                    assert !evs_resumed.is_empty()
+                    assert evs_resumed[0] is EngineEvent.Snapshot(_)
+                    assert eng_locked.e2ee.is_some()
+                    assert eng_locked.snapshot()?.session.is_some()
+                }
+
+                // 4. Legacy plaintext session DB refuses restore on keyring failures (corrupt / env-invalid / ios-keychain-error)
+                //    and transparently re-seals on restore_session once a valid master_key is present!
+                let legacy_db = td.join("legacy_client.db")?
+                {
+                    let leg = PlasmaEngine.open_with_keyring(legacy_db, HOME, .None, "none")?
+                    defer PlasmaEngine.close(move leg)
+                    let sess = leg.login_password(HOME, "bob", "bob-pw", "OldClient")?
+                    let raw = leg.store.get_meta("session")?.get()?
+                    assert raw.contains(sess.access_token)
+                }
+                for fail_backend in ["ios-keychain-error", "corrupt", "env-invalid"] {
+                    let fail_eng = PlasmaEngine.open_with_keyring(legacy_db, HOME, .None, fail_backend)?
+                    defer PlasmaEngine.close(move fail_eng)
+                    assert (try fail_eng.restore_session()) is .Err(Error.Store { err: plasma.store.Error.Locked { .. } })
+                }
+                {
+                    let mig = PlasmaEngine.open_with_keyring(legacy_db, HOME, .Some(mk), "secret-tool")?
+                    defer PlasmaEngine.close(move mig)
+                    assert mig.restore_session()?
+                    let raw = mig.store.get_meta("session")?.get()?
+                    assert raw.contains("\"sealed_access_token\"")
+                    assert !raw.contains("\"access_token\"")
+                    let snap = mig.snapshot()?
+                    if snap.session is .Some(s) {
+                        assert !raw.contains(s.access_token)
+                    } else {
+                        assert false
+                    }
+                }
+
+                // 5. Desktop unavailable keyring ("none") refuses to overwrite existing sealed session on login,
+                //    iOS Keychain locked refuses login even on an empty DB, and store_user mismatch fails closed on restore!
+                {
+                    let unavail = PlasmaEngine.open_with_keyring(db_path, HOME, .None, "none")?
+                    defer PlasmaEngine.close(move unavail)
+                    assert (try unavail.login_password(HOME, "alice", "alice-pw", "Desktop")).is_err()
+                }
+                {
+                    let empty_ios_db = td.join("empty_ios.db")?
+                    let ios_empty = PlasmaEngine.open_with_keyring(empty_ios_db, HOME, .None, "ios-keychain-locked")?
+                    defer PlasmaEngine.close(move ios_empty)
+                    assert (try ios_empty.login_password(HOME, "alice", "alice-pw", "iPhone")) is .Err(Error.Store { err: plasma.store.Error.Locked { .. } })
+                }
+                {
+                    let mismatch = PlasmaEngine.open_with_keyring(db_path, HOME, .Some(mk), "secret-tool")?
+                    defer PlasmaEngine.close(move mismatch)
+                    mismatch.store.set_meta("store_user", "@other:matrix.test")?
+                    assert (try mismatch.restore_session()) is .Err(Error.Store { err: plasma.store.Error.Corrupt { .. } })
+                    mismatch.store.set_meta("store_user", "@alice:matrix.test")?
+                }
+
+                // 6. Deferred-open worker survival (iOS pre-first-unlock): worker starts locked, stays alive across
+                //    RestoreSession -> SessionLocked, then opens DB & restores cleanly on UnlockAndRestore!
+                let commands = std.sync.Channel.unbounded<EngineCmd>()
+                defer std.sync.Channel.release(move commands)
+                let events = std.sync.Channel.unbounded<EngineEvent>()
+                defer std.sync.Channel.release(move events)
+                let sink = events.sink()
+                defer std.sync.Sink.release(move sink)
+                assert commands.send(.RestoreSession).is_ok()
+                assert commands.send(.UnlockAndRestore { master_key: .None, keyring_backend: "ios-keychain-locked" }).is_ok()
+                assert commands.send(.UnlockAndRestore { master_key: .Some(mk), keyring_backend: "ios-keychain" }).is_ok()
+                assert commands.send(.Shutdown).is_ok()
+                run_worker_with_keyring(db_path, HOME, .None, "ios-keychain-locked", false, commands, sink)
+                assert events.recv()? is .SessionLocked { .. }
+                assert events.recv()? is .SessionLocked { .. }
+                assert events.recv()? is .Snapshot(_)
+                assert events.recv()? is .Stopped
             }
         }
     }

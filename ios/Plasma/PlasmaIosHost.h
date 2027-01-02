@@ -23,5 +23,8 @@ uint64_t plasma_ios_host_data_dir(uint8_t *out_ptr, uint64_t out_len);
 uint64_t plasma_ios_host_downloads_dir(uint8_t *out_ptr, uint64_t out_len);
 uint64_t plasma_ios_host_system_is_dark(void);
 uint64_t plasma_ios_host_tls_roots_pem(uint8_t *out_ptr, uint64_t out_len);
+uint64_t plasma_ios_host_protect_db_files(const uint8_t *db_path_ptr, uint64_t db_path_len);
+/// Foreground-only opt-in Apple Music/MediaPlayer now-playing metadata (`playing\ttitle\tartist\talbum`).
+uint64_t plasma_ios_host_now_playing(uint8_t *out_ptr, uint64_t out_len);
 
 NS_ASSUME_NONNULL_END

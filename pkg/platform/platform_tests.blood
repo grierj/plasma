@@ -63,7 +63,7 @@ test "load_or_create_master_key falls back gracefully when env is unset or inval
 
         std.sys.Env.Test.set("PLASMA_KEYRING_KEY_HEX", "not-valid-hex")
         let res_invalid = load_or_create_master_key("")
-        assert res_invalid.backend == "none"
+        assert res_invalid.backend == "env-invalid"
         assert res_invalid.key.is_none()
     }
 }
@@ -586,4 +586,52 @@ test "strict OS isolation: macOS uses pinned /usr/bin/* tools and Linux never in
     // macOS notification stdin script formatting escapes quotes and backslashes cleanly
     let script = format_macos_notification_script("Alice \"Admin\" \\ Ops", "Check \"this\" $(whoami)")
     assert script == "display notification \"Check \\\"this\\\" $(whoami)\" with title \"Alice \\\"Admin\\\" \\\\ Ops\"\n"
+}
+
+test "desktop private data dir (0700) and sqlite db/wal/shm files (0600) enforce owner-only POSIX modes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_perm_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let data_dir = td.join("private_data")?
+        ensure_private_data_dir(data_dir)?
+        let dir_st = std.sys.Fs.lstat(data_dir)?
+        assert dir_st.kind == .Dir
+        if !(std.os.target() is .Windows) && dir_st.mode != 0u16 {
+            assert (dir_st.mode & 511u16) == 448u16
+        }
+
+        let db_path = std.path.join(data_dir, "plasma.db")
+        let wal_path = "${db_path}-wal"
+        let shm_path = "${db_path}-shm"
+        harden_private_db_files(db_path)?
+        // Simulate loose existing WAL/SHM files created with 0644 and confirm hardening tightens them to 0600.
+        std.sys.write_text(wal_path, "wal")?
+        std.sys.write_text(shm_path, "shm")?
+        if !(std.os.target() is .Windows) {
+            let loose = std.sys.command("chmod")
+            std.sys.arg(mut loose, "--")
+            std.sys.arg(mut loose, "0644")
+            std.sys.arg(mut loose, wal_path)
+            std.sys.arg(mut loose, shm_path)
+            let _ = (try std.sys.Process.run_status(loose)).ok()
+        }
+        harden_private_db_files(db_path)?
+        if !(std.os.target() is .Windows) {
+            for p in [db_path.clone(), wal_path, shm_path] {
+                let st = std.sys.Fs.lstat(p)?
+                assert st.kind == .File
+                if st.mode != 0u16 {
+                    assert (st.mode & 511u16) == 384u16
+                }
+            }
+            // Symlink data_dir and symlink DB paths MUST fail closed!
+            let link_dir = td.join("symlink_dir")?
+            std.sys.Fs.symlink(data_dir, link_dir)?
+            assert (try ensure_private_data_dir(link_dir)).is_err()
+
+            let link_db = td.join("symlink.db")?
+            std.sys.Fs.symlink(db_path, link_db)?
+            assert (try harden_private_db_files(link_db)).is_err()
+        }
+    }
 }

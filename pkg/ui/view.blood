@@ -2174,6 +2174,12 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
                 s.actions.push(.Login { homeserver: hs, username: user, password: pass })
             }
         }
+        .RetryUnlockSession => {
+            s.emblem_clicks = 0u8
+            s.login_error = .None
+            s.login_busy = true
+            s.actions.push(.RetryUnlockSession)
+        }
         .EnterDemoMode => {
             s.emblem_clicks = 0u8
             let snap = plasma.model.build_demo_workspace()
@@ -2181,6 +2187,7 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.demo_mode = true
             s.login_busy = false
             s.login_error = .None
+            s.session_locked_message = .None
             s.show_members = !s.mobile_mode
             s.right_panel = if s.mobile_mode { .None } else { .RoomInfo }
             s.compact_show_sidebar = false
@@ -3422,6 +3429,71 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.recovery_key_input.set("")
             s.toast_text = .Some("Restoring keys from recovery key or passphrase...")
         }
+        .UnlockSsss => {
+            let raw_key = s.recovery_key_input.value.clone()
+            if raw_key.trim().is_empty() {
+                s.toast_text = .Some("Enter a recovery key or security passphrase to unlock Secret Storage.")
+                return
+            }
+            if s.demo_mode {
+                s.snapshot.cross_signing.ssss_state = .Unlocked
+            }
+            s.actions.push(.UnlockSsss { key_or_passphrase: raw_key })
+            s.recovery_key_input.set("")
+            s.verify_recovery_mode = false
+            s.toast_text = .Some("Unlocking Secret Storage...")
+        }
+        .LockSsss => {
+            s.evict_private_view_icons()
+            if s.demo_mode {
+                s.snapshot.cross_signing.ssss_state = .Locked
+            }
+            s.actions.push(.LockSsss)
+            s.toast_text = .Some("Locking Secret Storage...")
+        }
+        .RotateSsssKey => {
+            s.actions.push(.RotateSsssKey)
+            s.toast_text = .Some("Rotating Secret Storage key and re-encrypting secrets...")
+        }
+        .ViewIconPathChanged(ch) => {
+            let _ = s.view_icon_path_field.apply_change(ch)
+        }
+        .SubmitViewIconUpload => {
+            let p_str = s.view_icon_path_field.value.trim()
+            if p_str.is_empty() {
+                s.toast_text = .Some("Enter a local image file path to upload.")
+                return
+            }
+            if s.view_edit_id is .Some(vid) {
+                // Preserve any unsaved View name/scope draft edits before uploading the custom icon!
+                let nm = s.view_name_field.value.trim()
+                if !nm.is_empty() {
+                    let upd = plasma.model.ConversationView {
+                        id: vid.clone(),
+                        name: nm,
+                        icon: s.view_draft_icon.clone(),
+                        space_ids: s.view_draft_spaces.clone(),
+                        room_ids: s.view_draft_rooms.clone(),
+                        excluded_room_ids: s.view_draft_excluded.clone(),
+                    }
+                    s.snapshot.views_doc = plasma.model.update_conversation_view(s.snapshot.views_doc, upd)
+                    s.snapshot.resolved_views = plasma.model.resolve_all_conversation_views(
+                        s.snapshot.views_doc,
+                        s.snapshot.spaces.view_of(),
+                        s.snapshot.rooms.view_of(),
+                    )
+                    if !s.demo_mode {
+                        s.actions.push(.SaveConversationViews { doc: s.snapshot.views_doc.clone() })
+                    }
+                }
+                s.actions.push(.UploadViewIconPath { view_id: vid.clone(), file_path: p_str })
+                s.view_icon_path_field.set("")
+                s.modal = .None
+                s.toast_text = .Some("Encrypting & uploading View icon...")
+            } else {
+                s.toast_text = .Some("Save the View first before uploading a custom image icon.")
+            }
+        }
         .ToggleSlidingSync => {
             let next_enabled = !s.prefs.sliding_sync_enabled
             s.sliding_sync_active = next_enabled
@@ -4169,7 +4241,10 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
             s.update_status = move next_upd
         }
         .Logout => {
-            s.actions.push(.Logout)
+            let was_demo = s.demo_mode
+            if !was_demo {
+                s.actions.push(.Logout)
+            }
             s.logged_in = false
             s.demo_mode = false
             s.login_busy = false
@@ -5925,6 +6000,9 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         .ToggleDnd => {
             s.prefs.dnd_enabled = !s.prefs.dnd_enabled
             s.actions.push(.SaveUiPrefs { prefs: s.prefs.normalized() })
+            if !s.demo_mode {
+                s.actions.push(.SetOwnPresenceAndDnd { presence: s.snapshot.own_presence, dnd: s.prefs.dnd_enabled })
+            }
             s.toast_text = .Some(if s.prefs.dnd_enabled { "Do Not Disturb enabled" } else { "Do Not Disturb disabled" })
         }
         .ToggleDndExceptRoom { room_id } => {
@@ -7043,6 +7121,111 @@ pub fn on(mut s: PlasmaUiState, move msg: PlasmaMsg, mut cmds: ui.Cmds<PlasmaMsg
         }
         .ExportEventIcsInRoom { room_id, event_id } => {
             export_event_ics_in_room(mut s, room_id, event_id)
+        }
+        .StatusEmojiChanged(ch) => {
+            let _ = s.status_emoji_field.apply_change(ch)
+        }
+        .StatusTextChanged(ch) => {
+            let _ = s.status_text_field.apply_change(ch)
+        }
+        .SetStatusTtlPreset { ttl_ms } => {
+            s.status_ttl_preset_ms = ttl_ms
+        }
+        .ToggleStatusClearOnOffline => {
+            s.status_clear_on_offline_draft = !s.status_clear_on_offline_draft
+        }
+        .SubmitManualStatus => {
+            let exp: Option<i64> = match s.status_ttl_preset_ms {
+                .Some(dur) => if dur > 0i64 && s.now_ms > 0i64 { .Some(s.now_ms + dur) } else { .None }
+                .None => .None
+            }
+            let manual = plasma.model.sanitize_manual_status(plasma.model.ManualStatus {
+                emoji: s.status_emoji_field.value.clone(),
+                text: s.status_text_field.value.clone(),
+                expires_at: exp,
+                clear_on_offline: s.status_clear_on_offline_draft,
+            })
+            s.snapshot.status_prefs.manual = manual.clone()
+            if !s.demo_mode {
+                s.actions.push(.SetManualStatus { manual })
+            }
+            s.toast_text = .Some("Custom status updated")
+        }
+        .ClearManualStatus => {
+            s.status_emoji_field.set("")
+            s.status_text_field.set("")
+            s.status_ttl_preset_ms = .None
+            s.snapshot.status_prefs.manual = plasma.model.ManualStatus {}
+            if !s.demo_mode {
+                s.actions.push(.ClearManualStatus)
+            }
+            s.toast_text = .Some("Custom status cleared")
+        }
+        .ToggleMirrorManualPresence => {
+            s.snapshot.status_prefs.mirror_manual_to_presence = !s.snapshot.status_prefs.mirror_manual_to_presence
+            if !s.demo_mode {
+                s.actions.push(.SaveStatusPrefs { prefs: s.snapshot.status_prefs.clone() })
+            }
+        }
+        .SetStatusAudienceMode { mode } => {
+            s.snapshot.status_prefs.audience_mode = mode
+            if !s.demo_mode {
+                s.actions.push(.SaveStatusPrefs { prefs: s.snapshot.status_prefs.clone() })
+            }
+        }
+        .ToggleStatusSuppressDnd => {
+            s.snapshot.status_prefs.suppress_when_dnd_or_invisible = !s.snapshot.status_prefs.suppress_when_dnd_or_invisible
+            if !s.demo_mode {
+                s.actions.push(.SaveStatusPrefs { prefs: s.snapshot.status_prefs.clone() })
+            }
+        }
+        .ToggleLocalGameDetection => {
+            s.snapshot.local_activity_prefs.enable_game_detection = !s.snapshot.local_activity_prefs.enable_game_detection
+            if !s.demo_mode {
+                s.actions.push(.SaveLocalActivityPrefs { local: s.snapshot.local_activity_prefs })
+            }
+        }
+        .ToggleLocalMusicDetection => {
+            s.snapshot.local_activity_prefs.enable_music_detection = !s.snapshot.local_activity_prefs.enable_music_detection
+            if !s.demo_mode {
+                s.actions.push(.SaveLocalActivityPrefs { local: s.snapshot.local_activity_prefs })
+            }
+        }
+        .ToggleShareActivityFromDevice => {
+            s.snapshot.local_activity_prefs.share_activity_from_this_device = !s.snapshot.local_activity_prefs.share_activity_from_this_device
+            if !s.demo_mode {
+                s.actions.push(.SaveLocalActivityPrefs { local: s.snapshot.local_activity_prefs })
+            }
+        }
+        .SetOwnPresence { presence } => {
+            s.snapshot.own_presence = presence
+            if !s.demo_mode {
+                s.actions.push(.SetOwnPresenceAndDnd { presence, dnd: s.prefs.dnd_enabled })
+            }
+        }
+        .ToggleStatusAllowedSpace { space_id } => {
+            let kept: Vec<str> = []
+            let existed = false
+            for sid in s.snapshot.status_prefs.allowed_space_ids {
+                if sid == space_id { existed = true } else { kept.push(sid.clone()) }
+            }
+            if !existed { kept.push(space_id) }
+            s.snapshot.status_prefs.allowed_space_ids = move kept
+            if !s.demo_mode {
+                s.actions.push(.SaveStatusPrefs { prefs: s.snapshot.status_prefs.clone() })
+            }
+        }
+        .ToggleStatusAllowedDm { room_id } => {
+            let kept: Vec<str> = []
+            let existed = false
+            for rid in s.snapshot.status_prefs.allowed_dm_room_ids {
+                if rid == room_id { existed = true } else { kept.push(rid.clone()) }
+            }
+            if !existed { kept.push(room_id) }
+            s.snapshot.status_prefs.allowed_dm_room_ids = move kept
+            if !s.demo_mode {
+                s.actions.push(.SaveStatusPrefs { prefs: s.snapshot.status_prefs.clone() })
+            }
         }
     }
 }

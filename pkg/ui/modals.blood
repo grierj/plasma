@@ -145,6 +145,10 @@ priv fn on_view_icon_text_change(move ch: ui.FieldChange) -> PlasmaMsg {
     .ViewIconTextChanged(move ch)
 }
 
+priv fn on_view_icon_path_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .ViewIconPathChanged(move ch)
+}
+
 pub fn draw_modal_header(
     title: str,
     subtitle: str,
@@ -791,6 +795,7 @@ priv fn draw_member_card(s: PlasmaUiState, target_uid: str, p: PlasmaPalette, mu
         }
     }
 
+    let target_rich: Option<plasma.model.ResolvedUserStatus> = s.snapshot.peer_statuses.get_cloned(target_uid)
     let tier = plasma.model.RoleTier.from_level(target_level)
     let t_col = role_color(p, tier)
 
@@ -852,6 +857,31 @@ priv fn draw_member_card(s: PlasmaUiState, target_uid: str, p: PlasmaPalette, mu
                         v.rect("pdot", ui.Box { w: .Fixed { pt: SPACE_8 }, h: .Fixed { pt: SPACE_8 }, style: pres_dot_st })
                         v.text("st", ellipsize(target_status, 26), lbl_st)
                     }
+                }
+            }
+        }
+
+        if target_rich is .Some(rs) && !rs.is_empty() {
+            let rich_box_st = v.style(ui.Style {
+                bg: .Some(p.elevated_bg),
+                border_w: 1.0,
+                border: .Some(p.border),
+                radius: R_MD,
+                pad: ui.Insets.xy(SPACE_12, SPACE_8),
+            })
+            let rich_val_st = v.style(ui.Style {
+                color: .Some(p.text_primary),
+                font: ui.Font.sized(TYPE_UI, ui.FACE_SEMIBOLD),
+            })
+            v.col("mc_rich_status", ui.Box { w: .Fill, gap: SPACE_4, style: rich_box_st }) { mut v =>
+                v.text("rh", "STATUS & ACTIVITY", lbl_st)
+                let p_line = rs.primary_line()
+                if !p_line.is_empty() {
+                    v.text_box("rp", ellipsize(p_line, 64), .Fill, .Hug, rich_val_st)
+                }
+                let s_line = rs.secondary_line()
+                if !s_line.is_empty() {
+                    v.text_box("rs", ellipsize(s_line, 64), .Fill, .Hug, lbl_st)
                 }
             }
         }
@@ -1288,6 +1318,8 @@ priv fn draw_view_editor_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.Vie
     let is_inherit = s.view_draft_icon is .Inherited { .. }
     let is_emoji = s.view_draft_icon is .Emoji { .. }
     let is_mono = s.view_draft_icon is .Monogram { .. }
+    let is_image = s.view_draft_icon is .Image { .. }
+    let ssss_st = s.snapshot.cross_signing.ssss_state
     let cur_accent: u32 = match s.view_draft_icon {
         .Emoji { accent_rgb, .. } => accent_rgb
         .Monogram { accent_rgb, .. } => accent_rgb
@@ -1347,8 +1379,38 @@ priv fn draw_view_editor_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.Vie
                         icon: .Inherited { target_id: default_inherit_target.clone() },
                     })
                 }
+                if is_edit {
+                    let cur_img_icon: plasma.model.ViewIcon = match s.view_draft_icon.clone() {
+                        .Image { mxc_uri, secret_id } => .Image { mxc_uri, secret_id }
+                        _ => .Image { mxc_uri: "", secret_id: "" }
+                    }
+                    v.button_box("ik_image", "Image", .Hug, .Fixed { pt: CTRL_SM }, if is_image { chip_active_st } else { chip_idle_st }, .SetViewDraftIcon {
+                        icon: cur_img_icon,
+                    })
+                }
             }
-            if is_emoji || is_mono {
+            if is_image {
+                if ssss_st is .Unlocked {
+                    v.row("icon_img_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                        v.text_field(
+                            "view_icon_path_input",
+                            "Local image path (PNG/JPEG, resized to 256×256)...",
+                            s.view_icon_path_field,
+                            spec,
+                            on_view_icon_path_change,
+                        )
+                        v.button_box("view_icon_upload_btn", "Encrypt & Upload", .Hug, .Fixed { pt: CTRL_MD }, primary_btn_st, .SubmitViewIconUpload)
+                    }
+                    v.text("icon_note", "Resized to 256×256 PNG, metadata stripped, encrypted via Secret Storage (SSSS).", sub_st)
+                } else {
+                    let lock_note = match ssss_st {
+                        .Locked => "Secret Storage is locked — unlock in Settings → Encryption to upload or decrypt private View icons."
+                        .NotConfigured => "Secret Storage is not configured — set up encryption in Settings → Encryption for private View icons."
+                        .Unlocked => ""
+                    }
+                    v.text_box("icon_note", lock_note, .Fill, .Hug, sub_st)
+                }
+            } else if is_emoji || is_mono {
                 v.row("icon_edit_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
                     v.text_field(
                         "view_icon_text_input",
@@ -1370,7 +1432,6 @@ priv fn draw_view_editor_modal(s: PlasmaUiState, p: PlasmaPalette, mut v: ui.Vie
                     }
                 }
             }
-            v.text("icon_note", "Custom encrypted image icons will arrive with Secret Storage (SSSS).", sub_st)
         }
 
         v.text("sources_lbl", "SPACES, CHANNELS & DIRECT MESSAGES", lbl_st)

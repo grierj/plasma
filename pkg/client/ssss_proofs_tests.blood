@@ -1,0 +1,763 @@
+namespace plasma.client
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Formal Proofs, Integration Tests & Benchmarks for Issue #3:
+// General-Purpose Arbitrary SSSS Secrets + Key Rotation + Encrypted View Icons
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum SsssModelPhase {
+    NotConfigured
+    Locked
+    Unlocked
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum SsssSecretVal {
+    Absent
+    V1Key1
+    V2Key1
+    V1Key2
+    V2Key2
+    TamperedKey1
+    TamperedKey2
+    Tombstoned
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum SsssReadOutcome {
+    None
+    OkV1
+    OkV2
+    ErrCrypto
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct SsssProtoState {
+    phase: SsssModelPhase
+    active_key: u8      // 0 = none, 1 = key1, 2 = key2
+    has_key1: bool
+    has_key2: bool
+    secret: SsssSecretVal
+    last_read: SsssReadOutcome
+    key_material_retained_after_lock: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum SsssProtoAct {
+    SetupKey1
+    PutV1
+    PutV2
+    ReadSecret
+    DeleteSecret
+    TamperMac
+    RotateToKey2
+    Lock
+    UnlockKey1
+    UnlockKey2
+    Logout
+}
+
+@derive(Copy)
+priv struct SsssProtoModel {
+    bug_retain_key_on_lock: bool = false
+    bug_orphan_secret_on_rotate: bool = false
+    bug_accept_tampered_mac: bool = false
+}
+
+impl verify.Named<SsssProtoAct> for SsssProtoModel {
+    fn action_name(_m: Self, a: SsssProtoAct) -> str {
+        match a {
+            .SetupKey1 => "setup_k1"
+            .PutV1 => "put_v1"
+            .PutV2 => "put_v2"
+            .ReadSecret => "read_secret"
+            .DeleteSecret => "delete_secret"
+            .TamperMac => "tamper_mac"
+            .RotateToKey2 => "rotate_to_k2"
+            .Lock => "lock"
+            .UnlockKey1 => "unlock_k1"
+            .UnlockKey2 => "unlock_k2"
+            .Logout => "logout"
+        }
+    }
+}
+
+impl verify.Model<SsssProtoState, SsssProtoAct> for SsssProtoModel {
+    fn init(_m: Self, mut out: Vec<SsssProtoState>) {
+        out.push(SsssProtoState {
+            phase: .NotConfigured,
+            active_key: 0u8,
+            has_key1: false,
+            has_key2: false,
+            secret: .Absent,
+            last_read: .None,
+            key_material_retained_after_lock: false,
+        })
+    }
+
+    fn actions(_m: Self, s: SsssProtoState, mut out: Vec<SsssProtoAct>) {
+        match s.phase {
+            .NotConfigured => {
+                out.push(.SetupKey1)
+                out.push(.ReadSecret)
+            }
+            .Locked => {
+                out.push(.ReadSecret)
+                if s.active_key == 1u8 { out.push(.UnlockKey1) }
+                if s.active_key == 2u8 { out.push(.UnlockKey2) }
+                out.push(.Logout)
+            }
+            .Unlocked => {
+                out.push(.PutV1)
+                out.push(.PutV2)
+                out.push(.ReadSecret)
+                if !(s.secret is .Absent | .Tombstoned) {
+                    out.push(.DeleteSecret)
+                    out.push(.TamperMac)
+                }
+                if s.active_key == 1u8 {
+                    out.push(.RotateToKey2)
+                }
+                out.push(.Lock)
+                out.push(.Logout)
+            }
+        }
+    }
+
+    fn step(m: Self, s: SsssProtoState, a: SsssProtoAct) -> Option<SsssProtoState> {
+        let next = s
+        match a {
+            .SetupKey1 => {
+                if !(s.phase is .NotConfigured) { return .None }
+                next.phase = .Unlocked
+                next.active_key = 1u8
+                next.has_key1 = true
+                next.last_read = .None
+                .Some(next)
+            }
+            .PutV1 => {
+                if !(s.phase is .Unlocked) { return .None }
+                next.secret = if s.active_key == 2u8 { .V1Key2 } else { .V1Key1 }
+                next.last_read = .None
+                .Some(next)
+            }
+            .PutV2 => {
+                if !(s.phase is .Unlocked) { return .None }
+                next.secret = if s.active_key == 2u8 { .V2Key2 } else { .V2Key1 }
+                next.last_read = .None
+                .Some(next)
+            }
+            .ReadSecret => {
+                if !(s.phase is .Unlocked) {
+                    next.last_read = .None
+                    return .Some(next)
+                }
+                match s.secret {
+                    .Absent | .Tombstoned => { next.last_read = .None }
+                    .V1Key1 => { next.last_read = if s.has_key1 { .OkV1 } else { .None } }
+                    .V2Key1 => { next.last_read = if s.has_key1 { .OkV2 } else { .None } }
+                    .V1Key2 => { next.last_read = if s.has_key2 { .OkV1 } else { .None } }
+                    .V2Key2 => { next.last_read = if s.has_key2 { .OkV2 } else { .None } }
+                    .TamperedKey1 => {
+                        next.last_read = if s.has_key1 {
+                            if m.bug_accept_tampered_mac { .OkV1 } else { .ErrCrypto }
+                        } else {
+                            .None
+                        }
+                    }
+                    .TamperedKey2 => {
+                        next.last_read = if s.has_key2 {
+                            if m.bug_accept_tampered_mac { .OkV1 } else { .ErrCrypto }
+                        } else {
+                            .None
+                        }
+                    }
+                }
+                .Some(next)
+            }
+            .DeleteSecret => {
+                if !(s.phase is .Unlocked) { return .None }
+                next.secret = .Tombstoned
+                next.last_read = .None
+                .Some(next)
+            }
+            .TamperMac => {
+                if !(s.phase is .Unlocked) || (s.secret is .Absent | .Tombstoned) { return .None }
+                next.secret = if s.active_key == 2u8 { .TamperedKey2 } else { .TamperedKey1 }
+                next.last_read = .None
+                .Some(next)
+            }
+            .RotateToKey2 => {
+                if !(s.phase is .Unlocked) || s.active_key != 1u8 { return .None }
+                next.active_key = 2u8
+                next.has_key2 = true
+                if !m.bug_orphan_secret_on_rotate {
+                    next.secret = match s.secret {
+                        .V1Key1 => .V1Key2
+                        .V2Key1 => .V2Key2
+                        other => other
+                    }
+                }
+                next.last_read = .None
+                .Some(next)
+            }
+            .Lock => {
+                if !(s.phase is .Unlocked) { return .None }
+                next.phase = .Locked
+                if m.bug_retain_key_on_lock {
+                    next.key_material_retained_after_lock = true
+                } else {
+                    next.has_key1 = false
+                    next.has_key2 = false
+                    next.key_material_retained_after_lock = false
+                }
+                next.last_read = .None
+                .Some(next)
+            }
+            .UnlockKey1 => {
+                if !(s.phase is .Locked) || s.active_key != 1u8 { return .None }
+                next.phase = .Unlocked
+                next.has_key1 = true
+                next.key_material_retained_after_lock = false
+                next.last_read = .None
+                .Some(next)
+            }
+            .UnlockKey2 => {
+                if !(s.phase is .Locked) || s.active_key != 2u8 { return .None }
+                next.phase = .Unlocked
+                next.has_key2 = true
+                next.key_material_retained_after_lock = false
+                next.last_read = .None
+                .Some(next)
+            }
+            .Logout => {
+                if s.phase is .NotConfigured { return .None }
+                next.phase = .Locked
+                next.has_key1 = false
+                next.has_key2 = false
+                next.key_material_retained_after_lock = false
+                next.last_read = .None
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SsssProtoState, mut broken: Vec<verify.FailureId>) {
+        // Safety 1: Locked or NotConfigured state MUST NEVER retain live key material.
+        if !(s.phase is .Unlocked) && (s.has_key1 || s.has_key2 || s.key_material_retained_after_lock) {
+            broken.push(verify.FailureId.invariant("ssss_zeroize", .Custom("key_retained_while_locked")))
+        }
+        // Safety 2: Tampered MAC MUST NEVER yield OkV1 or OkV2.
+        if (s.secret is .TamperedKey1 | .TamperedKey2) && (s.last_read is .OkV1 | .OkV2) {
+            broken.push(verify.FailureId.invariant("ssss_mac", .Custom("accepted_tampered_mac")))
+        }
+        // Safety 3: After rotating to key 2 and unlocking only key 2, a previously stored valid secret MUST NOT be orphaned!
+        if s.active_key == 2u8 && (s.secret is .V1Key1 | .V2Key1) {
+            broken.push(verify.FailureId.invariant("ssss_rotate", .Custom("orphaned_secret_after_rotation")))
+        }
+        // Safety 4: Tombstoned or absent secret MUST NEVER return plaintext.
+        if (s.secret is .Absent | .Tombstoned) && (s.last_read is .OkV1 | .OkV2) {
+            broken.push(verify.FailureId.invariant("ssss_tombstone", .Custom("returned_deleted_secret")))
+        }
+    }
+}
+
+priv struct SsssProtoSut {
+    phase: SsssModelPhase = .NotConfigured
+    active_key: u8 = 0u8
+    sess: SsssSession = SsssSession {}
+    stored_raw: Option<str> = .None
+    secret_kind: SsssSecretVal = .Absent
+    last_read: SsssReadOutcome = .None
+    iv_seq: u8 = 1u8
+}
+
+priv fn ssss_k1() -> [u8; 32] { [0x31u8; 32] }
+priv fn ssss_k2() -> [u8; 32] { [0x62u8; 32] }
+
+priv fn ssss_sut_iv(mut sut: SsssProtoSut) -> [u8; 16] {
+    let n = sut.iv_seq
+    sut.iv_seq = sut.iv_seq.wrapping_add(1u8)
+    [n, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, n]
+}
+
+impl verify.Sut<SsssProtoState, SsssProtoAct> for SsssProtoSut {
+    fn reset(mut sut: Self) {
+        sut.phase = .NotConfigured
+        sut.active_key = 0u8
+        sut.sess.wipe()
+        sut.stored_raw = .None
+        sut.secret_kind = .Absent
+        sut.last_read = .None
+        sut.iv_seq = 1u8
+    }
+
+    fn apply(mut sut: Self, a: SsssProtoAct) fails { verify.Refused } {
+        let sec_name = "dev.plasmahq.view_icon.sut01"
+        match a {
+            .SetupKey1 => {
+                sut.phase = .Unlocked
+                sut.active_key = 1u8
+                sut.sess.default_key_id = "k1"
+                sut.sess.keys.insert("k1", ssss_k1())
+                sut.last_read = .None
+            }
+            .PutV1 | .PutV2 => {
+                let payload = if a is .PutV1 { "payload_v1" } else { "payload_v2" }
+                let kid = sut.sess.default_key_id.clone()
+                let .Some(k) = sut.sess.default_key() else { fail verify.Refused {} }
+                let iv = ssss_sut_iv(mut sut)
+                let enc = plasma.crypto.encrypt_secret_checked(k, sec_name, std.bytes.of_str(payload), iv) catch {
+                    _ => fail verify.Refused {}
+                }
+                sut.stored_raw = .Some(ssss_encrypted_account_data(kid, enc))
+                sut.secret_kind = if a is .PutV1 {
+                    if sut.active_key == 2u8 { .V1Key2 } else { .V1Key1 }
+                } else {
+                    if sut.active_key == 2u8 { .V2Key2 } else { .V2Key1 }
+                }
+                sut.last_read = .None
+            }
+            .ReadSecret => {
+                if !(sut.phase is .Unlocked) {
+                    sut.last_read = .None
+                    return
+                }
+                match sut.stored_raw.clone() {
+                    .None => { sut.last_read = .None }
+                    .Some(raw) => {
+                        if raw.trim() == "{}" {
+                            sut.last_read = .None
+                            return
+                        }
+                        match try decrypt_ssss_raw_with_session(raw, sut.sess, sec_name) {
+                            .Ok(.None) => { sut.last_read = .None }
+                            .Ok(.Some(bytes)) => {
+                                let txt = (try std.text.from_utf8_slice(bytes.view_of())).ok() ?? ""
+                                if txt == "payload_v1" { sut.last_read = .OkV1 }
+                                else if txt == "payload_v2" { sut.last_read = .OkV2 }
+                                else { sut.last_read = .ErrCrypto }
+                            }
+                            .Err(_) => { sut.last_read = .ErrCrypto }
+                        }
+                    }
+                }
+            }
+            .DeleteSecret => {
+                sut.stored_raw = .Some("{}")
+                sut.secret_kind = .Tombstoned
+                sut.last_read = .None
+            }
+            .TamperMac => {
+                if sut.stored_raw is .Some(raw) {
+                    let kid = sut.sess.default_key_id.clone()
+                    let tampered = "{\"encrypted\":{${q(kid)}:{\"iv\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"ciphertext\":\"AAAA\",\"mac\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}}}"
+                    sut.stored_raw = .Some(tampered)
+                    sut.secret_kind = if sut.active_key == 2u8 { .TamperedKey2 } else { .TamperedKey1 }
+                }
+                sut.last_read = .None
+            }
+            .RotateToKey2 => {
+                let old_sess = sut.sess.clone()
+                if sut.stored_raw is .Some(raw) && raw.trim() != "{}" {
+                    if ((try decrypt_ssss_raw_with_session(raw, old_sess, sec_name)).ok() ?? .None) is .Some(plain) {
+                        let iv = ssss_sut_iv(mut sut)
+                        let enc = plasma.crypto.encrypt_secret_checked(ssss_k2(), sec_name, plain.view_of(), iv) catch {
+                            _ => fail verify.Refused {}
+                        }
+                        sut.stored_raw = .Some(ssss_encrypted_account_data("k2", enc))
+                        sut.secret_kind = match sut.secret_kind {
+                            .V1Key1 => .V1Key2
+                            .V2Key1 => .V2Key2
+                            other => other
+                        }
+                    }
+                }
+                sut.active_key = 2u8
+                sut.sess.default_key_id = "k2"
+                sut.sess.keys.insert("k2", ssss_k2())
+                sut.last_read = .None
+            }
+            .Lock | .Logout => {
+                sut.sess.wipe()
+                sut.phase = .Locked
+                sut.last_read = .None
+            }
+            .UnlockKey1 => {
+                sut.phase = .Unlocked
+                sut.sess.default_key_id = "k1"
+                sut.sess.keys.insert("k1", ssss_k1())
+                sut.last_read = .None
+            }
+            .UnlockKey2 => {
+                sut.phase = .Unlocked
+                sut.sess.default_key_id = "k2"
+                sut.sess.keys.insert("k2", ssss_k2())
+                sut.last_read = .None
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> SsssProtoState {
+        SsssProtoState {
+            phase: sut.phase,
+            active_key: sut.active_key,
+            has_key1: sut.sess.keys.contains("k1"),
+            has_key2: sut.sess.keys.contains("k2"),
+            secret: sut.secret_kind,
+            last_read: sut.last_read,
+            key_material_retained_after_lock: !(sut.phase is .Unlocked) && !sut.sess.keys.is_empty(),
+        }
+    }
+}
+
+priv fn make_sample_png_with_text_chunk(w: u32, h: u32) -> Vec<u8> fails { Error } {
+    let px: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            px.push(((x * 3u32) % 256u32).to_u8())
+            px.push(((y * 5u32) % 256u32).to_u8())
+            px.push(180u8)
+            px.push(255u8)
+        }
+    }
+    let img = image.Image { w, h, pixels: move px }
+    let raw_png = image.png_encode(img) catch {
+        err => fail Error.InvalidState { message: "png encode failed: $err" }
+    }
+    // Splice a synthetic PNG tEXt metadata chunk ("GPS_LOCATION=secret_home") right before IEND
+    // to verify preprocess_view_icon_png strips all ancillary metadata chunks!
+    let iend_len = 12u64
+    if raw_png.len() <= iend_len { return raw_png }
+    let split_at = raw_png.len() - iend_len
+    let text_data = std.bytes.of_str("Comment\u{0}EXIF_GPS_SECRET_40.7128N")
+    let out = std.bytes.Bytes.with_capacity(raw_png.len() + text_data.len() + 12u64)
+    out.push_bytes(raw_png.view_of()[0u64..split_at])
+    out.push_u32_be(text_data.len().to_u32())
+    let chunk_start = out.len()
+    out.push_str("tEXt")
+    out.push_bytes(text_data.view_of())
+    let crc = std.hash.crc32(out.view_of()[chunk_start..])
+    out.push_u32_be(crc)
+    out.push_bytes(raw_png.view_of()[split_at..])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn raw_bytes_has_substr(haystack: [u8], needle_str: str) -> bool {
+    let needle = std.bytes.of_str(needle_str)
+    if needle.len() == 0u64 || needle.len() > haystack.len { return false }
+    let lim = haystack.len - needle.len() + 1u64
+    for i in 0u64..lim {
+        let matched = for j in 0u64..needle.len() {
+            if haystack[i + j] != needle[j] { break false }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+test "Issue #3 formal proof (production conformance): arbitrary SSSS secrets, rotation, tamper rejection, lock zeroization" {
+    let model = SsssProtoModel {}
+    let sp = verify.spec<SsssProtoModel, SsssProtoState, SsssProtoAct>(model)
+    let space = sp.explore(.{ name: "ssss_arbitrary_model", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 25u64
+
+    let sut = SsssProtoSut {}
+    sp.conform(space, mut sut, .{ name: "ssss_arbitrary_sut" })
+
+    // Mutation checks prove invariants catch retained keys on lock, orphaned secrets on rotation, and bad MAC acceptance.
+    let m_lock = verify.spec<SsssProtoModel, SsssProtoState, SsssProtoAct>(
+        SsssProtoModel { bug_retain_key_on_lock: true }
+    ).try_explore(.{ name: "mut_ssss_lock" }).verdict
+    let m_rot = verify.spec<SsssProtoModel, SsssProtoState, SsssProtoAct>(
+        SsssProtoModel { bug_orphan_secret_on_rotate: true }
+    ).try_explore(.{ name: "mut_ssss_rotate" }).verdict
+    let m_mac = verify.spec<SsssProtoModel, SsssProtoState, SsssProtoAct>(
+        SsssProtoModel { bug_accept_tampered_mac: true }
+    ).try_explore(.{ name: "mut_ssss_mac" }).verdict
+    verify.assert_all_break([
+        verify.breaks("retain_key_on_lock", m_lock, op: .Some("ssss_zeroize"), kind: .Some(.Custom("key_retained_while_locked"))),
+        verify.breaks("orphan_secret_on_rotate", m_rot, op: .Some("ssss_rotate"), kind: .Some(.Custom("orphaned_secret_after_rotation"))),
+        verify.breaks("accept_tampered_mac", m_mac, op: .Some("ssss_mac"), kind: .Some(.Custom("accepted_tampered_mac"))),
+    ])
+}
+
+test "Issue #3 end-to-end: persistent SSSS session, historical keys, rotation, verified-device sharing, and private View image icons" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_ssss_e2e_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db1 = td.join("alice1.db")?
+        let db2 = td.join("alice2.db")?
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+        let mk: [u8; 32] = [0x99u8; 32]
+
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            provide { TestUnfurlHttp } {
+                // 1. Bootstrap SSSS on Device 1 -> state becomes Unlocked & sealed locally under master_key
+                let rk1 = ""
+                let icon_mxc = ""
+                let icon_secret_id = ""
+                let expected_clean_png: Vec<u8> = []
+                {
+                    let a1 = PlasmaEngine.open_with_keyring(db1, HOME, .Some(mk), "secret-tool")?
+                    defer PlasmaEngine.close(move a1)
+                    let _ = a1.login_password(HOME, "alice", "alice-pw", "Desktop 1")?
+                    assert a1.ssss_state() == .NotConfigured
+
+                    rk1 = a1.bootstrap_cross_signing(.Some("alice-pw"))?
+                    assert a1.ssss_state() == .Unlocked
+                    assert a1.snapshot()?.cross_signing.ssss_state == .Unlocked
+
+                    // Arbitrary UTF-8/JSON secret put/get/delete round-trip
+                    let app_json = "{\"feature\":\"views\",\"v\":1}"
+                    a1.put_ssss_secret("dev.plasmahq.secret.demo", std.bytes.of_str(app_json))?
+                    let got_app = a1.get_ssss_secret("dev.plasmahq.secret.demo")?.get()?
+                    assert std.text.from_utf8_slice(got_app.view_of())? == app_json
+
+                    // Preprocess 320x200 PNG containing synthetic EXIF/tEXt metadata -> 256x256 clean PNG!
+                    let dirty_png = make_sample_png_with_text_chunk(320u32, 200u32)?
+                    assert raw_bytes_has_substr(dirty_png.view_of(), "EXIF_GPS_SECRET")
+                    let clean_png = preprocess_view_icon_png(dirty_png.view_of())?
+                    assert !raw_bytes_has_substr(clean_png.view_of(), "EXIF_GPS_SECRET")
+                    let dec_clean = image.decode(clean_png.view_of(), image.Caps.default()) catch {
+                        err => fail Error.InvalidState { message: "clean png decode failed: $err" }
+                    }
+                    assert dec_clean.w == 256u32 && dec_clean.h == 256u32
+                    expected_clean_png = clean_png
+
+                    // Upload private View image icon and attach to a Conversation View
+                    let uploaded_icon = a1.upload_view_icon(dirty_png.view_of())?
+                    if uploaded_icon is .Image { mxc_uri, secret_id } {
+                        icon_mxc = mxc_uri.clone()
+                        icon_secret_id = secret_id.clone()
+                    } else {
+                        assert false
+                    }
+                    let doc = plasma.model.ConversationViewDocument {
+                        version: 1u64,
+                        views: [plasma.model.ConversationView {
+                            id: "v_gaming",
+                            name: "Gaming",
+                            icon: uploaded_icon,
+                            space_ids: [],
+                            room_ids: [],
+                            excluded_room_ids: [],
+                        }],
+                    }
+                    a1.save_conversation_views(doc)?
+
+                    // Audit: ZERO plaintext attachment keys, IVs, SHA-256, PNG magic, or EXIF ever appear
+                    // in dev.plasmahq.views, homeserver media bytes, or SQLite media_cache!
+                    let views_raw = a1.store.get_account_data("", plasma.model.ACCOUNT_DATA_CONVERSATION_VIEWS)?.get()?
+                    assert views_raw.contains(icon_mxc) && views_raw.contains(icon_secret_id)
+                    assert !views_raw.contains("A256CTR") && !views_raw.contains("sha256") && !views_raw.contains("\"key\"")
+                    let icon_ad_raw = a1.store.get_account_data("", plasma.model.view_icon_secret_name(icon_secret_id))?.get()?
+                    assert icon_ad_raw.contains("\"encrypted\"")
+                    assert !icon_ad_raw.contains("A256CTR") && !icon_ad_raw.contains(icon_mxc)
+                    let png_magic: [u8; 4] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8]
+                    let srv_media = hs.get_media_bytes(icon_mxc).get()?
+                    assert !raw_bytes_has_substr(srv_media.view_of(), "EXIF_GPS_SECRET_40.7128N")
+                    assert !(srv_media.len() >= 4u64 && srv_media[0u64] == png_magic[0u64] && srv_media[1u64] == png_magic[1u64] && srv_media[2u64] == png_magic[2u64] && srv_media[3u64] == png_magic[3u64])
+
+                    // Fetch & decrypt private View icon -> exact 256x256 clean PNG, while media_cache stores ciphertext only!
+                    let fetched = a1.fetch_view_icon(icon_mxc, icon_secret_id).get()?
+                    assert fetched == expected_clean_png
+                    let cached_media = a1.store.get_media(icon_mxc)?.get()?
+                    assert !raw_bytes_has_substr(cached_media.data.view_of(), "EXIF_GPS_SECRET_40.7128N")
+                    assert !(cached_media.data.len() >= 4u64 && cached_media.data[0u64] == png_magic[0u64] && cached_media.data[1u64] == png_magic[1u64] && cached_media.data[2u64] == png_magic[2u64] && cached_media.data[3u64] == png_magic[3u64])
+                }
+
+                // 2. Restart Device 1: persistent SSSS session hydrates automatically from master_key-sealed cache without re-prompting!
+                let rk2 = ""
+                {
+                    let a1_re = PlasmaEngine.open_with_keyring(db1, HOME, .Some(mk), "secret-tool")?
+                    defer PlasmaEngine.close(move a1_re)
+                    assert a1_re.restore_session()?
+                    assert a1_re.ssss_state() == .Unlocked
+                    let fetched2 = a1_re.fetch_view_icon(icon_mxc, icon_secret_id).get()?
+                    assert fetched2 == expected_clean_png
+
+                    // Explicit lock_ssss wipes memory + SQLite cache + pending secret requests -> graceful None fallback
+                    a1_re.store.set_meta("secret_req:stale_req_1", "${SECRET_SSSS_DEFAULT_KEY}\t*")?
+                    a1_re.lock_ssss()?
+                    assert a1_re.ssss_state() == .Locked
+                    assert a1_re.store.load_secret_sealed(SSSS_LOCAL_KEYRING_SECRET, .Some(mk))?.is_none()
+                    assert a1_re.store.get_meta("secret_req:stale_req_1")?.is_none()
+                    assert a1_re.fetch_view_icon(icon_mxc, icon_secret_id).is_none()
+                    // Rotation while locked MUST fail closed!
+                    assert (try a1_re.rotate_ssss_key()).is_err()
+
+                    // Strict metadata verification: malformed / wrong-algorithm / partial-MAC metadata MUST reject!
+                    let bad_k: [u8; 32] = [0x99u8; 32]
+                    assert !verify_ssss_key_strict(mut a1_re.store, "missing_k", bad_k, .None).0
+                    assert !verify_ssss_key_strict(mut a1_re.store, "bad_alg", bad_k, .Some(r#"{"algorithm":"unknown"}"#)).0
+                    assert !verify_ssss_key_strict(mut a1_re.store, "partial_mac", bad_k, .Some(r#"{"algorithm":"m.secret_storage.v1.aes-hmac-sha2","iv":"AAAA"}"#)).0
+                    assert !verify_ssss_key_strict(mut a1_re.store, "legacy_unauth", bad_k, .Some(r#"{"algorithm":"m.secret_storage.v1.aes-hmac-sha2"}"#)).0
+                    // Legacy no-MAC check MUST reject an authentic key when requested under a DIFFERENT key_id!
+                    let rk1_bytes = plasma.crypto.decode_recovery_key(rk1) catch { err => fail crypto_error(err) }
+                    assert !verify_ssss_key_strict(mut a1_re.store, "different_key_id", rk1_bytes, .Some(r#"{"algorithm":"m.secret_storage.v1.aes-hmac-sha2"}"#)).0
+
+                    // Legacy plaintext (`raw_b64`) SSSS keyring MUST be purged even when master_key is absent,
+                    // AND never hydrated when master_key IS present!
+                    a1_re.store.save_secret_sealed(SSSS_LOCAL_KEYRING_SECRET, std.bytes.of_str("{\"default_key_id\":\"k\",\"keys\":{}}"), .None, nonce12()?)?
+                    assert load_ssss_session_local(mut a1_re.store, .None).is_none()
+                    assert a1_re.store.get_meta("secret:${SSSS_LOCAL_KEYRING_SECRET}")?.is_none()
+                    a1_re.store.save_secret_sealed(SSSS_LOCAL_KEYRING_SECRET, std.bytes.of_str("{\"default_key_id\":\"k\",\"keys\":{}}"), .None, nonce12()?)?
+                    assert load_ssss_session_local(mut a1_re.store, .Some(mk)).is_none()
+                    assert a1_re.store.get_meta("secret:${SSSS_LOCAL_KEYRING_SECRET}")?.is_none()
+
+                    // Unlock with Base58 recovery key -> works again!
+                    let _ = a1_re.unlock_ssss(rk1)?
+                    assert a1_re.ssss_state() == .Unlocked
+                    assert a1_re.fetch_view_icon(icon_mxc, icon_secret_id).get()? == expected_clean_png
+
+                    // Transient remote GET failure during rotation MUST abort cleanly without overwriting
+                    // remote secrets OR mutating `recovery_key_display`!
+                    let prev_disp = a1_re.recovery_key_display.clone()
+                    let prev_def_kid = a1_re.ssss.default_key_id.clone()
+                    hs.set_fail_account_data_get_once(true)
+                    assert (try a1_re.rotate_ssss_key()).is_err()
+                    assert a1_re.recovery_key_display == prev_disp
+                    assert a1_re.ssss.default_key_id == prev_def_kid
+
+                    // Rotate SSSS key -> View icon secret + app secret re-encrypted under new key ID AND preserve old_kid for crash safety!
+                    let old_kid = a1_re.ssss.default_key_id.clone()
+                    let (new_rk, rot_count) = a1_re.rotate_ssss_key()?
+                    rk2 = new_rk
+                    assert rot_count >= 5u64
+                    assert a1_re.ssss.default_key_id != old_kid
+                    let rotated_ad = a1_re.store.get_account_data("", plasma.model.view_icon_secret_name(icon_secret_id))?.get()?
+                    assert rotated_ad.contains(a1_re.ssss.default_key_id)
+                    assert rotated_ad.contains(old_kid)
+
+                    // Without master_key (unsealed desktop), SSSS keyring operates strictly memory-only and NEVER writes plaintext SQLite!
+                    let mem_only_db = td.join("alice_mem_only.db")?
+                    {
+                        let mem_eng = PlasmaEngine.open_with_keyring(mem_only_db, HOME, .None, "none")?
+                        defer PlasmaEngine.close(move mem_eng)
+                        let _ = mem_eng.login_password(HOME, "alice", "alice-pw", "NoKeyringDesktop")?
+                        mem_eng.sync_once(0)?
+                        let _ = mem_eng.unlock_ssss(rk2)?
+                        assert mem_eng.ssss_state() == .Unlocked
+                        // SQLite `secrets` table MUST NOT contain `dev.plasmahq.ssss_keyring`!
+                        assert mem_eng.store.load_secret_sealed(SSSS_LOCAL_KEYRING_SECRET, .None)?.is_none()
+                        assert mem_eng.fetch_view_icon(icon_mxc, icon_secret_id).get()? == expected_clean_png
+                    }
+
+                    // Lock and unlock ONLY with new recovery key rk2 -> rotated View icon still decrypts cleanly!
+                    a1_re.lock_ssss()?
+                    let _ = a1_re.unlock_ssss(rk2)?
+                    assert a1_re.fetch_view_icon(icon_mxc, icon_secret_id).get()? == expected_clean_png
+
+                    // Historical non-default key decryption: simulate an older secret encrypted only under old_kid
+                    let hist_key = plasma.crypto.decode_recovery_key(rk1) catch { err => fail crypto_error(err) }
+                    let hist_iv = iv16()?
+                    let hist_enc = plasma.crypto.encrypt_secret_checked(hist_key, "dev.plasmahq.secret.legacy", std.bytes.of_str("from_old_key"), hist_iv) catch {
+                        err => fail crypto_error(err)
+                    }
+                    let hist_ad = ssss_encrypted_account_data(old_kid, hist_enc)
+                    plasma.matrix.set_account_data(mut a1_re.mc, "dev.plasmahq.secret.legacy", hist_ad)?
+                    a1_re.store.set_account_data("", "dev.plasmahq.secret.legacy", hist_ad)?
+                    // Unlock historical key and confirm decryption works alongside new default key!
+                    a1_re.unlock_ssss_historical_key(old_kid, rk1)?
+                    let hist_plain = a1_re.get_ssss_secret("dev.plasmahq.secret.legacy")?.get()?
+                    assert std.text.from_utf8_slice(hist_plain.view_of())? == "from_old_key"
+
+                    // 3. Verified-device secret sharing (`m.secret.request` / `m.secret.send`) shares unlocked SSSS key to Device 2!
+                    let a2 = PlasmaEngine.open_with_keyring(db2, HOME, .Some(mk), "secret-tool")?
+                    defer PlasmaEngine.close(move a2)
+                    let _ = a2.login_password(HOME, "alice", "alice-pw", "Mobile 2")?
+                    a2.sync_once(0)?
+                    assert a2.ssss_state() == .Locked
+                    assert a2.fetch_view_icon(icon_mxc, icon_secret_id).is_none()
+
+                    a2.start_self_verification()?
+                    for _ in 0..4 {
+                        a1_re.sync_once(0)?
+                        a2.sync_once(0)?
+                    }
+                    a1_re.confirm_sas()?
+                    a2.sync_once(0)?
+                    a2.confirm_sas()?
+                    // Exchange m.secret.request -> Olm m.secret.send for SSSS default key!
+                    a1_re.sync_once(0)?
+                    a2.sync_once(0)?
+                    assert a2.ssss_state() == .Unlocked
+                    assert a2.fetch_view_icon(icon_mxc, icon_secret_id).get()? == expected_clean_png
+
+                    // 3b. Same-sync rotation + secret sharing: Device 1 rotates SSSS key while Device 2 is locked,
+                    //     then Device 2 requests secret and receives BOTH new account_data metadata AND m.secret.send
+                    //     in a SINGLE sync response -> validates against fresh account_data and unlocks immediately!
+                    a2.lock_ssss()?
+                    let (_, _) = a1_re.rotate_ssss_key()?
+                    let rot3_kid = a1_re.ssss.default_key_id.clone()
+                    let a1_dev_id = match a1_re.e2ee { .Some(m) => m.device_id.clone(), .None => "" }
+                    if a2.e2ee is .Some(m2) {
+                        request_missing_secrets(m2, mut a2.mc, mut a2.store, a1_dev_id)?
+                    }
+                    a1_re.sync_once(0)?
+                    a2.sync_once(0)?
+                    assert a2.ssss_state() == .Unlocked
+                    assert a2.ssss.default_key_id == rot3_kid
+                    assert a2.fetch_view_icon(icon_mxc, icon_secret_id).get()? == expected_clean_png
+
+                    // 3c. Remote rotation followed by post-sync hydration AND restart MUST report `.Locked`
+                    //     and refuse writes under obsolete K1 until the new default key K2 is unlocked!
+                    let (rk4, _) = a1_re.rotate_ssss_key()?
+                    let rot4_kid = a1_re.ssss.default_key_id.clone()
+                    assert rot4_kid != rot3_kid
+                    a2.sync_once(0)?
+                    a2.hydrate_ssss_from_local_cache()
+                    assert a2.ssss.default_key_id == rot4_kid
+                    assert a2.ssss_state() == .Locked
+                    assert (try a2.put_ssss_secret("dev.plasmahq.secret.blocked", std.bytes.of_str("nope"))).is_err()
+                    // Reopening Device 2 from SQLite after remote rotation MUST also remain `.Locked` on rot4_kid!
+                    {
+                        let a2_re = PlasmaEngine.open_with_keyring(db2, HOME, .Some(mk), "secret-tool")?
+                        defer PlasmaEngine.close(move a2_re)
+                        assert a2_re.restore_session()?
+                        assert a2_re.ssss.default_key_id == rot4_kid
+                        assert a2_re.ssss_state() == .Locked
+                        assert (try a2_re.put_ssss_secret("dev.plasmahq.secret.blocked2", std.bytes.of_str("nope"))).is_err()
+                        let _ = a2_re.unlock_ssss(rk4)?
+                        assert a2_re.ssss_state() == .Unlocked
+                    }
+
+                    // 4. Deleting the View automatically tombstones `dev.plasmahq.view_icon.<secret_id>`!
+                    a1_re.save_conversation_views(plasma.model.ConversationViewDocument { version: 1u64, views: [] })?
+                    assert a1_re.get_ssss_secret(plasma.model.view_icon_secret_name(icon_secret_id))?.is_none()
+                    assert a1_re.store.get_account_data("", plasma.model.view_icon_secret_name(icon_secret_id))? == .Some("{}")
+
+                    // 5. Logout wipes cached SSSS key from memory and SQLite!
+                    a2.logout()?
+                    assert a2.ssss.keys.is_empty()
+                    assert a2.store.load_secret_sealed(SSSS_LOCAL_KEYRING_SECRET, .Some(mk))?.is_none()
+                }
+            }
+        }
+    }
+}
+
+pub fn bench_view_icon_preprocess_png(mut b: std.perf.Bencher) -> u64 {
+    let px: Vec<u8> = Vec.with_capacity<u8>(320u64 * 200u64 * 4u64)
+    for y in 0u32..200u32 {
+        for x in 0u32..320u32 {
+            px.push((x % 256u32).to_u8())
+            px.push((y % 256u32).to_u8())
+            px.push(128u8)
+            px.push(255u8)
+        }
+    }
+    let raw_png = (try image.png_encode(image.Image { w: 320u32, h: 200u32, pixels: move px })).ok() ?? []
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try preprocess_view_icon_png(raw_png.view_of())) is .Ok(out) {
+            acc = acc.wrapping_add(out.len())
+        }
+    }
+    acc
+}

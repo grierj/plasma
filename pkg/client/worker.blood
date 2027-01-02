@@ -3,6 +3,7 @@ namespace plasma.client
 pub enum EngineCmd {
     Login { homeserver: str, username: str, password: str }
     RestoreSession
+    UnlockAndRestore { master_key: Option<[u8; 32]>, keyring_backend: str }
     Logout
     SyncNow
     SendMessage {
@@ -48,6 +49,19 @@ pub enum EngineCmd {
     BootstrapCrossSigning { password: Option<str> }
     BackupSessions
     RestoreRecoveryKey { recovery_key: str }
+    UnlockSsss { key_or_passphrase: str }
+    LockSsss
+    RotateSsssKey
+    UploadViewIconPath { view_id: str, file_path: str }
+    FetchViewIcon { mxc_uri: str, secret_id: str }
+    SaveStatusPrefs { prefs: plasma.model.StatusPrefs }
+    SetManualStatus { manual: plasma.model.ManualStatus }
+    ClearManualStatus
+    SaveLocalActivityPrefs { local: plasma.model.LocalActivityPrefs }
+    SetOwnPresenceAndDnd { presence: plasma.model.Presence, dnd: bool }
+    UpdateDetectedActivity { activity: Option<plasma.model.RichActivity> }
+    SetAppSuspended { suspended: bool }
+    TickStatus
     SaveCustomRoles { room_id: str, roles: Vec<plasma.model.CustomRole> }
     SaveRoleMembers { room_id: str, role_id: str, members: Vec<str> }
     ApplyRoleTemplate { space_id: str, template: plasma.model.SpaceRoleTemplate, include_nested_groups: bool = true, target_room_ids: Vec<str> = [] }
@@ -108,11 +122,13 @@ pub enum EngineCmd {
 pub enum EngineEvent {
     Snapshot(plasma.model.UiSnapshot)
     LoginFailed { message: str }
+    SessionLocked { message: str }
     Error { message: str }
     Notice { message: str }
     MediaReady { mxc_uri: str, data: Vec<u8> }
     LightboxMediaReady { mxc_uri: str, data: Vec<u8> }
     AvatarReady { mxc_uri: str, data: Vec<u8> }
+    ViewIconReady { mxc_uri: str, secret_id: str, data: Vec<u8> }
     VibeSynergy { enabled: bool }
     UiPrefsLoaded { prefs: plasma.model.UiPrefs }
     SendResult { local_id: u64, room_id: str, event_id: Option<str>, error: Option<str> }
@@ -219,15 +235,43 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
     let sent_ok: Option<(u64, str, str)> = .None
     match cmd {
         .Login { homeserver, username, password } => { let _ = e.login_password(homeserver, username, password, "Plasma")? }
-        .RestoreSession => { if !e.restore_session()? { return [.LoggedOut] } }
+        .RestoreSession => {
+            let restored = e.restore_session() catch {
+                Error.Store { err: plasma.store.Error.Locked { message } } => {
+                    return [.SessionLocked { message: message.clone() }]
+                }
+                err => fail err
+            }
+            if !restored { return [.LoggedOut] }
+        }
+        .UnlockAndRestore { master_key, keyring_backend } => {
+            if e.e2ee.is_some() {
+                return [.Snapshot(e.snapshot()?)]
+            }
+            let prev_mk = e.master_key
+            let prev_backend = e.keyring_backend.clone()
+            e.set_keyring(master_key, keyring_backend)
+            let restored = e.restore_session() catch {
+                Error.Store { err: plasma.store.Error.Locked { message } } => {
+                    e.set_keyring(prev_mk, prev_backend)
+                    return [.SessionLocked { message: message.clone() }]
+                }
+                err => {
+                    e.set_keyring(prev_mk, prev_backend)
+                    fail err
+                }
+            }
+            if !restored { return [.LoggedOut] }
+        }
         .Logout => {
-            e.logout()?
+            e.logout_and_revoke_status()?
             return [.LoggedOut]
         }
         .SyncNow => {
             let sync_changed = e.sync_once_counted(timeout)?
             let hydrated = (try e.backfill_pending_polls(1)).ok() ?? 0u64
-            if !sync_changed && hydrated == 0 {
+            let status_changed = e.tick_status_publish(now_ms())
+            if !sync_changed && hydrated == 0 && !status_changed {
                 return []
             }
             let now = now_ms()
@@ -332,6 +376,59 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
             let count = e.restore_from_recovery_key(recovery_key)?
             notice = .Some("Restored $count encrypted room key sessions")
         }
+        .UnlockSsss { key_or_passphrase } => {
+            let _ = e.unlock_ssss(key_or_passphrase)?
+            notice = .Some("Secret Storage unlocked")
+        }
+        .LockSsss => {
+            e.lock_ssss()?
+            notice = .Some("Secret Storage locked")
+        }
+        .RotateSsssKey => {
+            let (_, count) = e.rotate_ssss_key()?
+            notice = .Some("Rotated Secret Storage key and migrated $count secret(s)")
+        }
+        .UploadViewIconPath { view_id, file_path } => {
+            e.set_view_image_icon_from_path(view_id, file_path)?
+            notice = .Some("Encrypted View icon uploaded")
+        }
+        .FetchViewIcon { mxc_uri, secret_id } => {
+            if e.fetch_view_icon(mxc_uri, secret_id) is .Some(data) {
+                return [.ViewIconReady { mxc_uri: mxc_uri.clone(), secret_id: secret_id.clone(), data }]
+            }
+            return []
+        }
+        .SaveStatusPrefs { prefs } => {
+            e.save_status_prefs(prefs)?
+        }
+        .SetManualStatus { manual } => {
+            e.set_manual_status(manual)?
+            notice = .Some("Status updated")
+        }
+        .ClearManualStatus => {
+            e.clear_manual_status()?
+            notice = .Some("Status cleared")
+        }
+        .SaveLocalActivityPrefs { local } => {
+            e.save_local_activity_prefs(local)?
+        }
+        .SetOwnPresenceAndDnd { presence, dnd } => {
+            e.set_own_presence_and_dnd(presence, dnd)?
+        }
+        .UpdateDetectedActivity { activity } => {
+            if !e.update_detected_activity(activity, now_ms()) {
+                return []
+            }
+        }
+        .SetAppSuspended { suspended } => {
+            e.set_app_suspended(suspended)
+            return []
+        }
+        .TickStatus => {
+            if !e.tick_status_publish(now_ms()) {
+                return []
+            }
+        }
         .SaveCustomRoles { room_id, roles } => e.save_custom_roles(room_id, roles)?
         .SaveRoleMembers { room_id, role_id, members } => e.save_role_members(room_id, role_id, members)?
         .ApplyRoleTemplate { space_id, template, include_nested_groups, target_room_ids } => {
@@ -369,6 +466,16 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
         .SaveUiPrefs { prefs } => {
             let norm = prefs.normalized()
             e.save_ui_prefs(norm)?
+            if norm.dnd_enabled != e.own_dnd {
+                if e.e2ee.is_some() {
+                    let cur_p = e.own_presence
+                    e.set_own_presence_and_dnd(cur_p, norm.dnd_enabled) catch {
+                        _ => { e.own_dnd = norm.dnd_enabled }
+                    }
+                } else {
+                    e.own_dnd = norm.dnd_enabled
+                }
+            }
             return [.UiPrefsLoaded { prefs: norm }]
         }
         .AcceptInvite { room_id } => {
@@ -544,19 +651,84 @@ priv fn dispatch(mut e: PlasmaEngine, cmd: EngineCmd, timeout: u64) -> Vec<Engin
     out
 }
 
-pub fn run_worker_with_key(
+pub fn run_worker_with_keyring(
     db_path: str,
     default_homeserver: str,
     master_key: Option<[u8; 32]>,
+    keyring_backend: str,
     sliding_sync: bool,
     cmd_rx: std.sync.Channel<EngineCmd>,
     evt_tx: std.sync.Sink<EngineEvent>,
 ) needs { http.Client, UnfurlHttp, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     defer { let _ = evt_tx.send(.Stopped) }
-    let e = PlasmaEngine.open_with_key(db_path, default_homeserver, master_key) catch {
-        err => {
-            let _ = evt_tx.send(.Error { message: std.text.show(err) })
-            return
+    let cur_mk = master_key
+    let cur_backend = keyring_backend.clone()
+    let pending_restore = false
+
+    // Defer or retry opening SQLite ONLY for iOS pre-first-unlock Keychain/file-protection states
+    // so the worker stays alive for UnlockAndRestore; non-lock desktop DB errors surface cleanly!
+    let is_ios_lock_backend = cur_backend == "ios-keychain-locked" || cur_backend == "ios-keychain"
+    let try_open_now = cur_backend != "ios-keychain-locked"
+    let e: PlasmaEngine = loop {
+        if try_open_now {
+            try_open_now = false
+            match try PlasmaEngine.open_with_keyring(db_path, default_homeserver, cur_mk, cur_backend) {
+                .Ok(opened) => break opened
+                .Err(err) => {
+                    if !is_ios_lock_backend {
+                        let _ = evt_tx.send(.Error { message: "Failed to open local database: ${std.text.show(err)}" })
+                        return
+                    }
+                }
+            }
+        }
+        let cmd = match try cmd_rx.recv() {
+            .Ok(c) => c
+            .Err(_) => return
+        }
+        match cmd {
+            .Shutdown => return
+            .RestoreSession => {
+                pending_restore = true
+                if cur_backend != "ios-keychain-locked" {
+                    if (try PlasmaEngine.open_with_keyring(db_path, default_homeserver, cur_mk, cur_backend)) is .Ok(opened) {
+                        break opened
+                    }
+                }
+                if evt_tx.send(.SessionLocked { message: "Unlock device to resume session" }).is_err() {
+                    return
+                }
+            }
+            .UnlockAndRestore { master_key: next_mk, keyring_backend: next_backend } => {
+                cur_mk = next_mk
+                cur_backend = next_backend.clone()
+                is_ios_lock_backend = cur_backend == "ios-keychain-locked" || cur_backend == "ios-keychain"
+                pending_restore = true
+                if cur_backend == "ios-keychain-locked" {
+                    if evt_tx.send(.SessionLocked { message: "Unlock device to resume session" }).is_err() {
+                        return
+                    }
+                    continue
+                }
+                match try PlasmaEngine.open_with_keyring(db_path, default_homeserver, cur_mk, cur_backend) {
+                    .Ok(opened) => break opened
+                    .Err(err) => {
+                        let ev = if is_ios_lock_backend {
+                            EngineEvent.SessionLocked { message: "Unlock device to resume session" }
+                        } else {
+                            EngineEvent.Error { message: "Failed to open local database: ${std.text.show(err)}" }
+                        }
+                        if evt_tx.send(ev).is_err() {
+                            return
+                        }
+                    }
+                }
+            }
+            _ => {
+                if evt_tx.send(.SessionLocked { message: "Unlock device to resume session" }).is_err() {
+                    return
+                }
+            }
         }
     }
     defer PlasmaEngine.close(move e)
@@ -576,7 +748,16 @@ pub fn run_worker_with_key(
     }
     if stored_prefs is .Some(prefs) {
         let out_prefs = prefs.normalized()
+        e.own_dnd = out_prefs.dnd_enabled
         let _ = evt_tx.send(.UiPrefsLoaded { prefs: out_prefs })
+    }
+    if pending_restore {
+        let restored_evs = dispatch(mut e, .RestoreSession, 0) catch {
+            err => [EngineEvent.Error { message: std.text.show(err) }].to_vec()
+        }
+        for ev in move restored_evs {
+            if evt_tx.send(ev).is_err() { return }
+        }
     }
     let delay: u64 = 250000000
     let last_sync_ms: i64 = 0
@@ -597,7 +778,7 @@ pub fn run_worker_with_key(
         }
         if cmd is .Shutdown { return }
         let is_sync_cmd = cmd is .SyncNow
-        let is_bg_best_effort = cmd is .SyncNow | .SendReadReceipt { .. } | .SendTyping { .. } | .SetPresence { .. } | .FetchMedia { .. } | .FetchAvatar { .. } | .FetchDecryptedMedia { .. }
+        let is_bg_best_effort = cmd is .SyncNow | .SendReadReceipt { .. } | .SendTyping { .. } | .SetPresence { .. } | .FetchMedia { .. } | .FetchAvatar { .. } | .FetchDecryptedMedia { .. } | .FetchViewIcon { .. } | .UpdateDetectedActivity { .. } | .TickStatus
         let send_meta: Option<(u64, str)> = match cmd {
             .SendMessage { local_id, room_id, .. } => .Some((local_id, room_id.clone()))
             .SendThreadReply { local_id, room_id, .. } => .Some((local_id, room_id.clone()))
@@ -657,7 +838,18 @@ pub fn run_worker_with_key(
     }
 }
 
+pub fn run_worker_with_key(
+    db_path: str,
+    default_homeserver: str,
+    master_key: Option<[u8; 32]>,
+    sliding_sync: bool,
+    cmd_rx: std.sync.Channel<EngineCmd>,
+    evt_tx: std.sync.Sink<EngineEvent>,
+) needs { http.Client, UnfurlHttp, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    run_worker_with_keyring(db_path, default_homeserver, master_key, "", sliding_sync, cmd_rx, evt_tx)
+}
+
 pub fn run_worker(db_path: str, default_homeserver: str, cmd_rx: std.sync.Channel<EngineCmd>,
     evt_tx: std.sync.Sink<EngineEvent>) needs { http.Client, UnfurlHttp, std.sys.Clock, std.sys.Fs, std.sys.Random } {
-    run_worker_with_key(db_path, default_homeserver, .None, false, cmd_rx, evt_tx)
+    run_worker_with_keyring(db_path, default_homeserver, .None, "", false, cmd_rx, evt_tx)
 }

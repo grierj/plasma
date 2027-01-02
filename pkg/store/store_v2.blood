@@ -91,6 +91,28 @@ pub fn PlasmaStore.load_room_account_data_by_type(mut s: PlasmaStore, event_type
     )?
 }
 
+/// Lists global account data entries whose `event_type` starts with `prefix` (exact prefix match in Blood,
+/// avoiding SQL LIKE wildcard ambiguity).
+pub fn PlasmaStore.load_global_account_data_by_prefix(mut s: PlasmaStore, prefix: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let all = query<(str, str)>(
+        mut s,
+        "SELECT event_type, content_json FROM account_data WHERE scope_room_id = '' ORDER BY event_type",
+        [],
+        { st => try { (string(st, 0)?, string(st, 1)?) } },
+    )?
+    let out: Vec<(str, str)> = []
+    for (ev_type, content) in move all {
+        if ev_type.starts_with(prefix) {
+            out.push((ev_type, content))
+        }
+    }
+    out
+}
+
+pub fn PlasmaStore.delete_secret_sealed(mut s: PlasmaStore, name: str) needs { std.sys.Fs } fails { Error } {
+    s.delete_meta(secret_meta_key(name))?
+}
+
 priv fn read_receipt(st: bsqlite.Statement) -> plasma.model.ReadReceipt fails { Error } {
     plasma.model.ReadReceipt {
         user_id: string(st, 0)?,
@@ -819,5 +841,16 @@ pub fn PlasmaStore.load_all_recommended_views(mut s: PlasmaStore) -> Vec<StoredR
         "SELECT space_id, rec_id, event_id, content_json FROM recommended_views ORDER BY space_id ASC, rec_id ASC",
         [],
         { st => try read_recommended_view_row(st) },
+    )?
+}
+
+/// Deletes all `kv_meta` rows whose key starts with `prefix` (used to purge pending `secret_req:`
+/// entries on SSSS lock or logout so delayed `m.secret.send` responses cannot undo a lock).
+pub fn PlasmaStore.delete_meta_prefix(mut s: PlasmaStore, prefix: str) needs { std.sys.Fs } fails { Error } {
+    if prefix.is_empty() { return }
+    write_v2(
+        mut s,
+        "DELETE FROM kv_meta WHERE substr(key, 1, ?) = ?",
+        [.Int(prefix.len().to_i64()), text(prefix)],
     )?
 }

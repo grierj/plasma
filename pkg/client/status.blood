@@ -1,0 +1,868 @@
+namespace plasma.client
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Custom Statuses & Rich Activity Presence Engine Wiring (Issue #2)
+//
+// Strict Layering:
+//   - Global Matrix account data (`dev.plasmahq.status_prefs`): manual status,
+//     optional `m.presence` mirror opt-in, and bounded audience policy ONLY.
+//   - Device-local SQLite `kv_meta['local_activity_prefs']`: per-device OS
+//     provider toggles & sharing consent ONLY (never uploaded to server).
+//   - Memory-only `PeerStatusRegistry`: ephemeral Olm to-device
+//     `dev.plasmahq.status` leases ONLY (never persisted to SQLite history).
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub const LOCAL_ACTIVITY_PREFS_META_KEY: str = "local_activity_prefs"
+pub const STATUS_SEQ_META_KEY: str = "status_seq"
+
+priv fn load_persisted_status_seq(mut store: plasma.store.PlasmaStore) -> u64 needs { std.sys.Fs } {
+    let raw_opt = (try store.get_meta(STATUS_SEQ_META_KEY)).ok() ?? .None
+    match raw_opt {
+        .Some(raw) => std.num.parse_u64(raw.trim()) ?? 0u64
+        .None => 0u64
+    }
+}
+
+priv fn persist_status_seq(mut store: plasma.store.PlasmaStore, seq: u64) needs { std.sys.Fs } {
+    if seq > 0u64 {
+        let _ = (try store.set_meta(STATUS_SEQ_META_KEY, "$seq")).ok()
+    }
+}
+
+/// Loads the user's global `StatusPrefs` from `dev.plasmahq.status_prefs` account data
+/// (cached in memory so idle sync ticks perform 0 SQLite reads).
+pub fn PlasmaEngine.load_status_prefs(mut e: PlasmaEngine) -> plasma.model.StatusPrefs needs { std.sys.Fs } {
+    if e.cached_status_prefs is .Some(cached) {
+        return cached.clone()
+    }
+    let raw_opt = (try e.store.get_account_data("", plasma.model.ACCOUNT_DATA_STATUS_PREFS)).ok() ?? .None
+    let prefs = match raw_opt {
+        .Some(raw) => plasma.model.decode_status_prefs(raw)
+        .None => plasma.model.StatusPrefs {}
+    }
+    e.cached_status_prefs = .Some(prefs.clone())
+    prefs
+}
+
+/// Loads device-local `LocalActivityPrefs` strictly from local SQLite `kv_meta`
+/// (cached in memory so idle sync ticks perform 0 SQLite reads).
+/// Defaults to all `false` (off by default, two-step consent).
+pub fn PlasmaEngine.load_local_activity_prefs(mut e: PlasmaEngine) -> plasma.model.LocalActivityPrefs needs { std.sys.Fs } {
+    if e.cached_local_activity_prefs is .Some(cached) {
+        return cached
+    }
+    let raw_opt = (try e.store.get_meta(LOCAL_ACTIVITY_PREFS_META_KEY)).ok() ?? .None
+    let local = match raw_opt {
+        .Some(raw) => plasma.model.decode_local_activity_prefs(raw)
+        .None => plasma.model.LocalActivityPrefs {}
+    }
+    e.cached_local_activity_prefs = .Some(local)
+    local
+}
+
+/// Saves `StatusPrefs` to Matrix global account data (`dev.plasmahq.status_prefs`) and
+/// immediately runs a status publish/revocation tick. NEVER persists device-local OS permissions.
+pub fn PlasmaEngine.save_status_prefs(
+    mut e: PlasmaEngine,
+    prefs: plasma.model.StatusPrefs,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let norm = prefs.normalized()
+    let encoded = plasma.model.encode_status_prefs(norm)
+    plasma.matrix.set_account_data(mut e.mc, plasma.model.ACCOUNT_DATA_STATUS_PREFS, encoded) catch {
+        err => fail Error.Matrix { err }
+    }
+    e.store.set_account_data("", plasma.model.ACCOUNT_DATA_STATUS_PREFS, encoded) catch {
+        err => fail Error.Store { err }
+    }
+    e.cached_status_prefs = .Some(norm)
+    e.status_publisher.mark_audience_changed()
+    let _ = e.tick_status_publish(now_ms())
+}
+
+/// Convenience helper: updates only the user's manual custom status and persists `dev.plasmahq.status_prefs`.
+pub fn PlasmaEngine.set_manual_status(
+    mut e: PlasmaEngine,
+    manual: plasma.model.ManualStatus,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let prefs = e.load_status_prefs()
+    prefs.manual = plasma.model.sanitize_manual_status(manual)
+    e.save_status_prefs(prefs)?
+}
+
+/// Clears the user's manual custom status and immediately revokes it from peers / `m.presence`.
+pub fn PlasmaEngine.clear_manual_status(
+    mut e: PlasmaEngine,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let prefs = e.load_status_prefs()
+    prefs.manual = plasma.model.ManualStatus {}
+    e.save_status_prefs(prefs)?
+}
+
+/// Saves device-local `LocalActivityPrefs` strictly to local SQLite `kv_meta` (NEVER synced to Matrix
+/// account data). Immediately clears/revokes shared activity when providers or device sharing turn off.
+pub fn PlasmaEngine.save_local_activity_prefs(
+    mut e: PlasmaEngine,
+    local: plasma.model.LocalActivityPrefs,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    let encoded = plasma.model.encode_local_activity_prefs(local)
+    e.store.set_meta(LOCAL_ACTIVITY_PREFS_META_KEY, encoded) catch { err => fail Error.Store { err } }
+    e.cached_local_activity_prefs = .Some(local)
+    if !local.any_provider_enabled() {
+        e.own_detected_activity = .None
+    }
+    if !local.share_activity_from_this_device || !local.any_provider_enabled() {
+        e.status_publisher.mark_immediate()
+    }
+    if e.e2ee.is_some() {
+        let _ = e.tick_status_publish(now_ms())
+    }
+}
+
+/// Updates own presence (Online/Unavailable/Offline) and DND state, honoring `clear_on_offline`
+/// and `suppress_when_dnd_or_invisible` immediately.
+pub fn PlasmaEngine.set_own_presence_and_dnd(
+    mut e: PlasmaEngine,
+    presence: plasma.model.Presence,
+    dnd: bool,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    e.own_presence = presence
+    e.own_dnd = dnd
+    let now = now_ms()
+    if presence is .Offline {
+        let prefs = e.load_status_prefs()
+        let next = plasma.model.apply_clear_on_offline(prefs, .Offline)
+        if next != prefs {
+            let encoded = plasma.model.encode_status_prefs(next)
+            let _ = (try plasma.matrix.set_account_data(mut e.mc, plasma.model.ACCOUNT_DATA_STATUS_PREFS, encoded)).ok()
+            e.store.set_account_data("", plasma.model.ACCOUNT_DATA_STATUS_PREFS, encoded) catch {
+                err => fail Error.Store { err }
+            }
+            e.cached_status_prefs = .Some(next)
+        }
+    }
+    e.status_publisher.mark_immediate()
+    let _ = e.tick_status_publish(now)
+}
+
+/// Pauses or resumes outbound status heartbeats (used by iOS/mobile background lifecycle).
+pub fn PlasmaEngine.set_app_suspended(mut e: PlasmaEngine, suspended: bool) {
+    e.status_publisher.set_suspended(suspended)
+    if suspended {
+        e.own_detected_activity = .None
+    }
+}
+
+/// Ingests a freshly polled local OS activity (memory-only, gated by `LocalActivityPrefs`)
+/// and ticks the outbound status publisher. Returns `true` if UI state changed.
+pub fn PlasmaEngine.update_detected_activity(
+    mut e: PlasmaEngine,
+    detected: Option<plasma.model.RichActivity>,
+    now: i64,
+) -> bool needs { http.Client, std.sys.Fs, std.sys.Random } {
+    let local = e.load_local_activity_prefs()
+    let next: Option<plasma.model.RichActivity> = if local.any_provider_enabled() {
+        if detected is .Some(raw_a) && plasma.model.sanitize_rich_activity(raw_a) is .Some(clean_a) {
+            if local.provider_enabled_for(clean_a.kind) {
+                .Some(move clean_a)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let changed = next != e.own_detected_activity
+    e.own_detected_activity = move next
+    let pub_changed = e.tick_status_publish(now)
+    changed || pub_changed
+}
+
+priv fn compute_trusted_users(mut store: plasma.store.PlasmaStore, own_uid: str) -> Set<str> needs { std.sys.Fs } {
+    let trusted: Set<str> = Set.new()
+    let devices = (try store.load_all_device_keys()).ok() ?? []
+    let all_cs = (try store.load_all_cross_signing_keys()).ok() ?? []
+    for dev in devices {
+        if dev.blacklisted || dev.user_id.is_empty() || dev.user_id == own_uid { continue }
+        let trust = (try compute_device_trust(mut store, all_cs, own_uid, dev)).ok() ?? .Unverified
+        if trust == .VerifiedCrossSigned || trust == .VerifiedLocal || dev.verified {
+            let _ = trusted.insert(dev.user_id.clone())
+        }
+    }
+    for cs in all_cs {
+        if cs.verified && cs.usage == "master" && !cs.user_id.is_empty() && cs.user_id != own_uid {
+            let _ = trusted.insert(cs.user_id.clone())
+        }
+    }
+    trusted
+}
+
+priv fn load_audience_graph(
+    mut store: plasma.store.PlasmaStore,
+    own_uid: str,
+) -> (Vec<plasma.model.RoomSummary>, Vec<plasma.model.SpaceSummary>, Map<str, Vec<plasma.model.RoomMember>>, Set<str>) needs { std.sys.Fs } {
+    let direct_rooms = (try load_direct_room_ids(mut store)).ok() ?? Set.new()
+    let raw_rooms = (try store.load_rooms()).ok() ?? []
+    let children = (try store.load_all_space_children()).ok() ?? []
+    let child_parent: Map<str, str> = Map.new()
+    let space_children_by_parent: Map<str, Vec<str>> = Map.new()
+    for ch in children {
+        if !child_parent.contains(ch.child_id) {
+            child_parent.insert(ch.child_id.clone(), ch.space_id.clone())
+        }
+        let kids = space_children_by_parent.remove(ch.space_id) ?? []
+        if !kids.contains(ch.child_id) {
+            kids.push(ch.child_id.clone())
+        }
+        space_children_by_parent.insert(ch.space_id.clone(), move kids)
+    }
+    let rooms: Vec<plasma.model.RoomSummary> = []
+    let spaces: Vec<plasma.model.SpaceSummary> = []
+    let members_by_room: Map<str, Vec<plasma.model.RoomMember>> = Map.new()
+    for room in move raw_rooms {
+        let r = move room
+        if direct_rooms.contains(r.room_id) {
+            r.kind = .DirectMessage
+        }
+        if r.parent_space_id.is_none() {
+            if child_parent.get_cloned(r.room_id) is .Some(ps) {
+                r.parent_space_id = .Some(ps)
+            }
+        }
+        let members = (try store.load_members(r.room_id)).ok() ?? []
+        members_by_room.insert(r.room_id.clone(), members)
+        if r.kind is .Space {
+            let kids = space_children_by_parent.get_cloned(r.room_id) ?? []
+            spaces.push(plasma.model.SpaceSummary {
+                space_id: r.room_id.clone(),
+                name: r.name.clone(),
+                initials: "",
+                child_room_ids: move kids,
+            })
+        }
+        rooms.push(move r)
+    }
+    let trusted = compute_trusted_users(mut store, own_uid)
+    (rooms, spaces, members_by_room, trusted)
+}
+
+/// Refreshes authoritative room memberships from `/rooms/{roomId}/members` for rooms explicitly
+/// targeted by `StatusPrefs.SelectedScopes` when Sliding Sync is active (since Sliding Sync only
+/// requests `$ME` in `required_state`). Fails closed per room on HTTP/permission errors so a peer
+/// who left outside the sliding-sync timeline can NEVER continue receiving encrypted statuses.
+priv fn refresh_selected_scope_memberships(
+    mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore,
+    prefs: plasma.model.StatusPrefs,
+    spaces: [plasma.model.SpaceSummary],
+    mut members_by_room: Map<str, Vec<plasma.model.RoomMember>>,
+) needs { http.Client, std.sys.Fs } {
+    if !(prefs.audience_mode is .SelectedScopes) { return }
+    let target_rids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for raw_dm in prefs.allowed_dm_room_ids {
+        let rid = raw_dm.trim()
+        if !rid.is_empty() && seen.insert(rid.clone()) && target_rids.len() < 64u64 {
+            target_rids.push(rid)
+        }
+    }
+    let allowed_sp: Set<str> = Set.new()
+    for raw_sp in prefs.allowed_space_ids {
+        let sid = raw_sp.trim()
+        if !sid.is_empty() {
+            let _ = allowed_sp.insert(sid.clone())
+            if seen.insert(sid.clone()) && target_rids.len() < 64u64 {
+                target_rids.push(sid)
+            }
+        }
+    }
+    for sp in spaces {
+        if !allowed_sp.contains(sp.space_id) { continue }
+        for cid in sp.child_room_ids {
+            if !cid.is_empty() && seen.insert(cid.clone()) && target_rids.len() < 64u64 {
+                target_rids.push(cid.clone())
+            }
+        }
+        for hid in sp.home_room_ids {
+            if !hid.is_empty() && seen.insert(hid.clone()) && target_rids.len() < 64u64 {
+                target_rids.push(hid.clone())
+            }
+        }
+        for g in sp.groups {
+            for cid in g.channel_ids {
+                if !cid.is_empty() && seen.insert(cid.clone()) && target_rids.len() < 64u64 {
+                    target_rids.push(cid.clone())
+                }
+            }
+        }
+    }
+    let refreshed_members: Map<str, Vec<plasma.model.RoomMember>> = Map.new()
+    for rid in target_rids {
+        match try plasma.matrix.get_members(mut mc, rid) {
+            .Ok(evs) => {
+                let by_uid: Map<str, plasma.model.RoomMember> = Map.new()
+                for ev in evs {
+                    if ev.event_type != "m.room.member" { continue }
+                    let .Some(sk) = ev.state_key else { continue }
+                    if sk.is_empty() { continue }
+                    if (try document(ev.content_json)) is .Ok(doc) {
+                        let root = doc.root()
+                        let m_str = value(root, "membership")
+                        let membership = match m_str {
+                            "join" => plasma.model.Membership.Join
+                            "invite" => plasma.model.Membership.Invite
+                            "leave" => plasma.model.Membership.Leave
+                            "ban" => plasma.model.Membership.Ban
+                            _ => continue
+                        }
+                        let dn = value(root, "displayname")
+                        let av = value(root, "avatar_url")
+                        let mem = plasma.model.RoomMember {
+                            user_id: sk.clone(),
+                            display_name: if dn.is_empty() { sk.clone() } else { dn },
+                            avatar_mxc: if av.is_empty() { .None } else { .Some(av) },
+                            membership,
+                        }
+                        let _ = (try store.upsert_member(rid, mem)).ok()
+                        by_uid.insert(sk.clone(), move mem)
+                    }
+                }
+                let fresh: Vec<plasma.model.RoomMember> = []
+                for m in by_uid.values_view() {
+                    fresh.push(m.clone())
+                }
+                refreshed_members.insert(rid.clone(), move fresh)
+            }
+            .Err(_) => {
+                // Fail closed: exclude room from refreshed_members when authoritative membership cannot be verified!
+            }
+        }
+    }
+    // Replace the publishing membership map strictly with authoritatively refreshed rooms so
+    // any room beyond the 64-room refresh cap or failing refresh is ALWAYS excluded (fail closed)!
+    members_by_room = move refreshed_members
+}
+
+priv fn compute_inbound_allowed_senders(mut store: plasma.store.PlasmaStore, own_uid: str) -> Set<str> needs { std.sys.Fs } {
+    let allowed = compute_trusted_users(mut store, own_uid)
+    if !own_uid.is_empty() {
+        let _ = allowed.insert(own_uid.clone())
+    }
+    let rooms = (try store.load_rooms()).ok() ?? []
+    for r in rooms {
+        let members = (try store.load_members(r.room_id)).ok() ?? []
+        let self_joined = for m in members {
+            if m.user_id == own_uid && m.membership is .Join {
+                break true
+            }
+        } else {
+            false
+        }
+        if !self_joined { continue }
+        for m in members {
+            if m.membership is .Join && !m.user_id.is_empty() {
+                let _ = allowed.insert(m.user_id.clone())
+            }
+        }
+    }
+    allowed
+}
+
+priv fn resolve_status_target_devices(
+    mut mgr: E2eeManager,
+    mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore,
+    audience_users: [str],
+    include_own_other_devices: bool,
+) -> Vec<plasma.model.DeviceInfo> needs { http.Client, std.sys.Fs } {
+    // Query device keys for audience users whose `active:$uid` list has never been populated yet.
+    let to_query: Vec<str> = []
+    let query_seen: Set<str> = Set.new()
+    for uid in audience_users {
+        let active_raw = (try store.get_meta("active:$uid")).ok() ?? .None
+        if active_raw.is_none() && query_seen.insert(uid.clone()) {
+            to_query.push(uid.clone())
+        }
+    }
+    if include_own_other_devices {
+        let self_active_raw = (try store.get_meta("active:${mgr.user_id}")).ok() ?? .None
+        if self_active_raw.is_none() && query_seen.insert(mgr.user_id.clone()) {
+            to_query.push(mgr.user_id.clone())
+        }
+    }
+    if !to_query.is_empty() {
+        let _ = (try query_and_store_devices(mut mgr, mut mc, mut store, to_query)).ok()
+    }
+
+    let peer_pool: Vec<plasma.model.DeviceInfo> = []
+    let by_key: Map<str, plasma.model.DeviceInfo> = Map.new()
+    for uid in audience_users {
+        let active_raw = (try store.get_meta("active:$uid")).ok() ?? .None
+        let .Some(active_json) = active_raw else { continue }
+        let active_ids = std.json.decode<Vec<str>>(active_json) ?? []
+        if active_ids.is_empty() { continue }
+        let active_set: Set<str> = Set.new()
+        for aid in active_ids { let _ = active_set.insert(aid.clone()) }
+        let devs = (try store.load_device_keys(uid)).ok() ?? []
+        for d in devs {
+            if d.blacklisted || !active_set.contains(d.device_id) { continue }
+            if d.user_id == mgr.user_id && d.device_id == mgr.device_id { continue }
+            by_key.insert("${d.user_id}\t${d.device_id}", d.clone())
+            peer_pool.push(d.clone())
+        }
+    }
+
+    // Reserve capacity for own other active devices inside the strict STATUS_MAX_AUDIENCE_DEVICES cap.
+    let own_other: Vec<plasma.model.DeviceInfo> = []
+    if include_own_other_devices {
+        if ((try store.get_meta("active:${mgr.user_id}")).ok() ?? .None) is .Some(self_active_json) {
+            let self_active_ids = std.json.decode<Vec<str>>(self_active_json) ?? []
+            let self_active: Set<str> = Set.new()
+            for aid in self_active_ids { let _ = self_active.insert(aid.clone()) }
+            let own_devs = (try store.load_device_keys(mgr.user_id)).ok() ?? []
+            for d in own_devs {
+                if d.blacklisted || d.device_id == mgr.device_id || !self_active.contains(d.device_id) { continue }
+                if own_other.len() >= plasma.model.STATUS_MAX_AUDIENCE_DEVICES { break }
+                own_other.push(d.clone())
+            }
+        }
+    }
+
+    let peer_cap = if plasma.model.STATUS_MAX_AUDIENCE_DEVICES > own_other.len() {
+        plasma.model.STATUS_MAX_AUDIENCE_DEVICES - own_other.len()
+    } else {
+        0u64
+    }
+    let capped_pairs = plasma.model.cap_audience_devices(audience_users, peer_pool.view_of(), peer_cap)
+    let out: Vec<plasma.model.DeviceInfo> = []
+    let out_seen: Set<str> = Set.new()
+    for d in own_other {
+        let k = "${d.user_id}\t${d.device_id}"
+        if out_seen.insert(k) {
+            out.push(d.clone())
+        }
+    }
+    for (uid, did) in capped_pairs {
+        if out.len() >= plasma.model.STATUS_MAX_AUDIENCE_DEVICES { break }
+        let k = "${uid}\t${did}"
+        if out_seen.insert(k.clone()) {
+            if by_key.get_cloned(k) is .Some(dev) {
+                out.push(dev)
+            }
+        }
+    }
+    out
+}
+
+priv fn lookup_devices_for_pairs(
+    mut store: plasma.store.PlasmaStore,
+    own_uid: str,
+    own_did: str,
+    pairs: [(str, str)],
+) -> Vec<plasma.model.DeviceInfo> needs { std.sys.Fs } {
+    let out: Vec<plasma.model.DeviceInfo> = []
+    let seen_users: Map<str, Vec<plasma.model.DeviceInfo>> = Map.new()
+    for (uid, did) in pairs {
+        if uid == own_uid && did == own_did { continue }
+        let devs = match seen_users.get_cloned(uid) {
+            .Some(list) => list
+            .None => {
+                let loaded = (try store.load_device_keys(uid)).ok() ?? []
+                seen_users.insert(uid.clone(), loaded.clone())
+                loaded
+            }
+        }
+        for d in devs {
+            if d.device_id == did && !d.blacklisted {
+                out.push(d.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Runs one tick of the outbound status publisher and peer lease pruner at `now`.
+/// Zero-overhead when idle/disabled/suspended. Handles HTTP 403/404 presence disable fallback
+/// and HTTP 429 exponential backoff automatically.
+pub fn PlasmaEngine.tick_status_publish(
+    mut e: PlasmaEngine,
+    now: i64,
+) -> bool needs { http.Client, std.sys.Fs, std.sys.Random } {
+    e.last_status_now_ms = now
+    let pruned = e.peer_status_registry.prune_expired(now)
+    let changed = pruned > 0u64
+
+    let .Some(mgr) = e.e2ee.take() else { return changed }
+    defer { e.e2ee = .Some(move mgr) }
+
+    if e.status_publisher.device_id.is_empty() {
+        e.status_publisher.device_id = mgr.device_id.clone()
+    }
+
+    let prefs = e.load_status_prefs()
+    let local = e.load_local_activity_prefs()
+    let decision = e.status_publisher.tick(
+        prefs,
+        local,
+        e.own_detected_activity,
+        e.own_presence,
+        e.own_dnd,
+        now,
+    )
+    if decision.is_noop() {
+        return changed
+    }
+
+    // 1. Optional public Matrix `m.presence` mirror (manual status ONLY — never rich activity!).
+    if decision.send_presence is .Some(status_msg) {
+        let pres_str = presence_to_str(e.own_presence)
+        match try plasma.matrix.set_presence(mut e.mc, mgr.user_id, pres_str, status_msg) {
+            .Ok(_) => {
+                e.presence_by_user.insert(mgr.user_id.clone(), (e.own_presence, status_msg.clone()))
+                let _ = (try save_user_presence(mut e.store, mgr.user_id, e.own_presence, status_msg)).ok()
+                e.status_publisher.on_presence_success()
+                changed = true
+            }
+            .Err(plasma.matrix.Error.Api { status, retry_after_ms, .. }) => {
+                if status == 403u16 || status == 404u16 || status == 501u16 {
+                    // Server disables presence (e.g. Synapse `enable_presence: false`): degrade cleanly.
+                    e.status_publisher.on_presence_disabled()
+                    changed = true
+                } else if status == 429u16 {
+                    let wait = (retry_after_ms ?? 5000u64).to_i64()
+                    e.status_publisher.on_presence_rate_limited(now, wait)
+                    e.status_publisher.on_presence_failed(decision.is_clear)
+                } else {
+                    e.status_publisher.on_presence_failed(decision.is_clear)
+                }
+            }
+            .Err(_) => {
+                e.status_publisher.on_presence_failed(decision.is_clear)
+            }
+        }
+    }
+
+    // 2. Scoped E2EE Olm to-device `dev.plasmahq.status` payload.
+    if decision.send_to_device is .Some(payload) {
+        persist_status_seq(mut e.store, payload.seq)
+        let (rooms, spaces, members_by_room, trusted) = load_audience_graph(mut e.store, mgr.user_id)
+        if e.sliding_sync_enabled && !decision.is_clear && (prefs.audience_mode is .SelectedScopes) {
+            refresh_selected_scope_memberships(mut e.mc, mut e.store, prefs, spaces.view_of(), mut members_by_room)
+            e.inbound_allowed_senders_valid = false
+        }
+        let audience_users = plasma.model.resolve_bounded_audience(
+            prefs,
+            mgr.user_id,
+            rooms.view_of(),
+            spaces.view_of(),
+            members_by_room,
+            trusted,
+            e.own_presence,
+            e.own_dnd,
+        )
+        let include_self_other = !(prefs.audience_mode is .Off) || decision.is_clear
+        let current_devices = resolve_status_target_devices(mut mgr, mut e.mc, mut e.store, audience_users.view_of(), include_self_other)
+        let current_pairs: Vec<(str, str)> = []
+        let current_pair_set: Set<str> = Set.new()
+        for d in current_devices {
+            let k = "${d.user_id}\t${d.device_id}"
+            let _ = current_pair_set.insert(k)
+            current_pairs.push((d.user_id.clone(), d.device_id.clone()))
+        }
+
+        if decision.is_clear {
+            // Revoke from both any remaining current targets and all previously-notified targets.
+            let clear_devs: Vec<plasma.model.DeviceInfo> = current_devices.clone()
+            let seen_clear: Set<str> = current_pair_set.clone()
+            for prev_d in lookup_devices_for_pairs(mut e.store, mgr.user_id, mgr.device_id, e.last_status_targets.view_of()) {
+                let k = "${prev_d.user_id}\t${prev_d.device_id}"
+                if seen_clear.insert(k) {
+                    clear_devs.push(prev_d.clone())
+                }
+            }
+            let content_json = plasma.model.encode_status_payload(payload)
+            match try send_olm_to_device_event_tracked(mgr, mut e.mc, mut e.store, clear_devs.view_of(), plasma.model.EVENT_RICH_STATUS, content_json, now) {
+                .Ok(delivered_keys) => {
+                    // Retain any eligible clear target whose Olm session/claim failed so partial delivery retries!
+                    let remaining_targets: Vec<(str, str)> = []
+                    for d in clear_devs {
+                        if d.blacklisted || d.curve25519_key.is_empty() || d.ed25519_key.is_empty() { continue }
+                        if d.user_id == mgr.user_id && d.device_id == mgr.device_id { continue }
+                        let k = "${d.user_id}\t${d.device_id}"
+                        if !delivered_keys.contains(k) {
+                            remaining_targets.push((d.user_id.clone(), d.device_id.clone()))
+                        }
+                    }
+                    if remaining_targets.is_empty() {
+                        e.last_status_targets = []
+                        e.status_publisher.on_to_device_success()
+                    } else {
+                        e.last_status_targets = move remaining_targets
+                        e.status_publisher.on_to_device_rate_limited(now, 5_000i64)
+                        e.status_publisher.on_to_device_failed(true)
+                    }
+                    changed = true
+                }
+                .Err(Error.Matrix { err: plasma.matrix.Error.Api { status: 429u16, retry_after_ms, .. } }) => {
+                    // Retain last_status_targets & pending clear so revocation retries cleanly after backoff!
+                    e.status_publisher.on_to_device_rate_limited(now, (retry_after_ms ?? 5000u64).to_i64())
+                    e.status_publisher.on_to_device_failed(true)
+                }
+                .Err(_) => {
+                    e.status_publisher.on_to_device_failed(true)
+                }
+            }
+        } else {
+            // Send active status payload to current bounded audience devices.
+            let content_json = plasma.model.encode_status_payload(payload)
+            let send_res = try send_olm_to_device_event_tracked(mgr, mut e.mc, mut e.store, current_devices.view_of(), plasma.model.EVENT_RICH_STATUS, content_json, now)
+            let (sent_ok, delivered_active): (bool, Set<str>) = match move send_res {
+                .Ok(sent_keys) => {
+                    let eligible_cnt: u64 = 0u64
+                    for d in current_devices {
+                        if d.blacklisted || d.curve25519_key.is_empty() || d.ed25519_key.is_empty() { continue }
+                        if d.user_id == mgr.user_id && d.device_id == mgr.device_id { continue }
+                        eligible_cnt += 1u64
+                    }
+                    if sent_keys.len() >= eligible_cnt {
+                        e.status_publisher.on_to_device_success()
+                    } else {
+                        // Partial Olm delivery (e.g. OTK claim error): retry missing devices cleanly after gentle backoff.
+                        e.status_publisher.on_to_device_rate_limited(now, 5_000i64)
+                        e.status_publisher.mark_audience_changed()
+                    }
+                    (true, sent_keys.clone())
+                }
+                .Err(Error.Matrix { err: plasma.matrix.Error.Api { status: 429u16, retry_after_ms, .. } }) => {
+                    e.status_publisher.on_to_device_rate_limited(now, (retry_after_ms ?? 5000u64).to_i64())
+                    e.status_publisher.on_to_device_failed(false)
+                    (false, Set.new())
+                }
+                .Err(_) => {
+                    e.status_publisher.on_to_device_failed(false)
+                    (false, Set.new())
+                }
+            }
+
+            // If audience shrank since last publish, immediately send an explicit clear to removed devices!
+            let removed_pairs: Vec<(str, str)> = []
+            for (puid, pdid) in e.last_status_targets {
+                if !current_pair_set.contains("${puid}\t${pdid}") {
+                    removed_pairs.push((puid.clone(), pdid.clone()))
+                }
+            }
+            let unrevoked_pairs: Vec<(str, str)> = []
+            if sent_ok && !removed_pairs.is_empty() {
+                let removed_devs = lookup_devices_for_pairs(mut e.store, mgr.user_id, mgr.device_id, removed_pairs.view_of())
+                if !removed_devs.is_empty() {
+                    let revoke_payload = plasma.model.StatusPayload {
+                        version: plasma.model.STATUS_SCHEMA_VERSION,
+                        device_id: payload.device_id.clone(),
+                        seq: payload.seq,
+                        updated_at: now,
+                        expires_at: 0i64,
+                        manual: .None,
+                        activity: .None,
+                    }
+                    let revoke_json = plasma.model.encode_status_payload(revoke_payload)
+                    match try send_olm_to_device_event_tracked(mgr, mut e.mc, mut e.store, removed_devs.view_of(), plasma.model.EVENT_RICH_STATUS, revoke_json, now) {
+                        .Ok(revoked_keys) => {
+                            for rd in removed_devs {
+                                if rd.blacklisted || rd.curve25519_key.is_empty() || rd.ed25519_key.is_empty() { continue }
+                                if rd.user_id == mgr.user_id && rd.device_id == mgr.device_id { continue }
+                                if !revoked_keys.contains("${rd.user_id}\t${rd.device_id}") {
+                                    unrevoked_pairs.push((rd.user_id.clone(), rd.device_id.clone()))
+                                }
+                            }
+                            if !unrevoked_pairs.is_empty() {
+                                e.status_publisher.on_to_device_rate_limited(now, 5_000i64)
+                                e.status_publisher.mark_audience_changed()
+                            }
+                        }
+                        .Err(Error.Matrix { err: plasma.matrix.Error.Api { status: 429u16, retry_after_ms, .. } }) => {
+                            for rp in removed_pairs { unrevoked_pairs.push(rp.clone()) }
+                            e.status_publisher.on_to_device_rate_limited(now, (retry_after_ms ?? 5000u64).to_i64())
+                            e.status_publisher.mark_audience_changed()
+                        }
+                        .Err(_) => {
+                            for rp in removed_pairs { unrevoked_pairs.push(rp.clone()) }
+                            e.status_publisher.mark_audience_changed()
+                        }
+                    }
+                }
+            }
+            if sent_ok {
+                let prev_target_set: Set<str> = Set.new()
+                for (puid, pdid) in e.last_status_targets {
+                    let _ = prev_target_set.insert("${puid}\t${pdid}")
+                }
+                let next_targets: Vec<(str, str)> = []
+                for (cuid, cdid) in current_pairs {
+                    let k = "${cuid}\t${cdid}"
+                    // Preserve any previously notified device whose active refresh failed Olm delivery
+                    // so a subsequent audience shrink or clear still revokes its outstanding lease!
+                    if delivered_active.contains(k) || prev_target_set.contains(k) {
+                        next_targets.push((cuid.clone(), cdid.clone()))
+                    }
+                }
+                for up in move unrevoked_pairs {
+                    next_targets.push(move up)
+                }
+                e.last_status_targets = move next_targets
+                changed = true
+            }
+        }
+    }
+
+    changed
+}
+
+/// Best-effort revocation executed BEFORE logging out so peers clear our status immediately
+/// and `clear_on_offline` clears persisted manual status cleanly.
+priv fn revoke_status_before_logout(
+    mut e: PlasmaEngine,
+    now: i64,
+) needs { http.Client, std.sys.Fs, std.sys.Random } {
+    let .Some(mgr) = e.e2ee.take() else { return }
+    defer { e.e2ee = .Some(move mgr) }
+
+    let prefs = e.load_status_prefs()
+    if prefs.manual.clear_on_offline && !prefs.manual.is_empty() {
+        let cleared = plasma.model.apply_clear_on_offline(prefs, .Offline)
+        let encoded = plasma.model.encode_status_prefs(cleared)
+        let _ = (try plasma.matrix.set_account_data(mut e.mc, plasma.model.ACCOUNT_DATA_STATUS_PREFS, encoded)).ok()
+        let _ = (try e.store.set_account_data("", plasma.model.ACCOUNT_DATA_STATUS_PREFS, encoded)).ok()
+    }
+    if e.status_publisher.published_to_device_active || !e.last_status_targets.is_empty() {
+        e.status_publisher.seq += 1u64
+        persist_status_seq(mut e.store, e.status_publisher.seq)
+        let did = if !e.status_publisher.device_id.is_empty() { e.status_publisher.device_id.clone() } else { mgr.device_id.clone() }
+        let revoke = plasma.model.StatusPayload {
+            version: plasma.model.STATUS_SCHEMA_VERSION,
+            device_id: did,
+            seq: e.status_publisher.seq,
+            updated_at: now,
+            expires_at: now,
+            manual: .None,
+            activity: .None,
+        }
+        let targets = lookup_devices_for_pairs(mut e.store, mgr.user_id, mgr.device_id, e.last_status_targets.view_of())
+        if !targets.is_empty() {
+            let content_json = plasma.model.encode_status_payload(revoke)
+            let _ = (try send_olm_to_device_event(mgr, mut e.mc, mut e.store, targets.view_of(), plasma.model.EVENT_RICH_STATUS, content_json, now)).ok()
+        }
+    }
+    if e.status_publisher.published_presence_msg.is_some() && !e.status_publisher.presence_disabled {
+        let _ = (try plasma.matrix.set_presence(mut e.mc, mgr.user_id, "offline", "")).ok()
+    }
+}
+
+/// Ingests memory-only incoming Olm-decrypted `dev.plasmahq.status` payloads into `PeerStatusRegistry`,
+/// enforcing inbound sender isolation and pruning expired/non-audience leases.
+/// Avoids SQLite membership/trust scans on idle sync ticks even while peer leases are active!
+priv fn ingest_incoming_statuses(
+    mut e: PlasmaEngine,
+    own_uid: str,
+    incoming: [(str, plasma.model.StatusPayload)],
+    now: i64,
+    membership_or_trust_changed: bool,
+) -> bool needs { std.sys.Fs } {
+    e.last_status_now_ms = now
+    if membership_or_trust_changed {
+        e.inbound_allowed_senders_valid = false
+    }
+    // Fast path 0: nothing arrived and no leases exist -> 0 SQLite reads.
+    if incoming.is_empty() && e.peer_status_registry.leases.is_empty() {
+        return false
+    }
+    // Fast path 1: nothing arrived and membership/trust did not change -> in-memory expiry prune ONLY (0 SQLite reads!).
+    if incoming.is_empty() && e.inbound_allowed_senders_valid {
+        return e.peer_status_registry.prune_expired(now) > 0u64
+    }
+    if !e.inbound_allowed_senders_valid {
+        e.cached_inbound_allowed_senders = compute_inbound_allowed_senders(mut e.store, own_uid)
+        e.inbound_allowed_senders_valid = true
+    }
+    let changed = false
+    for (sender_uid, payload) in incoming {
+        let ok = e.peer_status_registry.ingest(sender_uid, payload, e.cached_inbound_allowed_senders.contains(sender_uid), now)
+        if ok { changed = true }
+    }
+    if e.peer_status_registry.prune_non_audience(e.cached_inbound_allowed_senders) > 0u64 {
+        changed = true
+    }
+    if e.peer_status_registry.prune_expired(now) > 0u64 {
+        changed = true
+    }
+    changed
+}
+
+/// Projects resolved peer + own rich statuses into `snap.peer_statuses` and `RoomMember.rich_status`
+/// purely from memory (`PeerStatusRegistry` + `StatusPrefs` + `own_detected_activity`).
+priv fn hydrate_snapshot_statuses(
+    mut e: PlasmaEngine,
+    own_uid: str,
+    mut snap: plasma.model.UiSnapshot,
+) needs { std.sys.Fs } {
+    let now = e.last_status_now_ms
+    let prefs = e.load_status_prefs()
+    let local = e.load_local_activity_prefs()
+    snap.status_prefs = prefs.clone()
+    snap.local_activity_prefs = local
+    snap.own_detected_activity = e.own_detected_activity.clone()
+    snap.own_presence = e.own_presence
+    snap.presence_disabled = e.status_publisher.presence_disabled
+
+    let resolved: Map<str, plasma.model.ResolvedUserStatus> = Map.new()
+    for uid in e.peer_status_registry.leases.keys_view() {
+        if e.peer_status_registry.resolve_user(uid, now) is .Some(st) {
+            resolved.insert(uid.clone(), st)
+        }
+    }
+
+    // Build own display status from live local prefs/activity + any other own device lease.
+    if !own_uid.is_empty() && !plasma.model.is_status_suppressed(prefs, e.own_presence, e.own_dnd) {
+        let own_res = resolved.get_cloned(own_uid) ?? plasma.model.ResolvedUserStatus {}
+        let sm = plasma.model.sanitize_manual_status(prefs.manual)
+        if sm.is_active(now) {
+            own_res.manual_emoji = sm.emoji
+            own_res.manual_text = sm.text
+            own_res.manual_expires_at = sm.expires_at
+        }
+        if local.share_activity_from_this_device && e.own_detected_activity is .Some(act) {
+            if local.provider_enabled_for(act.kind) {
+                let take_local = match own_res.activity {
+                    .Some(other_act) => act.kind.priority() >= other_act.kind.priority()
+                    .None => true
+                }
+                if take_local {
+                    own_res.activity = .Some(act.clone())
+                }
+            }
+        }
+        if !own_res.is_empty() {
+            resolved.insert(own_uid.clone(), own_res)
+        }
+    }
+
+    // Populate `RoomMember.rich_status` for every room member in the snapshot.
+    let room_keys: Vec<str> = []
+    for rk in snap.members_by_room.keys_view() {
+        room_keys.push(rk.clone())
+    }
+    for rk in room_keys {
+        if snap.members_by_room.remove(rk) is .Some(members) {
+            for m in mut members {
+                if resolved.get_cloned(m.user_id) is .Some(rs) {
+                    m.rich_status = .Some(rs)
+                }
+            }
+            snap.members_by_room.insert(rk.clone(), move members)
+        }
+    }
+    snap.peer_statuses = move resolved
+}

@@ -337,6 +337,8 @@ priv layer BundledCaBridge: PlatformBridge needs { std.sys.Fs } {
         }
         n
     }
+    fn protect_db_files(_db_path: [u8]) -> u64 { 1u64 }
+    fn now_playing(mut _out: [u8]) -> u64 { 0u64 }
 }
 
 test "IosTlsRoots loads bundled ios/Plasma/cacert.pem into a valid TLS trust store without macOS Keychain" {
@@ -645,4 +647,128 @@ pub fn bench_mobile_ios_frame_rebuild(mut b: std.perf.Bencher) -> u64 {
         acc = acc.wrapping_add(1u64)
     }
     acc
+}
+
+priv layer LockedKeychainBridge: PlatformBridge {
+    fn wake_ui(_session_handle: u64) {}
+    fn open_url(_url: [u8]) -> u64 { 1u64 }
+    fn notify(_title: [u8], _body: [u8]) -> u64 { 1u64 }
+    fn pick_file(_session_handle: u64, _room_id: [u8]) -> u64 { 1u64 }
+    fn keychain_get(_account: [u8], mut _out: [u8]) -> u64 { std.u64.MAX }
+    fn keychain_set(_account: [u8], _hex_key: [u8]) -> u64 { 0u64 }
+    fn data_dir(mut _out: [u8]) -> u64 { 0u64 }
+    fn downloads_dir(mut _out: [u8]) -> u64 { 0u64 }
+    fn system_is_dark() -> u64 { 1u64 }
+    fn tls_roots_pem(mut _out: [u8]) -> u64 { 0u64 }
+    fn protect_db_files(_db_path: [u8]) -> u64 { 1u64 }
+    fn now_playing(mut _out: [u8]) -> u64 { 0u64 }
+}
+
+test "Issue #1: iOS Keychain-locked startup shows Unlock device state, hides AutoFill overlay, and renders cleanly" {
+    provide { std.sys.Host, ui.WindowHost, LockedKeychainBridge } {
+        let snap_str = "plasma_ios_v1\nhomeserver=https://matrix.org\ndemo=0\ndark=1\n"
+        let snap_bytes: Vec<u8> = []
+        for i in 0u64..snap_str.len() { snap_bytes.push(snap_str.byte(i)) }
+        let handle = open_session_with_host(snap_bytes.view_of())
+        assert handle != 0u64
+        defer {
+            if std.hot.try_box_into_inner<IosSession>(handle) is .Some(owned) {
+                drop_session(move owned)
+            }
+        }
+
+        // Verify locked keychain surfaces clear Unlock state instead of logged-out login overlay
+        let locked_msg: Option<str> = .None
+        let _ = std.hot.try_with_box<IosSession, ()>(handle) { s =>
+            locked_msg = s.app.ui.session_locked_message.clone()
+            assert !s.app.ui.logged_in
+            assert !s.app.ui.demo_mode
+        }
+        assert locked_msg == .Some("Unlock device to resume session")
+
+        // Native AutoFill UITextField overlay MUST stay hidden while locked banner is shown
+        let overlay = IosLoginOverlay {}
+        assert plasma_ios_login_overlay(handle, mut overlay) == 0u32
+
+        // Frame renders cleanly at iPhone 390x844 and tapping RetryUnlockSession dispatches UnlockAndRestore
+        let .Some(sess) = std.hot.try_box_take<IosSession>(handle) else {
+            assert false
+            return
+        }
+        let empty: [u8; 0] = []
+        let (rk, ra, rb, rt) = wire_pt(ui.engine.EV_RESIZE, 390.0, 844.0, 1000u64)
+        let _ = step_session_event(handle, mut sess, rk, 0u32, ra, rb, rt, 0u32, empty)
+        let retry_id = ui.key("plasma_root").child("login_screen").child("login_card").child("locked_banner").child("retry_unlock_btn")
+        let retry_rect_opt = sess.surface.rect_of(retry_id)
+        if retry_rect_opt is .Some(retry_rect) {
+            let rx = retry_rect.x + retry_rect.w * 0.5
+            let ry = retry_rect.y + retry_rect.h * 0.5
+            let (dk, da, db, dt) = wire_pt(ui.engine.EV_DOWN, rx, ry, 2000u64)
+            let _ = step_session_event(handle, mut sess, dk, 0u32, da, db, dt, 0u32, empty)
+            let (uk, ua, ub, ut) = wire_pt(ui.engine.EV_UP, rx, ry, 3000u64)
+            let _ = step_session_event(handle, mut sess, uk, 0u32, ua, ub, ut, 0u32, empty)
+        }
+        // Verify worker channel received UnlockAndRestore after tapping the button
+        let worker_bid = sess.worker_box_id
+        sess.worker_box_id = 0u64
+        if std.hot.try_box_put<IosSession>(handle, move sess) is .Some(rej) {
+            drop_session(move rej)
+        }
+        assert retry_rect_opt.is_some()
+        if worker_bid != 0u64 {
+            if std.hot.try_box_into_inner<IosWorkerStart>(worker_bid) is .Some(ws) {
+                let first_cmd = ws.cmd_rx.try_recv()
+                let second_cmd = ws.cmd_rx.try_recv()
+                assert first_cmd is .Ok(.RestoreSession)
+                assert second_cmd is .Ok(.UnlockAndRestore { .. })
+                drop_worker_start(move ws)
+            }
+        }
+    }
+}
+
+test "Issue #3: iOS View icon picker preserves unsaved View name edit and dismisses EditView sheet to avoid stale emoji overwrite" {
+    provide { std.sys.Host, ui.WindowHost, PlatformBridge.Mock } {
+        let snap_str = "plasma_ios_v1\nhomeserver=https://matrix.org\ndemo=1\ndark=1\n"
+        let snap_bytes: Vec<u8> = []
+        for i in 0u64..snap_str.len() { snap_bytes.push(snap_str.byte(i)) }
+        let handle = open_session_with_host(snap_bytes.view_of())
+        assert handle != 0u64
+        defer {
+            if std.hot.try_box_into_inner<IosSession>(handle) is .Some(owned) {
+                drop_session(move owned)
+            }
+        }
+        let gen = plasma_ios_session_gen(handle)
+        let vid = "v_test_icon"
+        let _ = std.hot.try_with_box_mut<IosSession, ()>(handle) { mut s =>
+            s.app.ui.logged_in = true
+            s.app.ui.demo_mode = false
+            s.app.ui.snapshot.views_doc.views = [plasma.model.ConversationView {
+                id: vid.clone(),
+                name: "Old Name",
+                icon: .Emoji { glyph: "⚡", accent_rgb: 0x5865F2u32 },
+                space_ids: [],
+                room_ids: [],
+                excluded_room_ids: [],
+            }]
+            s.app.nav.active_sheet = .Some(.EditView { view_id: vid.clone() })
+            s.app.nav.view_name_input.set("Renamed View")
+            s.app.nav.view_icon_draft = .Emoji { glyph: "⚡", accent_rgb: 0x5865F2u32 }
+        }
+        let target_rid = std.bytes.of_str("__view_icon__:${vid}")
+        let img_path = std.bytes.of_str("/tmp/picked_icon.png")
+        assert plasma_ios_file_picked_gen(handle, gen, target_rid.view_of(), img_path.view_of()) == 1u32
+        let _ = std.hot.try_with_box<IosSession, ()>(handle) { s =>
+            assert s.app.nav.active_sheet.is_none()
+            assert s.app.ui.snapshot.views_doc.views[0u64].name == "Renamed View"
+            let saw_save = false
+            let saw_upload = false
+            for a in s.app.ui.actions {
+                if a is .SaveConversationViews { .. } { saw_save = true }
+                if a is .UploadViewIconPath { view_id, file_path } && view_id == vid && file_path == "/tmp/picked_icon.png" { saw_upload = true }
+            }
+            assert saw_save && saw_upload
+        }
+    }
 }

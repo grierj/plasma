@@ -329,3 +329,88 @@ test "ui_bridge fetches encrypted link preview media thumbnails and respects pri
     }
     assert !found_when_off
 }
+
+test "Issue #3: private View icons use isolated texture keys, reject stale completions when locked, and evict on SSSS lock" {
+    let s = plasma.ui.PlasmaUiState.new_demo(.Dark)
+    s.demo_mode = false
+    s.snapshot.cross_signing.ssss_state = .Unlocked
+    let v_icon = plasma.model.ViewIcon.Image {
+        mxc_uri: "mxc://matrix.test/priv_icon_1",
+        secret_id: "sec_icon_abc123",
+    }
+    s.snapshot.resolved_views = [plasma.model.ResolvedConversationView {
+        view: plasma.model.ConversationView {
+            id: "v_priv",
+            name: "Private",
+            icon: v_icon,
+            space_ids: [],
+            room_ids: [],
+            excluded_room_ids: [],
+        },
+        room_ids: [],
+        unread_count: 0u64,
+        highlight_count: 0u64,
+    }]
+
+    // 1. Unlocked SSSS queues FetchViewIcon under isolated `view_icon:` texture key
+    let reqs: Set<str> = Set.new()
+    let cmds = collect_missing_avatars(s, mut reqs, 10u64, 10u64)
+    let tex_key = plasma.model.view_icon_texture_key("mxc://matrix.test/priv_icon_1", "sec_icon_abc123")
+    assert reqs.contains(tex_key)
+    let queued_fetch = false
+    for c in cmds {
+        if c is .FetchViewIcon { mxc_uri, secret_id } && mxc_uri == "mxc://matrix.test/priv_icon_1" && secret_id == "sec_icon_abc123" {
+            queued_fetch = true
+        }
+    }
+    assert queued_fetch
+
+    // 2. ViewIconReady accepted while unlocked under isolated key (NOT raw mxc_uri!)
+    let logging_out = false
+    let pending_media: Vec<PendingMedia> = []
+    let tracker = NotificationTracker {}
+    let notifs: Vec<plasma.platform.NotificationRequest> = []
+    let vis = plasma.ui_core.VisibilityReport {}
+    assert apply_engine_event_guarded(
+        mut s,
+        mut logging_out,
+        .ViewIconReady { mxc_uri: "mxc://matrix.test/priv_icon_1", secret_id: "sec_icon_abc123", data: [1u8, 2u8, 3u8] },
+        vis,
+        mut pending_media,
+        mut tracker,
+        mut notifs,
+    )
+    assert pending_media.len() == 1u64
+    assert pending_media[0u64].mxc_uri == tex_key
+    s.set_image(tex_key, ui.ImageId.none())
+    s.set_image("mxc://matrix.test/public_av", ui.ImageId.none())
+
+    // 3. Snapshot transitioning SSSS to Locked IMMEDIATELY evicts private View icon textures & pending media,
+    //    while preserving public avatars!
+    let locked_snap = s.snapshot.clone()
+    locked_snap.cross_signing.ssss_state = .Locked
+    assert apply_engine_event_guarded(
+        mut s,
+        mut logging_out,
+        .Snapshot(locked_snap),
+        vis,
+        mut pending_media,
+        mut tracker,
+        mut notifs,
+    )
+    assert !s.image_ids.contains(tex_key)
+    assert s.image_ids.contains("mxc://matrix.test/public_av")
+    assert pending_media.is_empty()
+
+    // 4. Stale ViewIconReady arriving after SSSS lock MUST be rejected!
+    assert !apply_engine_event_guarded(
+        mut s,
+        mut logging_out,
+        .ViewIconReady { mxc_uri: "mxc://matrix.test/priv_icon_1", secret_id: "sec_icon_abc123", data: [9u8, 8u8] },
+        vis,
+        mut pending_media,
+        mut tracker,
+        mut notifs,
+    )
+    assert pending_media.is_empty()
+}

@@ -1,0 +1,297 @@
+namespace plasma.client
+
+// ═════════════════════════════════════════════════════════════════════════════
+// End-to-End Integration Tests for Issue #2:
+// Discord-Style Custom Statuses & Rich Activity Presence (Phases A, B, C)
+// ═════════════════════════════════════════════════════════════════════════════
+
+test "Issue #2 end-to-end: manual status, scoped E2EE Olm to-device delivery, memory-only peer registry, audience isolation, presence fallback, 429 backoff, and multi-device arbitration" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_status_e2e_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let hs = plasma.matrix.MockHomeserver.new("matrix.test")
+        defer plasma.matrix.MockHomeserver.close(move hs)
+
+        provide { plasma.matrix.MockMatrixHttp(hs) } {
+            provide { TestUnfurlHttp } {
+                let alice1 = PlasmaEngine.open(td.join("alice1.db")?, HOME)?
+                defer PlasmaEngine.close(move alice1)
+                let alice2 = PlasmaEngine.open(td.join("alice2.db")?, HOME)?
+                defer PlasmaEngine.close(move alice2)
+                let bob = PlasmaEngine.open(td.join("bob.db")?, HOME)?
+                defer PlasmaEngine.close(move bob)
+                let eve = PlasmaEngine.open(td.join("eve.db")?, HOME)?
+                defer PlasmaEngine.close(move eve)
+
+                let a1_sess = alice1.login_password(HOME, "alice", "pw", "Alice Desktop")?
+                let _ = alice2.login_password(HOME, "alice", "pw", "Alice Phone")?
+                let b_sess = bob.login_password(HOME, "bob", "pw", "Bob Desktop")?
+                let e_sess = eve.login_password(HOME, "eve", "pw", "Eve Desktop")?
+
+                // Create DM with Bob (allowed scope) and separate room with Eve (NOT in allowed scope)
+                let dm_bob = alice1.start_direct_chat(b_sess.user_id)?
+                bob.sync_once(0)?
+                let _ = bob.accept_invite(dm_bob)?
+                let room_eve = alice1.create_room("Public Lounge", "Unscoped", .None, false, false)?
+                alice1.invite_user(room_eve, e_sess.user_id)?
+                eve.sync_once(0)?
+                let _ = eve.accept_invite(room_eve)?
+
+                // Initial sync so device lists & rooms are populated across all clients
+                alice1.sync_once(0)?
+                alice2.sync_once(0)?
+                bob.sync_once(0)?
+                eve.sync_once(0)?
+
+                // 1. Default local activity prefs are OFF on every device
+                assert !alice1.load_local_activity_prefs().any_provider_enabled()
+                assert !alice1.load_local_activity_prefs().share_activity_from_this_device
+                assert !alice2.load_local_activity_prefs().any_provider_enabled()
+
+                // 2. Enable two-step local activity consent ONLY on Device 1 + scoped StatusPrefs for Bob's DM
+                alice1.save_local_activity_prefs(plasma.model.LocalActivityPrefs {
+                    enable_game_detection: true,
+                    enable_music_detection: true,
+                    share_activity_from_this_device: true,
+                })?
+                let base_ts: i64 = now_ms()
+                let prefs = plasma.model.StatusPrefs {
+                    version: 1u64,
+                    manual: plasma.model.ManualStatus {
+                        emoji: "☕",
+                        text: "In focus mode",
+                        expires_at: .Some(base_ts + 3_600_000i64),
+                        clear_on_offline: true,
+                    },
+                    mirror_manual_to_presence: true,
+                    audience_mode: .SelectedScopes,
+                    allowed_dm_room_ids: [dm_bob.clone()],
+                    suppress_when_dnd_or_invisible: true,
+                }
+                alice1.save_status_prefs(prefs)?
+
+                // Audit: `dev.plasmahq.status_prefs` NEVER leaks device-local OS provider toggles!
+                let prefs_ad = alice1.store.get_account_data("", plasma.model.ACCOUNT_DATA_STATUS_PREFS)?.get()?
+                assert prefs_ad.contains("In focus mode")
+                assert !prefs_ad.contains("enable_game_detection")
+                assert !prefs_ad.contains("enable_music_detection")
+                assert !prefs_ad.contains("share_activity_from_this_device")
+
+                // Sync Device 2 -> inherits StatusPrefs, but its device-local LocalActivityPrefs MUST remain OFF!
+                alice2.sync_once(0)?
+                assert alice2.load_status_prefs().manual.text == "In focus mode"
+                assert !alice2.load_local_activity_prefs().any_provider_enabled()
+                assert !alice2.load_local_activity_prefs().share_activity_from_this_device
+
+                // 3. Report allowlisted game on Device 1 and advance past 5s debounce
+                let game_act = plasma.model.RichActivity {
+                    kind: .Playing,
+                    name: "Helldivers 2",
+                    details: "Automaton Front",
+                    state: "In Squad",
+                    large_asset: "game_helldivers2",
+                    source: "allowlist",
+                }
+                let _ = alice1.update_detected_activity(.Some(game_act), base_ts)
+                let _ = alice1.tick_status_publish(base_ts + plasma.model.STATUS_DEBOUNCE_MS + 100i64)
+
+                // Verify `m.presence` mirror received manual status ONLY and NEVER rich activity!
+                let (_, pub_status_msg) = plasma.matrix.get_presence(bob.mc, a1_sess.user_id)?
+                assert pub_status_msg == "☕ In focus mode"
+                assert !pub_status_msg.contains("Helldivers")
+
+                // Bob syncs -> receives Olm-encrypted `dev.plasmahq.status` purely in memory!
+                bob.sync_once(0)?
+                // Ensure Bob's snapshot clock is at `base_ts + 6000` (inside 3-minute lease window)
+                let _ = bob.tick_status_publish(base_ts + 6_000i64)
+                let b_snap = bob.snapshot()?
+                let bob_sees_alice = b_snap.peer_statuses.get_cloned(a1_sess.user_id).get()?
+                assert bob_sees_alice.manual_emoji == "☕"
+                assert bob_sees_alice.manual_text == "In focus mode"
+                assert bob_sees_alice.activity is .Some(ba) && ba.kind == .Playing && ba.name == "Helldivers 2"
+
+                // Verify RoomMember.rich_status is hydrated for UI surfaces
+                let found_member_rich = false
+                if b_snap.members_by_room.get_view(dm_bob) is .Some(mems) {
+                    for m in mems {
+                        if m.user_id == a1_sess.user_id && m.rich_status is .Some(rs) {
+                            assert rs.primary_line() == "☕ In focus mode"
+                            assert rs.secondary_line() == "Playing Helldivers 2"
+                            found_member_rich = true
+                        }
+                    }
+                }
+                assert found_member_rich
+
+                // Memory-only SQLite audit: Bob's SQLite DB MUST NEVER store `dev.plasmahq.status` or "Helldivers 2"!
+                assert bob.store.get_account_data("", plasma.model.EVENT_RICH_STATUS)?.is_none()
+                let bob_db_bytes = std.sys.Fs.read(td.join("bob.db")?)?
+                assert !raw_bytes_has_substr(bob_db_bytes.view_of(), "Helldivers 2")
+                assert !raw_bytes_has_substr(bob_db_bytes.view_of(), "dev.plasmahq.status")
+
+                // Audience isolation: Eve (not in allowed_dm_room_ids) MUST NOT receive Alice's E2EE status!
+                eve.sync_once(0)?
+                let _ = eve.tick_status_publish(base_ts + 6_000i64)
+                assert eve.snapshot()?.peer_statuses.get_cloned(a1_sess.user_id).is_none()
+
+                // 4. Multi-device arbitration (`Playing > Listening`): Device 2 opts in and sends music!
+                alice2.save_local_activity_prefs(plasma.model.LocalActivityPrefs {
+                    enable_game_detection: false,
+                    enable_music_detection: true,
+                    share_activity_from_this_device: true,
+                })?
+                let music_act = plasma.model.RichActivity {
+                    kind: .Listening,
+                    name: "Voyager",
+                    details: "Daft Punk",
+                    state: "Discovery",
+                    large_asset: "music_mpris",
+                    source: "mpris",
+                }
+                let _ = alice2.update_detected_activity(.Some(music_act), base_ts + 7_000i64)
+                let _ = alice2.tick_status_publish(base_ts + 7_000i64 + plasma.model.STATUS_DEBOUNCE_MS + 100i64)
+                bob.sync_once(0)?
+                let _ = bob.tick_status_publish(base_ts + 13_000i64)
+                let arb = bob.snapshot()?.peer_statuses.get_cloned(a1_sess.user_id).get()?
+                // Device 1's Playing MUST beat Device 2's fresher Listening!
+                assert arb.activity is .Some(w) && w.kind == .Playing && w.name == "Helldivers 2"
+
+                // 5. Homeserver disables presence (HTTP 403) -> graceful degradation; E2EE to-device still works!
+                hs.set_presence_disabled(true)
+                let prefs_new = prefs.clone()
+                prefs_new.manual.text = "Presence disabled fallback"
+                alice1.save_status_prefs(prefs_new)?
+                // Advance past 60s heartbeat so Device 1 renews lease with newer timestamp beating Device 2
+                let hb_t = base_ts + plasma.model.STATUS_HEARTBEAT_MS + 10_000i64
+                let _ = alice1.tick_status_publish(hb_t)
+                assert alice1.status_publisher.presence_disabled
+                assert alice1.snapshot()?.presence_disabled
+                bob.sync_once(0)?
+                let _ = bob.tick_status_publish(hb_t + 1_000i64)
+                let bob_after_dis = bob.snapshot()?.peer_statuses.get_cloned(a1_sess.user_id).get()?
+                assert bob_after_dis.manual_text == "Presence disabled fallback"
+
+                // 6. HTTP 429 rate-limit backoff honored cleanly without crashing (channel-isolated)
+                hs.set_rate_limit_to_device_once(.Some(30_000u64))
+                let rl_t = hb_t + 5_000i64
+                alice1.status_publisher.mark_immediate()
+                let _ = alice1.update_detected_activity(.Some(plasma.model.RichActivity {
+                    kind: .Playing,
+                    name: "Factorio",
+                    large_asset: "game_factorio",
+                    source: "allowlist",
+                }), rl_t)
+                assert alice1.status_publisher.to_device_backoff_until_ms >= rl_t + 30_000i64
+
+                // 6b. Audience shrink WITHOUT content change triggers immediate revocation once backoff passes!
+                let shrink_t = rl_t + 31_000i64
+                let _ = alice1.tick_status_publish(shrink_t)
+                bob.sync_once(0)?
+                let _ = bob.tick_status_publish(shrink_t + 500i64)
+                assert bob.snapshot()?.peer_statuses.get_cloned(a1_sess.user_id).is_some()
+                // Shrink alice1's allowed_dm_room_ids (removing Bob's DM) while keeping content identical!
+                // Device 2 learns about the shrunk audience AUTOMATICALLY via sync_once() (no manual save on Device 2!)
+                let shrink_prefs = alice1.load_status_prefs()
+                shrink_prefs.allowed_dm_room_ids = []
+                alice1.save_status_prefs(shrink_prefs)?
+                let _ = alice1.tick_status_publish(shrink_t + 1_000i64)
+                alice2.sync_once(0)?
+                bob.sync_once(0)?
+                let _ = bob.tick_status_publish(shrink_t + 1_500i64)
+                assert bob.snapshot()?.peer_statuses.get_cloned(a1_sess.user_id).is_none()
+
+                // Re-add Bob's DM and verify failed-clear on 429 retries cleanly after real backoff (NO manual reset!)
+                let restore_t = shrink_t + 10_000i64
+                let restore_prefs = alice1.load_status_prefs()
+                restore_prefs.allowed_dm_room_ids = [dm_bob.clone()]
+                alice1.save_status_prefs(restore_prefs)?
+                let _ = alice1.tick_status_publish(restore_t)
+                bob.sync_once(0)?
+                let _ = bob.tick_status_publish(restore_t + 500i64)
+                assert bob.snapshot()?.peer_statuses.get_cloned(a1_sess.user_id).is_some()
+
+                // Inject 429 on the clear transition -> pending_clear_to_device & last_status_targets retained!
+                hs.set_rate_limit_to_device_once(.Some(10_000u64))
+                let off_prefs = alice1.load_status_prefs()
+                off_prefs.audience_mode = .Off
+                alice1.save_status_prefs(off_prefs)?
+                assert alice1.status_publisher.pending_clear_to_device
+                assert !alice1.last_status_targets.is_empty()
+                // Advance time cleanly past real backoff (NO manual backoff zeroing!) -> clear retries automatically!
+                let retry_clr_t = alice1.status_publisher.to_device_backoff_until_ms + 1_000i64
+                let _ = alice1.tick_status_publish(retry_clr_t)
+                assert !alice1.status_publisher.pending_clear_to_device
+                bob.sync_once(0)?
+                let _ = bob.tick_status_publish(retry_clr_t + 500i64)
+                assert bob.snapshot()?.peer_statuses.get_cloned(a1_sess.user_id).is_none()
+
+                // 7b. DND via worker `.SaveUiPrefs` updates `own_dnd`, AND same-process logout+relogin
+                //     preserves persisted `own_dnd = true` before publishing resumes!
+                let ui_dnd = alice1.load_ui_prefs()?
+                ui_dnd.dnd_enabled = true
+                let _ = dispatch(mut alice1, .SaveUiPrefs { prefs: ui_dnd }, 0)?
+                assert alice1.own_dnd
+                alice1.logout()?
+                assert !alice1.own_dnd
+                let _ = alice1.login_password(HOME, "alice", "pw", "Alice Desktop Relogin")?
+                assert alice1.own_dnd
+
+                // 7b2. Sliding Sync room departure from another device purges stale cached room & membership,
+                //      AND authoritative `/rooms/{roomId}/members` refresh prevents disclosure to a peer who left!
+                let sl_room = alice1.create_room("Sliding Temp", "Leave check", .None, false, false)?
+                alice2.set_sliding_sync(true)
+                alice2.sync_once(0)?
+                assert alice2.store.load_room(sl_room)?.is_some()
+                alice1.leave_room(sl_room)?
+                alice2.sync_once(0)?
+                assert alice2.store.load_room(sl_room)?.is_none()
+
+                // Peer (Eve) leaves a room while Alice2 is on Sliding Sync -> Alice2's authoritative scope refresh
+                // fetches `/members` before publishing and excludes Eve immediately!
+                let sl_dm = alice1.start_direct_chat(e_sess.user_id)?
+                eve.sync_once(0)?
+                let _ = eve.accept_invite(sl_dm)?
+                alice2.sync_once(0)?
+                // Cache Eve as joined locally, then have Eve leave the DM on the server
+                let eve_joined = plasma.model.RoomMember {
+                    user_id: e_sess.user_id.clone(),
+                    display_name: "Eve",
+                    membership: .Join,
+                }
+                alice2.store.upsert_member(sl_dm, eve_joined)?
+                eve.leave_room(sl_dm)?
+                // Alice2 tries to publish to sl_dm under Sliding Sync WITHOUT syncing Eve's leave first!
+                alice2.own_dnd = false
+                let sl_prefs = plasma.model.StatusPrefs {
+                    manual: plasma.model.ManualStatus { emoji: "🔒", text: "Scoped only" },
+                    audience_mode: .SelectedScopes,
+                    allowed_dm_room_ids: [sl_dm.clone()],
+                }
+                alice2.save_status_prefs(sl_prefs)?
+                let _ = alice2.tick_status_publish(retry_clr_t + 20_000i64)
+                eve.sync_once(0)?
+                let _ = eve.tick_status_publish(retry_clr_t + 20_500i64)
+                assert eve.snapshot()?.peer_statuses.get_cloned(a1_sess.user_id).is_none()
+
+                // 7c. Empty `active:$uid` (after device_lists_left) fails closed to 0 target devices!
+                alice1.store.set_meta("active:${b_sess.user_id}", "[]")?
+                let mgr1 = alice1.e2ee.take().get()?
+                let bob_devs_after_left = resolve_status_target_devices(mut mgr1, mut alice1.mc, mut alice1.store, [b_sess.user_id.clone()], false)
+                alice1.e2ee = .Some(move mgr1)
+                assert bob_devs_after_left.is_empty()
+
+                // 7d. Sequence number persists across restart so peers never reject post-restart updates!
+                let seq_before_restart = alice1.status_publisher.seq
+                assert seq_before_restart > 0u64
+                let alice1_reopen = PlasmaEngine.open(td.join("alice1.db")?, HOME)?
+                defer PlasmaEngine.close(move alice1_reopen)
+                assert alice1_reopen.restore_session()?
+                assert alice1_reopen.status_publisher.seq >= seq_before_restart
+
+                // 8. Clear-on-Offline clears persisted manual status on Offline transition & logout!
+                alice1.set_own_presence_and_dnd(.Offline, false)?
+                assert alice1.load_status_prefs().manual.is_empty()
+            }
+        }
+    }
+}

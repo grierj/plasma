@@ -1109,6 +1109,10 @@ priv fn forget_room(mut e: PlasmaEngine, id: str) needs { std.sys.Fs } fails { E
     e.store.delete_meta("members_complete:$id") catch { err => fail Error.Store { err } }
     e.store.delete_meta("window:$id") catch { err => fail Error.Store { err } }
     let _ = e.typing_by_room.remove(id)
+    e.inbound_allowed_senders_valid = false
+    if e.status_publisher.published_to_device_active || !e.last_status_targets.is_empty() {
+        e.status_publisher.mark_audience_changed()
+    }
 }
 
 priv fn fetch_sync_response(mut e: PlasmaEngine, timeout_ms: u64) -> (plasma.matrix.SyncResponse, bool)
@@ -1162,9 +1166,46 @@ priv fn fetch_sync_response(mut e: PlasmaEngine, timeout_ms: u64) -> (plasma.mat
     } else {
         .None
     }
-    let params = plasma.matrix.SyncParams { since: e.sync_token.clone(), timeout_ms, filter: initial_filter }
+    let params = plasma.matrix.SyncParams {
+        since: e.sync_token.clone(),
+        timeout_ms,
+        filter: initial_filter,
+        set_presence: presence_to_str(e.own_presence),
+    }
     let resp = plasma.matrix.sync(mut e.mc, params) catch { err => fail Error.Matrix { err } }
     (resp, false)
+}
+
+priv fn joined_sync_shows_own_leave(own_uid: str, joined: plasma.matrix.JoinedRoomSync) -> bool {
+    if own_uid.is_empty() { return false }
+    let latest = ""
+    for ev in joined.state_events {
+        if ev.event_type == "m.room.member" && ev.state_key == .Some(own_uid.clone()) {
+            if (try document(ev.content_json)) is .Ok(d) {
+                let m = value(d.root(), "membership")
+                if !m.is_empty() { latest = m }
+            }
+        }
+    }
+    for ev in joined.timeline_events {
+        if ev.event_type == "m.room.member" && ev.state_key == .Some(own_uid.clone()) {
+            if (try document(ev.content_json)) is .Ok(d) {
+                let m = value(d.root(), "membership")
+                if !m.is_empty() { latest = m }
+            }
+        }
+    }
+    latest == "leave" || latest == "ban"
+}
+
+priv fn joined_sync_touches_audience_graph(joined: plasma.matrix.JoinedRoomSync) -> bool {
+    for ev in joined.state_events {
+        if ev.event_type == "m.room.member" || ev.event_type == "m.space.child" { return true }
+    }
+    for ev in joined.timeline_events {
+        if ev.event_type == "m.room.member" || ev.event_type == "m.space.child" { return true }
+    }
+    false
 }
 
 priv fn apply_sync_response_inner(
@@ -1172,7 +1213,7 @@ priv fn apply_sync_response_inner(
     mut mgr: E2eeManager,
     response: plasma.matrix.SyncResponse,
     used_sliding: bool,
-) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+) -> (bool, bool) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
     let was_initial = if used_sliding { e.sliding_pos.is_none() } else { e.sync_token.is_none() }
     let prev_synced = e.connection == .Synced
     let changed = was_initial || !prev_synced
@@ -1188,7 +1229,19 @@ priv fn apply_sync_response_inner(
 
     query_and_store_devices(mut mgr, mut e.mc, mut e.store, response.device_lists_changed)?
     for user in response.device_lists_left { e.store.set_meta("active:$user", "[]") catch { err => fail Error.Store { err } } }
-    let received = process_to_device(mut mgr, mut e.mc, mut e.store, response.to_device, now_ms())?
+    let incoming_statuses: Vec<(str, plasma.model.StatusPayload)> = []
+    let incoming_shared_ssss_pending: Vec<(str, str)> = []
+    let tick_now = now_ms()
+    let received = process_to_device_with_statuses(
+        mut mgr,
+        mut e.mc,
+        mut e.store,
+        e.ssss,
+        response.to_device,
+        tick_now,
+        mut incoming_statuses,
+        mut incoming_shared_ssss_pending,
+    )?
     if response.has_otks_count {
         replenish_otks_if_needed(mut mgr, mut e.mc, mut e.store, response.otks_count)?
     }
@@ -1198,8 +1251,19 @@ priv fn apply_sync_response_inner(
     let tx_ok = false
     defer { if !tx_ok { e.store.rollback_tx() } }
 
+    let status_prefs_synced = false
+    let synced_ssss_default_kid: Option<str> = .None
     for ad in response.account_data {
         if !ad.event_type.is_empty() {
+            if ad.event_type == plasma.model.ACCOUNT_DATA_STATUS_PREFS {
+                status_prefs_synced = true
+                e.cached_status_prefs = .None
+            } else if ad.event_type == "m.secret_storage.default_key" {
+                if (try document(ad.content_json)) is .Ok(d) {
+                    let k = value(d.root(), "key")
+                    if !k.is_empty() { synced_ssss_default_kid = .Some(k) }
+                }
+            }
             e.store.set_account_data("", ad.event_type, ad.content_json) catch { err => fail Error.Store { err } }
         }
     }
@@ -1254,7 +1318,21 @@ priv fn apply_sync_response_inner(
         save_room_meta(mut e.store, knocked.room_id, meta)?
         e.store.upsert_room(room) catch { err => fail Error.Store { err } }
     }
+    let membership_or_trust_changed = was_initial
+        || !response.left.is_empty()
+        || !response.invited.is_empty()
+        || !response.device_lists_changed.is_empty()
+        || !response.device_lists_left.is_empty()
     for joined in response.joined {
+        if joined_sync_shows_own_leave(mgr.user_id, joined) {
+            remove_stored_invite(mut e.store, joined.room_id)?
+            forget_room(mut e, joined.room_id)?
+            membership_or_trust_changed = true
+            continue
+        }
+        if !membership_or_trust_changed && joined_sync_touches_audience_graph(joined) {
+            membership_or_trust_changed = true
+        }
         let was_direct_inv = stored_invite_is_direct(mut e.store, joined.room_id)?
         remove_stored_invite(mut e.store, joined.room_id)?
         apply_join(mut e, mgr, joined, direct_rooms, was_direct_inv, mut newly_joined_push_rules)?
@@ -1264,9 +1342,36 @@ priv fn apply_sync_response_inner(
         forget_room(mut e, left.room_id)?
     }
 
+    let applied_shared_ssss: Vec<(str, [u8; 32])> = []
+    if !incoming_shared_ssss_pending.is_empty() {
+        // Validate shared SSSS keys AFTER response.account_data has been persisted in this transaction
+        // so newly rotated m.secret_storage.default_key / m.secret_storage.key.<id> from the same sync work!
+        for (req_id, secret_str) in move incoming_shared_ssss_pending {
+            if install_shared_ssss_key(mut e.store, e.master_key, secret_str)? is .Some((kid, k32)) {
+                e.store.delete_meta("secret_req:$req_id") catch { err => fail Error.Store { err } }
+                applied_shared_ssss.push((kid, k32))
+                received = true
+            }
+        }
+    }
+
     if received {
         let rooms = e.store.load_rooms() catch { err => fail Error.Store { err } }
         for room in rooms { retry_undecrypted_events(mut mgr, mut e.store, room.room_id)? }
+    }
+    let need_status_tick = false
+    if membership_or_trust_changed || status_prefs_synced {
+        if e.status_publisher.published_to_device_active
+            || e.status_publisher.published_presence_msg.is_some()
+            || !e.last_status_targets.is_empty()
+            || status_prefs_synced
+        {
+            e.status_publisher.mark_audience_changed()
+            need_status_tick = true
+        }
+    }
+    if ingest_incoming_statuses(mut e, mgr.user_id, incoming_statuses.view_of(), tick_now, membership_or_trust_changed) {
+        changed = true
     }
 
     if used_sliding {
@@ -1281,6 +1386,22 @@ priv fn apply_sync_response_inner(
     e.store.commit_tx() catch { err => fail Error.Store { err } }
     tx_ok = true
 
+    if synced_ssss_default_kid is .Some(skid) {
+        e.ssss.default_key_id = skid
+    }
+    if !applied_shared_ssss.is_empty() {
+        let local_def = read_local_default_ssss_key_id(mut e.store)
+        for (kid, k32) in move applied_shared_ssss {
+            if local_def.is_empty() || local_def == kid || e.ssss.default_key_id.is_empty() {
+                e.ssss.default_key_id = kid.clone()
+            }
+            e.ssss.keys.insert(kid, k32)
+        }
+    }
+    if received {
+        e.hydrate_ssss_from_local_cache()
+    }
+
     for (rid, lvl) in newly_joined_push_rules {
         let _ = try plasma.matrix.set_room_push_level(mut e.mc, rid, lvl)
     }
@@ -1294,12 +1415,13 @@ priv fn apply_sync_response_inner(
         e.sync_token = .Some(response.next_batch.clone())
     }
     e.connection = .Synced
-    changed
+    (changed, need_status_tick)
 }
 
 /// Runs one sync tick and returns `true` if any UI-visible state changed (so idle empty syncs skip snapshot rebuilds).
 pub fn PlasmaEngine.sync_once_counted(mut e: PlasmaEngine, timeout_ms: u64) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
     let changed = false
+    let need_status_tick = false
     {
         let .Some(mgr) = e.e2ee.take() else { fail .NotLoggedIn }
         defer { e.e2ee = .Some(move mgr) }
@@ -1314,9 +1436,16 @@ pub fn PlasmaEngine.sync_once_counted(mut e: PlasmaEngine, timeout_ms: u64) -> b
                 fail err
             }
         }
-        changed = apply_sync_response_inner(mut e, mut mgr, response, used_sliding)?
+        let (c, nst) = apply_sync_response_inner(mut e, mut mgr, response, used_sliding)?
+        changed = c
+        need_status_tick = nst
     }
-    // Called AFTER `e.e2ee` is restored so remote call participants actually refresh.
+    // Called AFTER `e.e2ee` is restored so remote call participants & status revocations run immediately!
+    if need_status_tick {
+        if e.tick_status_publish(now_ms()) {
+            changed = true
+        }
+    }
     refresh_active_call_participants(mut e)?
     changed
 }

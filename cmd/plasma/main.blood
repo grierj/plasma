@@ -1,7 +1,7 @@
 namespace plasma
 
 priv const MAIN_WIN_ID: u8 = 0u8
-priv const APP_VERSION: str = "0.6.3"
+priv const APP_VERSION: str = "0.7.0"
 priv const BLOOD_VERSION: str = "0.0.30"
 
 priv struct AppHost {
@@ -43,6 +43,7 @@ priv linear struct WorkerStart {
     db_path: str
     homeserver: str
     master_key: Option<[u8; 32]>
+    keyring_backend: str
     sliding_sync: bool
     cmd_rx: std.sync.Channel<plasma.client.EngineCmd>
     evt_tx: std.sync.Sink<plasma.client.EngineEvent>
@@ -76,12 +77,14 @@ priv fn drop_pick_req(move _r: PickRequest) {}
 priv fn drop_pick_res(move _r: PickResult) {}
 priv fn drop_unfurl_req(move _u: UnfurlRequest) {}
 priv fn drop_unfurl_res(move _u: UnfurlResult) {}
+priv fn drop_act_prefs(move _p: plasma.model.LocalActivityPrefs) {}
+priv fn drop_act_res(move _r: Option<plasma.model.RichActivity>) {}
 priv fn drop_notif(move _n: plasma.platform.NotificationRequest) {}
 priv fn drop_upd_cmd(move _c: UpdateCmd) {}
 priv fn drop_upd_evt(move _e: UpdateEvent) {}
 
 priv fn drop_worker_start(move ws: WorkerStart) {
-    let WorkerStart { db_path: _, homeserver: _, master_key: _, sliding_sync: _, cmd_rx, evt_tx } = ws
+    let WorkerStart { db_path: _, homeserver: _, master_key: _, keyring_backend: _, sliding_sync: _, cmd_rx, evt_tx } = ws
     std.sync.Channel.close_drain(move cmd_rx, drop_cmd)
     std.sync.Sink.release(move evt_tx)
 }
@@ -176,13 +179,20 @@ priv layer DesktopPublicUnfurlHttp: plasma.client.UnfurlHttp needs { std.sys.Net
 
 priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ui.WindowHost, std.tasks.Tasks, http.HostLookup, http.Client, http.ClientFetchCtrl, plasma.client.UnfurlHttp, tls.Tls } {
     let data_dir = resolve_data_dir(args.data_dir)
-    std.sys.Fs.make_dir_all(data_dir) catch {
+    plasma.platform.ensure_private_data_dir(data_dir) catch {
         e => {
             std.sys.Stdio.eprintln("plasma: failed to create data dir '$data_dir': $e")
             return 2u8
         }
     }
     let db_path = std.path.join(data_dir, "plasma.db")
+    let db_path_ui = db_path.clone()
+    plasma.platform.harden_private_db_files(db_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("plasma: failed to enforce private permissions on '$db_path': $e")
+            return 2u8
+        }
+    }
     let kr = plasma.platform.load_or_create_master_key("default")
     if kr.key.is_none() {
         if kr.backend == "corrupt" {
@@ -211,6 +221,10 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
     let unfurl_req_sink = unfurl_req_ch.sink()
     let unfurl_res_ch = std.sync.Channel.unbounded<UnfurlResult>()
     let unfurl_res_sink = unfurl_res_ch.sink()
+    let act_prefs_ch = std.sync.Channel.unbounded<plasma.model.LocalActivityPrefs>()
+    let act_prefs_sink = act_prefs_ch.sink()
+    let act_res_ch = std.sync.Channel.unbounded<Option<plasma.model.RichActivity>>()
+    let act_res_sink = act_res_ch.sink()
 
     let self_exec = (try std.sys.Process.self_path()).ok() ?? ""
     let upd_exec = self_exec.clone()
@@ -222,6 +236,7 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
         db_path,
         homeserver: hs,
         master_key: kr.key,
+        keyring_backend: kr.backend,
         sliding_sync: args.sliding_sync,
         cmd_rx: move cmd_ch,
         evt_tx: move evt_sink,
@@ -238,6 +253,8 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
             std.sync.Sink.release(move pick_res_sink)
             std.sync.Sink.release(move unfurl_req_sink)
             std.sync.Sink.release(move unfurl_res_sink)
+            std.sync.Sink.release(move act_prefs_sink)
+            std.sync.Sink.release(move act_res_sink)
             std.sync.Channel.close_drain(move url_ch, drop_str)
             std.sync.Channel.close_drain(move notif_ch, drop_notif)
             std.sync.Channel.close_drain(move upd_cmd_ch, drop_upd_cmd)
@@ -246,6 +263,8 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
             std.sync.Channel.close_drain(move pick_res_ch, drop_pick_res)
             std.sync.Channel.close_drain(move unfurl_req_ch, drop_unfurl_req)
             std.sync.Channel.close_drain(move unfurl_res_ch, drop_unfurl_res)
+            std.sync.Channel.close_drain(move act_prefs_ch, drop_act_prefs)
+            std.sync.Channel.close_drain(move act_res_ch, drop_act_res)
             std.sync.Channel.close_drain(move evt_ch, drop_evt)
             std.sync.Channel.close_drain(move start_q, drop_worker_start)
             std.sys.Stdio.eprintln("plasma: failed to initialize worker queue")
@@ -314,6 +333,35 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
                         let _ = plasma.platform.send_notification(req)
                     }
                     .Err(_) => break
+                }
+            }
+        }
+        // Dedicated background activity poller: sleeps indefinitely with 0 wakeups/CPU when disabled,
+        // and runs OS allowlist/MPRIS detection completely off the UI render thread when opted in.
+        let activity_poller = fork {
+            let cur_prefs = plasma.model.LocalActivityPrefs {}
+            let last_emitted: Option<plasma.model.RichActivity> = .None
+            loop {
+                if !cur_prefs.any_provider_enabled() {
+                    if last_emitted.is_some() {
+                        last_emitted = .None
+                        let _ = act_res_sink.try_send(.None)
+                    }
+                    match try act_prefs_ch.recv() {
+                        .Ok(next_p) => { cur_prefs = next_p }
+                        .Err(_) => break
+                    }
+                    continue
+                }
+                let detected = plasma.platform.detect_local_activity(cur_prefs, false)
+                if detected != last_emitted {
+                    last_emitted = detected.clone()
+                    let _ = act_res_sink.try_send(detected)
+                }
+                match act_prefs_ch.recv_timeout(5_000_000_000u64) {
+                    .Ok(next_p) => { cur_prefs = next_p }
+                    .Err(.Timeout) => {}
+                    .Err(.Closed) => break
                 }
             }
         }
@@ -402,14 +450,17 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
         let worker = fork {
             let start_res = try start_q.recv()
             if move start_res is .Ok(start) {
-                plasma.client.run_worker_with_key(
+                let db_path_harden = start.db_path.clone()
+                plasma.client.run_worker_with_keyring(
                     start.db_path,
                     start.homeserver,
                     start.master_key,
+                    start.keyring_backend,
                     start.sliding_sync,
                     start.cmd_rx,
                     start.evt_tx,
                 )
+                let _ = (try plasma.platform.harden_private_db_files(db_path_harden)).ok()
                 drop_worker_start(move start)
             }
         }
@@ -419,6 +470,8 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
         r.set_idle_wait_ms(50u64)
         let last_event_reminder_check_ms: i64 = 0
         let last_tz_check_ms: i64 = 0
+        let last_sent_act_prefs = plasma.model.LocalActivityPrefs {}
+        let hardened_db_post_open = false
         loop {
             let dirty = false
             let wall = std.sys.Clock.wall()
@@ -430,6 +483,26 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
                 if app.ui.local_tz_offset_secs != tz_off {
                     app.ui.local_tz_offset_secs = tz_off
                     dirty = true
+                }
+            }
+            // Non-blocking bridge to off-thread activity poller (zero blocking on UI render thread!).
+            let desired_act_prefs = if app.ui.logged_in && !app.ui.demo_mode {
+                app.ui.snapshot.local_activity_prefs
+            } else {
+                plasma.model.LocalActivityPrefs {}
+            }
+            if desired_act_prefs != last_sent_act_prefs {
+                last_sent_act_prefs = desired_act_prefs
+                let _ = act_prefs_sink.try_send(desired_act_prefs)
+            }
+            loop {
+                match act_res_ch.try_recv() {
+                    .Ok(detected) => {
+                        if app.ui.logged_in && !app.ui.demo_mode {
+                            let _ = cmd_sink.try_send(.UpdateDetectedActivity { activity: detected })
+                        }
+                    }
+                    .Err(_) => break
                 }
             }
             if app.ui.flash_event_id.is_some() && app.ui.flash_until_ms > 0 && now_ms >= app.ui.flash_until_ms {
@@ -557,6 +630,11 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
             loop {
                 match evt_ch.try_recv() {
                     .Ok(ev) => {
+                        if !hardened_db_post_open {
+                            if (try plasma.platform.harden_private_db_files(db_path_ui)) is .Ok(_) {
+                                hardened_db_post_open = true
+                            }
+                        }
                         let is_logout = ev is .LoggedOut
                         if apply_engine_event(mut app.ui, move ev, mut pending_media, mut notif_tracker, mut pending_notifs) {
                             dirty = true
@@ -573,6 +651,11 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
                             requested_media.clear()
                             prev_visible_inline_uris.clear()
                             auto_loaded_rooms.clear()
+                        } else if app.ui.snapshot.cross_signing.ssss_state != .Unlocked && has_private_view_icon_gpu_images(gpu_cache) {
+                            let _ = r.with_window(MAIN_WIN_ID) { mut win =>
+                                release_private_view_icon_gpu_images(mut app.ui, mut win, mut gpu_cache, mut requested_media)
+                            }
+                            dirty = true
                         }
                     }
                     .Err(_) => break
@@ -809,10 +892,27 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
                             }
                         }
                     }
+                    .LockSsss => {
+                        let _ = r.with_window(MAIN_WIN_ID) { mut win =>
+                            release_private_view_icon_gpu_images(mut app.ui, mut win, mut gpu_cache, mut requested_media)
+                        }
+                        if !app.ui.demo_mode {
+                            let _ = cmd_sink.try_send(.LockSsss)
+                        }
+                    }
                     .Logout => {
                         session_gen += 1
                         if !app.ui.demo_mode {
                             let _ = cmd_sink.try_send(.Logout)
+                        }
+                    }
+                    .RetryUnlockSession => {
+                        if !app.ui.demo_mode {
+                            let next_kr = plasma.platform.load_or_create_master_key("default")
+                            let _ = cmd_sink.try_send(.UnlockAndRestore {
+                                master_key: next_kr.key,
+                                keyring_backend: next_kr.backend,
+                            })
                         }
                     }
                     .OpenExternalUrl { url } => {
@@ -876,15 +976,19 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
         std.sync.Sink.release(move pick_req_sink)
         unfurl_req_sink.close()
         std.sync.Sink.release(move unfurl_req_sink)
+        act_prefs_sink.close()
+        std.sync.Sink.release(move act_prefs_sink)
         worker.join()
         url_opener.join()
         notif_sender.join()
+        activity_poller.join()
         upd_worker.join()
         file_picker.join()
         unfurl_worker.join()
         std.sync.Sink.release(move upd_evt_sink)
         std.sync.Sink.release(move pick_res_sink)
         std.sync.Sink.release(move unfurl_res_sink)
+        std.sync.Sink.release(move act_res_sink)
     }
     std.sync.Channel.close_drain(move url_ch, drop_str)
     std.sync.Channel.close_drain(move notif_ch, drop_notif)
@@ -894,6 +998,8 @@ priv fn run_live(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.N
     std.sync.Channel.close_drain(move pick_res_ch, drop_pick_res)
     std.sync.Channel.close_drain(move unfurl_req_ch, drop_unfurl_req)
     std.sync.Channel.close_drain(move unfurl_res_ch, drop_unfurl_res)
+    std.sync.Channel.close_drain(move act_prefs_ch, drop_act_prefs)
+    std.sync.Channel.close_drain(move act_res_ch, drop_act_res)
     std.sync.Channel.close_drain(move evt_ch, drop_evt)
     std.sync.Channel.close_drain(move start_q, drop_worker_start)
     0u8

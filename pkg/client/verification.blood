@@ -244,12 +244,16 @@ priv fn request_missing_secrets(
     peer_device_id: str,
 ) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
     let target_dev = if peer_device_id.is_empty() { "*" } else { peer_device_id.clone() }
-    let names: [str; 4] = [SECRET_MSK, SECRET_SSK, SECRET_USK, SECRET_BACKUP]
+    let names: [str; 5] = [SECRET_MSK, SECRET_SSK, SECRET_USK, SECRET_BACKUP, SECRET_SSSS_DEFAULT_KEY]
     for name in names {
-        let existing = store.load_secret_sealed(name, mgr.master_key) catch { err => fail Error.Store { err } }
-        if existing.is_some() { continue }
+        let already_have = if name == SECRET_SSSS_DEFAULT_KEY {
+            load_ssss_session_local(mut store, mgr.master_key).is_some()
+        } else {
+            (store.load_secret_sealed(name, mgr.master_key) catch { err => fail Error.Store { err } }).is_some()
+        }
+        if already_have { continue }
         let req_id = std.enc.hex_str(random_bytes(16)?)
-        store.set_meta("secret_req:$req_id", name) catch { err => fail Error.Store { err } }
+        store.set_meta("secret_req:$req_id", "${name}\t${target_dev}") catch { err => fail Error.Store { err } }
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("action", "request")

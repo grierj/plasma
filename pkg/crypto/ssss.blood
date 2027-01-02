@@ -67,6 +67,11 @@ pub fn derive_key_from_passphrase(passphrase: str, salt: str, iterations: u32) -
 @derive(std.Json)
 pub struct SsssSecret { pub iv: str, pub ciphertext: str, pub mac: str }
 
+/// Conservative plaintext upper bound (64 KiB) for arbitrary Matrix SSSS application secrets.
+pub const SSSS_MAX_SECRET_BYTES: u64 = 65536u64
+/// Conservative Base64 ciphertext upper bound matching `SSSS_MAX_SECRET_BYTES` (+ padding slack).
+pub const SSSS_MAX_B64_CIPHERTEXT_BYTES: u64 = 90000u64
+
 /// Provide a fresh random IV for each secret. Matrix reserves bit 63.
 pub fn encrypt_secret(key: [u8; 32], secret_name: str, plaintext: [u8], iv: [u8; 16]) -> SsssSecret {
     let keys: [u8; 64] = [0; 64]
@@ -79,16 +84,39 @@ pub fn encrypt_secret(key: [u8; 32], secret_name: str, plaintext: [u8], iv: [u8;
     SsssSecret { iv: b64(counter), ciphertext: b64(cipher), mac: b64(mac) }
 }
 
+/// Encrypts an arbitrary SSSS secret while enforcing `SSSS_MAX_SECRET_BYTES` and non-empty name.
+pub fn encrypt_secret_checked(
+    key: [u8; 32],
+    secret_name: str,
+    plaintext: [u8],
+    iv: [u8; 16],
+) -> SsssSecret fails { OlmError } {
+    if secret_name.is_empty() { fail .InvalidMessage }
+    if plaintext.len > SSSS_MAX_SECRET_BYTES { fail .InvalidLength }
+    encrypt_secret(key, secret_name, plaintext, iv)
+}
+
 pub fn decrypt_secret(key: [u8; 32], secret_name: str, secret: SsssSecret) -> Vec<u8> fails { OlmError } {
+    if secret.ciphertext.len() > SSSS_MAX_B64_CIPHERTEXT_BYTES { fail .InvalidLength }
+    if secret.iv.is_empty() || secret.mac.is_empty() { fail .InvalidLength }
     let keys: [u8; 64] = [0; 64]
     defer std.mem.volatile_zero(mut keys)
     hkdf("", key, secret_name, mut keys)
     let cipher = unb64(secret.ciphertext)?
+    if cipher.len() > SSSS_MAX_SECRET_BYTES { fail .InvalidLength }
     let mac = unb64(secret.mac)?
+    if mac.len() != 32 { fail .InvalidMac }
     if !std.crypto.ct_eq(mac, std.crypto.hmac_sha256(keys[32..], cipher)) { fail .InvalidMac }
     let iv = unb64(secret.iv)?
     if iv.len() != 16 { fail .InvalidLength }
     aes256_ctr_xor(fixed32(keys[..32]), fixed16(iv), cipher)
+}
+
+/// Strict Matrix `m.secret_storage.v1.aes-hmac-sha2` decryption for arbitrary application secrets.
+/// Rejects empty secret names, oversized payloads, invalid IV/MAC lengths, or MAC mismatches.
+pub fn decrypt_secret_strict(key: [u8; 32], secret_name: str, secret: SsssSecret) -> Vec<u8> fails { OlmError } {
+    if secret_name.is_empty() { fail .InvalidMessage }
+    decrypt_secret(key, secret_name, secret)?
 }
 
 priv fn verify_ssss_key_mac_inner(key: [u8; 32], iv_b64: str, mac_b64: str) -> bool fails { OlmError } {

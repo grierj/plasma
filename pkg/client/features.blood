@@ -809,9 +809,11 @@ pub fn PlasmaEngine.execute_slash_command(mut e: PlasmaEngine, room_id: str, inp
         .Ban { user_id, reason } => e.ban_user(room_id, user_id, reason)?
         .Nick { name } => {
             plasma.matrix.set_display_name(mut e.mc, mgr.user_id, name) catch { err => fail Error.Matrix { err } }
-            if (e.store.load_session() catch { err => fail Error.Store { err } }) is .Some(sess) {
+            if (e.store.load_session_sealed(e.master_key) catch { err => fail Error.Store { err } }) is .Some(sess) {
                 sess.display_name = name
-                e.store.save_session(sess) catch { err => fail Error.Store { err } }
+                let n_sess = nonce12()?
+                e.store.save_session_sealed(sess, e.master_key, n_sess) catch { err => fail Error.Store { err } }
+                e.active_session = .Some(sess)
             }
         }
         .Join { target } => { let _ = e.join_room(target)? }
@@ -1552,11 +1554,13 @@ pub fn PlasmaEngine.save_conversation_views(
     }
     // Guard against stale queued writes clobbering a newer-schema document received from another device.
     let stored_raw = e.store.get_account_data("", plasma.model.ACCOUNT_DATA_CONVERSATION_VIEWS) catch { err => fail Error.Store { err } }
+    let prev_doc = plasma.model.ConversationViewDocument {}
     if stored_raw is .Some(raw) {
         let cur_doc = plasma.model.decode_conversation_views(raw)
         if cur_doc.version > plasma.model.CONVERSATION_VIEWS_SCHEMA_VERSION {
             fail Error.InvalidState { message: "Refusing to overwrite stored v${cur_doc.version} dev.plasmahq.views with v${doc.version}" }
         }
+        prev_doc = cur_doc
     }
     let encoded = plasma.model.encode_conversation_views(doc)
     plasma.matrix.set_account_data(mut e.mc, plasma.model.ACCOUNT_DATA_CONVERSATION_VIEWS, encoded) catch {
@@ -1565,6 +1569,7 @@ pub fn PlasmaEngine.save_conversation_views(
     e.store.set_account_data("", plasma.model.ACCOUNT_DATA_CONVERSATION_VIEWS, encoded) catch {
         err => fail Error.Store { err }
     }
+    cleanup_orphaned_view_icon_secrets(mut e, prev_doc, doc)
 }
 
 pub fn PlasmaEngine.save_recommended_view(

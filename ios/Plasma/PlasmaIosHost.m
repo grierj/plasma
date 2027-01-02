@@ -2,6 +2,7 @@
 #import "PlasmaViewController.h"
 #import <Security/Security.h>
 #import <UserNotifications/UserNotifications.h>
+#import <MediaPlayer/MediaPlayer.h>
 #import <os/lock.h>
 
 static NSString * const kPlasmaKeychainService = @"chat.plasma.ios.master-key";
@@ -54,6 +55,22 @@ static uint64_t copyStringToBuffer(NSString *str, uint8_t *out_ptr, uint64_t out
     return n;
 }
 
+static BOOL applyPlasmaFileProtection(NSString *path, BOOL required) {
+    if (!path.length) return NO;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:path]) {
+        return !required;
+    }
+    NSError *attrErr = nil;
+    BOOL okAttr = [fm setAttributes:@{ NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication }
+                       ofItemAtPath:path
+                              error:&attrErr];
+    NSError *exclErr = nil;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    BOOL okExcl = [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&exclErr];
+    return okAttr && okExcl;
+}
+
 NSURL *PlasmaIosDataDirectoryURL(void) {
     static NSURL *cachedURL = nil;
     static dispatch_once_t onceToken;
@@ -62,10 +79,12 @@ NSURL *PlasmaIosDataDirectoryURL(void) {
         NSURL *appSupport = [[fm URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask] firstObject];
         NSURL *dir = [appSupport URLByAppendingPathComponent:@"Plasma" isDirectory:YES];
         NSError *err = nil;
-        [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:&err];
+        NSDictionary *attrs = @{ NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication };
+        [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:attrs error:&err];
         if (!err) {
-            // Keep local E2EE SQLite database & Olm/Megolm pickles device-local (excluded from iCloud backups).
-            [dir setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+            // Keep local E2EE SQLite database & Olm/Megolm pickles device-local (excluded from iCloud backups)
+            // and encrypted at rest until first unlock (matching kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly).
+            (void)applyPlasmaFileProtection(dir.path, YES);
         }
         cachedURL = dir;
     });
@@ -218,4 +237,46 @@ uint64_t plasma_ios_host_tls_roots_pem(uint8_t *out_ptr, uint64_t out_len) {
         memcpy(out_ptr, cachedPem.bytes, (size_t)n);
     }
     return n;
+}
+
+uint64_t plasma_ios_host_protect_db_files(const uint8_t *db_path_ptr, uint64_t db_path_len) {
+    NSString *dbPath = stringFromSlice(db_path_ptr, db_path_len);
+    if (!dbPath.length) return 0uLL;
+    NSString *parentDir = [dbPath stringByDeletingLastPathComponent];
+    BOOL ok = YES;
+    if (parentDir.length) {
+        ok = applyPlasmaFileProtection(parentDir, YES) && ok;
+    }
+    ok = applyPlasmaFileProtection(dbPath, YES) && ok;
+    ok = applyPlasmaFileProtection([dbPath stringByAppendingString:@"-wal"], NO) && ok;
+    ok = applyPlasmaFileProtection([dbPath stringByAppendingString:@"-shm"], NO) && ok;
+    return ok ? 1uLL : 0uLL;
+}
+
+/// Strictly foreground-only Apple Music / MediaPlayer now-playing reader (zero private APIs,
+/// zero background polling; requests MPMediaLibrary authorization only when the user explicitly
+/// enabled music detection and reached this opt-in poller).
+uint64_t plasma_ios_host_now_playing(uint8_t *out_ptr, uint64_t out_len) {
+    if (![NSThread isMainThread]) return 0uLL;
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return 0uLL;
+    MPMediaLibraryAuthorizationStatus auth = MPMediaLibrary.authorizationStatus;
+    if (auth == MPMediaLibraryAuthorizationStatusNotDetermined) {
+        static dispatch_once_t authReqOnce;
+        dispatch_once(&authReqOnce, ^{
+            [MPMediaLibrary requestAuthorization:^(MPMediaLibraryAuthorizationStatus status) {
+                (void)status;
+            }];
+        });
+        return 0uLL;
+    }
+    if (auth != MPMediaLibraryAuthorizationStatusAuthorized) return 0uLL;
+    MPMusicPlayerController *player = MPMusicPlayerController.systemMusicPlayer;
+    if (player.playbackState != MPMusicPlaybackStatePlaying) return 0uLL;
+    MPMediaItem *item = player.nowPlayingItem;
+    if (!item || !item.title.length) return 0uLL;
+    NSString *title = [item.title stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
+    NSString *artist = [(item.artist ?: @"") stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
+    NSString *album = [(item.albumTitle ?: @"") stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
+    NSString *line = [NSString stringWithFormat:@"playing\t%@\t%@\t%@", title, artist, album];
+    return copyStringToBuffer(line, out_ptr, out_len);
 }

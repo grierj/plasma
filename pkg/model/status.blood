@@ -1,0 +1,1882 @@
+namespace plasma.model
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Discord-Style Custom Statuses & Rich Activity Presence (Issue #2)
+//
+// Three-Layer Hybrid Architecture (pure Blood, zero platform glue):
+//   1. Global account data (`dev.plasmahq.status_prefs`): user manual status,
+//      public `m.presence` mirror opt-in, and bounded audience policy. NEVER
+//      stores device-local OS provider permissions.
+//   2. Device-local SQLite `kv_meta` (`LocalActivityPrefs`): per-device OS
+//      provider toggles & explicit device sharing consent (two-step opt-in).
+//   3. Ephemeral Olm-encrypted to-device channel (`dev.plasmahq.status`):
+//      structured status payloads with monotonic `seq`, 3-minute remote TTL,
+//      deterministic multi-device arbitration, and memory-only peer registry.
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub const ACCOUNT_DATA_STATUS_PREFS: str = "dev.plasmahq.status_prefs"
+pub const EVENT_RICH_STATUS: str = "dev.plasmahq.status"
+pub const STATUS_SCHEMA_VERSION: u64 = 1
+
+pub const STATUS_DEBOUNCE_MS: i64 = 5_000
+pub const STATUS_HEARTBEAT_MS: i64 = 60_000
+pub const STATUS_REMOTE_TTL_MS: i64 = 180_000
+
+pub const STATUS_MAX_AUDIENCE_USERS: u64 = 64
+pub const STATUS_MAX_AUDIENCE_DEVICES: u64 = 256
+pub const STATUS_MAX_TEXT_LEN: u64 = 128
+pub const STATUS_MAX_EMOJI_LEN: u64 = 16
+pub const STATUS_MAX_FIELD_LEN: u64 = 96
+
+pub const STATUS_MAX_ASSET_KEY_LEN: u64 = 48
+pub const STATUS_MAX_SOURCE_LEN: u64 = 32
+pub const STATUS_MAX_DEVICE_ID_LEN: u64 = 64
+pub const STATUS_MAX_DEVICES_PER_USER: u64 = 32
+pub const STATUS_MAX_REPLAY_ENTRIES: u64 = 1_024
+pub const STATUS_MAX_BACKOFF_MS: i64 = 3_600_000
+
+// ── Core Domain Types ────────────────────────────────────────────────────────
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ActivityKind {
+    Playing
+    Listening
+    Watching
+    Competing
+    Custom
+}
+
+pub fn ActivityKind.to_wire_str(k: ActivityKind) -> str {
+    match k {
+        .Playing => "playing"
+        .Listening => "listening"
+        .Watching => "watching"
+        .Competing => "competing"
+        .Custom => "custom"
+    }
+}
+
+pub fn ActivityKind.from_wire_str(raw: str) -> Option<ActivityKind> {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    match norm {
+        "playing" => .Some(.Playing)
+        "listening" => .Some(.Listening)
+        "watching" => .Some(.Watching)
+        "competing" => .Some(.Competing)
+        "custom" => .Some(.Custom)
+        _ => .None
+    }
+}
+
+pub fn ActivityKind.verb_label(k: ActivityKind) -> str {
+    match k {
+        .Playing => "Playing"
+        .Listening => "Listening to"
+        .Watching => "Watching"
+        .Competing => "Competing in"
+        .Custom => ""
+    }
+}
+
+/// Arbitration precedence: Playing > Competing > Watching > Listening > Custom.
+pub fn ActivityKind.priority(k: ActivityKind) -> u8 {
+    match k {
+        .Playing => 5u8
+        .Competing => 4u8
+        .Watching => 3u8
+        .Listening => 2u8
+        .Custom => 1u8
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StatusAudienceMode {
+    Off
+    TrustedContacts
+    SelectedScopes
+}
+
+pub fn StatusAudienceMode.to_wire_str(m: StatusAudienceMode) -> str {
+    match m {
+        .Off => "off"
+        .TrustedContacts => "trusted_contacts"
+        .SelectedScopes => "selected_scopes"
+    }
+}
+
+/// Fails closed to `.Off` on any unrecognized wire string.
+pub fn StatusAudienceMode.from_wire_str(raw: str) -> StatusAudienceMode {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    match norm {
+        "trusted_contacts" => .TrustedContacts
+        "selected_scopes" => .SelectedScopes
+        _ => .Off
+    }
+}
+
+@derive(Eq, Show)
+pub struct ManualStatus {
+    pub emoji: str = ""
+    pub text: str = ""
+    pub expires_at: Option<i64> = .None
+    pub clear_on_offline: bool = false
+}
+
+@inline
+pub fn ManualStatus.is_empty(m: ManualStatus) -> bool {
+    m.emoji.is_empty() && m.text.is_empty()
+}
+
+pub fn ManualStatus.is_expired(m: ManualStatus, now_ms: i64) -> bool {
+    if m.expires_at is .Some(exp) {
+        exp <= now_ms
+    } else {
+        false
+    }
+}
+
+pub fn ManualStatus.is_active(m: ManualStatus, now_ms: i64) -> bool {
+    !m.is_empty() && !m.is_expired(now_ms)
+}
+
+pub fn ManualStatus.formatted(m: ManualStatus) -> str {
+    if !m.emoji.is_empty() && !m.text.is_empty() {
+        "${m.emoji} ${m.text}"
+    } else if !m.emoji.is_empty() {
+        m.emoji.clone()
+    } else {
+        m.text.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct RichActivity {
+    pub kind: ActivityKind = .Playing
+    pub name: str = ""
+    pub details: str = ""
+    pub state: str = ""
+    pub started_at: Option<i64> = .None
+    pub ends_at: Option<i64> = .None
+    pub large_asset: str = ""
+    pub source: str = ""
+}
+
+pub fn RichActivity.display_line(a: RichActivity) -> str {
+    if a.name.is_empty() { return "" }
+    let verb = a.kind.verb_label()
+    if verb.is_empty() {
+        a.name.clone()
+    } else {
+        "${verb} ${a.name}"
+    }
+}
+
+pub fn RichActivity.subtitle(a: RichActivity) -> str {
+    if !a.details.is_empty() && !a.state.is_empty() {
+        "${a.details} — ${a.state}"
+    } else if !a.details.is_empty() {
+        a.details.clone()
+    } else {
+        a.state.clone()
+    }
+}
+
+/// Structured wire payload for Olm-encrypted `dev.plasmahq.status` to-device events.
+@derive(Eq, Show)
+pub struct StatusPayload {
+    pub version: u64 = 1
+    pub device_id: str = ""
+    pub seq: u64 = 0
+    pub updated_at: i64 = 0
+    pub expires_at: i64 = 0
+    pub manual: Option<ManualStatus> = .None
+    pub activity: Option<RichActivity> = .None
+}
+
+pub fn StatusPayload.is_clear(p: StatusPayload) -> bool {
+    p.manual.is_none() && p.activity.is_none()
+}
+
+/// Global account-data document stored under `dev.plasmahq.status_prefs`.
+/// NEVER stores device-local OS provider permissions (those live strictly in `LocalActivityPrefs`).
+@derive(Eq, Show)
+pub struct StatusPrefs {
+    pub version: u64 = 1
+    pub manual: ManualStatus = ManualStatus {}
+    pub mirror_manual_to_presence: bool = false
+    pub audience_mode: StatusAudienceMode = .Off
+    pub allowed_space_ids: Vec<str> = []
+    pub allowed_dm_room_ids: Vec<str> = []
+    pub allowed_user_ids: Vec<str> = []
+    pub suppress_when_dnd_or_invisible: bool = true
+    pub max_audience_users: u64 = STATUS_MAX_AUDIENCE_USERS
+}
+
+pub fn StatusPrefs.normalized(p: StatusPrefs) -> StatusPrefs {
+    let ver = if p.version == 0u64 { STATUS_SCHEMA_VERSION } else { p.version }
+    let spaces = dedup_clean_ids(p.allowed_space_ids.view_of())
+    let dms = dedup_clean_ids(p.allowed_dm_room_ids.view_of())
+    let users = dedup_clean_ids(p.allowed_user_ids.view_of())
+    let cap = std.num.min(p.max_audience_users, STATUS_MAX_AUDIENCE_USERS)
+    StatusPrefs {
+        version: ver,
+        manual: sanitize_manual_status(p.manual),
+        mirror_manual_to_presence: p.mirror_manual_to_presence,
+        audience_mode: p.audience_mode,
+        allowed_space_ids: move spaces,
+        allowed_dm_room_ids: move dms,
+        allowed_user_ids: move users,
+        suppress_when_dnd_or_invisible: p.suppress_when_dnd_or_invisible,
+        max_audience_users: cap,
+    }
+}
+
+/// Device-local activity provider preferences persisted ONLY in local SQLite `kv_meta`.
+/// All fields default to `false` (off by default, two-step consent).
+@derive(Copy, Eq, Hash, Show)
+pub struct LocalActivityPrefs {
+    pub enable_game_detection: bool = false
+    pub enable_music_detection: bool = false
+    pub share_activity_from_this_device: bool = false
+}
+
+@inline
+pub fn LocalActivityPrefs.any_provider_enabled(p: LocalActivityPrefs) -> bool {
+    p.enable_game_detection || p.enable_music_detection
+}
+
+pub fn LocalActivityPrefs.provider_enabled_for(p: LocalActivityPrefs, kind: ActivityKind) -> bool {
+    match kind {
+        .Playing | .Competing => p.enable_game_detection
+        .Listening | .Watching => p.enable_music_detection
+        .Custom => p.enable_game_detection || p.enable_music_detection
+    }
+}
+
+pub fn LocalActivityPrefs.can_share_activity(p: LocalActivityPrefs, kind: ActivityKind) -> bool {
+    p.share_activity_from_this_device && p.provider_enabled_for(kind)
+}
+
+/// Display projection for UI rendering (member lists, profile cards, and live settings preview).
+@derive(Eq, Show)
+pub struct ResolvedUserStatus {
+    pub manual_emoji: str = ""
+    pub manual_text: str = ""
+    pub manual_expires_at: Option<i64> = .None
+    pub activity: Option<RichActivity> = .None
+    pub source_device_id: str = ""
+    pub updated_at: i64 = 0
+    pub expires_at: i64 = 0
+}
+
+pub fn ResolvedUserStatus.has_manual(s: ResolvedUserStatus) -> bool {
+    !s.manual_emoji.is_empty() || !s.manual_text.is_empty()
+}
+
+pub fn ResolvedUserStatus.has_activity(s: ResolvedUserStatus) -> bool {
+    s.activity.is_some()
+}
+
+pub fn ResolvedUserStatus.is_empty(s: ResolvedUserStatus) -> bool {
+    !s.has_manual() && !s.has_activity()
+}
+
+pub fn ResolvedUserStatus.primary_line(s: ResolvedUserStatus) -> str {
+    if s.has_manual() {
+        if !s.manual_emoji.is_empty() && !s.manual_text.is_empty() {
+            "${s.manual_emoji} ${s.manual_text}"
+        } else if !s.manual_emoji.is_empty() {
+            s.manual_emoji.clone()
+        } else {
+            s.manual_text.clone()
+        }
+    } else if s.activity is .Some(act) {
+        act.display_line()
+    } else {
+        ""
+    }
+}
+
+pub fn ResolvedUserStatus.secondary_line(s: ResolvedUserStatus) -> str {
+    if s.has_manual() {
+        if s.activity is .Some(act) {
+            act.display_line()
+        } else {
+            ""
+        }
+    } else if s.activity is .Some(act) {
+        act.subtitle()
+    } else {
+        ""
+    }
+}
+
+/// Per-(user_id, device_id) ephemeral status lease kept strictly in memory.
+@derive(Eq, Show)
+pub struct DeviceStatusLease {
+    pub user_id: str = ""
+    pub device_id: str = ""
+    pub last_seq: u64 = 0
+    pub updated_at: i64 = 0
+    pub expires_at: i64 = 0
+    pub payload: StatusPayload = StatusPayload {}
+}
+
+/// Memory-only peer status registry (never persisted to SQLite history).
+pub struct PeerStatusRegistry {
+    pub leases: Map<str, Vec<DeviceStatusLease>> = Map.new()
+    pub last_seq_by_sender_device: Map<str, u64> = Map.new()
+}
+
+/// Action emitted by `StatusPublisherState.tick(...)` for the Matrix client engine.
+@derive(Eq, Show)
+pub struct StatusPublishDecision {
+    pub send_presence: Option<str> = .None
+    pub send_to_device: Option<StatusPayload> = .None
+    pub is_clear: bool = false
+}
+
+@inline
+pub fn StatusPublishDecision.is_noop(d: StatusPublishDecision) -> bool {
+    d.send_presence.is_none() && d.send_to_device.is_none()
+}
+
+/// Pure debounce, heartbeat, 429 backoff, suppression, and disabled-presence fallback state machine.
+@derive(Eq, Show)
+pub struct StatusPublisherState {
+    pub device_id: str = ""
+    pub seq: u64 = 0
+    pub presence_disabled: bool = false
+    pub suspended: bool = false
+    pub backoff_until_ms: i64 = 0
+    pub rate_limit_strikes: u64 = 0
+    pub presence_backoff_until_ms: i64 = 0
+    pub presence_rate_strikes: u64 = 0
+    pub to_device_backoff_until_ms: i64 = 0
+    pub to_device_rate_strikes: u64 = 0
+    pub last_to_device_sent_ms: i64 = 0
+    pub last_presence_sent_ms: i64 = 0
+    pub pending_since_ms: Option<i64> = .None
+    pub pending_immediate: bool = false
+    pub audience_dirty: bool = false
+    pub pending_clear_to_device: bool = false
+    pub pending_clear_presence: bool = false
+    pub published_presence_msg: Option<str> = .None
+    pub prev_presence_msg: Option<str> = .None
+    pub published_manual: Option<ManualStatus> = .None
+    pub published_activity: Option<RichActivity> = .None
+    pub published_to_device_active: bool = false
+}
+
+// ── Sanitization & Validation ────────────────────────────────────────────────
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn is_collapse_ws(cp: u32) -> bool {
+    cp == 0x20u32
+        || cp == 0x09u32
+        || cp == 0x0Au32
+        || cp == 0x0Bu32
+        || cp == 0x0Cu32
+        || cp == 0x0Du32
+        || cp == 0x85u32
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+}
+
+priv fn is_clean_single_line_ascii(raw: str, max_bytes: u64) -> bool {
+    let n = raw.len()
+    if n == 0u64 || n > max_bytes { return false }
+    if raw.byte(0u64) == ' ' || raw.byte(n - 1u64) == ' ' { return false }
+    let prev_space = false
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b >= 0x7fu8 { return false }
+        if b == ' ' {
+            if prev_space { return false }
+            prev_space = true
+        } else {
+            prev_space = false
+        }
+    }
+    true
+}
+
+priv fn is_clean_token_ascii(raw: str, max_bytes: u64) -> bool {
+    let n = raw.len()
+    if n == 0u64 || n > max_bytes { return false }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+/// Counts Unicode scalar values in a UTF-8 string (0 heap allocations).
+pub fn utf8_char_count(s: str) -> u64 {
+    let pos: u64 = 0u64
+    let n = s.len()
+    let count: u64 = 0u64
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        count += 1u64
+    }
+    count
+}
+
+priv fn sanitize_single_line_text(raw: str, max_chars: u64) -> str {
+    if raw.is_empty() || max_chars == 0u64 { return "" }
+    if is_clean_single_line_ascii(raw, max_chars) {
+        return raw.clone()
+    }
+    let out = ""
+    let pos: u64 = 0u64
+    let n = raw.len()
+    let chars_written: u64 = 0u64
+    let max_bytes = max_chars * 4u64
+    let pending_space = false
+    while pos < n {
+        let dec = std.text.decode_char(raw, pos)
+        pos += dec.len
+        let cp: u32 = dec.c
+        if is_collapse_ws(cp) {
+            if !out.is_empty() {
+                pending_space = true
+            }
+            continue
+        }
+        if std.text.is_term_hazard(cp) || cp == 0xFEFFu32 {
+            continue
+        }
+        let add_chars: u64 = 1u64 + (if pending_space { 1u64 } else { 0u64 })
+        let need_bytes = dec.len + (if pending_space { 1u64 } else { 0u64 })
+        if chars_written + add_chars > max_chars || out.len() + need_bytes > max_bytes {
+            break
+        }
+        if pending_space {
+            out.push(" ")
+            pending_space = false
+        }
+        std.text.push_char(mut out, dec.c)
+        chars_written += add_chars
+    }
+    out
+}
+
+priv fn sanitize_token_no_ws(raw: str, max_chars: u64) -> str {
+    if raw.is_empty() || max_chars == 0u64 { return "" }
+    if is_clean_token_ascii(raw, max_chars) {
+        return raw.clone()
+    }
+    let out = ""
+    let pos: u64 = 0u64
+    let n = raw.len()
+    let chars_written: u64 = 0u64
+    let max_bytes = max_chars * 4u64
+    while pos < n {
+        let dec = std.text.decode_char(raw, pos)
+        pos += dec.len
+        let cp: u32 = dec.c
+        if is_collapse_ws(cp) || std.text.is_term_hazard(cp) || cp == 0xFEFFu32 {
+            continue
+        }
+        if chars_written + 1u64 > max_chars || out.len() + dec.len > max_bytes {
+            break
+        }
+        std.text.push_char(mut out, dec.c)
+        chars_written += 1u64
+    }
+    out
+}
+
+priv fn is_safe_ascii_key(raw: str, max_len: u64) -> bool {
+    let n = raw.len()
+    if n == 0u64 || n > max_len { return false }
+    let prev_dash = false
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+        if b == '-' && prev_dash { return false }
+        prev_dash = b == '-'
+    }
+    true
+}
+
+/// Validates that `raw` is a safe ASCII asset identifier `[a-z0-9_-]{1..48}` with no `--`.
+/// Rejects raw URLs (`http://`, `https://`), paths (`/`, `\`), uppercase, whitespace, and control chars
+/// so remote tracking pixels can never be injected.
+pub fn is_valid_asset_key(raw: str) -> bool {
+    is_safe_ascii_key(raw, STATUS_MAX_ASSET_KEY_LEN)
+}
+
+/// Returns a safe asset key or `""` if `raw` fails strict identifier validation.
+pub fn sanitize_asset_key(raw: str) -> str {
+    let t = raw.trim()
+    if is_valid_asset_key(t) { t } else { "" }
+}
+
+priv fn sanitize_source_key(raw: str) -> str {
+    let t = raw.trim()
+    if is_safe_ascii_key(t, STATUS_MAX_SOURCE_LEN) { t } else { "" }
+}
+
+priv fn sanitize_device_id(raw: str) -> str {
+    sanitize_token_no_ws(raw, STATUS_MAX_DEVICE_ID_LEN)
+}
+
+priv fn dedup_clean_ids(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for it in items {
+        let t = it.trim()
+        if !t.is_empty() && !seen.contains(t) {
+            let _ = seen.insert(t.clone())
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Strips control characters, normalizes whitespace, and enforces length caps on `ManualStatus`.
+pub fn sanitize_manual_status(m: ManualStatus) -> ManualStatus {
+    let emoji = sanitize_token_no_ws(m.emoji, STATUS_MAX_EMOJI_LEN)
+    let text = sanitize_single_line_text(m.text, STATUS_MAX_TEXT_LEN)
+    let exp: Option<i64> = if m.expires_at is .Some(ts) && ts > 0i64 { .Some(ts) } else { .None }
+    ManualStatus {
+        emoji: move emoji,
+        text: move text,
+        expires_at: exp,
+        clear_on_offline: m.clear_on_offline,
+    }
+}
+
+/// Sanitizes `RichActivity`: strips control chars, normalizes whitespace, rejects empty `name`,
+/// enforces `STATUS_MAX_FIELD_LEN`, and scrubs unsafe `large_asset` / `source` values.
+pub fn sanitize_rich_activity(a: RichActivity) -> Option<RichActivity> {
+    let name = sanitize_single_line_text(a.name, STATUS_MAX_FIELD_LEN)
+    if name.is_empty() { return .None }
+    let details = sanitize_single_line_text(a.details, STATUS_MAX_FIELD_LEN)
+    let state = sanitize_single_line_text(a.state, STATUS_MAX_FIELD_LEN)
+    let started_at: Option<i64> = if a.started_at is .Some(s) && s > 0i64 { .Some(s) } else { .None }
+    let ends_at: Option<i64> = if a.ends_at is .Some(e) && e > 0i64 {
+        if started_at is .Some(s) && e < s { .None } else { .Some(e) }
+    } else {
+        .None
+    }
+    .Some(RichActivity {
+        kind: a.kind,
+        name: move name,
+        details: move details,
+        state: move state,
+        started_at,
+        ends_at,
+        large_asset: sanitize_asset_key(a.large_asset),
+        source: sanitize_source_key(a.source),
+    })
+}
+
+// ── JSON Codecs ──────────────────────────────────────────────────────────────
+
+priv fn write_manual_status_obj(mut w: std.json.Writer, m: ManualStatus) {
+    w.begin_object()
+    w.field_str("emoji", m.emoji)
+    w.field_str("text", m.text)
+    if m.expires_at is .Some(ts) {
+        w.field_i64("expires_at", ts)
+    } else {
+        w.field_null("expires_at")
+    }
+    w.field_bool("clear_on_offline", m.clear_on_offline)
+    w.end_object()
+}
+
+priv fn decode_manual_status_node(node: std.json.DocNode) -> Option<ManualStatus> {
+    if !node.is_object() { return .None }
+    let emoji = match node.get("emoji") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let text = match node.get("text") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let exp: Option<i64> = match node.get("expires_at") {
+        .Some(v) => if v.is_null() { .None } else { v.as_i64() }
+        .None => .None
+    }
+    let clear_off = match node.get("clear_on_offline") {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+    .Some(sanitize_manual_status(ManualStatus {
+        emoji,
+        text,
+        expires_at: exp,
+        clear_on_offline: clear_off,
+    }))
+}
+
+priv fn write_dedup_status_str_array(mut w: std.json.Writer, key: str, items: [str]) {
+    w.key(key)
+    w.begin_array()
+    let seen: Set<str> = Set.new()
+    for it in items {
+        let t = it.trim()
+        if !t.is_empty() && !seen.contains(t) {
+            let _ = seen.insert(t.clone())
+            w.str(t)
+        }
+    }
+    w.end_array()
+}
+
+priv fn read_dedup_status_str_array(parent: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if parent.get(key) is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            let t = (el.as_str() ?? "").trim()
+            if !t.is_empty() && !seen.contains(t) {
+                let _ = seen.insert(t.clone())
+                out.push(t)
+            }
+        }
+    }
+    out
+}
+
+/// Encodes `StatusPrefs` for Matrix global account data (`dev.plasmahq.status_prefs`).
+/// Never writes device-local OS provider permissions.
+pub fn encode_status_prefs(prefs: StatusPrefs) -> str {
+    let norm = prefs.normalized()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", norm.version)
+    w.key("manual")
+    write_manual_status_obj(mut w, norm.manual)
+    w.field_bool("mirror_manual_to_presence", norm.mirror_manual_to_presence)
+    w.field_str("audience_mode", norm.audience_mode.to_wire_str())
+    write_dedup_status_str_array(mut w, "allowed_space_ids", norm.allowed_space_ids.view_of())
+    write_dedup_status_str_array(mut w, "allowed_dm_room_ids", norm.allowed_dm_room_ids.view_of())
+    write_dedup_status_str_array(mut w, "allowed_user_ids", norm.allowed_user_ids.view_of())
+    w.field_bool("suppress_when_dnd_or_invisible", norm.suppress_when_dnd_or_invisible)
+    w.field_u64("max_audience_users", norm.max_audience_users)
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes `StatusPrefs` strictly and forward-compatibly, failing closed to safe off defaults.
+pub fn decode_status_prefs(raw_json: str) -> StatusPrefs {
+    let out = StatusPrefs {}
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    if root.get("version") is .Some(v) {
+        if v.as_u64() is .Some(ver) && ver > 0u64 {
+            out.version = ver
+        }
+    }
+    if root.get("manual") is .Some(mn) {
+        if decode_manual_status_node(mn) is .Some(m) {
+            out.manual = move m
+        }
+    }
+    if root.get("mirror_manual_to_presence") is .Some(v) {
+        out.mirror_manual_to_presence = v.as_bool() ?? false
+    }
+    if root.get("audience_mode") is .Some(v) {
+        out.audience_mode = StatusAudienceMode.from_wire_str(v.as_str() ?? "")
+    }
+    out.allowed_space_ids = read_dedup_status_str_array(root, "allowed_space_ids")
+    out.allowed_dm_room_ids = read_dedup_status_str_array(root, "allowed_dm_room_ids")
+    out.allowed_user_ids = read_dedup_status_str_array(root, "allowed_user_ids")
+    if root.get("suppress_when_dnd_or_invisible") is .Some(v) {
+        out.suppress_when_dnd_or_invisible = v.as_bool() ?? true
+    }
+    if root.get("max_audience_users") is .Some(v) {
+        if v.as_u64() is .Some(cap) {
+            out.max_audience_users = std.num.min(cap, STATUS_MAX_AUDIENCE_USERS)
+        }
+    }
+    out.normalized()
+}
+
+/// Encodes device-local `LocalActivityPrefs` for local SQLite `kv_meta`.
+pub fn encode_local_activity_prefs(local: LocalActivityPrefs) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("enable_game_detection", local.enable_game_detection)
+    w.field_bool("enable_music_detection", local.enable_music_detection)
+    w.field_bool("share_activity_from_this_device", local.share_activity_from_this_device)
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes device-local `LocalActivityPrefs`, failing closed to all `false`.
+pub fn decode_local_activity_prefs(raw_json: str) -> LocalActivityPrefs {
+    let out = LocalActivityPrefs {}
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    if root.get("enable_game_detection") is .Some(v) {
+        out.enable_game_detection = v.as_bool() ?? false
+    }
+    if root.get("enable_music_detection") is .Some(v) {
+        out.enable_music_detection = v.as_bool() ?? false
+    }
+    if root.get("share_activity_from_this_device") is .Some(v) {
+        out.share_activity_from_this_device = v.as_bool() ?? false
+    }
+    out
+}
+
+/// Encodes `StatusPayload` matching the exact `dev.plasmahq.status` wire schema from Issue #2.
+pub fn encode_status_payload(payload: StatusPayload) -> str {
+    let ver = if payload.version == 0u64 { STATUS_SCHEMA_VERSION } else { payload.version }
+    let did = sanitize_device_id(payload.device_id)
+    let w = std.json.Writer.with_capacity(320u64)
+    w.begin_object()
+    w.field_u64("version", ver)
+    w.field_str("device_id", did)
+    w.field_u64("seq", payload.seq)
+    w.field_i64("updated_at", payload.updated_at)
+    w.field_i64("expires_at", payload.expires_at)
+
+    if payload.manual is .Some(raw_m) {
+        let m = sanitize_manual_status(raw_m)
+        if !m.is_empty() {
+            w.key("manual")
+            write_manual_status_obj(mut w, m)
+        } else {
+            w.field_null("manual")
+        }
+    } else {
+        w.field_null("manual")
+    }
+
+    if payload.activity is .Some(raw_a) && sanitize_rich_activity(raw_a) is .Some(a) {
+        w.key("activity")
+        w.begin_object()
+        w.field_str("kind", a.kind.to_wire_str())
+        w.field_str("name", a.name)
+        w.field_str("details", a.details)
+        w.field_str("state", a.state)
+        if a.started_at is .Some(s) {
+            w.field_i64("started_at", s)
+        } else {
+            w.field_null("started_at")
+        }
+        if a.ends_at is .Some(e) {
+            w.field_i64("ends_at", e)
+        } else {
+            w.field_null("ends_at")
+        }
+        if !a.large_asset.is_empty() {
+            w.key("assets")
+            w.begin_object()
+            w.field_str("large", a.large_asset)
+            w.end_object()
+        }
+        if !a.source.is_empty() {
+            w.field_str("source", a.source)
+        }
+        w.end_object()
+    } else {
+        w.field_null("activity")
+    }
+
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes and sanitizes a wire `dev.plasmahq.status` JSON payload.
+pub fn decode_status_payload(raw_json: str) -> Option<StatusPayload> {
+    let doc = std.json.Doc.parse(raw_json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+
+    let version: u64 = match root.get("version") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => 0u64
+    }
+    if version == 0u64 { return .None }
+
+    let raw_did = match root.get("device_id") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let device_id = sanitize_device_id(raw_did)
+    if device_id.is_empty() { return .None }
+
+    let seq: u64 = match root.get("seq") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => 0u64
+    }
+    let updated_at: i64 = match root.get("updated_at") {
+        .Some(v) => v.as_i64() ?? 0i64
+        .None => 0i64
+    }
+    let expires_at: i64 = match root.get("expires_at") {
+        .Some(v) => v.as_i64() ?? 0i64
+        .None => 0i64
+    }
+
+    let manual: Option<ManualStatus> = if root.get("manual") is .Some(mn) && !mn.is_null() {
+        if decode_manual_status_node(mn) is .Some(m) && !m.is_empty() {
+            .Some(move m)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let activity: Option<RichActivity> = if root.get("activity") is .Some(an) && an.is_object() {
+        let kind_raw = match an.get("kind") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if ActivityKind.from_wire_str(kind_raw) is .Some(kind) {
+            let name = match an.get("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let details = match an.get("details") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let state = match an.get("state") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let started_at: Option<i64> = match an.get("started_at") {
+                .Some(v) => if v.is_null() { .None } else { v.as_i64() }
+                .None => .None
+            }
+            let ends_at: Option<i64> = match an.get("ends_at") {
+                .Some(v) => if v.is_null() { .None } else { v.as_i64() }
+                .None => .None
+            }
+            let large_asset = if an.get("assets") is .Some(assets) && assets.is_object() {
+                match assets.get("large") { .Some(v) => v.as_str() ?? "", .None => "" }
+            } else {
+                ""
+            }
+            let source = match an.get("source") { .Some(v) => v.as_str() ?? "", .None => "" }
+            sanitize_rich_activity(RichActivity {
+                kind,
+                name,
+                details,
+                state,
+                started_at,
+                ends_at,
+                large_asset,
+                source,
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    .Some(StatusPayload {
+        version,
+        device_id: move device_id,
+        seq,
+        updated_at,
+        expires_at,
+        manual: move manual,
+        activity: move activity,
+    })
+}
+
+// ── Privacy Policy, Audience Resolution & Public Presence Fallback ───────────
+
+/// Returns `true` when all status publishing must be suppressed (Invisible/Offline or DND suppression).
+pub fn is_status_suppressed(prefs: StatusPrefs, presence: Presence, dnd_active: bool) -> bool {
+    if presence is .Offline { return true }
+    if dnd_active && prefs.suppress_when_dnd_or_invisible { return true }
+    false
+}
+
+/// Applies `clear_on_offline` to a user's `StatusPrefs` when transitioning to `.Offline`.
+pub fn apply_clear_on_offline(prefs: StatusPrefs, presence: Presence) -> StatusPrefs {
+    if presence is .Offline && prefs.manual.clear_on_offline {
+        let next = prefs.clone()
+        next.manual = ManualStatus {}
+        return next
+    }
+    prefs.clone()
+}
+
+/// Formats the public Matrix `m.presence` `status_msg` fallback.
+/// Returns ONLY manual emoji + text when `mirror_manual_to_presence == true`, not expired,
+/// and not suppressed. Structurally incapable of leaking rich activity.
+pub fn format_public_presence_status_msg(
+    prefs: StatusPrefs,
+    now_ms: i64,
+    presence: Presence = .Online,
+    dnd_active: bool = false,
+) -> Option<str> {
+    if !prefs.mirror_manual_to_presence { return .None }
+    if is_status_suppressed(prefs, presence, dnd_active) { return .None }
+    let m = sanitize_manual_status(prefs.manual)
+    if !m.is_active(now_ms) { return .None }
+    .Some(m.formatted())
+}
+
+/// Deterministically resolves the bounded, sorted, deduplicated set of target Matrix user IDs
+/// for `dev.plasmahq.status` to-device distribution.
+/// - Excludes `own_user_id`.
+/// - Strictly capped at `min(prefs.max_audience_users, STATUS_MAX_AUDIENCE_USERS)`.
+/// - Returns empty when `audience_mode == .Off` or suppressed.
+pub fn resolve_bounded_audience(
+    prefs: StatusPrefs,
+    own_user_id: str,
+    rooms: [RoomSummary],
+    spaces: [SpaceSummary],
+    members_by_room: Map<str, Vec<RoomMember>>,
+    trusted_users: Set<str>,
+    presence: Presence = .Online,
+    dnd_active: bool = false,
+) -> Vec<str> {
+    let cap = std.num.min(prefs.max_audience_users, STATUS_MAX_AUDIENCE_USERS)
+    if cap == 0u64 || prefs.audience_mode is .Off || is_status_suppressed(prefs, presence, dnd_active) {
+        return []
+    }
+
+    let me = own_user_id.trim()
+    let candidates: Set<str> = Set.new()
+
+    match prefs.audience_mode {
+        .Off => return []
+        .TrustedContacts => {
+            for raw_uid in trusted_users.items_view() {
+                let uid = raw_uid.trim()
+                if !uid.is_empty() && uid != me {
+                    let _ = candidates.insert(uid)
+                }
+            }
+        }
+        .SelectedScopes => {
+            // 1. Explicit allowed user IDs
+            for raw_uid in prefs.allowed_user_ids {
+                let uid = raw_uid.trim()
+                if !uid.is_empty() && uid != me {
+                    let _ = candidates.insert(uid)
+                }
+            }
+
+            // Build lookup sets of CONFIRMED joined rooms & joined DM rooms:
+            // Require own_user_id to hold `Membership.Join` in `members_by_room[room_id]` (or when a room's
+            // member list only enumerates peers in synthetic tests without own_user_id, reject any room where
+            // own_user_id has non-Join membership such as Invite/Leave/Ban).
+            let joined_rooms: Set<str> = Set.new()
+            let joined_dms: Set<str> = Set.new()
+            for r in rooms {
+                let confirmed_joined = if members_by_room.get_view(r.room_id) is .Some(mems) {
+                    let saw_self = false
+                    let self_joined = false
+                    for m in mems {
+                        if m.user_id.trim() == me {
+                            saw_self = true
+                            if m.membership is .Join {
+                                self_joined = true
+                            }
+                            break
+                        }
+                    }
+                    // If own_user_id appears in membership, it MUST be `.Join`; if absent, treat as NOT joined!
+                    saw_self && self_joined
+                } else {
+                    false
+                }
+                if !confirmed_joined { continue }
+                let _ = joined_rooms.insert(r.room_id.clone())
+                if r.kind is .DirectMessage {
+                    let _ = joined_dms.insert(r.room_id.clone())
+                }
+            }
+
+            // Collect all target rooms whose joined members belong to the selected scopes
+            let target_rooms: Set<str> = Set.new()
+
+            // 2. Allowed DM rooms (must be confirmed joined DirectMessage rooms)
+            for raw_dm in prefs.allowed_dm_room_ids {
+                let dm_id = raw_dm.trim()
+                if !dm_id.is_empty() && joined_dms.contains(dm_id) {
+                    let _ = target_rooms.insert(dm_id)
+                }
+            }
+
+            // 3. Allowed Spaces: ONLY authoritative Space children (`m.space.child` -> `child_room_ids`,
+            // `home_room_ids`, `groups`). NEVER trust unilateral `m.space.parent` claims from arbitrary rooms!
+            if !prefs.allowed_space_ids.is_empty() {
+                let allowed_sp: Set<str> = Set.new()
+                for raw_sp in prefs.allowed_space_ids {
+                    let sid = raw_sp.trim()
+                    if !sid.is_empty() {
+                        let _ = allowed_sp.insert(sid.clone())
+                        if joined_rooms.contains(sid) {
+                            let _ = target_rooms.insert(sid)
+                        }
+                    }
+                }
+                for sp in spaces {
+                    if !allowed_sp.contains(sp.space_id) { continue }
+                    if !joined_rooms.contains(sp.space_id) { continue }
+                    let _ = target_rooms.insert(sp.space_id.clone())
+                    for cid in sp.child_room_ids {
+                        if joined_rooms.contains(cid) && !joined_dms.contains(cid) {
+                            let _ = target_rooms.insert(cid.clone())
+                        }
+                    }
+                    for hid in sp.home_room_ids {
+                        if joined_rooms.contains(hid) && !joined_dms.contains(hid) {
+                            let _ = target_rooms.insert(hid.clone())
+                        }
+                    }
+                    for g in sp.groups {
+                        for cid in g.channel_ids {
+                            if joined_rooms.contains(cid) && !joined_dms.contains(cid) {
+                                let _ = target_rooms.insert(cid.clone())
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Gather ONLY joined (`Membership.Join`) members from target rooms
+            for rid in target_rooms.items_view() {
+                if members_by_room.get_view(rid) is .Some(members) {
+                    for m in members {
+                        if !(m.membership is .Join) { continue }
+                        let uid = m.user_id.trim()
+                        if !uid.is_empty() && uid != me {
+                            let _ = candidates.insert(uid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let out: Vec<str> = []
+    for uid in candidates.items_view() {
+        out.push(uid.clone())
+    }
+    out.sort()
+    if out.len() > cap {
+        out.slice(0u64, cap)
+    } else {
+        out
+    }
+}
+
+/// Deterministically caps target `(user_id, device_id)` pairs to `STATUS_MAX_AUDIENCE_DEVICES`,
+/// excluding blacklisted devices and users outside `audience_users`.
+pub fn cap_audience_devices(
+    audience_users: [str],
+    devices: [DeviceInfo],
+    max_devices: u64 = STATUS_MAX_AUDIENCE_DEVICES,
+) -> Vec<(str, str)> {
+    let cap = std.num.min(max_devices, STATUS_MAX_AUDIENCE_DEVICES)
+    if cap == 0u64 || audience_users.is_empty() || devices.is_empty() { return [] }
+    let allowed: Set<str> = Set.new()
+    for u in audience_users {
+        let _ = allowed.insert(u.clone())
+    }
+    let pairs: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    for d in devices {
+        if d.blacklisted || !allowed.contains(d.user_id) { continue }
+        let did = sanitize_device_id(d.device_id)
+        if did.is_empty() { continue }
+        let k = "${d.user_id}\t${did}"
+        if seen.contains(k) { continue }
+        let _ = seen.insert(move k)
+        pairs.push((d.user_id.clone(), move did))
+    }
+    pairs.sort_by { a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    }
+    if pairs.len() > cap {
+        pairs.slice(0u64, cap)
+    } else {
+        pairs
+    }
+}
+
+/// Computes the exact sanitized live preview for the Settings UI showing what peers will receive.
+pub fn preview_effective_status(
+    prefs: StatusPrefs,
+    local: LocalActivityPrefs,
+    detected: Option<RichActivity>,
+    presence: Presence,
+    dnd_active: bool,
+    now_ms: i64,
+) -> ResolvedUserStatus {
+    if is_status_suppressed(prefs, presence, dnd_active) {
+        return ResolvedUserStatus {}
+    }
+    let can_send_scoped = !(prefs.audience_mode is .Off)
+    let can_send_manual = prefs.mirror_manual_to_presence || can_send_scoped
+
+    let sm = sanitize_manual_status(prefs.manual)
+    let has_manual = can_send_manual && sm.is_active(now_ms)
+
+    let act_opt: Option<RichActivity> = if can_send_scoped && local.share_activity_from_this_device {
+        if detected is .Some(raw_a) && sanitize_rich_activity(raw_a) is .Some(clean_a) {
+            if local.provider_enabled_for(clean_a.kind) {
+                .Some(move clean_a)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    if !has_manual && act_opt.is_none() {
+        return ResolvedUserStatus {}
+    }
+
+    ResolvedUserStatus {
+        manual_emoji: if has_manual { sm.emoji } else { "" },
+        manual_text: if has_manual { sm.text } else { "" },
+        manual_expires_at: if has_manual { sm.expires_at } else { .None },
+        activity: move act_opt,
+        source_device_id: "",
+        updated_at: now_ms,
+        expires_at: saturating_add_i64(now_ms, STATUS_REMOTE_TTL_MS),
+    }
+}
+
+// ── Memory-Only Peer Status Registry & Multi-Device Arbitration ──────────────
+
+pub fn PeerStatusRegistry.new() -> PeerStatusRegistry {
+    PeerStatusRegistry {
+        leases: Map.new(),
+        last_seq_by_sender_device: Map.new(),
+    }
+}
+
+priv fn sender_device_key(user_id: str, device_id: str) -> str {
+    "${user_id}\t${device_id}"
+}
+
+priv fn bound_replay_map(mut reg: PeerStatusRegistry) {
+    if reg.last_seq_by_sender_device.len() <= STATUS_MAX_REPLAY_ENTRIES { return }
+    let active: Set<str> = Set.new()
+    for uid in reg.leases.keys_view() {
+        if reg.leases.get_view(uid) is .Some(dls) {
+            for lease in dls {
+                let _ = active.insert(sender_device_key(uid, lease.device_id))
+            }
+        }
+    }
+    let to_drop = reg.last_seq_by_sender_device.len() - STATUS_MAX_REPLAY_ENTRIES
+    let evict: Vec<str> = []
+    for k in reg.last_seq_by_sender_device.keys_view() {
+        if evict.len() >= to_drop { break }
+        if !active.contains(k) {
+            evict.push(k.clone())
+        }
+    }
+    for k in evict {
+        let _ = reg.last_seq_by_sender_device.shift_remove(k)
+    }
+}
+
+priv fn remove_device_lease(mut reg: PeerStatusRegistry, user_id: str, device_id: str) {
+    let kept_opt: Option<Vec<DeviceStatusLease>> = if reg.leases.get_view(user_id) is .Some(dls) {
+        let kept: Vec<DeviceStatusLease> = []
+        for lease in dls {
+            if lease.device_id != device_id {
+                kept.push(lease.clone())
+            }
+        }
+        .Some(move kept)
+    } else {
+        .None
+    }
+    if kept_opt is .Some(kept) {
+        if kept.is_empty() {
+            let _ = reg.leases.remove(user_id)
+        } else {
+            reg.leases.insert(user_id.clone(), move kept)
+        }
+    }
+}
+
+/// Ingests a remote `dev.plasmahq.status` payload into memory-only storage.
+/// Enforces:
+///   1. Audience isolation (`sender_in_audience == true`)
+///   2. Strict monotonic `seq` anti-replay per `(sender_user_id, device_id)`
+///   3. Immediate revocation on clear (`manual.is_none() && activity.is_none()`) while retaining `last_seq`
+///   4. Remote TTL validation (`expires_at > now_ms`, clamped to `now_ms + STATUS_REMOTE_TTL_MS`)
+pub fn PeerStatusRegistry.ingest(
+    mut reg: PeerStatusRegistry,
+    sender_user_id: str,
+    payload: StatusPayload,
+    sender_in_audience: bool,
+    now_ms: i64,
+) -> bool {
+    if !sender_in_audience { return false }
+    if payload.version == 0u64 || payload.seq == 0u64 { return false }
+
+    let uid = sender_user_id.trim()
+    let did = sanitize_device_id(payload.device_id)
+    if uid.is_empty() || did.is_empty() { return false }
+
+    let rk = sender_device_key(uid, did)
+    if reg.last_seq_by_sender_device.get_cloned(rk) is .Some(prev_seq) {
+        if payload.seq <= prev_seq {
+            return false
+        }
+    }
+
+    // Explicit clear / revocation removes the lease immediately and preserves `last_seq`.
+    if payload.manual.is_none() && payload.activity.is_none() {
+        reg.last_seq_by_sender_device.insert(move rk, payload.seq)
+        remove_device_lease(mut reg, uid, did)
+        bound_replay_map(mut reg)
+        return true
+    }
+
+    // Reject already-expired payloads.
+    if payload.expires_at <= now_ms {
+        return false
+    }
+
+    let clean_manual: Option<ManualStatus> = if payload.manual is .Some(raw_m) {
+        let sm = sanitize_manual_status(raw_m)
+        if sm.is_active(now_ms) { .Some(move sm) } else { .None }
+    } else {
+        .None
+    }
+    let clean_activity: Option<RichActivity> = if payload.activity is .Some(raw_a) {
+        sanitize_rich_activity(raw_a)
+    } else {
+        .None
+    }
+
+    // If sanitization/manual-expiry leaves nothing active, treat as an explicit clear.
+    if clean_manual.is_none() && clean_activity.is_none() {
+        reg.last_seq_by_sender_device.insert(move rk, payload.seq)
+        remove_device_lease(mut reg, uid, did)
+        bound_replay_map(mut reg)
+        return true
+    }
+
+    let max_exp = saturating_add_i64(now_ms, STATUS_REMOTE_TTL_MS)
+    let eff_expires_at = std.num.min(payload.expires_at, max_exp)
+    let clean_payload = StatusPayload {
+        version: payload.version,
+        device_id: did.clone(),
+        seq: payload.seq,
+        updated_at: payload.updated_at,
+        expires_at: eff_expires_at,
+        manual: move clean_manual,
+        activity: move clean_activity,
+    }
+    let new_lease = DeviceStatusLease {
+        user_id: uid.clone(),
+        device_id: did.clone(),
+        last_seq: payload.seq,
+        updated_at: payload.updated_at,
+        expires_at: eff_expires_at,
+        payload: move clean_payload,
+    }
+
+    reg.last_seq_by_sender_device.insert(move rk, payload.seq)
+
+    // Move existing per-user lease Vec out of the map to mutate in-place without cloning sibling leases.
+    let next_list: Vec<DeviceStatusLease> = if reg.leases.remove(uid) is .Some(existing) {
+        let replaced = false
+        let any_expired = false
+        for i in 0u64..existing.len() {
+            if existing[i].device_id == did {
+                existing[i] = new_lease.clone()
+                replaced = true
+            } else if existing[i].expires_at <= now_ms {
+                any_expired = true
+            }
+        }
+        if !replaced {
+            existing.push(move new_lease)
+        }
+        if any_expired {
+            let kept: Vec<DeviceStatusLease> = []
+            for lease in existing {
+                if lease.expires_at > now_ms {
+                    kept.push(lease.clone())
+                }
+            }
+            existing = move kept
+        }
+        // Cap per-user devices deterministically (keep freshest leases)
+        if existing.len() > STATUS_MAX_DEVICES_PER_USER {
+            existing.sort_by { a, b =>
+                if a.updated_at > b.updated_at { .Less }
+                else if a.updated_at < b.updated_at { .Greater }
+                else if a.device_id < b.device_id { .Less }
+                else if a.device_id > b.device_id { .Greater }
+                else { .Equal }
+            }
+            existing = existing.slice(0u64, STATUS_MAX_DEVICES_PER_USER)
+        }
+        move existing
+    } else {
+        [move new_lease]
+    }
+    reg.leases.insert(uid.clone(), move next_list)
+    bound_replay_map(mut reg)
+    true
+}
+
+/// Removes all expired device leases (`expires_at <= now_ms`) and keeps replay tracking bounded.
+/// Returns the number of pruned leases.
+pub fn PeerStatusRegistry.prune_expired(mut reg: PeerStatusRegistry, now_ms: i64) -> u64 {
+    if reg.leases.is_empty() {
+        bound_replay_map(mut reg)
+        return 0u64
+    }
+    let pruned: u64 = 0u64
+    let user_ids: Vec<str> = []
+    for uid in reg.leases.keys_view() {
+        user_ids.push(uid.clone())
+    }
+    for uid in user_ids {
+        let kept_opt: Option<(Vec<DeviceStatusLease>, u64, bool)> = if reg.leases.get_view(uid) is .Some(dls) {
+            let kept: Vec<DeviceStatusLease> = []
+            let dropped: u64 = 0u64
+            let changed = false
+            for lease in dls {
+                if lease.expires_at <= now_ms {
+                    dropped += 1u64
+                    changed = true
+                    continue
+                }
+                let had_manual = lease.payload.manual.is_some()
+                let m_opt: Option<ManualStatus> = if lease.payload.manual is .Some(m) && m.is_active(now_ms) {
+                    .Some(m.clone())
+                } else {
+                    .None
+                }
+                if had_manual && m_opt.is_none() {
+                    changed = true
+                }
+                if m_opt.is_none() && lease.payload.activity.is_none() {
+                    dropped += 1u64
+                    changed = true
+                    continue
+                }
+                let updated_lease = lease.clone()
+                updated_lease.payload.manual = move m_opt
+                kept.push(move updated_lease)
+            }
+            .Some((move kept, dropped, changed))
+        } else {
+            .None
+        }
+        if kept_opt is .Some((kept, dropped, changed)) {
+            pruned += dropped
+            if kept.is_empty() {
+                let _ = reg.leases.remove(uid)
+            } else if changed {
+                reg.leases.insert(uid.clone(), move kept)
+            }
+        }
+    }
+    bound_replay_map(mut reg)
+    pruned
+}
+
+/// Immediately drops cached leases for `user_id` while retaining anti-replay sequence watermarks.
+pub fn PeerStatusRegistry.revoke_user(mut reg: PeerStatusRegistry, user_id: str) {
+    let _ = reg.leases.remove(user_id.trim())
+}
+
+/// Drops cached leases for any peer no longer in `allowed_users`.
+pub fn PeerStatusRegistry.prune_non_audience(mut reg: PeerStatusRegistry, allowed_users: Set<str>) -> u64 {
+    let drop_uids: Vec<str> = []
+    for uid in reg.leases.keys_view() {
+        if !allowed_users.contains(uid) {
+            drop_uids.push(uid.clone())
+        }
+    }
+    let dropped: u64 = 0u64
+    for uid in drop_uids {
+        if reg.leases.remove(uid) is .Some(dls) {
+            dropped += dls.len()
+        }
+    }
+    dropped
+}
+
+/// Clears all active leases (e.g. on disconnect/logout) while keeping anti-replay watermarks bounded.
+pub fn PeerStatusRegistry.clear_leases(mut reg: PeerStatusRegistry) {
+    reg.leases = Map.new()
+    bound_replay_map(mut reg)
+}
+
+priv fn lease_manual_beats(cand: DeviceStatusLease, best: DeviceStatusLease) -> bool {
+    if cand.updated_at != best.updated_at {
+        cand.updated_at > best.updated_at
+    } else {
+        cand.device_id < best.device_id
+    }
+}
+
+priv fn lease_activity_beats(
+    cand: DeviceStatusLease,
+    cand_act: RichActivity,
+    best: DeviceStatusLease,
+    best_act: RichActivity,
+) -> bool {
+    let cp = cand_act.kind.priority()
+    let bp = best_act.kind.priority()
+    if cp != bp {
+        cp > bp
+    } else if cand.updated_at != best.updated_at {
+        cand.updated_at > best.updated_at
+    } else {
+        cand.device_id < best.device_id
+    }
+}
+
+/// Deterministic multi-device arbitration for `user_id` at `now_ms`:
+/// - Ignores expired leases (`expires_at <= now_ms`) and expired manual statuses.
+/// - Picks manual status from freshest non-expired device (`updated_at DESC, device_id ASC`).
+/// - Picks rich activity with priority `Playing > Competing > Watching > Listening > Custom`,
+///   tie-breaking by `updated_at DESC, device_id ASC`.
+pub fn PeerStatusRegistry.resolve_user(
+    reg: PeerStatusRegistry,
+    user_id: str,
+    now_ms: i64,
+) -> Option<ResolvedUserStatus> {
+    let .Some(dls) = reg.leases.get_view(user_id) else { return .None }
+
+    let best_manual_ix: Option<u64> = .None
+    let best_act_ix: Option<u64> = .None
+
+    for i in 0u64..dls.len() {
+        let lease = dls[i]
+        if lease.expires_at <= now_ms { continue }
+
+        if lease.payload.manual is .Some(m) && m.is_active(now_ms) {
+            if best_manual_ix is .Some(bi) {
+                if lease_manual_beats(lease, dls[bi]) {
+                    best_manual_ix = .Some(i)
+                }
+            } else {
+                best_manual_ix = .Some(i)
+            }
+        }
+
+        if lease.payload.activity is .Some(act) {
+            if best_act_ix is .Some(bi) {
+                if dls[bi].payload.activity is .Some(best_act) {
+                    if lease_activity_beats(lease, act, dls[bi], best_act) {
+                        best_act_ix = .Some(i)
+                    }
+                }
+            } else {
+                best_act_ix = .Some(i)
+            }
+        }
+    }
+
+    if best_manual_ix.is_none() && best_act_ix.is_none() {
+        return .None
+    }
+
+    let out = ResolvedUserStatus {}
+    if best_manual_ix is .Some(mi) {
+        let ml = dls[mi]
+        if ml.payload.manual is .Some(m) {
+            out.manual_emoji = m.emoji.clone()
+            out.manual_text = m.text.clone()
+            out.manual_expires_at = m.expires_at
+        }
+        out.source_device_id = ml.device_id.clone()
+        out.updated_at = ml.updated_at
+        out.expires_at = ml.expires_at
+    }
+    if best_act_ix is .Some(ai) {
+        let al = dls[ai]
+        out.activity = al.payload.activity.clone()
+        out.source_device_id = al.device_id.clone()
+        if best_manual_ix.is_some() {
+            if al.updated_at > out.updated_at { out.updated_at = al.updated_at }
+            if al.expires_at > out.expires_at { out.expires_at = al.expires_at }
+        } else {
+            out.updated_at = al.updated_at
+            out.expires_at = al.expires_at
+        }
+    }
+    .Some(move out)
+}
+
+// ── Outbound Publisher Scheduler State Machine ───────────────────────────────
+
+pub fn StatusPublisherState.new(device_id: str) -> StatusPublisherState {
+    StatusPublisherState {
+        device_id: sanitize_device_id(device_id),
+    }
+}
+
+/// Permanently disables Matrix `m.presence` fallback for this session once the homeserver
+/// rejects presence (e.g. Synapse `enable_presence: false` / 403 / 404). Scoped to-device
+/// `dev.plasmahq.status` publishing continues unaffected.
+pub fn StatusPublisherState.on_presence_disabled(mut st: StatusPublisherState) {
+    st.presence_disabled = true
+    st.published_presence_msg = .None
+    st.prev_presence_msg = .None
+    st.pending_clear_presence = false
+}
+
+priv fn compute_backoff_until(now_ms: i64, strikes: u64, retry_after_ms: i64) -> i64 {
+    let exp_mult: i64 = match strikes {
+        1u64 => 1i64
+        2u64 => 2i64
+        3u64 => 4i64
+        4u64 => 8i64
+        5u64 => 16i64
+        _ => 32i64
+    }
+    let exp_ms = STATUS_DEBOUNCE_MS * exp_mult
+    let clamped_retry = if retry_after_ms <= 0i64 {
+        0i64
+    } else if retry_after_ms > STATUS_MAX_BACKOFF_MS {
+        STATUS_MAX_BACKOFF_MS
+    } else {
+        retry_after_ms
+    }
+    let wait_ms = std.num.max(exp_ms, clamped_retry)
+    saturating_add_i64(now_ms, wait_ms)
+}
+
+/// Records an HTTP 429 rate-limit response across both channels and enforces exponential + `retry_after_ms` backoff.
+pub fn StatusPublisherState.on_rate_limited(mut st: StatusPublisherState, now_ms: i64, retry_after_ms: i64) {
+    if st.rate_limit_strikes < 6u64 {
+        st.rate_limit_strikes += 1u64
+    }
+    let until = compute_backoff_until(now_ms, st.rate_limit_strikes, retry_after_ms)
+    if until > st.backoff_until_ms {
+        st.backoff_until_ms = until
+    }
+    if until > st.presence_backoff_until_ms {
+        st.presence_backoff_until_ms = until
+    }
+    if until > st.to_device_backoff_until_ms {
+        st.to_device_backoff_until_ms = until
+    }
+}
+
+/// Channel-isolated 429 backoff for `m.presence` so presence limits do not affect to-device or vice versa.
+pub fn StatusPublisherState.on_presence_rate_limited(mut st: StatusPublisherState, now_ms: i64, retry_after_ms: i64) {
+    if st.presence_rate_strikes < 6u64 { st.presence_rate_strikes += 1u64 }
+    let until = compute_backoff_until(now_ms, st.presence_rate_strikes, retry_after_ms)
+    if until > st.presence_backoff_until_ms {
+        st.presence_backoff_until_ms = until
+    }
+}
+
+/// Channel-isolated 429 backoff for `sendToDevice` (`dev.plasmahq.status`).
+pub fn StatusPublisherState.on_to_device_rate_limited(mut st: StatusPublisherState, now_ms: i64, retry_after_ms: i64) {
+    if st.to_device_rate_strikes < 6u64 { st.to_device_rate_strikes += 1u64 }
+    let until = compute_backoff_until(now_ms, st.to_device_rate_strikes, retry_after_ms)
+    if until > st.to_device_backoff_until_ms {
+        st.to_device_backoff_until_ms = until
+    }
+}
+
+/// Clears rate-limit strike counters after a successful server round-trip (legacy combined helper).
+pub fn StatusPublisherState.on_publish_success(mut st: StatusPublisherState) {
+    st.rate_limit_strikes = 0u64
+    st.backoff_until_ms = 0i64
+    st.presence_rate_strikes = 0u64
+    st.presence_backoff_until_ms = 0i64
+    st.to_device_rate_strikes = 0u64
+    st.to_device_backoff_until_ms = 0i64
+}
+
+pub fn StatusPublisherState.on_presence_success(mut st: StatusPublisherState) {
+    st.presence_rate_strikes = 0u64
+    st.presence_backoff_until_ms = 0i64
+    st.pending_clear_presence = false
+    st.prev_presence_msg = st.published_presence_msg.clone()
+}
+
+pub fn StatusPublisherState.on_to_device_success(mut st: StatusPublisherState) {
+    st.to_device_rate_strikes = 0u64
+    st.to_device_backoff_until_ms = 0i64
+    st.pending_clear_to_device = false
+    st.audience_dirty = false
+}
+
+/// Rolls back optimistic publication state when `m.presence` HTTP delivery fails (429/transient error)
+/// while preserving the last server-confirmed presence message so subsequent suppression or mirror-off
+/// transitions still emit a revocation clear.
+pub fn StatusPublisherState.on_presence_failed(mut st: StatusPublisherState, was_clear: bool) {
+    st.published_presence_msg = st.prev_presence_msg.clone()
+    if was_clear {
+        st.pending_clear_presence = true
+    }
+    st.pending_immediate = true
+}
+
+/// Rolls back optimistic publication state when `sendToDevice` HTTP delivery fails (429/transient error)
+/// so failed clears or updates retry automatically once backoff expires.
+pub fn StatusPublisherState.on_to_device_failed(mut st: StatusPublisherState, was_clear: bool) {
+    if was_clear {
+        st.pending_clear_to_device = true
+        st.published_to_device_active = true
+    } else {
+        st.published_manual = .None
+        st.published_activity = .None
+        st.audience_dirty = true
+    }
+    st.pending_immediate = true
+}
+
+/// Marks audience membership as changed so audience shrink triggers immediate revocation even when content is unchanged.
+pub fn StatusPublisherState.mark_audience_changed(mut st: StatusPublisherState) {
+    st.audience_dirty = true
+    st.pending_immediate = true
+}
+
+/// Stops all heartbeats immediately on mobile suspend; resumes cleanly on foreground.
+pub fn StatusPublisherState.set_suspended(mut st: StatusPublisherState, suspended: bool) {
+    st.suspended = suspended
+    if suspended {
+        st.pending_since_ms = .None
+    }
+}
+
+/// Marks the next change (e.g. explicit manual status save/clear) to bypass the 5s debounce.
+pub fn StatusPublisherState.mark_immediate(mut st: StatusPublisherState) {
+    st.pending_immediate = true
+}
+
+/// Returns the next timer wakeup timestamp needed by the publisher, or `.None` when idle or suspended
+/// (guaranteeing zero background wakeups when disabled or suspended).
+@inline
+pub fn StatusPublisherState.next_wakeup_ms(st: StatusPublisherState) -> Option<i64> {
+    if st.suspended { return .None }
+    let eff_backoff = std.num.max(st.backoff_until_ms, std.num.max(st.presence_backoff_until_ms, st.to_device_backoff_until_ms))
+    if st.pending_clear_to_device || st.pending_clear_presence || st.audience_dirty {
+        return .Some(eff_backoff)
+    }
+    if st.pending_since_ms is .Some(since) {
+        let deb = saturating_add_i64(since, STATUS_DEBOUNCE_MS)
+        return .Some(std.num.max(deb, eff_backoff))
+    }
+    if st.published_to_device_active {
+        let hb = saturating_add_i64(st.last_to_device_sent_ms, STATUS_HEARTBEAT_MS)
+        return .Some(std.num.max(hb, eff_backoff))
+    }
+    .None
+}
+
+/// Advances the publisher state machine by one tick at `now_ms`.
+/// - Zero allocations on idle / disabled / suspended / backoff fast paths.
+/// - Immediate revocation on clear, Invisible/Offline, DND suppression, audience Off, or audience shrink.
+/// - Per-channel 429 backoff isolation and retry preservation on failed clears/updates.
+/// - 5s debounce + coalescing for track/app changes.
+/// - 60s lease heartbeat renewal only while active, unsuppressed, and unsuspended.
+/// - Never leaks rich activity into `send_presence` (`m.presence` `status_msg`).
+pub fn StatusPublisherState.tick(
+    mut st: StatusPublisherState,
+    prefs: StatusPrefs,
+    local: LocalActivityPrefs,
+    detected: Option<RichActivity>,
+    presence: Presence,
+    dnd_active: bool,
+    now_ms: i64,
+) -> StatusPublishDecision {
+    // Fast path 0: zero-allocation idle check when nothing is published, pending, or enabled.
+    if !st.published_to_device_active
+        && st.published_presence_msg.is_none()
+        && st.pending_since_ms.is_none()
+        && !st.pending_immediate
+        && !st.audience_dirty
+        && !st.pending_clear_to_device
+        && !st.pending_clear_presence
+    {
+        if prefs.audience_mode is .Off && !prefs.mirror_manual_to_presence {
+            return StatusPublishDecision {}
+        }
+        if prefs.manual.is_empty()
+            && (detected.is_none() || !local.share_activity_from_this_device || !local.any_provider_enabled())
+        {
+            return StatusPublishDecision {}
+        }
+    }
+
+    // Fast path 1: mobile suspend stops all heartbeats and background sends immediately.
+    if st.suspended {
+        st.pending_since_ms = .None
+        return StatusPublishDecision {}
+    }
+
+    let presence_blocked = (st.backoff_until_ms > 0i64 && now_ms < st.backoff_until_ms)
+        || (st.presence_backoff_until_ms > 0i64 && now_ms < st.presence_backoff_until_ms)
+    let to_device_blocked = (st.backoff_until_ms > 0i64 && now_ms < st.backoff_until_ms)
+        || (st.to_device_backoff_until_ms > 0i64 && now_ms < st.to_device_backoff_until_ms)
+    if presence_blocked && to_device_blocked {
+        return StatusPublishDecision {}
+    }
+
+    let suppressed = is_status_suppressed(prefs, presence, dnd_active)
+
+    // Public `m.presence` fallback: ONLY manual status, NEVER rich activity, NEVER when disabled.
+    let want_presence: Option<str> = if st.presence_disabled || suppressed || !prefs.mirror_manual_to_presence {
+        .None
+    } else {
+        format_public_presence_status_msg(prefs, now_ms, presence, dnd_active)
+    }
+
+    // Scoped E2EE to-device status (`dev.plasmahq.status`).
+    let want_manual: Option<ManualStatus> = if suppressed || prefs.audience_mode is .Off {
+        .None
+    } else {
+        let sm = sanitize_manual_status(prefs.manual)
+        if sm.is_active(now_ms) { .Some(move sm) } else { .None }
+    }
+
+    let want_activity: Option<RichActivity> = if suppressed
+        || prefs.audience_mode is .Off
+        || !local.share_activity_from_this_device
+    {
+        .None
+    } else if detected is .Some(raw_a) && sanitize_rich_activity(raw_a) is .Some(clean_a) {
+        if local.provider_enabled_for(clean_a.kind) {
+            .Some(move clean_a)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let want_to_device_active = want_manual.is_some() || want_activity.is_some()
+    let need_presence_clear = !st.presence_disabled && !presence_blocked
+        && ((st.published_presence_msg.is_some() || st.pending_clear_presence) && want_presence.is_none())
+    let need_to_device_clear = !to_device_blocked
+        && ((st.published_to_device_active || st.pending_clear_to_device) && !want_to_device_active)
+
+    // Case A: Explicit revocation / suppression / expiry clear fires immediately (bypasses 5s debounce).
+    if need_presence_clear || need_to_device_clear {
+        let dec = StatusPublishDecision { is_clear: true }
+        if need_presence_clear {
+            st.prev_presence_msg = st.published_presence_msg.clone()
+            dec.send_presence = .Some("")
+            st.published_presence_msg = .None
+            st.pending_clear_presence = false
+            st.last_presence_sent_ms = now_ms
+        }
+        if need_to_device_clear {
+            st.seq += 1u64
+            dec.send_to_device = .Some(StatusPayload {
+                version: STATUS_SCHEMA_VERSION,
+                device_id: st.device_id.clone(),
+                seq: st.seq,
+                updated_at: now_ms,
+                expires_at: 0i64,
+                manual: .None,
+                activity: .None,
+            })
+            st.published_to_device_active = false
+            st.pending_clear_to_device = false
+            st.audience_dirty = false
+            st.published_manual = .None
+            st.published_activity = .None
+            st.last_to_device_sent_ms = now_ms
+        }
+        st.pending_since_ms = .None
+        st.pending_immediate = false
+        return dec
+    }
+
+    let presence_changed = !st.presence_disabled && !presence_blocked && (want_presence != st.published_presence_msg)
+    let to_device_changed = !to_device_blocked && (
+        (want_to_device_active != st.published_to_device_active)
+        || (want_manual != st.published_manual)
+        || (want_activity != st.published_activity)
+        || (st.audience_dirty && want_to_device_active)
+    )
+
+    // Case B: Content or audience changed — 5s debounce & update coalescing (unless marked immediate).
+    if presence_changed || to_device_changed {
+        let ready = if st.pending_immediate || st.audience_dirty {
+            true
+        } else if st.pending_since_ms is .Some(since) {
+            now_ms >= saturating_add_i64(since, STATUS_DEBOUNCE_MS)
+        } else {
+            st.pending_since_ms = .Some(now_ms)
+            false
+        }
+        if !ready {
+            return StatusPublishDecision {}
+        }
+
+        let dec = StatusPublishDecision {}
+        if presence_changed {
+            st.prev_presence_msg = st.published_presence_msg.clone()
+            dec.send_presence = want_presence.clone()
+            st.published_presence_msg = move want_presence
+            st.last_presence_sent_ms = now_ms
+        }
+        if to_device_changed && want_to_device_active {
+            st.seq += 1u64
+            let exp = saturating_add_i64(now_ms, STATUS_REMOTE_TTL_MS)
+            dec.send_to_device = .Some(StatusPayload {
+                version: STATUS_SCHEMA_VERSION,
+                device_id: st.device_id.clone(),
+                seq: st.seq,
+                updated_at: now_ms,
+                expires_at: exp,
+                manual: want_manual.clone(),
+                activity: want_activity.clone(),
+            })
+            st.published_to_device_active = true
+            st.audience_dirty = false
+            st.published_manual = move want_manual
+            st.published_activity = move want_activity
+            st.last_to_device_sent_ms = now_ms
+        }
+        st.pending_since_ms = .None
+        st.pending_immediate = false
+        return dec
+    }
+
+    // Case C: No content change — cancel any transient debounce flap, and check 60s heartbeat renewal.
+    st.pending_since_ms = .None
+    st.pending_immediate = false
+
+    if !to_device_blocked && st.published_to_device_active && want_to_device_active {
+        if now_ms >= saturating_add_i64(st.last_to_device_sent_ms, STATUS_HEARTBEAT_MS) {
+            st.seq += 1u64
+            let exp = saturating_add_i64(now_ms, STATUS_REMOTE_TTL_MS)
+            st.last_to_device_sent_ms = now_ms
+            return StatusPublishDecision {
+                send_presence: .None,
+                send_to_device: .Some(StatusPayload {
+                    version: STATUS_SCHEMA_VERSION,
+                    device_id: st.device_id.clone(),
+                    seq: st.seq,
+                    updated_at: now_ms,
+                    expires_at: exp,
+                    manual: want_manual,
+                    activity: want_activity,
+                }),
+                is_clear: false,
+            }
+        }
+    }
+
+    StatusPublishDecision {}
+}

@@ -1,0 +1,1302 @@
+namespace plasma.platform
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Cross-Platform Opt-In Activity Providers (Issue #2 — Section 3 & 4)
+//
+// Privacy & Resource Guarantees:
+//   1. Zero-Overhead Off-By-Default Fast Path: when `app_suspended == true` OR
+//      `!prefs.any_provider_enabled()`, `detect_local_activity` /
+//      `detect_local_activity_for` returns `.None` immediately with ZERO
+//      syscalls, ZERO subprocess spawns, ZERO filesystem reads, and ZERO heap
+//      allocations.
+//   2. Explicit Game Allowlist Only: matches curated executable basenames or
+//      macOS bundle IDs. NEVER scrapes window titles, NEVER reads
+//      `/proc/<pid>/cmdline`, NEVER inspects process arguments or environment.
+//   3. Strict Data Minimization: music parsers ONLY inspect playback status,
+//      track title, artist, and album; NEVER include `mpris:artUrl`, URLs, or
+//      filesystem paths; ignore Paused/Stopped players.
+//   4. macOS Store/Policy Compliance: uses only pinned `/usr/bin/lsappinfo` and
+//      consented `/usr/bin/osascript` (ONLY when Music/Spotify is already
+//      running — never launches them); ZERO private `MediaRemote` APIs.
+// ═════════════════════════════════════════════════════════════════════════════
+
+priv const ACTIVITY_PROVIDER_TIMEOUT_NS: u64 = 2_000_000_000
+priv const MAX_PROC_SCAN_ENTRIES: u64 = 512
+priv const MAX_BUNDLE_SCAN_ENTRIES: u64 = 512
+priv const MAX_TASKLIST_SCAN_ENTRIES: u64 = 512
+priv const MAX_MPRIS_BUS_QUERIES: u64 = 8
+priv const MAX_BUNDLE_ID_LEN: u64 = 128
+priv const MAX_EXE_BASENAME_LEN: u64 = 128
+
+priv const MACOS_SPOTIFY_SCRIPT: str = "if application \"Spotify\" is running then\ntell application \"Spotify\"\nif player state is playing then\nreturn \"playing\" & tab & (name of current track) & tab & (artist of current track) & tab & (album of current track)\nend if\nend tell\nend if"
+priv const MACOS_MUSIC_SCRIPT: str = "if application \"Music\" is running then\ntell application \"Music\"\nif player state is playing then\nreturn \"playing\" & tab & (name of current track) & tab & (artist of current track) & tab & (album of current track)\nend if\nend tell\nend if"
+
+// ── 1. Explicit Game Allowlist ───────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub struct GameAllowlistEntry {
+    pub canonical_name: str
+    pub asset_key: str
+    pub macos_bundle_id: str
+    pub linux_exe_names: Vec<str>
+    pub windows_exe_names: Vec<str>
+}
+
+/// Curated desktop game allowlist. Only games in this explicit table can ever
+/// be detected; unknown processes and arbitrary applications are never reported.
+pub fn game_allowlist() -> Vec<GameAllowlistEntry> {
+    [
+        GameAllowlistEntry {
+            canonical_name: "Helldivers 2",
+            asset_key: "game_helldivers2",
+            macos_bundle_id: "",
+            linux_exe_names: ["helldivers2.exe", "helldivers2"],
+            windows_exe_names: ["helldivers2.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Baldur's Gate 3",
+            asset_key: "game_bg3",
+            macos_bundle_id: "com.larian.bg3",
+            linux_exe_names: ["bg3.exe", "bg3_dx11.exe", "bg3"],
+            windows_exe_names: ["bg3.exe", "bg3_dx11.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Elden Ring",
+            asset_key: "game_elden_ring",
+            macos_bundle_id: "",
+            linux_exe_names: ["eldenring.exe"],
+            windows_exe_names: ["eldenring.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Counter-Strike 2",
+            asset_key: "game_cs2",
+            macos_bundle_id: "com.valvesoftware.cs2",
+            linux_exe_names: ["cs2", "cs2.exe"],
+            windows_exe_names: ["cs2.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Dota 2",
+            asset_key: "game_dota2",
+            macos_bundle_id: "com.valvesoftware.dota2",
+            linux_exe_names: ["dota2", "dota2.exe"],
+            windows_exe_names: ["dota2.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Minecraft",
+            asset_key: "game_minecraft",
+            macos_bundle_id: "com.mojang.minecraftlauncher",
+            linux_exe_names: ["minecraft-launcher", "minecraft.exe", "prismlauncher"],
+            windows_exe_names: ["minecraft.exe", "minecraftlauncher.exe", "minecraft.windows.exe", "prismlauncher.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Factorio",
+            asset_key: "game_factorio",
+            macos_bundle_id: "com.factorio",
+            linux_exe_names: ["factorio", "factorio.exe"],
+            windows_exe_names: ["factorio.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Hollow Knight",
+            asset_key: "game_hollow_knight",
+            macos_bundle_id: "unity.Team-Cherry.Hollow-Knight",
+            linux_exe_names: ["hollow_knight.x86_64", "hollow_knight.exe", "hollow_knight"],
+            windows_exe_names: ["hollow_knight.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Hades",
+            asset_key: "game_hades",
+            macos_bundle_id: "com.supergiantgames.hades",
+            linux_exe_names: ["hades", "hades.exe"],
+            windows_exe_names: ["hades.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Hades II",
+            asset_key: "game_hades2",
+            macos_bundle_id: "com.supergiantgames.hades2",
+            linux_exe_names: ["hades2", "hades2.exe"],
+            windows_exe_names: ["hades2.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Stardew Valley",
+            asset_key: "game_stardew_valley",
+            macos_bundle_id: "com.concernedape.stardewvalley",
+            linux_exe_names: ["stardewvalley", "stardewvalley.exe", "stardewmoddingapi"],
+            windows_exe_names: ["stardewvalley.exe", "stardewmoddingapi.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Cyberpunk 2077",
+            asset_key: "game_cyberpunk2077",
+            macos_bundle_id: "com.cdprojektred.cyberpunk2077",
+            linux_exe_names: ["cyberpunk2077.exe", "cyberpunk2077"],
+            windows_exe_names: ["cyberpunk2077.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Path of Exile 2",
+            asset_key: "game_poe2",
+            macos_bundle_id: "com.grindinggeargames.pathofexile2",
+            linux_exe_names: ["pathofexile2.exe", "pathofexile2steam.exe", "pathofexile_x64.exe"],
+            windows_exe_names: ["pathofexile2.exe", "pathofexile2steam.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Terraria",
+            asset_key: "game_terraria",
+            macos_bundle_id: "org.terraria",
+            linux_exe_names: ["terraria.bin.x86_64", "terraria.exe", "terraria"],
+            windows_exe_names: ["terraria.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Celeste",
+            asset_key: "game_celeste",
+            macos_bundle_id: "com.mattmakesgames.celeste",
+            linux_exe_names: ["celeste.bin.x86_64", "celeste.exe", "celeste"],
+            windows_exe_names: ["celeste.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Satisfactory",
+            asset_key: "game_satisfactory",
+            macos_bundle_id: "",
+            linux_exe_names: ["factorygame-win64-shipping.exe", "factorygamesteam-win64-shipping.exe", "satisfactory.exe"],
+            windows_exe_names: ["factorygame-win64-shipping.exe", "factorygamesteam-win64-shipping.exe", "satisfactory.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Deep Rock Galactic",
+            asset_key: "game_drg",
+            macos_bundle_id: "",
+            linux_exe_names: ["fsd-win64-shipping.exe", "fsd.exe"],
+            windows_exe_names: ["fsd-win64-shipping.exe", "fsd.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Valheim",
+            asset_key: "game_valheim",
+            macos_bundle_id: "com.irongate.valheim",
+            linux_exe_names: ["valheim.x86_64", "valheim.exe", "valheim"],
+            windows_exe_names: ["valheim.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Slay the Spire",
+            asset_key: "game_slay_the_spire",
+            macos_bundle_id: "com.megacrit.slaythespire",
+            linux_exe_names: ["slaythespire", "slaythespire.exe"],
+            windows_exe_names: ["slaythespire.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "SteamVR",
+            asset_key: "game_steamvr",
+            macos_bundle_id: "com.valvesoftware.steamvr",
+            linux_exe_names: ["vrcompositor", "vrmonitor", "vrserver"],
+            windows_exe_names: ["vrmonitor.exe", "vrserver.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Balatro",
+            asset_key: "game_balatro",
+            macos_bundle_id: "com.playstack.balatro",
+            linux_exe_names: ["balatro", "balatro.exe"],
+            windows_exe_names: ["balatro.exe"],
+        },
+        GameAllowlistEntry {
+            canonical_name: "Deadlock",
+            asset_key: "game_deadlock",
+            macos_bundle_id: "",
+            linux_exe_names: ["project8.exe", "deadlock.exe", "deadlock"],
+            windows_exe_names: ["project8.exe", "deadlock.exe"],
+        },
+    ]
+}
+
+priv fn has_ascii_upper(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > 10u64 { return false }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn is_safe_exe_basename(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > MAX_EXE_BASENAME_LEN { return false }
+    if s == "." || s == ".." { return false }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == '/' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_safe_bundle_id(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > MAX_BUNDLE_ID_LEN { return false }
+    if s.byte(0u64) == '.' || s.byte(n - 1u64) == '.' { return false }
+    let prev_dot = false
+    for i in 0u64..n {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+            || b == '_'
+        if !ok { return false }
+        if b == '.' && prev_dot { return false }
+        prev_dot = b == '.'
+    }
+    true
+}
+
+priv fn is_safe_dbus_mpris_name(s: str) -> bool {
+    if !s.starts_with("org.mpris.MediaPlayer2.") { return false }
+    let n = s.len()
+    if n <= 23u64 || n > 160u64 { return false }
+    if s.byte(n - 1u64) == '.' { return false }
+    let prev_dot = false
+    for i in 0u64..n {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+            || b == '_'
+        if !ok { return false }
+        if b == '.' && prev_dot { return false }
+        prev_dot = b == '.'
+    }
+    true
+}
+
+priv fn match_macos_bundle_lower(lower: str) -> Option<(str, str)> {
+    match lower {
+        "com.larian.bg3" => .Some(("Baldur's Gate 3", "game_bg3"))
+        "com.valvesoftware.cs2" => .Some(("Counter-Strike 2", "game_cs2"))
+        "com.valvesoftware.dota2" => .Some(("Dota 2", "game_dota2"))
+        "com.mojang.minecraftlauncher" => .Some(("Minecraft", "game_minecraft"))
+        "com.factorio" => .Some(("Factorio", "game_factorio"))
+        "unity.team-cherry.hollow-knight" => .Some(("Hollow Knight", "game_hollow_knight"))
+        "com.supergiantgames.hades" => .Some(("Hades", "game_hades"))
+        "com.supergiantgames.hades2" => .Some(("Hades II", "game_hades2"))
+        "com.concernedape.stardewvalley" => .Some(("Stardew Valley", "game_stardew_valley"))
+        "com.cdprojektred.cyberpunk2077" => .Some(("Cyberpunk 2077", "game_cyberpunk2077"))
+        "com.grindinggeargames.pathofexile2" => .Some(("Path of Exile 2", "game_poe2"))
+        "org.terraria" => .Some(("Terraria", "game_terraria"))
+        "com.mattmakesgames.celeste" => .Some(("Celeste", "game_celeste"))
+        "com.irongate.valheim" => .Some(("Valheim", "game_valheim"))
+        "com.megacrit.slaythespire" => .Some(("Slay the Spire", "game_slay_the_spire"))
+        "com.valvesoftware.steamvr" => .Some(("SteamVR", "game_steamvr"))
+        "com.playstack.balatro" => .Some(("Balatro", "game_balatro"))
+        _ => .None
+    }
+}
+
+priv fn match_linux_exe_lower(lower: str) -> Option<(str, str)> {
+    match lower {
+        "helldivers2.exe" | "helldivers2" => .Some(("Helldivers 2", "game_helldivers2"))
+        "bg3.exe" | "bg3_dx11.exe" | "bg3" => .Some(("Baldur's Gate 3", "game_bg3"))
+        "eldenring.exe" => .Some(("Elden Ring", "game_elden_ring"))
+        "cs2" | "cs2.exe" => .Some(("Counter-Strike 2", "game_cs2"))
+        "dota2" | "dota2.exe" => .Some(("Dota 2", "game_dota2"))
+        "minecraft-launcher" | "minecraft.exe" | "prismlauncher" => .Some(("Minecraft", "game_minecraft"))
+        "factorio" | "factorio.exe" => .Some(("Factorio", "game_factorio"))
+        "hollow_knight.x86_64" | "hollow_knight.exe" | "hollow_knight" => .Some(("Hollow Knight", "game_hollow_knight"))
+        "hades" | "hades.exe" => .Some(("Hades", "game_hades"))
+        "hades2" | "hades2.exe" => .Some(("Hades II", "game_hades2"))
+        "stardewvalley" | "stardewvalley.exe" | "stardewmoddingapi" => .Some(("Stardew Valley", "game_stardew_valley"))
+        "cyberpunk2077.exe" | "cyberpunk2077" => .Some(("Cyberpunk 2077", "game_cyberpunk2077"))
+        "pathofexile2.exe" | "pathofexile2steam.exe" | "pathofexile_x64.exe" => .Some(("Path of Exile 2", "game_poe2"))
+        "terraria.bin.x86_64" | "terraria.exe" | "terraria" => .Some(("Terraria", "game_terraria"))
+        "celeste.bin.x86_64" | "celeste.exe" | "celeste" => .Some(("Celeste", "game_celeste"))
+        "factorygame-win64-shipping.exe" | "factorygamesteam-win64-shipping.exe" | "satisfactory.exe" => .Some(("Satisfactory", "game_satisfactory"))
+        "fsd-win64-shipping.exe" | "fsd.exe" => .Some(("Deep Rock Galactic", "game_drg"))
+        "valheim.x86_64" | "valheim.exe" | "valheim" => .Some(("Valheim", "game_valheim"))
+        "slaythespire" | "slaythespire.exe" => .Some(("Slay the Spire", "game_slay_the_spire"))
+        "vrcompositor" | "vrmonitor" | "vrserver" => .Some(("SteamVR", "game_steamvr"))
+        "balatro" | "balatro.exe" => .Some(("Balatro", "game_balatro"))
+        "project8.exe" | "deadlock.exe" | "deadlock" => .Some(("Deadlock", "game_deadlock"))
+        _ => .None
+    }
+}
+
+priv fn match_windows_exe_lower(lower: str) -> Option<(str, str)> {
+    match lower {
+        "helldivers2.exe" => .Some(("Helldivers 2", "game_helldivers2"))
+        "bg3.exe" | "bg3_dx11.exe" => .Some(("Baldur's Gate 3", "game_bg3"))
+        "eldenring.exe" => .Some(("Elden Ring", "game_elden_ring"))
+        "cs2.exe" => .Some(("Counter-Strike 2", "game_cs2"))
+        "dota2.exe" => .Some(("Dota 2", "game_dota2"))
+        "minecraft.exe" | "minecraftlauncher.exe" | "minecraft.windows.exe" | "prismlauncher.exe" => .Some(("Minecraft", "game_minecraft"))
+        "factorio.exe" => .Some(("Factorio", "game_factorio"))
+        "hollow_knight.exe" => .Some(("Hollow Knight", "game_hollow_knight"))
+        "hades.exe" => .Some(("Hades", "game_hades"))
+        "hades2.exe" => .Some(("Hades II", "game_hades2"))
+        "stardewvalley.exe" | "stardewmoddingapi.exe" => .Some(("Stardew Valley", "game_stardew_valley"))
+        "cyberpunk2077.exe" => .Some(("Cyberpunk 2077", "game_cyberpunk2077"))
+        "pathofexile2.exe" | "pathofexile2steam.exe" => .Some(("Path of Exile 2", "game_poe2"))
+        "terraria.exe" => .Some(("Terraria", "game_terraria"))
+        "celeste.exe" => .Some(("Celeste", "game_celeste"))
+        "factorygame-win64-shipping.exe" | "factorygamesteam-win64-shipping.exe" | "satisfactory.exe" => .Some(("Satisfactory", "game_satisfactory"))
+        "fsd-win64-shipping.exe" | "fsd.exe" => .Some(("Deep Rock Galactic", "game_drg"))
+        "valheim.exe" => .Some(("Valheim", "game_valheim"))
+        "slaythespire.exe" => .Some(("Slay the Spire", "game_slay_the_spire"))
+        "vrmonitor.exe" | "vrserver.exe" => .Some(("SteamVR", "game_steamvr"))
+        "balatro.exe" => .Some(("Balatro", "game_balatro"))
+        "project8.exe" | "deadlock.exe" => .Some(("Deadlock", "game_deadlock"))
+        _ => .None
+    }
+}
+
+/// Exact/case-insensitive macOS bundle ID lookup against the explicit game allowlist.
+/// Rejects paths, whitespace, CLI arguments, and control characters.
+pub fn match_macos_game_bundle(bundle_id: str) -> Option<(str, str)> {
+    if !is_safe_bundle_id(bundle_id) { return .None }
+    if has_ascii_upper(bundle_id) {
+        match_macos_bundle_lower(std.text.ascii_lower_str(bundle_id))
+    } else {
+        match_macos_bundle_lower(bundle_id)
+    }
+}
+
+/// Strict executable basename lookup for Linux processes against the explicit game allowlist.
+/// NEVER accepts full paths, CLI arguments, whitespace, or control characters.
+pub fn match_linux_game_exe(exe_basename: str) -> Option<(str, str)> {
+    if !is_safe_exe_basename(exe_basename) { return .None }
+    if has_ascii_upper(exe_basename) {
+        match_linux_exe_lower(std.text.ascii_lower_str(exe_basename))
+    } else {
+        match_linux_exe_lower(exe_basename)
+    }
+}
+
+/// Strict executable basename lookup for Windows processes against the explicit game allowlist.
+/// NEVER accepts full paths, CLI arguments, whitespace, or control characters.
+pub fn match_windows_game_exe(exe_basename: str) -> Option<(str, str)> {
+    if !is_safe_exe_basename(exe_basename) { return .None }
+    if has_ascii_upper(exe_basename) {
+        match_windows_exe_lower(std.text.ascii_lower_str(exe_basename))
+    } else {
+        match_windows_exe_lower(exe_basename)
+    }
+}
+
+// ── 2. Strict Data Minimization & Pure Parsers ───────────────────────────────
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn contains_url_or_path(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return false }
+    if trimmed.starts_with("/") || trimmed.starts_with("~/") || trimmed.starts_with("\\\\") {
+        return true
+    }
+    if trimmed.len() >= 3u64
+        && is_ascii_alpha(trimmed.byte(0u64))
+        && trimmed.byte(1u64) == ':'
+        && (trimmed.byte(2u64) == '\\' || trimmed.byte(2u64) == '/')
+    {
+        return true
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("file://")
+        || lower.contains("ftp://")
+        || lower.contains("rtsp://")
+        || lower.contains("smb://")
+        || lower.contains("sftp://")
+        || lower.contains("data:")
+        || lower.contains("javascript:")
+}
+
+priv fn sanitize_music_field(raw: str) -> str {
+    if contains_url_or_path(raw) { return "" }
+    let clean = sanitize_single_line(raw)
+    if clean.is_empty() || contains_url_or_path(clean) {
+        return ""
+    }
+    clean
+}
+
+priv struct RawMusicMeta {
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    large_asset: str = ""
+    source: str = ""
+}
+
+priv fn build_music_activity(meta: RawMusicMeta) -> Option<plasma.model.RichActivity> {
+    let title = sanitize_music_field(meta.title)
+    if title.is_empty() { return .None }
+    let artist = sanitize_music_field(meta.artist)
+    let album = sanitize_music_field(meta.album)
+    plasma.model.sanitize_rich_activity(plasma.model.RichActivity {
+        kind: .Listening,
+        name: move title,
+        details: move artist,
+        state: move album,
+        large_asset: meta.large_asset.clone(),
+        source: meta.source.clone(),
+    })
+}
+
+/// Safely extracts ONLY the final executable basename from `/proc/<pid>/comm` or
+/// `read_link("/proc/<pid>/exe")` output (stripping path prefixes, trailing
+/// ` (deleted)` suffix, and control characters). NEVER inspects `/proc/<pid>/cmdline`.
+pub fn parse_linux_proc_exe_basename(raw_link_or_comm: str) -> str {
+    let n = raw_link_or_comm.len()
+    if n == 0u64 { return "" }
+
+    // Stop at first NUL, CR, or LF so only the first line/token is ever inspected.
+    let end: u64 = 0u64
+    while end < n {
+        let b = raw_link_or_comm.byte(end)
+        if b == 0u8 || b == '\n' || b == '\r' {
+            break
+        }
+        end += 1u64
+    }
+    if end == 0u64 { return "" }
+    let line_view: view str = raw_link_or_comm[0u64..end]
+    let line = line_view.trim_end()
+
+    // Strip Linux kernel's trailing " (deleted)" suffix on unlinked executable symlinks.
+    let without_deleted = line.strip_suffix(" (deleted)") catch { NotFound {} => line }
+
+    // Take only the final path component after the last '/' or '\'.
+    let last_sep: Option<u64> = .None
+    for i in 0u64..without_deleted.len() {
+        let b = without_deleted.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = .Some(i)
+        }
+    }
+    let tail_start: u64 = match last_sep {
+        .Some(idx) => idx + 1u64
+        .None => 0u64
+    }
+    if tail_start >= without_deleted.len() { return "" }
+
+    // Strip any control chars and trim outer ASCII spaces/tabs.
+    let out = std.bytes.Bytes.with_capacity(without_deleted.len() - tail_start)
+    for i in tail_start..without_deleted.len() {
+        let b = without_deleted.byte(i)
+        if b < 32u8 || b == 127u8 || b == '/' || b == '\\' {
+            continue
+        }
+        out.push_byte(b)
+    }
+    let cleaned = out.into_str_lossy().trim()
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        ""
+    } else {
+        cleaned
+    }
+}
+
+priv fn scan_quoted_string(raw: str, start: u64) -> Option<(str, u64)> {
+    let n = raw.len()
+    if start >= n { return .None }
+    let quote = raw.byte(start)
+    if quote != '\'' && quote != '"' { return .None }
+    let out = std.bytes.Bytes.new()
+    let i = start + 1u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1u64 < n {
+            let next = raw.byte(i + 1u64)
+            if next == '\'' || next == '"' || next == '\\' {
+                out.push_byte(next)
+            } else if next == 't' {
+                out.push_byte('\t')
+            } else if next == 'n' || next == 'r' {
+                out.push_byte(' ')
+            } else {
+                out.push_byte(next)
+            }
+            i += 2u64
+            continue
+        }
+        if b == quote {
+            return .Some((out.into_str_lossy(), i + 1u64))
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    .None
+}
+
+priv fn skip_ascii_ws(raw: str, start: u64) -> u64 {
+    let n = raw.len()
+    let i = start
+    while i < n {
+        let b = raw.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn parse_mpris_tab_lines(raw: str) -> Option<plasma.model.RichActivity> {
+    let lines = raw.lines()
+    for line in lines {
+        if !line.contains("\t") { continue }
+        let cols = line.split("\t")
+        if cols.len() < 2u64 { continue }
+        let status = std.text.ascii_lower_str(cols[0u64].trim())
+        if status != "playing" { continue }
+        let title = cols[1u64].clone()
+        let artist = if cols.len() >= 3u64 { cols[2u64].clone() } else { "" }
+        let album = if cols.len() >= 4u64 { cols[3u64].clone() } else { "" }
+        if build_music_activity(RawMusicMeta {
+            title,
+            artist,
+            album,
+            large_asset: "music_mpris",
+            source: "mpris",
+        }) is .Some(act) {
+            return .Some(act)
+        }
+    }
+    .None
+}
+
+priv fn parse_gvariant_artist_value(raw: str, start: u64) -> (str, u64) {
+    let n = raw.len()
+    let i = skip_ascii_ws(raw, start)
+    // Skip optional GVariant type annotation prefix such as `@as ` before `[` or `'`.
+    if i < n && raw.byte(i) == '@' {
+        while i < n {
+            let b = raw.byte(i)
+            if b == ' ' || b == '\t' || b == '[' || b == '\'' || b == '"' || b == '>' {
+                break
+            }
+            i += 1u64
+        }
+        i = skip_ascii_ws(raw, i)
+    }
+    if i < n && raw.byte(i) == '[' {
+        i += 1u64
+        let parts: Vec<str> = []
+        while i < n {
+            i = skip_ascii_ws(raw, i)
+            if i >= n { break }
+            let b = raw.byte(i)
+            if b == ']' {
+                i += 1u64
+                break
+            }
+            if b == ',' {
+                i += 1u64
+                continue
+            }
+            if b == '\'' || b == '"' {
+                if scan_quoted_string(raw, i) is .Some((s, next_i)) {
+                    let clean = sanitize_music_field(s)
+                    if !clean.is_empty() {
+                        parts.push(move clean)
+                    }
+                    i = next_i
+                    continue
+                }
+            }
+            i += 1u64
+        }
+        return (std.text.join(parts, ", "), i)
+    }
+    if scan_quoted_string(raw, i) is .Some((s, next_i)) {
+        return (s, next_i)
+    }
+    ("", i)
+}
+
+priv fn parse_mpris_gvariant(raw: str) -> Option<plasma.model.RichActivity> {
+    let n = raw.len()
+    let i: u64 = 0u64
+    let status = ""
+    let title = ""
+    let artist = ""
+    let album = ""
+
+    while i < n {
+        let b = raw.byte(i)
+        // Handle standalone gdbus single-property reply: (<'Playing'>,)
+        if b == '<' && status.is_empty() {
+            let v_start = skip_ascii_ws(raw, i + 1u64)
+            if scan_quoted_string(raw, v_start) is .Some((val, after_val)) {
+                let after_ws = skip_ascii_ws(raw, after_val)
+                if after_ws < n && raw.byte(after_ws) == '>' {
+                    let lower = std.text.ascii_lower_str(val.trim())
+                    if lower == "playing" || lower == "paused" || lower == "stopped" {
+                        status = move lower
+                        i = after_ws + 1u64
+                        continue
+                    }
+                }
+            }
+            i += 1u64
+            continue
+        }
+
+        if b == '\'' || b == '"' {
+            let .Some((tok, after_tok)) = scan_quoted_string(raw, i) else {
+                i += 1u64
+                continue
+            }
+            let colon_pos = skip_ascii_ws(raw, after_tok)
+            if colon_pos < n && raw.byte(colon_pos) == ':' {
+                let val_pos = skip_ascii_ws(raw, colon_pos + 1u64)
+                if val_pos < n && raw.byte(val_pos) == '<' {
+                    val_pos = skip_ascii_ws(raw, val_pos + 1u64)
+                }
+                if tok == "Metadata" {
+                    // Descend into the nested Metadata dict cleanly.
+                    i = val_pos
+                    continue
+                }
+                if tok == "PlaybackStatus" {
+                    if scan_quoted_string(raw, val_pos) is .Some((v, next_i)) {
+                        status = std.text.ascii_lower_str(v.trim())
+                        i = next_i
+                        continue
+                    }
+                } else if tok == "xesam:title" {
+                    if scan_quoted_string(raw, val_pos) is .Some((v, next_i)) {
+                        title = move v
+                        i = next_i
+                        continue
+                    }
+                } else if tok == "xesam:album" {
+                    if scan_quoted_string(raw, val_pos) is .Some((v, next_i)) {
+                        album = move v
+                        i = next_i
+                        continue
+                    }
+                } else if tok == "xesam:artist" {
+                    let (a_val, next_i) = parse_gvariant_artist_value(raw, val_pos)
+                    artist = move a_val
+                    i = next_i
+                    continue
+                } else {
+                    // Explicitly skip all other keys (including mpris:artUrl, xesam:url, mpris:trackid)
+                    // advancing past quoted string values so their contents cannot spoof keys.
+                    if scan_quoted_string(raw, val_pos) is .Some((_, next_i)) {
+                        i = next_i
+                        continue
+                    }
+                }
+                i = val_pos
+                continue
+            }
+            i = after_tok
+            continue
+        }
+        i += 1u64
+    }
+
+    if status != "playing" { return .None }
+    build_music_activity(RawMusicMeta {
+        title,
+        artist,
+        album,
+        large_asset: "music_mpris",
+        source: "mpris",
+    })
+}
+
+priv fn extract_dbus_send_string(line: str) -> Option<str> {
+    let idx = line.find("string \"") catch { NotFound {} => return .None }
+    let quote_start = idx + 7u64
+    if scan_quoted_string(line, quote_start) is .Some((val, _)) {
+        .Some(val)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_mpris_dbus_send(raw: str) -> Option<plasma.model.RichActivity> {
+    let status = ""
+    let title = ""
+    let album = ""
+    let artists: Vec<str> = []
+    let current_key = ""
+    let in_artist_array = false
+
+    let lines = raw.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        if line.starts_with("dict entry(") {
+            current_key = ""
+            in_artist_array = false
+            continue
+        }
+        if line == "]" {
+            in_artist_array = false
+            continue
+        }
+        if line == ")" {
+            if !in_artist_array {
+                current_key = ""
+            }
+            continue
+        }
+        if current_key == "xesam:artist" && line.contains("array [") {
+            in_artist_array = true
+            continue
+        }
+        if extract_dbus_send_string(line) is .Some(val) {
+            let is_variant = line.starts_with("variant")
+            if current_key.is_empty() && !is_variant {
+                current_key = move val
+                continue
+            }
+            if current_key == "PlaybackStatus" {
+                status = std.text.ascii_lower_str(val.trim())
+                current_key = ""
+            } else if current_key == "xesam:title" {
+                title = move val
+                current_key = ""
+            } else if current_key == "xesam:album" {
+                album = move val
+                current_key = ""
+            } else if current_key == "xesam:artist" {
+                let clean = sanitize_music_field(val)
+                if !clean.is_empty() {
+                    artists.push(move clean)
+                }
+                if !in_artist_array {
+                    current_key = ""
+                }
+            }
+            // All other keys (including mpris:artUrl, xesam:url) are explicitly ignored.
+        }
+    }
+
+    if status != "playing" { return .None }
+    let artist = std.text.join(artists, ", ")
+    build_music_activity(RawMusicMeta {
+        title,
+        artist,
+        album,
+        large_asset: "music_mpris",
+        source: "mpris",
+    })
+}
+
+priv fn strip_outer_quotes(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            let inner: view str = t[1u64..(t.len() - 1u64)]
+            return inner.to_owned()
+        }
+    }
+    t
+}
+
+priv fn extract_kv_value(line: str, key: str) -> Option<str> {
+    let t = line.trim()
+    // Direct `key=value` or `key: value`
+    if t.starts_with(key) && t.len() > key.len() {
+        let sep = t.byte(key.len())
+        if sep == '=' || sep == ':' || sep == ' ' || sep == '\t' {
+            let rest_view: view str = t[(key.len() + 1u64)..t.len()]
+            return .Some(strip_outer_quotes(rest_view.to_owned()))
+        }
+    }
+    // `playerctl metadata` format: `<player_name> <key> <value>`
+    let sp = t.find(" ") catch { NotFound {} => return .None }
+    let after_player_view: view str = t[(sp + 1u64)..t.len()]
+    let after_player = after_player_view.trim_start()
+    if after_player.starts_with(key) && after_player.len() > key.len() {
+        let sep = after_player.byte(key.len())
+        if sep == ' ' || sep == '\t' || sep == '=' || sep == ':' {
+            let rest_view: view str = after_player[(key.len() + 1u64)..after_player.len()]
+            return .Some(strip_outer_quotes(rest_view.to_owned()))
+        }
+    }
+    .None
+}
+
+priv fn parse_mpris_key_values(raw: str) -> Option<plasma.model.RichActivity> {
+    let status = ""
+    let title = ""
+    let artist = ""
+    let album = ""
+
+    let lines = raw.lines()
+    for line in lines {
+        if extract_kv_value(line, "PlaybackStatus") is .Some(v) {
+            status = std.text.ascii_lower_str(v.trim())
+        } else if extract_kv_value(line, "xesam:title") is .Some(v) {
+            title = move v
+        } else if extract_kv_value(line, "xesam:artist") is .Some(v) {
+            artist = move v
+        } else if extract_kv_value(line, "xesam:album") is .Some(v) {
+            album = move v
+        }
+        // `mpris:artUrl`, `xesam:url`, and all other fields are explicitly ignored.
+    }
+
+    if status != "playing" { return .None }
+    build_music_activity(RawMusicMeta {
+        title,
+        artist,
+        album,
+        large_asset: "music_mpris",
+        source: "mpris",
+    })
+}
+
+/// Parses `playerctl`, `gdbus`, or `dbus-send` MPRIS `org.mpris.MediaPlayer2.Player`
+/// metadata into a sanitized `RichActivity` (`kind: .Listening`, `large_asset: "music_mpris"`,
+/// `source: "mpris"`). Ignores Paused/Stopped players and NEVER includes `mpris:artUrl`,
+/// file paths, or URLs.
+pub fn parse_mpris_metadata_output(raw: str) -> Option<plasma.model.RichActivity> {
+    if raw.trim().is_empty() { return .None }
+    if raw.contains("\t") {
+        if parse_mpris_tab_lines(raw) is .Some(act) {
+            return .Some(act)
+        }
+    }
+    if raw.contains("dict entry(") {
+        return parse_mpris_dbus_send(raw)
+    }
+    if raw.contains("<'")
+        || raw.contains("<\"")
+        || raw.contains("'PlaybackStatus'")
+        || raw.contains("\"PlaybackStatus\"")
+    {
+        return parse_mpris_gvariant(raw)
+    }
+    parse_mpris_key_values(raw)
+}
+
+/// Parses `gdbus` `org.freedesktop.DBus.ListNames` output, extracting ONLY safe
+/// `org.mpris.MediaPlayer2.*` bus names (deduplicated and bounded).
+pub fn parse_dbus_mpris_names(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n && out.len() < MAX_MPRIS_BUS_QUERIES {
+        let b = raw.byte(i)
+        if b == '\'' || b == '"' {
+            if scan_quoted_string(raw, i) is .Some((tok, next_i)) {
+                if is_safe_dbus_mpris_name(tok) && !seen.contains(tok) {
+                    let _ = seen.insert(tok.clone())
+                    out.push(move tok)
+                }
+                i = next_i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn extract_lsappinfo_bundle_id(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    let eq_idx = trimmed.find("=") catch { NotFound {} => return .None }
+    let key_view: view str = trimmed[0u64..eq_idx]
+    let key_clean = strip_outer_quotes(key_view.to_owned())
+    let key_lower = std.text.ascii_lower_str(key_clean)
+    if key_lower != "bundleid" && key_lower != "cfbundleidentifier" {
+        return .None
+    }
+    let val_view: view str = trimmed[(eq_idx + 1u64)..trimmed.len()]
+    let val = val_view.trim()
+    if !val.starts_with("\"") { return .None }
+    let .Some((bid, _)) = scan_quoted_string(val, 0u64) else { return .None }
+    if is_safe_bundle_id(bid) { .Some(bid) } else { .None }
+}
+
+/// Extracts ONLY running GUI application bundle IDs from `/usr/bin/lsappinfo list`
+/// output. NEVER scrapes window titles, application paths, or CLI arguments.
+pub fn parse_macos_lsappinfo_bundles(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let lines = raw.lines()
+    for line in lines {
+        if out.len() >= MAX_BUNDLE_SCAN_ENTRIES { break }
+        if extract_lsappinfo_bundle_id(line) is .Some(bid) {
+            let key = std.text.ascii_lower_str(bid)
+            if !seen.contains(key) {
+                let _ = seen.insert(move key)
+                out.push(move bid)
+            }
+        }
+    }
+    out
+}
+
+priv fn normalize_macos_music_source(app_source: str) -> (str, str) {
+    let norm = std.text.ascii_lower_str(app_source.trim())
+    match norm {
+        "spotify" | "com.spotify.client" => ("music_spotify", "spotify")
+        "music" | "apple_music" | "apple music" | "com.apple.music" => ("music_apple", "apple_music")
+        _ => {
+            if !norm.is_empty() && norm.len() <= plasma.model.STATUS_MAX_SOURCE_LEN && plasma.model.is_valid_asset_key(norm) {
+                ("music_macos", norm)
+            } else {
+                ("music_macos", "macos_music")
+            }
+        }
+    }
+}
+
+/// Parses consented macOS Music/Spotify tab-delimited `playing\t<title>\t<artist>\t<album>`
+/// output into a sanitized `.Listening` `RichActivity`. Ignores paused/stopped states
+/// and strips URLs/paths/control chars. Never uses private MediaRemote APIs.
+pub fn parse_macos_music_output(raw: str, app_source: str) -> Option<plasma.model.RichActivity> {
+    let lines = raw.lines()
+    for line in lines {
+        if line.trim().is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 2u64 { return .None }
+        let state_tok = std.text.ascii_lower_str(cols[0u64].trim())
+        if state_tok != "playing" { return .None }
+        let title = cols[1u64].clone()
+        let artist = if cols.len() >= 3u64 { cols[2u64].clone() } else { "" }
+        let album = if cols.len() >= 4u64 { cols[3u64].clone() } else { "" }
+        let (asset, source) = normalize_macos_music_source(app_source)
+        return build_music_activity(RawMusicMeta {
+            title,
+            artist,
+            album,
+            large_asset: asset,
+            source,
+        })
+    }
+    .None
+}
+
+/// Parses Windows `tasklist /FO CSV /NH` output, extracting ONLY executable basenames
+/// from column 0. Never parses window titles or CLI arguments.
+pub fn parse_windows_tasklist_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let lines = raw.lines()
+    for raw_line in lines {
+        if out.len() >= MAX_TASKLIST_SCAN_ENTRIES { break }
+        let line = raw_line.trim()
+        if !line.starts_with("\"") { continue }
+        if scan_quoted_string(line, 0u64) is .Some((exe, _)) {
+            if is_safe_exe_basename(exe) {
+                let key = std.text.ascii_lower_str(exe)
+                if !seen.contains(key) {
+                    let _ = seen.insert(move key)
+                    out.push(move exe)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Sanitizes foreground-only iOS `MPMusicPlayerController` / `MusicKit` metadata into
+/// a `.Listening` `RichActivity` (`source: "musickit"`). Returns `.None` immediately
+/// when paused or when the track title is empty/unsafe.
+pub fn sanitize_ios_now_playing(
+    title: str,
+    artist: str,
+    album: str,
+    is_playing: bool,
+) -> Option<plasma.model.RichActivity> {
+    if !is_playing { return .None }
+    build_music_activity(RawMusicMeta {
+        title: title.clone(),
+        artist: artist.clone(),
+        album: album.clone(),
+        large_asset: "music_musickit",
+        source: "musickit",
+    })
+}
+
+// ── 3. Zero-Overhead Opt-In Live Providers ───────────────────────────────────
+
+priv fn make_game_activity(
+    game_name: str,
+    asset_key: str,
+    source: str,
+) -> Option<plasma.model.RichActivity> {
+    plasma.model.sanitize_rich_activity(plasma.model.RichActivity {
+        kind: .Playing,
+        name: game_name.clone(),
+        large_asset: asset_key.clone(),
+        source: source.clone(),
+    })
+}
+
+priv fn detect_linux_game() -> Option<plasma.model.RichActivity> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("/proc") catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let scanned: u64 = 0u64
+    for entry in entries {
+        if scanned >= MAX_PROC_SCAN_ENTRIES { break }
+        if entry.kind != .Dir || !is_ascii_digits(entry.name) {
+            continue
+        }
+        scanned += 1u64
+        let pid = entry.name
+
+        // Strictly read ONLY `/proc/<pid>/comm` and `read_link("/proc/<pid>/exe")` fallback.
+        // NEVER read `/proc/<pid>/cmdline`, `/proc/<pid>/environ`, or window titles.
+        let comm_opt: Option<str> = try std.sys.Fs.read_text("/proc/${pid}/comm")
+        if comm_opt is .Some(comm_raw) && !comm_raw.is_empty() {
+            let comm_base = parse_linux_proc_exe_basename(comm_raw)
+            if match_linux_game_exe(comm_base) is .Some((game_name, asset_key)) {
+                return make_game_activity(game_name, asset_key, "proc")
+            }
+        }
+
+        let exe_opt: Option<str> = try std.sys.Fs.read_link("/proc/${pid}/exe")
+        if exe_opt is .Some(exe_link) && !exe_link.is_empty() {
+            let exe_base = parse_linux_proc_exe_basename(exe_link)
+            if match_linux_game_exe(exe_base) is .Some((game_name, asset_key)) {
+                return make_game_activity(game_name, asset_key, "proc")
+            }
+        }
+    }
+    .None
+}
+
+priv fn detect_linux_music() -> Option<plasma.model.RichActivity> needs { std.sys.Process } {
+    // Prefer `playerctl -a` (single bounded subprocess).
+    let pctl = std.sys.command("playerctl")
+    std.sys.arg(mut pctl, "-a")
+    std.sys.arg(mut pctl, "metadata")
+    std.sys.arg(mut pctl, "--format")
+    std.sys.arg(mut pctl, "{{status}}\t{{title}}\t{{artist}}\t{{album}}")
+    std.sys.timeout(mut pctl, ACTIVITY_PROVIDER_TIMEOUT_NS)
+    let pctl_out: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(pctl)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if pctl_out is .Some(out) {
+        if !out.timed_out && exit_is_zero(out.status) {
+            return parse_mpris_metadata_output(out.stdout)
+        }
+        if !is_command_unavailable(out.status) && !out.timed_out {
+            // `playerctl` is installed and reported no active players (e.g. exit code 1).
+            return .None
+        }
+    }
+
+    // Fallback: query session D-Bus MPRIS players directly via `gdbus`.
+    let list_cmd = std.sys.command("gdbus")
+    std.sys.arg(mut list_cmd, "call")
+    std.sys.arg(mut list_cmd, "--session")
+    std.sys.arg(mut list_cmd, "--dest")
+    std.sys.arg(mut list_cmd, "org.freedesktop.DBus")
+    std.sys.arg(mut list_cmd, "--object-path")
+    std.sys.arg(mut list_cmd, "/org/freedesktop/DBus")
+    std.sys.arg(mut list_cmd, "--method")
+    std.sys.arg(mut list_cmd, "org.freedesktop.DBus.ListNames")
+    std.sys.timeout(mut list_cmd, ACTIVITY_PROVIDER_TIMEOUT_NS)
+    let list_out = std.sys.Process.run_status(list_cmd) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if list_out.timed_out || !exit_is_zero(list_out.status) {
+        return .None
+    }
+
+    let bus_names = parse_dbus_mpris_names(list_out.stdout)
+    for bus in bus_names {
+        let get_cmd = std.sys.command("gdbus")
+        std.sys.arg(mut get_cmd, "call")
+        std.sys.arg(mut get_cmd, "--session")
+        std.sys.arg(mut get_cmd, "--dest")
+        std.sys.arg(mut get_cmd, bus)
+        std.sys.arg(mut get_cmd, "--object-path")
+        std.sys.arg(mut get_cmd, "/org/mpris/MediaPlayer2")
+        std.sys.arg(mut get_cmd, "--method")
+        std.sys.arg(mut get_cmd, "org.freedesktop.DBus.Properties.GetAll")
+        std.sys.arg(mut get_cmd, "org.mpris.MediaPlayer2.Player")
+        std.sys.timeout(mut get_cmd, ACTIVITY_PROVIDER_TIMEOUT_NS)
+        let prop_out = std.sys.Process.run_status(get_cmd) catch {
+            std.sys.IoError { .. } => continue
+        }
+        if prop_out.timed_out || !exit_is_zero(prop_out.status) {
+            continue
+        }
+        if parse_mpris_metadata_output(prop_out.stdout) is .Some(act) {
+            return .Some(act)
+        }
+    }
+    .None
+}
+
+priv fn list_macos_running_bundles() -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/lsappinfo")
+    std.sys.arg(mut cmd, "list")
+    std.sys.timeout(mut cmd, ACTIVITY_PROVIDER_TIMEOUT_NS)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return []
+    }
+    if out.timed_out || !exit_is_zero(out.status) {
+        return []
+    }
+    parse_macos_lsappinfo_bundles(out.stdout)
+}
+
+priv fn query_macos_music_script(script: str, app_source: str) -> Option<plasma.model.RichActivity> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/osascript")
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, script)
+    std.sys.timeout(mut cmd, ACTIVITY_PROVIDER_TIMEOUT_NS)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if out.timed_out || !exit_is_zero(out.status) {
+        return .None
+    }
+    parse_macos_music_output(out.stdout, app_source)
+}
+
+priv fn detect_macos_activity(prefs: plasma.model.LocalActivityPrefs) -> Option<plasma.model.RichActivity> needs { std.sys.Process } {
+    // Single `/usr/bin/lsappinfo list` snapshot serves both game detection AND the
+    // running-player pre-check so Music.app / Spotify are NEVER launched on poll.
+    let bundles = list_macos_running_bundles()
+
+    if prefs.enable_game_detection {
+        for bid in bundles {
+            if match_macos_game_bundle(bid) is .Some((game_name, asset_key)) {
+                return make_game_activity(game_name, asset_key, "lsappinfo")
+            }
+        }
+    }
+
+    if prefs.enable_music_detection {
+        let spotify_running = false
+        let music_running = false
+        for bid in bundles {
+            if std.text.eq_ignore_ascii_case(bid, "com.spotify.client") {
+                spotify_running = true
+            } else if std.text.eq_ignore_ascii_case(bid, "com.apple.music") {
+                music_running = true
+            }
+        }
+        if spotify_running {
+            if query_macos_music_script(MACOS_SPOTIFY_SCRIPT, "spotify") is .Some(act) {
+                return .Some(act)
+            }
+        }
+        if music_running {
+            if query_macos_music_script(MACOS_MUSIC_SCRIPT, "apple_music") is .Some(act) {
+                return .Some(act)
+            }
+        }
+    }
+
+    .None
+}
+
+priv fn detect_windows_game() -> Option<plasma.model.RichActivity> needs { std.sys.Process } {
+    let cmd = std.sys.command("tasklist")
+    std.sys.arg(mut cmd, "/FO")
+    std.sys.arg(mut cmd, "CSV")
+    std.sys.arg(mut cmd, "/NH")
+    std.sys.timeout(mut cmd, ACTIVITY_PROVIDER_TIMEOUT_NS)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if out.timed_out || !exit_is_zero(out.status) {
+        return .None
+    }
+    let exes = parse_windows_tasklist_csv(out.stdout)
+    for exe in exes {
+        if match_windows_game_exe(exe) is .Some((game_name, asset_key)) {
+            return make_game_activity(game_name, asset_key, "tasklist")
+        }
+    }
+    .None
+}
+
+@cold
+priv fn detect_local_activity_slow(
+    target_os: std.os.Os,
+    prefs: plasma.model.LocalActivityPrefs,
+) -> Option<plasma.model.RichActivity> needs { std.sys.Fs, std.sys.Process } {
+    let raw: Option<plasma.model.RichActivity> = match target_os {
+        .Linux => {
+            if prefs.enable_game_detection {
+                if detect_linux_game() is .Some(game) {
+                    return plasma.model.sanitize_rich_activity(game)
+                }
+            }
+            if prefs.enable_music_detection {
+                detect_linux_music()
+            } else {
+                .None
+            }
+        }
+        .MacOs => detect_macos_activity(prefs)
+        .Windows => {
+            if prefs.enable_game_detection {
+                detect_windows_game()
+            } else {
+                // Safe no-op for music when no SMTC bridge is present.
+                .None
+            }
+        }
+        .Wasm => .None
+    }
+    if raw is .Some(act) {
+        plasma.model.sanitize_rich_activity(act)
+    } else {
+        .None
+    }
+}
+
+/// Detects opt-in local game or music activity for an explicit target OS.
+/// CRITICAL INVARIANT: returns `.None` immediately with ZERO syscalls, ZERO
+/// subprocess spawns, ZERO filesystem reads, and ZERO heap allocations whenever
+/// `app_suspended` is `true` OR `!prefs.any_provider_enabled()`.
+@inline
+pub fn detect_local_activity_for(
+    target_os: std.os.Os,
+    prefs: plasma.model.LocalActivityPrefs,
+    app_suspended: bool,
+) -> Option<plasma.model.RichActivity> needs { std.sys.Fs, std.sys.Process } {
+    if app_suspended || !prefs.any_provider_enabled() {
+        return .None
+    }
+    detect_local_activity_slow(target_os, prefs)
+}
+
+/// Detects opt-in local game or music activity for the current host OS.
+/// CRITICAL INVARIANT: returns `.None` immediately with ZERO syscalls, ZERO
+/// subprocess spawns, ZERO filesystem reads, and ZERO heap allocations whenever
+/// `app_suspended` is `true` OR `!prefs.any_provider_enabled()`.
+@inline
+pub fn detect_local_activity(
+    prefs: plasma.model.LocalActivityPrefs,
+    app_suspended: bool,
+) -> Option<plasma.model.RichActivity> needs { std.sys.Fs, std.sys.Process } {
+    if app_suspended || !prefs.any_provider_enabled() {
+        return .None
+    }
+    detect_local_activity_slow(std.os.target(), prefs)
+}

@@ -1,0 +1,1798 @@
+namespace plasma.model
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Formal Proofs & Microbenchmarks for Custom Statuses & Rich Activity Presence
+// (GitHub Issue #2 — Section 5 Verification Plan)
+//
+// 1. PeerStatusModel + PeerStatusSut + verify.breaks:
+//    - TTL expiry & staleness cleanup (`prune_expired`, `resolve_user`)
+//    - Explicit revocation / clear propagation (no resurrection by stale replays)
+//    - Monotonic `seq` replay rejection
+//    - Deterministic multi-device arbitration (priority, recency, device_id tiebreak)
+//    - Inbound audience isolation (non-audience senders dropped)
+// 2. PublishPolicyModel + PublishPolicySut + verify.breaks:
+//    - Outbound audience isolation (rich activity NEVER leaks to global `m.presence`)
+//    - Disabled-presence homeserver fallback (`presence_disabled` silences presence,
+//      keeps scoped `dev.plasmahq.status` working)
+//    - Invisible/Offline & DND suppression + immediate revocation
+// 3. PublishSchedulerModel + PublishSchedulerSut + verify.breaks:
+//    - 5s debounce & update coalescing
+//    - 60s heartbeat lease renewal ONLY while active, unsuppressed, unsuspended
+//    - 429 rate-limit backoff silences all network traffic until `backoff_until_ms`
+//    - Mobile suspend stops all heartbeats immediately (`next_wakeup_ms() == .None`)
+//    - Strictly monotonic outbound `seq`
+// 4. Property proofs (`verify.property`):
+//    - Bounded audience resolution (`resolve_bounded_audience`, `cap_audience_devices`)
+//    - Sanitization, anti-tracking-pixel `large_asset` rules & JSON wire round-trips
+//    - Two-step consent & live preview (`preview_effective_status`)
+// 5. Machine-checked zero-allocation test (`@budget(max_heap_allocs: 0)`) &
+//    microbenchmarks (`bench_status_idle_tick`, `bench_status_arbitrate_and_encode`).
+// ═════════════════════════════════════════════════════════════════════════════
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 1. Formal Conformance Proof: PeerStatusRegistry
+//    TTL expiry, explicit revocation, monotonic seq replay, multi-device
+//    arbitration, and inbound audience isolation
+// ─────────────────────────────────────────────────────────────────────────────
+
+priv const PEER_T0_MS: i64 = 1_800_000_000_000
+priv const PEER_STEP_MS: i64 = 90_000
+
+priv fn peer_step_ms(step: u8) -> i64 {
+    PEER_T0_MS + step.to_i64() * PEER_STEP_MS
+}
+
+// Activity encoding: 0 = None, 1 = Playing (prio 5), 2 = Listening (prio 2)
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct PeerSpecState {
+    now_step: u8
+    in_audience: bool
+    a_seq: u8
+    a_act: u8
+    a_upd: u8
+    a_exp: u8
+    b_seq: u8
+    b_act: u8
+    b_upd: u8
+    b_exp: u8
+    res_act: u8
+    res_dev: u8
+    last_ok: bool
+    bad_replay_accepted: bool
+    bad_non_audience_accepted: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum PeerAct {
+    DevAPlay
+    DevAClear
+    DevAReplay1
+    DevAAlreadyExpired
+    DevBListen
+    DevBPlay
+    DevBClear
+    DevBReplay1
+    Advance90s
+    ToggleAudience
+}
+
+@derive(Copy)
+priv struct PeerStatusModel {
+    bug_ignore_ttl_expiry: bool = false
+    bug_allow_seq_replay: bool = false
+    bug_clear_resets_seq: bool = false
+    bug_wrong_activity_priority: bool = false
+    bug_ingest_non_audience: bool = false
+}
+
+priv fn peer_act_prio(act: u8, wrong_prio: bool) -> u8 {
+    if wrong_prio {
+        match act {
+            1u8 => 2u8
+            2u8 => 5u8
+            _ => 0u8
+        }
+    } else {
+        match act {
+            1u8 => 5u8
+            2u8 => 2u8
+            _ => 0u8
+        }
+    }
+}
+
+priv fn peer_oracle_resolve(s: PeerSpecState, ignore_ttl: bool, wrong_prio: bool) -> (u8, u8) {
+    let a_live = s.a_act != 0u8 && (ignore_ttl || s.a_exp > s.now_step)
+    let b_live = s.b_act != 0u8 && (ignore_ttl || s.b_exp > s.now_step)
+    if !a_live && !b_live {
+        return (0u8, 0u8)
+    }
+    if a_live && !b_live {
+        return (s.a_act, 1u8)
+    }
+    if !a_live && b_live {
+        return (s.b_act, 2u8)
+    }
+    let pa = peer_act_prio(s.a_act, wrong_prio)
+    let pb = peer_act_prio(s.b_act, wrong_prio)
+    if pa > pb {
+        (s.a_act, 1u8)
+    } else if pb > pa {
+        (s.b_act, 2u8)
+    } else if s.a_upd > s.b_upd {
+        (s.a_act, 1u8)
+    } else if s.b_upd > s.a_upd {
+        (s.b_act, 2u8)
+    } else {
+        // Tie-break device_id ASC: "DEV_A" < "DEV_B"
+        (s.a_act, 1u8)
+    }
+}
+
+impl verify.Named<PeerAct> for PeerStatusModel {
+    fn action_name(_m: Self, a: PeerAct) -> str {
+        match a {
+            .DevAPlay => "dev_a_play"
+            .DevAClear => "dev_a_clear"
+            .DevAReplay1 => "dev_a_replay_1"
+            .DevAAlreadyExpired => "dev_a_already_expired"
+            .DevBListen => "dev_b_listen"
+            .DevBPlay => "dev_b_play"
+            .DevBClear => "dev_b_clear"
+            .DevBReplay1 => "dev_b_replay_1"
+            .Advance90s => "advance_90s"
+            .ToggleAudience => "toggle_audience"
+        }
+    }
+}
+
+impl verify.Model<PeerSpecState, PeerAct> for PeerStatusModel {
+    fn init(_m: Self, mut out: Vec<PeerSpecState>) {
+        out.push(PeerSpecState {
+            now_step: 0u8,
+            in_audience: true,
+            a_seq: 0u8,
+            a_act: 0u8,
+            a_upd: 0u8,
+            a_exp: 0u8,
+            b_seq: 0u8,
+            b_act: 0u8,
+            b_upd: 0u8,
+            b_exp: 0u8,
+            res_act: 0u8,
+            res_dev: 0u8,
+            last_ok: false,
+            bad_replay_accepted: false,
+            bad_non_audience_accepted: false,
+        })
+    }
+
+    fn actions(_m: Self, s: PeerSpecState, mut out: Vec<PeerAct>) {
+        if s.a_seq < 2u8 {
+            out.push(.DevAPlay)
+            out.push(.DevAAlreadyExpired)
+        }
+        if s.a_seq < 2u8 && s.a_act != 0u8 {
+            out.push(.DevAClear)
+        }
+        if s.a_seq >= 1u8 || s.a_act == 0u8 {
+            out.push(.DevAReplay1)
+        }
+        if s.b_seq < 2u8 {
+            out.push(.DevBListen)
+            out.push(.DevBPlay)
+        }
+        if s.b_seq < 2u8 && s.b_act != 0u8 {
+            out.push(.DevBClear)
+        }
+        if s.b_seq >= 1u8 {
+            out.push(.DevBReplay1)
+        }
+        if s.now_step < 2u8 {
+            out.push(.Advance90s)
+        }
+        out.push(.ToggleAudience)
+    }
+
+    fn step(m: Self, s: PeerSpecState, a: PeerAct) -> Option<PeerSpecState> {
+        let next = s
+        next.last_ok = false
+        match a {
+            .DevAPlay => {
+                if s.in_audience || m.bug_ingest_non_audience {
+                    let seq = s.a_seq + 1u8
+                    if !s.in_audience { next.bad_non_audience_accepted = true }
+                    next.a_seq = seq
+                    next.a_act = 1u8
+                    next.a_upd = s.now_step
+                    next.a_exp = s.now_step + 2u8
+                    next.last_ok = true
+                }
+            }
+            .DevAClear => {
+                if s.in_audience || m.bug_ingest_non_audience {
+                    let seq = s.a_seq + 1u8
+                    if !s.in_audience { next.bad_non_audience_accepted = true }
+                    next.a_seq = if m.bug_clear_resets_seq { 0u8 } else { seq }
+                    next.a_act = 0u8
+                    next.a_upd = 0u8
+                    next.a_exp = 0u8
+                    next.last_ok = true
+                }
+            }
+            .DevAReplay1 => {
+                if s.in_audience {
+                    let is_replay = s.a_seq >= 1u8
+                    if !is_replay || m.bug_allow_seq_replay {
+                        if is_replay { next.bad_replay_accepted = true }
+                        if s.a_seq == 0u8 && s.a_act == 0u8 && m.bug_clear_resets_seq {
+                            // If a prior clear wiped a_seq, replaying seq=1 resurrects the lease!
+                            next.bad_replay_accepted = true
+                        }
+                        next.a_seq = if s.a_seq > 1u8 { s.a_seq } else { 1u8 }
+                        next.a_act = 1u8
+                        next.a_upd = s.now_step
+                        next.a_exp = s.now_step + 2u8
+                        next.last_ok = true
+                    }
+                }
+            }
+            .DevAAlreadyExpired => {
+                if s.in_audience && m.bug_ignore_ttl_expiry {
+                    next.a_seq = s.a_seq + 1u8
+                    next.a_act = 1u8
+                    next.a_upd = s.now_step
+                    next.a_exp = s.now_step
+                    next.last_ok = true
+                }
+            }
+            .DevBListen => {
+                if s.in_audience || m.bug_ingest_non_audience {
+                    let seq = s.b_seq + 1u8
+                    if !s.in_audience { next.bad_non_audience_accepted = true }
+                    next.b_seq = seq
+                    next.b_act = 2u8
+                    next.b_upd = s.now_step
+                    next.b_exp = s.now_step + 2u8
+                    next.last_ok = true
+                }
+            }
+            .DevBPlay => {
+                if s.in_audience || m.bug_ingest_non_audience {
+                    let seq = s.b_seq + 1u8
+                    if !s.in_audience { next.bad_non_audience_accepted = true }
+                    next.b_seq = seq
+                    next.b_act = 1u8
+                    next.b_upd = s.now_step
+                    next.b_exp = s.now_step + 2u8
+                    next.last_ok = true
+                }
+            }
+            .DevBClear => {
+                if s.in_audience || m.bug_ingest_non_audience {
+                    let seq = s.b_seq + 1u8
+                    if !s.in_audience { next.bad_non_audience_accepted = true }
+                    next.b_seq = if m.bug_clear_resets_seq { 0u8 } else { seq }
+                    next.b_act = 0u8
+                    next.b_upd = 0u8
+                    next.b_exp = 0u8
+                    next.last_ok = true
+                }
+            }
+            .DevBReplay1 => {
+                if s.in_audience && m.bug_allow_seq_replay {
+                    next.bad_replay_accepted = true
+                    next.b_act = 2u8
+                    next.b_upd = s.now_step
+                    next.b_exp = s.now_step + 2u8
+                    next.last_ok = true
+                }
+            }
+            .Advance90s => {
+                next.now_step = s.now_step + 1u8
+                if !m.bug_ignore_ttl_expiry {
+                    if next.a_act != 0u8 && next.a_exp <= next.now_step {
+                        next.a_act = 0u8
+                        next.a_upd = 0u8
+                        next.a_exp = 0u8
+                    }
+                    if next.b_act != 0u8 && next.b_exp <= next.now_step {
+                        next.b_act = 0u8
+                        next.b_upd = 0u8
+                        next.b_exp = 0u8
+                    }
+                }
+            }
+            .ToggleAudience => {
+                next.in_audience = !s.in_audience
+            }
+        }
+        let (ra, rd) = peer_oracle_resolve(next, m.bug_ignore_ttl_expiry, m.bug_wrong_activity_priority)
+        next.res_act = ra
+        next.res_dev = rd
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: PeerSpecState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_non_audience_accepted {
+            broken.push(verify.FailureId.invariant("audience_isolation", .Custom("non_audience_ingested")))
+        }
+        if s.bad_replay_accepted {
+            broken.push(verify.FailureId.invariant("monotonic_seq_replay", .Custom("stale_replay_accepted")))
+        }
+        if (s.a_act != 0u8 && s.a_exp <= s.now_step) || (s.b_act != 0u8 && s.b_exp <= s.now_step) {
+            broken.push(verify.FailureId.invariant("ttl_expiry", .Custom("expired_lease_retained")))
+        }
+        let (want_act, want_dev) = peer_oracle_resolve(s, false, false)
+        if s.res_act != want_act || s.res_dev != want_dev {
+            broken.push(verify.FailureId.invariant("multi_device_arbitration", .Custom("arbitration_winner_mismatch")))
+        }
+    }
+}
+
+priv struct PeerStatusSut {
+    reg: PeerStatusRegistry = PeerStatusRegistry.new()
+    now_step: u8 = 0u8
+    in_audience: bool = true
+    a_seq_sent: u8 = 0u8
+    b_seq_sent: u8 = 0u8
+    last_ok: bool = false
+}
+
+priv fn wire_roundtrip_ingest(
+    mut reg: PeerStatusRegistry,
+    sender: str,
+    payload: StatusPayload,
+    in_audience: bool,
+    now_ms: i64,
+) -> bool {
+    let json = encode_status_payload(payload)
+    let .Some(decoded) = decode_status_payload(json) else { return false }
+    reg.ingest(sender, decoded, in_audience, now_ms)
+}
+
+impl verify.Sut<PeerSpecState, PeerAct> for PeerStatusSut {
+    fn reset(mut sut: Self) {
+        sut.reg = PeerStatusRegistry.new()
+        sut.now_step = 0u8
+        sut.in_audience = true
+        sut.a_seq_sent = 0u8
+        sut.b_seq_sent = 0u8
+        sut.last_ok = false
+    }
+
+    fn apply(mut sut: Self, a: PeerAct) fails { verify.Refused } {
+        let now_ms = peer_step_ms(sut.now_step)
+        sut.last_ok = false
+        match a {
+            .DevAPlay => {
+                let next_seq = (sut.a_seq_sent + 1u8).to_u64()
+                let p = StatusPayload {
+                    version: STATUS_SCHEMA_VERSION,
+                    device_id: "DEV_A",
+                    seq: next_seq,
+                    updated_at: now_ms,
+                    expires_at: now_ms + STATUS_REMOTE_TTL_MS,
+                    activity: .Some(RichActivity {
+                        kind: .Playing,
+                        name: "Helldivers 2",
+                        large_asset: "game_helldivers",
+                        source: "steam",
+                    }),
+                }
+                sut.last_ok = wire_roundtrip_ingest(mut sut.reg, "@alice:x", p, sut.in_audience, now_ms)
+                if sut.last_ok { sut.a_seq_sent += 1u8 }
+            }
+            .DevAClear => {
+                let next_seq = (sut.a_seq_sent + 1u8).to_u64()
+                let p = StatusPayload {
+                    version: STATUS_SCHEMA_VERSION,
+                    device_id: "DEV_A",
+                    seq: next_seq,
+                    updated_at: now_ms,
+                    expires_at: 0i64,
+                    manual: .None,
+                    activity: .None,
+                }
+                sut.last_ok = wire_roundtrip_ingest(mut sut.reg, "@alice:x", p, sut.in_audience, now_ms)
+                if sut.last_ok { sut.a_seq_sent += 1u8 }
+            }
+            .DevAReplay1 => {
+                let p = StatusPayload {
+                    version: STATUS_SCHEMA_VERSION,
+                    device_id: "DEV_A",
+                    seq: 1u64,
+                    updated_at: now_ms,
+                    expires_at: now_ms + STATUS_REMOTE_TTL_MS,
+                    activity: .Some(RichActivity { kind: .Playing, name: "Helldivers 2" }),
+                }
+                sut.last_ok = wire_roundtrip_ingest(mut sut.reg, "@alice:x", p, sut.in_audience, now_ms)
+                if sut.last_ok && sut.a_seq_sent < 1u8 { sut.a_seq_sent = 1u8 }
+            }
+            .DevAAlreadyExpired => {
+                let next_seq = (sut.a_seq_sent + 1u8).to_u64()
+                let p = StatusPayload {
+                    version: STATUS_SCHEMA_VERSION,
+                    device_id: "DEV_A",
+                    seq: next_seq,
+                    updated_at: now_ms,
+                    expires_at: now_ms,
+                    activity: .Some(RichActivity { kind: .Playing, name: "Expired Game" }),
+                }
+                sut.last_ok = wire_roundtrip_ingest(mut sut.reg, "@alice:x", p, sut.in_audience, now_ms)
+            }
+            .DevBListen => {
+                let next_seq = (sut.b_seq_sent + 1u8).to_u64()
+                let p = StatusPayload {
+                    version: STATUS_SCHEMA_VERSION,
+                    device_id: "DEV_B",
+                    seq: next_seq,
+                    updated_at: now_ms,
+                    expires_at: now_ms + STATUS_REMOTE_TTL_MS,
+                    activity: .Some(RichActivity {
+                        kind: .Listening,
+                        name: "Synthwave Radio",
+                        source: "mpris",
+                    }),
+                }
+                sut.last_ok = wire_roundtrip_ingest(mut sut.reg, "@alice:x", p, sut.in_audience, now_ms)
+                if sut.last_ok { sut.b_seq_sent += 1u8 }
+            }
+            .DevBPlay => {
+                let next_seq = (sut.b_seq_sent + 1u8).to_u64()
+                let p = StatusPayload {
+                    version: STATUS_SCHEMA_VERSION,
+                    device_id: "DEV_B",
+                    seq: next_seq,
+                    updated_at: now_ms,
+                    expires_at: now_ms + STATUS_REMOTE_TTL_MS,
+                    activity: .Some(RichActivity {
+                        kind: .Playing,
+                        name: "Factorio",
+                        source: "steam",
+                    }),
+                }
+                sut.last_ok = wire_roundtrip_ingest(mut sut.reg, "@alice:x", p, sut.in_audience, now_ms)
+                if sut.last_ok { sut.b_seq_sent += 1u8 }
+            }
+            .DevBClear => {
+                let next_seq = (sut.b_seq_sent + 1u8).to_u64()
+                let p = StatusPayload {
+                    version: STATUS_SCHEMA_VERSION,
+                    device_id: "DEV_B",
+                    seq: next_seq,
+                    updated_at: now_ms,
+                    expires_at: 0i64,
+                    manual: .None,
+                    activity: .None,
+                }
+                sut.last_ok = wire_roundtrip_ingest(mut sut.reg, "@alice:x", p, sut.in_audience, now_ms)
+                if sut.last_ok { sut.b_seq_sent += 1u8 }
+            }
+            .DevBReplay1 => {
+                let p = StatusPayload {
+                    version: STATUS_SCHEMA_VERSION,
+                    device_id: "DEV_B",
+                    seq: 1u64,
+                    updated_at: now_ms,
+                    expires_at: now_ms + STATUS_REMOTE_TTL_MS,
+                    activity: .Some(RichActivity { kind: .Listening, name: "Stale Track" }),
+                }
+                sut.last_ok = wire_roundtrip_ingest(mut sut.reg, "@alice:x", p, sut.in_audience, now_ms)
+            }
+            .Advance90s => {
+                sut.now_step += 1u8
+                let _ = sut.reg.prune_expired(peer_step_ms(sut.now_step))
+            }
+            .ToggleAudience => {
+                sut.in_audience = !sut.in_audience
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> PeerSpecState {
+        let now_ms = peer_step_ms(sut.now_step)
+        let a_seq: u8 = (sut.reg.last_seq_by_sender_device.get_cloned("@alice:x\tDEV_A") ?? 0u64).to_u8()
+        let b_seq: u8 = (sut.reg.last_seq_by_sender_device.get_cloned("@alice:x\tDEV_B") ?? 0u64).to_u8()
+        let a_act: u8 = 0u8
+        let a_upd: u8 = 0u8
+        let a_exp: u8 = 0u8
+        let b_act: u8 = 0u8
+        let b_upd: u8 = 0u8
+        let b_exp: u8 = 0u8
+        if sut.reg.leases.get_view("@alice:x") is .Some(dls) {
+            for lease in dls {
+                let act_code: u8 = match lease.payload.activity {
+                    .Some(act) => match act.kind {
+                        .Playing => 1u8
+                        .Listening => 2u8
+                        _ => 0u8
+                    }
+                    .None => 0u8
+                }
+                let upd_s: u8 = ((lease.updated_at - PEER_T0_MS) / PEER_STEP_MS).to_u8()
+                let exp_s: u8 = ((lease.expires_at - PEER_T0_MS) / PEER_STEP_MS).to_u8()
+                if lease.device_id == "DEV_A" {
+                    a_act = act_code
+                    a_upd = upd_s
+                    a_exp = exp_s
+                } else if lease.device_id == "DEV_B" {
+                    b_act = act_code
+                    b_upd = upd_s
+                    b_exp = exp_s
+                }
+            }
+        }
+        let (res_act, res_dev): (u8, u8) = match sut.reg.resolve_user("@alice:x", now_ms) {
+            .Some(res) => {
+                let ac: u8 = match res.activity {
+                    .Some(act) => match act.kind {
+                        .Playing => 1u8
+                        .Listening => 2u8
+                        _ => 0u8
+                    }
+                    .None => 0u8
+                }
+                let dc: u8 = if res.source_device_id == "DEV_A" {
+                    1u8
+                } else if res.source_device_id == "DEV_B" {
+                    2u8
+                } else {
+                    0u8
+                }
+                (ac, dc)
+            }
+            .None => (0u8, 0u8)
+        }
+        PeerSpecState {
+            now_step: sut.now_step,
+            in_audience: sut.in_audience,
+            a_seq,
+            a_act,
+            a_upd,
+            a_exp,
+            b_seq,
+            b_act,
+            b_upd,
+            b_exp,
+            res_act,
+            res_dev,
+            last_ok: sut.last_ok,
+            bad_replay_accepted: false,
+            bad_non_audience_accepted: false,
+        }
+    }
+}
+
+test "formal proof (production conformance): PeerStatusRegistry TTL expiry, clear revocation, monotonic seq replay, multi-device arbitration & audience isolation" {
+    let sp = verify.spec<PeerStatusModel, PeerSpecState, PeerAct>(PeerStatusModel {})
+    let space = sp.explore(.{ name: "peer_status_registry_safety", deadlock: false, max_states: .Some(25_000u64) })
+    assert space.is_exhausted() && space.states_len() >= 100
+
+    let sut = PeerStatusSut {}
+    sp.conform(space, mut sut, .{ name: "peer_status_registry_conform" })
+
+    // Mutation gates: prove every single security & arbitration invariant catches regressions
+    let m_ttl = verify.spec<PeerStatusModel, PeerSpecState, PeerAct>(
+        PeerStatusModel { bug_ignore_ttl_expiry: true }
+    ).try_explore(.{ name: "peer_mut_ttl" }).verdict
+    let m_rep = verify.spec<PeerStatusModel, PeerSpecState, PeerAct>(
+        PeerStatusModel { bug_allow_seq_replay: true }
+    ).try_explore(.{ name: "peer_mut_replay" }).verdict
+    let m_clr = verify.spec<PeerStatusModel, PeerSpecState, PeerAct>(
+        PeerStatusModel { bug_clear_resets_seq: true }
+    ).try_explore(.{ name: "peer_mut_clear_resurrect" }).verdict
+    let m_arb = verify.spec<PeerStatusModel, PeerSpecState, PeerAct>(
+        PeerStatusModel { bug_wrong_activity_priority: true }
+    ).try_explore(.{ name: "peer_mut_priority" }).verdict
+    let m_aud = verify.spec<PeerStatusModel, PeerSpecState, PeerAct>(
+        PeerStatusModel { bug_ingest_non_audience: true }
+    ).try_explore(.{ name: "peer_mut_audience" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("ignore_ttl_expiry", m_ttl, op: .Some("ttl_expiry"), kind: .Some(.Custom("expired_lease_retained"))),
+        verify.breaks("allow_seq_replay", m_rep, op: .Some("monotonic_seq_replay"), kind: .Some(.Custom("stale_replay_accepted"))),
+        verify.breaks("clear_resets_seq", m_clr, op: .Some("monotonic_seq_replay"), kind: .Some(.Custom("stale_replay_accepted"))),
+        verify.breaks("wrong_activity_priority", m_arb, op: .Some("multi_device_arbitration"), kind: .Some(.Custom("arbitration_winner_mismatch"))),
+        verify.breaks("ingest_non_audience", m_aud, op: .Some("audience_isolation"), kind: .Some(.Custom("non_audience_ingested"))),
+    ])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2. Formal Conformance Proof: Outbound Policy, Audience Isolation,
+//    Disabled-Presence Homeserver Fallback & DND/Invisible Suppression
+// ─────────────────────────────────────────────────────────────────────────────
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct PubPolicyState {
+    audience_on: bool
+    mirror_presence: bool
+    has_manual: bool
+    has_activity: bool
+    suppressed: bool
+    presence_disabled: bool
+    pub_presence: bool
+    pub_td_mask: u8      // bit 0 = manual, bit 1 = activity
+    last_pres_out: u8    // 0 = None, 1 = Clear "", 2 = Manual, 3 = Activity leaked!
+    last_td_out: u8      // 0 = None, 1 = Clear, 2 = Active
+    emitted_pres_when_disabled: bool
+    emitted_active_when_suppressed: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum PubPolicyAct {
+    ToggleAudience
+    ToggleMirror
+    ToggleManual
+    ToggleActivity
+    ToggleSuppressed
+    DisablePresence
+    TickNow
+}
+
+@derive(Copy)
+priv struct PublishPolicyModel {
+    bug_leak_activity_to_presence: bool = false
+    bug_ignore_presence_disabled: bool = false
+    bug_publish_while_suppressed: bool = false
+}
+
+impl verify.Named<PubPolicyAct> for PublishPolicyModel {
+    fn action_name(_m: Self, a: PubPolicyAct) -> str {
+        match a {
+            .ToggleAudience => "toggle_audience"
+            .ToggleMirror => "toggle_mirror"
+            .ToggleManual => "toggle_manual"
+            .ToggleActivity => "toggle_activity"
+            .ToggleSuppressed => "toggle_suppressed"
+            .DisablePresence => "disable_presence"
+            .TickNow => "tick_now"
+        }
+    }
+}
+
+impl verify.Model<PubPolicyState, PubPolicyAct> for PublishPolicyModel {
+    fn init(_m: Self, mut out: Vec<PubPolicyState>) {
+        out.push(PubPolicyState {
+            audience_on: false,
+            mirror_presence: false,
+            has_manual: false,
+            has_activity: false,
+            suppressed: false,
+            presence_disabled: false,
+            pub_presence: false,
+            pub_td_mask: 0u8,
+            last_pres_out: 0u8,
+            last_td_out: 0u8,
+            emitted_pres_when_disabled: false,
+            emitted_active_when_suppressed: false,
+        })
+    }
+
+    fn actions(_m: Self, s: PubPolicyState, mut out: Vec<PubPolicyAct>) {
+        out.push(.ToggleAudience)
+        out.push(.ToggleMirror)
+        out.push(.ToggleManual)
+        out.push(.ToggleActivity)
+        out.push(.ToggleSuppressed)
+        if !s.presence_disabled {
+            out.push(.DisablePresence)
+        }
+        out.push(.TickNow)
+    }
+
+    fn step(m: Self, s: PubPolicyState, a: PubPolicyAct) -> Option<PubPolicyState> {
+        let next = s
+        next.last_pres_out = 0u8
+        next.last_td_out = 0u8
+        match a {
+            .ToggleAudience => { next.audience_on = !s.audience_on }
+            .ToggleMirror => { next.mirror_presence = !s.mirror_presence }
+            .ToggleManual => { next.has_manual = !s.has_manual }
+            .ToggleActivity => { next.has_activity = !s.has_activity }
+            .ToggleSuppressed => { next.suppressed = !s.suppressed }
+            .DisablePresence => {
+                next.presence_disabled = true
+                next.pub_presence = false
+            }
+            .TickNow => {
+                let eff_sup = s.suppressed && !m.bug_publish_while_suppressed
+                let eff_pdis = s.presence_disabled && !m.bug_ignore_presence_disabled
+
+                let want_pres_manual = !eff_pdis && !eff_sup && s.mirror_presence && s.has_manual
+                let want_pres_leak = m.bug_leak_activity_to_presence && !eff_pdis && !eff_sup && s.mirror_presence && !s.has_manual && s.has_activity
+                let want_pres = want_pres_manual || want_pres_leak
+
+                let want_td_mask: u8 = if eff_sup || !s.audience_on {
+                    0u8
+                } else {
+                    (if s.has_manual { 1u8 } else { 0u8 }) | (if s.has_activity { 2u8 } else { 0u8 })
+                }
+
+                let need_p_clr = !eff_pdis && s.pub_presence && !want_pres
+                let need_td_clr = s.pub_td_mask != 0u8 && want_td_mask == 0u8
+
+                if need_p_clr || need_td_clr {
+                    if need_p_clr {
+                        next.last_pres_out = 1u8
+                        next.pub_presence = false
+                        if s.presence_disabled { next.emitted_pres_when_disabled = true }
+                    }
+                    if need_td_clr {
+                        next.last_td_out = 1u8
+                        next.pub_td_mask = 0u8
+                    }
+                } else {
+                    let p_chg = !eff_pdis && (want_pres != s.pub_presence)
+                    let td_chg = want_td_mask != s.pub_td_mask
+                    if p_chg {
+                        next.last_pres_out = if want_pres_leak { 3u8 } else if want_pres_manual { 2u8 } else { 0u8 }
+                        next.pub_presence = want_pres
+                        if s.presence_disabled { next.emitted_pres_when_disabled = true }
+                        if s.suppressed && want_pres { next.emitted_active_when_suppressed = true }
+                    }
+                    if td_chg && want_td_mask != 0u8 {
+                        next.last_td_out = 2u8
+                        next.pub_td_mask = want_td_mask
+                        if s.suppressed { next.emitted_active_when_suppressed = true }
+                    }
+                }
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: PubPolicyState, mut broken: Vec<verify.FailureId>) {
+        if s.last_pres_out == 3u8 {
+            broken.push(verify.FailureId.invariant("no_activity_in_presence", .Custom("activity_leaked_to_presence")))
+        }
+        if s.emitted_pres_when_disabled {
+            broken.push(verify.FailureId.invariant("disabled_presence_fallback", .Custom("presence_sent_when_disabled")))
+        }
+        if s.emitted_active_when_suppressed {
+            broken.push(verify.FailureId.invariant("suppression_safety", .Custom("published_while_suppressed")))
+        }
+    }
+}
+
+priv struct PublishPolicySut {
+    st: StatusPublisherState = StatusPublisherState.new("DEV_MAIN")
+    audience_on: bool = false
+    mirror_presence: bool = false
+    has_manual: bool = false
+    has_activity: bool = false
+    suppressed: bool = false
+    last_pres_out: u8 = 0u8
+    last_td_out: u8 = 0u8
+    tick_ms: i64 = 1_800_000_000_000
+}
+
+impl verify.Sut<PubPolicyState, PubPolicyAct> for PublishPolicySut {
+    fn reset(mut sut: Self) {
+        sut.st = StatusPublisherState.new("DEV_MAIN")
+        sut.audience_on = false
+        sut.mirror_presence = false
+        sut.has_manual = false
+        sut.has_activity = false
+        sut.suppressed = false
+        sut.last_pres_out = 0u8
+        sut.last_td_out = 0u8
+        sut.tick_ms = 1_800_000_000_000
+    }
+
+    fn apply(mut sut: Self, a: PubPolicyAct) fails { verify.Refused } {
+        sut.last_pres_out = 0u8
+        sut.last_td_out = 0u8
+        match a {
+            .ToggleAudience => { sut.audience_on = !sut.audience_on }
+            .ToggleMirror => { sut.mirror_presence = !sut.mirror_presence }
+            .ToggleManual => { sut.has_manual = !sut.has_manual }
+            .ToggleActivity => { sut.has_activity = !sut.has_activity }
+            .ToggleSuppressed => { sut.suppressed = !sut.suppressed }
+            .DisablePresence => { sut.st.on_presence_disabled() }
+            .TickNow => {
+                // Keep time advancing gently (< 60s between ticks) and mark immediate to isolate policy from debounce
+                sut.tick_ms += 1_000i64
+                sut.st.mark_immediate()
+                let prefs = StatusPrefs {
+                    manual: if sut.has_manual { ManualStatus { emoji: "🎮", text: "Ready" } } else { ManualStatus {} },
+                    mirror_manual_to_presence: sut.mirror_presence,
+                    audience_mode: if sut.audience_on { .TrustedContacts } else { .Off },
+                    suppress_when_dnd_or_invisible: true,
+                }
+                let local = LocalActivityPrefs {
+                    enable_game_detection: true,
+                    enable_music_detection: false,
+                    share_activity_from_this_device: true,
+                }
+                let detected: Option<RichActivity> = if sut.has_activity {
+                    .Some(RichActivity { kind: .Playing, name: "Helldivers 2", source: "steam" })
+                } else {
+                    .None
+                }
+                let pres: Presence = if sut.suppressed { .Offline } else { .Online }
+                let dec = sut.st.tick(prefs, local, detected, pres, sut.suppressed, sut.tick_ms)
+                sut.last_pres_out = match dec.send_presence {
+                    .None => 0u8
+                    .Some(msg) => {
+                        if msg.is_empty() { 1u8 }
+                        else if msg.contains("Helldivers") { 3u8 }
+                        else { 2u8 }
+                    }
+                }
+                sut.last_td_out = match dec.send_to_device {
+                    .None => 0u8
+                    .Some(p) => if p.is_clear() { 1u8 } else { 2u8 }
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> PubPolicyState {
+        let td_mask: u8 = if !sut.st.published_to_device_active {
+            0u8
+        } else {
+            (if sut.st.published_manual.is_some() { 1u8 } else { 0u8 })
+                | (if sut.st.published_activity.is_some() { 2u8 } else { 0u8 })
+        }
+        PubPolicyState {
+            audience_on: sut.audience_on,
+            mirror_presence: sut.mirror_presence,
+            has_manual: sut.has_manual,
+            has_activity: sut.has_activity,
+            suppressed: sut.suppressed,
+            presence_disabled: sut.st.presence_disabled,
+            pub_presence: sut.st.published_presence_msg.is_some(),
+            pub_td_mask: td_mask,
+            last_pres_out: sut.last_pres_out,
+            last_td_out: sut.last_td_out,
+            emitted_pres_when_disabled: false,
+            emitted_active_when_suppressed: false,
+        }
+    }
+}
+
+test "formal proof (production conformance): PublishPolicy audience isolation, disabled-presence fallback & DND/Invisible suppression" {
+    let sp = verify.spec<PublishPolicyModel, PubPolicyState, PubPolicyAct>(PublishPolicyModel {})
+    let space = sp.explore(.{ name: "publish_policy_safety", deadlock: false, max_states: .Some(25_000u64) })
+    assert space.is_exhausted() && space.states_len() >= 128
+
+    let sut = PublishPolicySut {}
+    sp.conform(space, mut sut, .{ name: "publish_policy_conform" })
+
+    let m_leak = verify.spec<PublishPolicyModel, PubPolicyState, PubPolicyAct>(
+        PublishPolicyModel { bug_leak_activity_to_presence: true }
+    ).try_explore(.{ name: "pol_mut_leak" }).verdict
+    let m_dis = verify.spec<PublishPolicyModel, PubPolicyState, PubPolicyAct>(
+        PublishPolicyModel { bug_ignore_presence_disabled: true }
+    ).try_explore(.{ name: "pol_mut_dis" }).verdict
+    let m_sup = verify.spec<PublishPolicyModel, PubPolicyState, PubPolicyAct>(
+        PublishPolicyModel { bug_publish_while_suppressed: true }
+    ).try_explore(.{ name: "pol_mut_sup" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("leak_activity_to_presence", m_leak, op: .Some("no_activity_in_presence"), kind: .Some(.Custom("activity_leaked_to_presence"))),
+        verify.breaks("ignore_presence_disabled", m_dis, op: .Some("disabled_presence_fallback"), kind: .Some(.Custom("presence_sent_when_disabled"))),
+        verify.breaks("publish_while_suppressed", m_sup, op: .Some("suppression_safety"), kind: .Some(.Custom("published_while_suppressed"))),
+    ])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 3. Formal Conformance Proof: Publisher Scheduler
+//    5s debounce & coalescing, 60s heartbeat renewal, 429 rate-limit backoff,
+//    mobile suspend (zero wakeups/heartbeats), and monotonic outbound `seq`
+// ─────────────────────────────────────────────────────────────────────────────
+
+priv const SCHED_T0_MS: i64 = 1_800_000_000_000
+
+// Discrete time schedule covering every threshold:
+// 0 -> +0s, 1 -> +2s (mid-debounce), 2 -> +5s (debounce fires), 3 -> +10s (429 backoff ends), 4 -> +70s (60s heartbeat)
+priv fn sched_step_ms(step: u8) -> i64 {
+    match step {
+        0u8 => SCHED_T0_MS
+        1u8 => SCHED_T0_MS + 2_000i64
+        2u8 => SCHED_T0_MS + 5_000i64
+        3u8 => SCHED_T0_MS + 10_000i64
+        _ => SCHED_T0_MS + 70_000i64
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct PubSchedState {
+    step: u8
+    game: u8               // 0 = none, 1 = GameA, 2 = GameB
+    pub_game: u8           // 0 = none, 1 = GameA, 2 = GameB
+    pending_step: u8       // 0 = none, else (start_step + 1)
+    last_sent_step: u8     // 0 = never, else (sent_step + 1)
+    suspended: bool
+    backoff_until_step: u8 // 0 = none, 3 = backed off until step 3 (+10s)
+    seq: u8
+    last_emitted: u8       // 0 = noop, 1 = clear, 2 = active/heartbeat
+    has_wakeup: bool
+    violated_debounce: bool
+    violated_backoff: bool
+    violated_suspend: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum PubSchedAct {
+    SetGameA
+    SetGameB
+    ClearGame
+    Trigger429
+    ToggleSuspend
+    AdvanceTime
+    Tick
+}
+
+@derive(Copy)
+priv struct PublishSchedulerModel {
+    bug_skip_debounce: bool = false
+    bug_ignore_429_backoff: bool = false
+    bug_heartbeat_while_suspended: bool = false
+}
+
+impl verify.Named<PubSchedAct> for PublishSchedulerModel {
+    fn action_name(_m: Self, a: PubSchedAct) -> str {
+        match a {
+            .SetGameA => "set_game_a"
+            .SetGameB => "set_game_b"
+            .ClearGame => "clear_game"
+            .Trigger429 => "trigger_429"
+            .ToggleSuspend => "toggle_suspend"
+            .AdvanceTime => "advance_time"
+            .Tick => "tick"
+        }
+    }
+}
+
+impl verify.Model<PubSchedState, PubSchedAct> for PublishSchedulerModel {
+    fn init(_m: Self, mut out: Vec<PubSchedState>) {
+        out.push(PubSchedState {
+            step: 0u8,
+            game: 0u8,
+            pub_game: 0u8,
+            pending_step: 0u8,
+            last_sent_step: 0u8,
+            suspended: false,
+            backoff_until_step: 0u8,
+            seq: 0u8,
+            last_emitted: 0u8,
+            has_wakeup: false,
+            violated_debounce: false,
+            violated_backoff: false,
+            violated_suspend: false,
+        })
+    }
+
+    fn actions(_m: Self, s: PubSchedState, mut out: Vec<PubSchedAct>) {
+        if s.game != 1u8 { out.push(.SetGameA) }
+        if s.game != 2u8 { out.push(.SetGameB) }
+        if s.game != 0u8 { out.push(.ClearGame) }
+        if s.step == 2u8 && s.backoff_until_step == 0u8 { out.push(.Trigger429) }
+        out.push(.ToggleSuspend)
+        if s.step < 4u8 { out.push(.AdvanceTime) }
+        out.push(.Tick)
+    }
+
+    fn step(m: Self, s: PubSchedState, a: PubSchedAct) -> Option<PubSchedState> {
+        let next = s
+        next.last_emitted = 0u8
+        match a {
+            .SetGameA => { next.game = 1u8 }
+            .SetGameB => { next.game = 2u8 }
+            .ClearGame => { next.game = 0u8 }
+            .Trigger429 => { next.backoff_until_step = 3u8 }
+            .ToggleSuspend => {
+                next.suspended = !s.suspended
+                if next.suspended {
+                    next.pending_step = 0u8
+                }
+            }
+            .AdvanceTime => { next.step = s.step + 1u8 }
+            .Tick => {
+                let now_ms = sched_step_ms(s.step)
+                let in_backoff = s.backoff_until_step != 0u8 && s.step < s.backoff_until_step
+                if s.suspended {
+                    if m.bug_heartbeat_while_suspended && s.pub_game != 0u8 && s.last_sent_step != 0u8 {
+                        let sent_ms = sched_step_ms(s.last_sent_step - 1u8)
+                        if now_ms >= sent_ms + STATUS_HEARTBEAT_MS {
+                            next.violated_suspend = true
+                            next.seq = s.seq + 1u8
+                            next.last_sent_step = s.step + 1u8
+                            next.last_emitted = 2u8
+                        }
+                    }
+                    next.pending_step = 0u8
+                } else if in_backoff && !m.bug_ignore_429_backoff {
+                    // Strictly silent during 429 backoff
+                } else if s.pub_game != 0u8 && s.game == 0u8 {
+                    // Immediate clear
+                    if in_backoff { next.violated_backoff = true }
+                    next.seq = s.seq + 1u8
+                    next.pub_game = 0u8
+                    next.last_sent_step = s.step + 1u8
+                    next.pending_step = 0u8
+                    next.last_emitted = 1u8
+                } else if s.game != s.pub_game {
+                    // Debounced publish (5s)
+                    let ready = if m.bug_skip_debounce {
+                        true
+                    } else if s.pending_step != 0u8 {
+                        let start_ms = sched_step_ms(s.pending_step - 1u8)
+                        now_ms >= start_ms + STATUS_DEBOUNCE_MS
+                    } else {
+                        next.pending_step = s.step + 1u8
+                        false
+                    }
+                    if ready {
+                        if in_backoff { next.violated_backoff = true }
+                        let truly_ready = s.pending_step != 0u8 && now_ms >= sched_step_ms(s.pending_step - 1u8) + STATUS_DEBOUNCE_MS
+                        if !truly_ready { next.violated_debounce = true }
+                        next.seq = s.seq + 1u8
+                        next.pub_game = s.game
+                        next.last_sent_step = s.step + 1u8
+                        next.pending_step = 0u8
+                        next.last_emitted = 2u8
+                    }
+                } else {
+                    next.pending_step = 0u8
+                    if s.pub_game != 0u8 && s.last_sent_step != 0u8 {
+                        let sent_ms = sched_step_ms(s.last_sent_step - 1u8)
+                        if now_ms >= sent_ms + STATUS_HEARTBEAT_MS {
+                            if in_backoff { next.violated_backoff = true }
+                            next.seq = s.seq + 1u8
+                            next.last_sent_step = s.step + 1u8
+                            next.last_emitted = 2u8
+                        }
+                    }
+                }
+            }
+        }
+        next.has_wakeup = !next.suspended && (next.pending_step != 0u8 || next.pub_game != 0u8)
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: PubSchedState, mut broken: Vec<verify.FailureId>) {
+        if s.violated_debounce {
+            broken.push(verify.FailureId.invariant("debounce_5s", .Custom("emitted_before_debounce")))
+        }
+        if s.violated_backoff {
+            broken.push(verify.FailureId.invariant("backoff_429", .Custom("emitted_during_backoff")))
+        }
+        if s.violated_suspend || (s.suspended && s.has_wakeup) {
+            broken.push(verify.FailureId.invariant("suspend_silence", .Custom("heartbeat_or_wakeup_while_suspended")))
+        }
+    }
+}
+
+priv struct PublishSchedulerSut {
+    st: StatusPublisherState = StatusPublisherState.new("DEV_SCHED")
+    step: u8 = 0u8
+    game: u8 = 0u8
+    backoff_until_step: u8 = 0u8
+    last_emitted: u8 = 0u8
+    prev_seq: u64 = 0u64
+}
+
+priv fn step_of_ms_opt(ms_opt: Option<i64>) -> u8 {
+    let .Some(ms) = ms_opt else { return 0u8 }
+    if ms == sched_step_ms(0u8) { 1u8 }
+    else if ms == sched_step_ms(1u8) { 2u8 }
+    else if ms == sched_step_ms(2u8) { 3u8 }
+    else if ms == sched_step_ms(3u8) { 4u8 }
+    else if ms == sched_step_ms(4u8) { 5u8 }
+    else { 0u8 }
+}
+
+impl verify.Sut<PubSchedState, PubSchedAct> for PublishSchedulerSut {
+    fn reset(mut sut: Self) {
+        sut.st = StatusPublisherState.new("DEV_SCHED")
+        sut.step = 0u8
+        sut.game = 0u8
+        sut.backoff_until_step = 0u8
+        sut.last_emitted = 0u8
+        sut.prev_seq = 0u64
+    }
+
+    fn apply(mut sut: Self, a: PubSchedAct) fails { verify.Refused } {
+        sut.last_emitted = 0u8
+        match a {
+            .SetGameA => { sut.game = 1u8 }
+            .SetGameB => { sut.game = 2u8 }
+            .ClearGame => { sut.game = 0u8 }
+            .Trigger429 => {
+                // At step 2 (+5s), 429 with 5s retry_after backs off until +10s (step 3)
+                sut.st.on_rate_limited(sched_step_ms(sut.step), 5_000i64)
+                sut.backoff_until_step = 3u8
+            }
+            .ToggleSuspend => { sut.st.set_suspended(!sut.st.suspended) }
+            .AdvanceTime => { sut.step += 1u8 }
+            .Tick => {
+                let prefs = StatusPrefs {
+                    audience_mode: .TrustedContacts,
+                    mirror_manual_to_presence: false,
+                }
+                let local = LocalActivityPrefs {
+                    enable_game_detection: true,
+                    enable_music_detection: false,
+                    share_activity_from_this_device: true,
+                }
+                let det: Option<RichActivity> = match sut.game {
+                    1u8 => .Some(RichActivity { kind: .Playing, name: "GameA", source: "steam" })
+                    2u8 => .Some(RichActivity { kind: .Playing, name: "GameB", source: "steam" })
+                    _ => .None
+                }
+                let dec = sut.st.tick(prefs, local, det, .Online, false, sched_step_ms(sut.step))
+                assert dec.send_presence.is_none()
+                if dec.send_to_device is .Some(p) {
+                    // Strictly monotonic seq check on every real wire emission!
+                    assert p.seq > sut.prev_seq
+                    sut.prev_seq = p.seq
+                    sut.last_emitted = if p.is_clear() { 1u8 } else { 2u8 }
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> PubSchedState {
+        let pub_game: u8 = if !sut.st.published_to_device_active {
+            0u8
+        } else {
+            match sut.st.published_activity {
+                .Some(a) => if a.name == "GameA" { 1u8 } else if a.name == "GameB" { 2u8 } else { 0u8 }
+                .None => 0u8
+            }
+        }
+        let sent_step = if sut.st.last_to_device_sent_ms == 0i64 {
+            0u8
+        } else {
+            step_of_ms_opt(.Some(sut.st.last_to_device_sent_ms))
+        }
+        PubSchedState {
+            step: sut.step,
+            game: sut.game,
+            pub_game,
+            pending_step: step_of_ms_opt(sut.st.pending_since_ms),
+            last_sent_step: sent_step,
+            suspended: sut.st.suspended,
+            backoff_until_step: sut.backoff_until_step,
+            seq: sut.st.seq.to_u8(),
+            last_emitted: sut.last_emitted,
+            has_wakeup: sut.st.next_wakeup_ms().is_some(),
+            violated_debounce: false,
+            violated_backoff: false,
+            violated_suspend: false,
+        }
+    }
+}
+
+test "formal proof (production conformance): StatusPublisherState 5s debounce, 60s heartbeat, 429 backoff, mobile suspend & monotonic seq" {
+    let sp = verify.spec<PublishSchedulerModel, PubSchedState, PubSchedAct>(PublishSchedulerModel {})
+    let space = sp.explore(.{ name: "publish_scheduler_safety", deadlock: false, max_states: .Some(25_000u64) })
+    assert space.is_exhausted() && space.states_len() >= 100
+
+    let sut = PublishSchedulerSut {}
+    sp.conform(space, mut sut, .{ name: "publish_scheduler_conform" })
+
+    let m_deb = verify.spec<PublishSchedulerModel, PubSchedState, PubSchedAct>(
+        PublishSchedulerModel { bug_skip_debounce: true }
+    ).try_explore(.{ name: "sched_mut_deb" }).verdict
+    let m_429 = verify.spec<PublishSchedulerModel, PubSchedState, PubSchedAct>(
+        PublishSchedulerModel { bug_ignore_429_backoff: true }
+    ).try_explore(.{ name: "sched_mut_429" }).verdict
+    let m_sus = verify.spec<PublishSchedulerModel, PubSchedState, PubSchedAct>(
+        PublishSchedulerModel { bug_heartbeat_while_suspended: true }
+    ).try_explore(.{ name: "sched_mut_suspend" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("skip_debounce", m_deb, op: .Some("debounce_5s"), kind: .Some(.Custom("emitted_before_debounce"))),
+        verify.breaks("ignore_429_backoff", m_429, op: .Some("backoff_429"), kind: .Some(.Custom("emitted_during_backoff"))),
+        verify.breaks("heartbeat_while_suspended", m_sus, op: .Some("suspend_silence"), kind: .Some(.Custom("heartbeat_or_wakeup_while_suspended"))),
+    ])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4. Property Proofs: Bounded Audience Resolution, Sanitization,
+//    Anti-Tracking-Pixel Asset Validation, JSON Codecs & Two-Step Consent
+// ─────────────────────────────────────────────────────────────────────────────
+
+test "formal proof: resolve_bounded_audience & cap_audience_devices determinism, isolation, membership & strict bounds" {
+    verify.property(.{ name: "bounded_audience_invariants", seed: 402601, trials: 180 }) { mut t =>
+        let own = "@me:x"
+        let mode: StatusAudienceMode = match t.pick(3) {
+            0 => .Off
+            1 => .TrustedContacts
+            _ => .SelectedScopes
+        }
+        let max_u = match t.pick(5) {
+            0 => 0u64
+            1 => 3u64
+            2 => 16u64
+            3 => STATUS_MAX_AUDIENCE_USERS
+            _ => 999u64
+        }
+        let presence: Presence = match t.pick(3) {
+            0 => .Online
+            1 => .Unavailable
+            _ => .Offline
+        }
+        let dnd = t.bool()
+        let suppress_cfg = t.bool()
+
+        let sp0_allowed = t.bool()
+        let dm0_allowed = t.bool()
+        let explicit_u = t.bool()
+
+        let prefs = StatusPrefs {
+            audience_mode: mode,
+            allowed_space_ids: if sp0_allowed { ["!sp0:x"] } else { [] },
+            allowed_dm_room_ids: if dm0_allowed { ["!dm0:x", "!ch_unselected:x"] } else { [] },
+            allowed_user_ids: if explicit_u { ["@explicit:x", own.clone(), "  "] } else { [] },
+            suppress_when_dnd_or_invisible: suppress_cfg,
+            max_audience_users: max_u,
+        }
+
+        let spaces: Vec<SpaceSummary> = [
+            SpaceSummary { space_id: "!sp0:x", name: "Squad", initials: "SQ", child_room_ids: ["!ch0:x"] },
+            SpaceSummary { space_id: "!sp_other:x", name: "Public", initials: "PB", child_room_ids: ["!ch_pub:x"] },
+        ]
+        let rooms: Vec<RoomSummary> = [
+            RoomSummary { room_id: "!sp0:x", name: "Squad", kind: .Space },
+            RoomSummary { room_id: "!ch0:x", name: "voice", kind: .Channel, parent_space_id: .Some("!sp0:x") },
+            RoomSummary { room_id: "!dm0:x", name: "Bob", kind: .DirectMessage },
+            RoomSummary { room_id: "!ch_pub:x", name: "huge-public", kind: .Channel, parent_space_id: .Some("!sp_other:x") },
+            RoomSummary { room_id: "!ch_unselected:x", name: "not-a-dm", kind: .Channel },
+        ]
+
+        let members: Map<str, Vec<RoomMember>> = Map.new()
+        let ch0_m: Vec<RoomMember> = [
+            RoomMember { user_id: own.clone(), display_name: "Me", membership: .Join },
+            RoomMember { user_id: "@sp_joined:x", display_name: "Joined", membership: .Join },
+            RoomMember { user_id: "@sp_left:x", display_name: "Left", membership: .Leave },
+            RoomMember { user_id: "@sp_banned:x", display_name: "Banned", membership: .Ban },
+            RoomMember { user_id: "@sp_invited:x", display_name: "Invited", membership: .Invite },
+        ]
+        // Inject > 64 users into huge public space + optionally many into ch0 to stress the hard cap!
+        let extra_n = t.uint_span(0u64, 80u64)
+        for i in 0u64..extra_n {
+            ch0_m.push(RoomMember { user_id: "@u_${i}:x", display_name: "U", membership: .Join })
+        }
+        members.insert("!ch0:x", move ch0_m)
+        members.insert("!dm0:x", [
+            RoomMember { user_id: own.clone(), display_name: "Me", membership: .Join },
+            RoomMember { user_id: "@dm_peer:x", display_name: "Bob", membership: .Join },
+        ])
+        members.insert("!ch_pub:x", [
+            RoomMember { user_id: "@stranger_public:x", display_name: "Stranger", membership: .Join },
+        ])
+        members.insert("!ch_unselected:x", [
+            RoomMember { user_id: "@non_dm_leak:x", display_name: "Leak", membership: .Join },
+        ])
+
+        let trusted: Set<str> = Set.new()
+        let _ = trusted.insert("@trusted1:x")
+        let _ = trusted.insert("@trusted2:x")
+        let _ = trusted.insert(own.clone())
+
+        let aud = resolve_bounded_audience(
+            prefs.clone(),
+            own,
+            rooms.view_of(),
+            spaces.view_of(),
+            members,
+            trusted,
+            presence,
+            dnd,
+        )
+
+        // 1. Off mode or suppressed ALWAYS produces empty audience
+        let suppressed = is_status_suppressed(prefs, presence, dnd)
+        if mode is .Off || suppressed {
+            if !aud.is_empty() { return false }
+        }
+
+        // 2. Hard bound: <= min(max_u, STATUS_MAX_AUDIENCE_USERS)
+        let want_cap = std.num.min(max_u, STATUS_MAX_AUDIENCE_USERS)
+        if aud.len() > want_cap { return false }
+
+        // 3. Sorted, deduplicated, non-empty, never contains own_user_id or departed/public users
+        for i in 0u64..aud.len() {
+            let u = aud[i]
+            if u.is_empty() || u == own { return false }
+            if u == "@sp_left:x" || u == "@sp_banned:x" || u == "@sp_invited:x" { return false }
+            if u == "@stranger_public:x" || u == "@non_dm_leak:x" { return false }
+            if mode is .TrustedContacts && u != "@trusted1:x" && u != "@trusted2:x" { return false }
+            if i > 0u64 && !(aud[i - 1u64] < u) { return false }
+        }
+
+        // 4. Device capping strictly respects STATUS_MAX_AUDIENCE_DEVICES and excludes blacklisted devices
+        let devs: Vec<DeviceInfo> = [
+            DeviceInfo { user_id: "@trusted1:x", device_id: "D_OK", curve25519_key: "k", ed25519_key: "e", blacklisted: false },
+            DeviceInfo { user_id: "@trusted1:x", device_id: "D_BLK", curve25519_key: "k", ed25519_key: "e", blacklisted: true },
+            DeviceInfo { user_id: "@stranger_public:x", device_id: "D_STR", curve25519_key: "k", ed25519_key: "e", blacklisted: false },
+        ]
+        let capped = cap_audience_devices(aud.view_of(), devs.view_of())
+        if capped.len() > STATUS_MAX_AUDIENCE_DEVICES { return false }
+        for pair in capped {
+            if pair.1 == "D_BLK" || pair.0 == "@stranger_public:x" { return false }
+        }
+        true
+    }
+}
+
+priv fn draw_untrusted_asset(mut t: std.Tape) -> str {
+    match t.pick(12) {
+        0 => ""
+        1 => "game_helldivers"
+        2 => "music-cover_01"
+        3 => "http://tracker.evil/pixel.png"
+        4 => "https://cdn.evil.com/ip?u=1"
+        5 => "/etc/passwd"
+        6 => "C:\\Games\\secret.exe"
+        7 => "foo--bar"
+        8 => "../escape"
+        9 => "UPPERCASE_KEY"
+        10 => "space in key"
+        _ => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" // 49 chars > 48
+    }
+}
+
+priv fn draw_dirty_text(mut t: std.Tape) -> str {
+    match t.pick(9) {
+        0 => ""
+        1 => "   "
+        2 => "Ready\tfor\n\ra   squad"
+        3 => "Hello\u{0000}\u{001b}[31mWorld\u{007f}"
+        4 => "BiDi\u{202e}spoof\u{2066}text"
+        5 => "Helldivers 2"
+        6 => "🎮🚀🔥✨"
+        7 => "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        _ => "In mission — Squad of 4"
+    }
+}
+
+test "formal proof: sanitization idempotence, anti-tracking-pixel asset keys, JSON codecs & local-pref isolation" {
+    verify.property(.{ name: "status_sanitize_and_codecs", seed: 402602, trials: 200 }) { mut t =>
+        let raw_manual = ManualStatus {
+            emoji: draw_dirty_text(mut t),
+            text: draw_dirty_text(mut t),
+            expires_at: match t.pick(3) { 0 => .None, 1 => .Some(-50i64), _ => .Some(1_800_003_600_000i64) },
+            clear_on_offline: t.bool(),
+        }
+        let sm1 = sanitize_manual_status(raw_manual)
+        let sm2 = sanitize_manual_status(sm1)
+        if sm1 != sm2 { return false }
+        if utf8_char_count(sm1.emoji) > STATUS_MAX_EMOJI_LEN || sm1.emoji.len() > STATUS_MAX_EMOJI_LEN * 4u64 { return false }
+        if utf8_char_count(sm1.text) > STATUS_MAX_TEXT_LEN || sm1.text.len() > STATUS_MAX_TEXT_LEN * 4u64 { return false }
+
+        let kind: ActivityKind = match t.pick(5) {
+            0 => .Playing
+            1 => .Listening
+            2 => .Watching
+            3 => .Competing
+            _ => .Custom
+        }
+        let raw_asset = draw_untrusted_asset(mut t)
+        let raw_act = RichActivity {
+            kind,
+            name: draw_dirty_text(mut t),
+            details: draw_dirty_text(mut t),
+            state: draw_dirty_text(mut t),
+            started_at: if t.bool() { .Some(1_800_000_000_000i64) } else { .None },
+            ends_at: match t.pick(3) { 0 => .None, 1 => .Some(1_799_000_000_000i64), _ => .Some(1_800_000_300_000i64) },
+            large_asset: raw_asset.clone(),
+            source: draw_untrusted_asset(mut t),
+        }
+        let sa_opt = sanitize_rich_activity(raw_act)
+        if sa_opt is .Some(sa) {
+            if sa.name.is_empty() { return false }
+            if utf8_char_count(sa.name) > STATUS_MAX_FIELD_LEN || sa.name.len() > STATUS_MAX_FIELD_LEN * 4u64 { return false }
+            if utf8_char_count(sa.details) > STATUS_MAX_FIELD_LEN || sa.details.len() > STATUS_MAX_FIELD_LEN * 4u64 { return false }
+            if utf8_char_count(sa.state) > STATUS_MAX_FIELD_LEN || sa.state.len() > STATUS_MAX_FIELD_LEN * 4u64 { return false }
+            if !sa.large_asset.is_empty() && !is_valid_asset_key(sa.large_asset) { return false }
+            // Dangerous URLs, paths, and `--` can NEVER survive sanitization
+            if sa.large_asset.contains("http") || sa.large_asset.contains("/") || sa.large_asset.contains("\\") || sa.large_asset.contains("--") {
+                return false
+            }
+            if sanitize_rich_activity(sa) != .Some(sa.clone()) { return false }
+        }
+
+        // StatusPayload wire round-trip
+        let payload = StatusPayload {
+            version: STATUS_SCHEMA_VERSION,
+            device_id: "DEV_01",
+            seq: t.uint_span(1u64, 500u64),
+            updated_at: 1_800_000_000_000i64,
+            expires_at: 1_800_000_180_000i64,
+            manual: if sm1.is_empty() { .None } else { .Some(sm1.clone()) },
+            activity: sa_opt.clone(),
+        }
+        let wire = encode_status_payload(payload)
+        let .Some(dec_p) = decode_status_payload(wire) else { return false }
+        if dec_p != payload { return false }
+
+        // StatusPrefs wire round-trip + strict exclusion of device-local provider keys
+        let prefs = StatusPrefs {
+            version: STATUS_SCHEMA_VERSION,
+            manual: sm1,
+            mirror_manual_to_presence: t.bool(),
+            audience_mode: match t.pick(3) { 0 => .Off, 1 => .TrustedContacts, _ => .SelectedScopes },
+            allowed_space_ids: ["!sp1:x", " !sp1:x ", ""],
+            allowed_dm_room_ids: ["!dm1:x"],
+            allowed_user_ids: ["@bob:x"],
+            suppress_when_dnd_or_invisible: t.bool(),
+            max_audience_users: t.uint_span(0u64, 200u64),
+        }
+        let prefs_json = encode_status_prefs(prefs)
+        if prefs_json.contains("enable_game_detection")
+            || prefs_json.contains("enable_music_detection")
+            || prefs_json.contains("share_activity_from_this_device")
+        {
+            return false
+        }
+        let dec_prefs = decode_status_prefs(prefs_json)
+        if dec_prefs != prefs.normalized() { return false }
+        if decode_status_prefs(encode_status_prefs(dec_prefs)) != dec_prefs { return false }
+
+        // LocalActivityPrefs round-trip
+        let local = LocalActivityPrefs {
+            enable_game_detection: t.bool(),
+            enable_music_detection: t.bool(),
+            share_activity_from_this_device: t.bool(),
+        }
+        if decode_local_activity_prefs(encode_local_activity_prefs(local)) != local { return false }
+        true
+    }
+}
+
+test "formal proof: two-step consent, off-by-default & exact Issue #2 RFC wire schema vector" {
+    // 1. Default structs MUST be strictly off by default
+    let def_prefs = StatusPrefs {}
+    let def_local = LocalActivityPrefs {}
+    assert def_prefs.audience_mode is .Off
+    assert !def_prefs.mirror_manual_to_presence
+    assert def_prefs.suppress_when_dnd_or_invisible
+    assert !def_local.enable_game_detection
+    assert !def_local.enable_music_detection
+    assert !def_local.share_activity_from_this_device
+
+    // Empty / invalid / unknown JSON fails closed to all-off defaults
+    assert decode_status_prefs("{}") == def_prefs
+    assert decode_status_prefs("not-json") == def_prefs
+    assert decode_status_prefs("{\"audience_mode\":\"everyone_global\",\"max_audience_users\":99999}").audience_mode is .Off
+    assert decode_status_prefs("{\"max_audience_users\":99999}").max_audience_users == STATUS_MAX_AUDIENCE_USERS
+    assert decode_local_activity_prefs("{}") == def_local
+    assert decode_local_activity_prefs("not-json") == def_local
+
+    // 2. Exact Issue #2 Section 2 JSON payload parses cleanly
+    let rfc_json = """
+{
+  "version": 1,
+  "device_id": "DEVICE_ID",
+  "seq": 42,
+  "updated_at": 1800000000000,
+  "expires_at": 1800000180000,
+  "manual": {
+    "emoji": "🎮",
+    "text": "Ready for a squad",
+    "expires_at": 1800003600000,
+    "clear_on_offline": false
+  },
+  "activity": {
+    "kind": "playing",
+    "name": "Helldivers 2",
+    "details": "In mission",
+    "state": "Squad of 4",
+    "started_at": 1800000000000,
+    "ends_at": null,
+    "assets": { "large": "game_helldivers" },
+    "source": "nsworkspace"
+  }
+}
+"""
+    let .Some(rfc) = decode_status_payload(rfc_json) else { assert false; return }
+    assert rfc.version == 1u64
+    assert rfc.device_id == "DEVICE_ID"
+    assert rfc.seq == 42u64
+    assert rfc.updated_at == 1_800_000_000_000i64
+    assert rfc.expires_at == 1_800_000_180_000i64
+    let .Some(rfc_m) = rfc.manual else { assert false; return }
+    assert rfc_m.emoji == "🎮" && rfc_m.text == "Ready for a squad"
+    let .Some(rfc_a) = rfc.activity else { assert false; return }
+    assert rfc_a.kind is .Playing
+    assert rfc_a.name == "Helldivers 2"
+    assert rfc_a.details == "In mission"
+    assert rfc_a.state == "Squad of 4"
+    assert rfc_a.large_asset == "game_helldivers"
+    assert rfc_a.source == "nsworkspace"
+    assert decode_status_payload(encode_status_payload(rfc)) == .Some(rfc)
+
+    // 3. Two-step consent & live preview property
+    verify.property(.{ name: "two_step_consent_preview", seed: 402603, trials: 140 }) { mut t =>
+        let aud: StatusAudienceMode = match t.pick(3) { 0 => .Off, 1 => .TrustedContacts, _ => .SelectedScopes }
+        let mirror = t.bool()
+        let game_on = t.bool()
+        let music_on = t.bool()
+        let share_dev = t.bool()
+        let pres: Presence = match t.pick(3) { 0 => .Online, 1 => .Unavailable, _ => .Offline }
+        let dnd = t.bool()
+        let sup_cfg = t.bool()
+        let act_kind: ActivityKind = if t.bool() { .Playing } else { .Listening }
+
+        let prefs = StatusPrefs {
+            manual: ManualStatus { emoji: "☕", text: "Brewing", clear_on_offline: true },
+            mirror_manual_to_presence: mirror,
+            audience_mode: aud,
+            suppress_when_dnd_or_invisible: sup_cfg,
+        }
+        let local = LocalActivityPrefs {
+            enable_game_detection: game_on,
+            enable_music_detection: music_on,
+            share_activity_from_this_device: share_dev,
+        }
+        let det: Option<RichActivity> = .Some(RichActivity {
+            kind: act_kind,
+            name: "Secret Game",
+            large_asset: "https://evil.example/track.gif",
+        })
+        let prev = preview_effective_status(prefs, local, det, pres, dnd, 1_800_000_000_000i64)
+        let suppressed = is_status_suppressed(prefs, pres, dnd)
+
+        if suppressed {
+            if !prev.is_empty() { return false }
+        }
+        let provider_ok = match act_kind { .Playing => game_on, _ => music_on }
+        let expect_act = !suppressed && !(aud is .Off) && share_dev && provider_ok
+        if prev.has_activity() != expect_act { return false }
+        if prev.activity is .Some(pa) {
+            // Tracking pixel URL must be scrubbed in live preview too!
+            if !pa.large_asset.is_empty() { return false }
+        }
+        let expect_manual = !suppressed && (mirror || !(aud is .Off))
+        if prev.has_manual() != expect_manual { return false }
+
+        // Public presence helper NEVER contains activity and respects mirror_manual_to_presence
+        let pub_msg = format_public_presence_status_msg(prefs, 1_800_000_000_000i64, pres, dnd)
+        if pub_msg is .Some(msg) {
+            if !mirror || suppressed || msg.contains("Secret Game") { return false }
+        } else if mirror && !suppressed {
+            return false
+        }
+
+        // clear_on_offline clears manual status only on .Offline
+        let after_off = apply_clear_on_offline(prefs, pres)
+        if pres is .Offline && !after_off.manual.is_empty() { return false }
+        if !(pres is .Offline) && after_off.manual.is_empty() { return false }
+        true
+    }
+
+    // 4. Regression tests: unilateral m.space.parent spoofing, unjoined room rejection,
+    //    Unicode 128-char limit, channel-isolated 429 backoff, failed-clear retry & audience-shrink immediate emit.
+    let spoof_prefs = StatusPrefs {
+        audience_mode: .SelectedScopes,
+        allowed_space_ids: ["!sp0:x"],
+    }
+    let spoof_spaces: Vec<SpaceSummary> = [
+        SpaceSummary { space_id: "!sp0:x", name: "Squad", initials: "SQ", child_room_ids: ["!ch_auth:x"] },
+    ]
+    let spoof_rooms: Vec<RoomSummary> = [
+        RoomSummary { room_id: "!sp0:x", name: "Squad", kind: .Space },
+        RoomSummary { room_id: "!ch_auth:x", name: "legit", kind: .Channel, parent_space_id: .Some("!sp0:x") },
+        // Rogue room unilaterally claiming parent_space_id == "!sp0:x", NOT listed in !sp0:x child_room_ids!
+        RoomSummary { room_id: "!ch_spoof:x", name: "spoof", kind: .Channel, parent_space_id: .Some("!sp0:x") },
+        // Unjoined room (own_user_id not in members_by_room with Membership.Join)
+        RoomSummary { room_id: "!ch_unjoined:x", name: "unjoined", kind: .Channel, parent_space_id: .Some("!sp0:x") },
+    ]
+    let spoof_members: Map<str, Vec<RoomMember>> = Map.new()
+    spoof_members.insert("!sp0:x", [
+        RoomMember { user_id: "@me:x", display_name: "Me", membership: .Join },
+    ])
+    spoof_members.insert("!ch_auth:x", [
+        RoomMember { user_id: "@me:x", display_name: "Me", membership: .Join },
+        RoomMember { user_id: "@legit:x", display_name: "Legit", membership: .Join },
+    ])
+    spoof_members.insert("!ch_spoof:x", [
+        RoomMember { user_id: "@me:x", display_name: "Me", membership: .Join },
+        RoomMember { user_id: "@attacker:x", display_name: "Attacker", membership: .Join },
+    ])
+    spoof_members.insert("!ch_unjoined:x", [
+        RoomMember { user_id: "@me:x", display_name: "Me", membership: .Invite },
+        RoomMember { user_id: "@inviter:x", display_name: "Inviter", membership: .Join },
+    ])
+    let spoof_aud = resolve_bounded_audience(
+        spoof_prefs,
+        "@me:x",
+        spoof_rooms.view_of(),
+        spoof_spaces.view_of(),
+        spoof_members,
+        Set.new(),
+        .Online,
+        false,
+    )
+    assert spoof_aud == ["@legit:x"]
+
+    // 128 multi-byte Unicode characters (each 3 bytes in UTF-8) are NOT truncated prematurely!
+    let cjk_128 = ""
+    for _ in 0u64..128u64 { cjk_128.push("漢") }
+    let cjk_130 = "${cjk_128}漢漢"
+    let clean_cjk = sanitize_manual_status(ManualStatus { emoji: "🎮", text: cjk_130 })
+    assert utf8_char_count(clean_cjk.text) == 128u64
+    assert clean_cjk.text == cjk_128
+
+    // Channel-isolated 429 backoff + failed-clear retry + audience-shrink immediate emit without content change:
+    let pst = StatusPublisherState.new("DEV_ISO")
+    let p_both = StatusPrefs {
+        manual: ManualStatus { emoji: "☕", text: "Working" },
+        mirror_manual_to_presence: true,
+        audience_mode: .TrustedContacts,
+    }
+    let t0 = 1_800_000_000_000i64
+    pst.mark_immediate()
+    let d1 = pst.tick(p_both, LocalActivityPrefs {}, .None, .Online, false, t0)
+    assert d1.send_presence.is_some() && d1.send_to_device.is_some()
+    pst.on_presence_success()
+    pst.on_to_device_success()
+
+    // Audience shrink with UNCHANGED content fires immediately on mark_audience_changed()!
+    pst.mark_audience_changed()
+    let d_shrink = pst.tick(p_both, LocalActivityPrefs {}, .None, .Online, false, t0 + 1_000i64)
+    assert d_shrink.send_to_device.is_some()
+    assert d_shrink.send_presence.is_none()
+    pst.on_to_device_success()
+
+    // Rate-limit to_device while clearing -> failed clear retries automatically after backoff,
+    // AND presence success does NOT erase to_device backoff!
+    let p_off = StatusPrefs {
+        manual: ManualStatus {},
+        mirror_manual_to_presence: true,
+        audience_mode: .Off,
+    }
+    let d_clr = pst.tick(p_off, LocalActivityPrefs {}, .None, .Online, false, t0 + 2_000i64)
+    assert d_clr.is_clear && d_clr.send_presence == .Some("") && d_clr.send_to_device.is_some()
+    pst.on_presence_success()
+    pst.on_to_device_rate_limited(t0 + 2_000i64, 10_000i64)
+    pst.on_to_device_failed(true)
+    // Calling on_presence_success() MUST NOT erase to_device_backoff_until_ms!
+    pst.on_presence_success()
+    assert pst.to_device_backoff_until_ms >= t0 + 12_000i64
+    // During backoff: silent
+    let d_wait = pst.tick(p_off, LocalActivityPrefs {}, .None, .Online, false, t0 + 5_000i64)
+    assert d_wait.send_to_device.is_none()
+    // After backoff expires: pending clear retries automatically!
+    let d_retry = pst.tick(p_off, LocalActivityPrefs {}, .None, .Online, false, t0 + 13_000i64)
+    assert d_retry.is_clear && d_retry.send_to_device.is_some()
+
+    // Failed presence replacement preserves prior server-published message so disabling mirror or enabling
+    // DND during backoff still emits a revocation clear `""` once backoff passes!
+    let pr_st = StatusPublisherState.new("DEV_PR")
+    let p_old = StatusPrefs {
+        manual: ManualStatus { emoji: "☕", text: "Old public status" },
+        mirror_manual_to_presence: true,
+        audience_mode: .Off,
+    }
+    pr_st.mark_immediate()
+    let dp1 = pr_st.tick(p_old, LocalActivityPrefs {}, .None, .Online, false, t0)
+    assert dp1.send_presence == .Some("☕ Old public status")
+    pr_st.on_presence_success()
+    let p_new = StatusPrefs {
+        manual: ManualStatus { emoji: "🚀", text: "New public status" },
+        mirror_manual_to_presence: true,
+        audience_mode: .Off,
+    }
+    pr_st.mark_immediate()
+    let dp2 = pr_st.tick(p_new, LocalActivityPrefs {}, .None, .Online, false, t0 + 1_000i64)
+    assert dp2.send_presence == .Some("🚀 New public status")
+    // Replacement fails with 429!
+    pr_st.on_presence_rate_limited(t0 + 1_000i64, 10_000i64)
+    pr_st.on_presence_failed(false)
+    // Now user enables DND (or turns mirroring off) during backoff -> MUST still emit clear `""` after backoff!
+    let dp_wait = pr_st.tick(p_new, LocalActivityPrefs {}, .None, .Online, true, t0 + 4_000i64)
+    assert dp_wait.send_presence.is_none()
+    let dp_clr = pr_st.tick(p_new, LocalActivityPrefs {}, .None, .Online, true, t0 + 12_000i64)
+    assert dp_clr.is_clear && dp_clr.send_presence == .Some("")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 5. Zero-Allocation Idle Check & Pure-CPU Microbenchmarks
+// ─────────────────────────────────────────────────────────────────────────────
+
+@budget(max_heap_allocs: 0)
+priv fn run_idle_tick_zero_alloc(
+    mut st: StatusPublisherState,
+    prefs: StatusPrefs,
+    local: LocalActivityPrefs,
+    now_ms: i64,
+) -> bool {
+    let dec = st.tick(prefs, local, .None, .Online, false, now_ms)
+    dec.is_noop() && st.next_wakeup_ms().is_none()
+}
+
+test "zero-allocation proof: idle tick with disabled providers allocates 0 heap bytes and schedules 0 wakeups" {
+    let st = StatusPublisherState.new("DEV_IDLE")
+    let prefs = StatusPrefs {}
+    let local = LocalActivityPrefs {}
+    for i in 0i64..64i64 {
+        assert run_idle_tick_zero_alloc(mut st, prefs, local, 1_800_000_000_000i64 + i * 1_000i64)
+    }
+}
+
+pub fn bench_status_idle_tick(mut b: std.perf.Bencher) -> u64 {
+    let st = StatusPublisherState.new("DEV_IDLE")
+    let prefs = StatusPrefs {}
+    let local = LocalActivityPrefs {}
+    let now_ms: i64 = 1_800_000_000_000i64
+    let acc: u64 = 0u64
+    while b.step() {
+        now_ms += 1_000i64
+        let dec = st.tick(prefs, local, .None, .Online, false, now_ms)
+        if dec.is_noop() && st.next_wakeup_ms().is_none() {
+            acc = acc.wrapping_add(1u64)
+        }
+    }
+    acc
+}
+
+pub fn bench_status_arbitrate_and_encode(mut b: std.perf.Bencher) -> u64 {
+    let reg = PeerStatusRegistry.new()
+    let now_ms: i64 = 1_800_000_000_000i64
+    let seq: u64 = 0u64
+    let acc: u64 = 0u64
+    while b.step() {
+        seq += 1u64
+        now_ms += 500i64
+        let p_game = StatusPayload {
+            version: STATUS_SCHEMA_VERSION,
+            device_id: "DESKTOP_01",
+            seq,
+            updated_at: now_ms,
+            expires_at: now_ms + STATUS_REMOTE_TTL_MS,
+            manual: .Some(ManualStatus {
+                emoji: "🎮",
+                text: "Ready for a squad",
+                expires_at: .Some(now_ms + 3_600_000i64),
+                clear_on_offline: false,
+            }),
+            activity: .Some(RichActivity {
+                kind: .Playing,
+                name: "Helldivers 2",
+                details: "In mission",
+                state: "Squad of 4",
+                started_at: .Some(now_ms - 60_000i64),
+                ends_at: .None,
+                large_asset: "game_helldivers",
+                source: "nsworkspace",
+            }),
+        }
+        let p_music = StatusPayload {
+            version: STATUS_SCHEMA_VERSION,
+            device_id: "IPHONE_01",
+            seq,
+            updated_at: now_ms + 10i64,
+            expires_at: now_ms + STATUS_REMOTE_TTL_MS,
+            manual: .None,
+            activity: .Some(RichActivity {
+                kind: .Listening,
+                name: "Synthwave Radio",
+                details: "Night Drive",
+                state: "FM-84",
+                started_at: .Some(now_ms - 30_000i64),
+                ends_at: .Some(now_ms + 180_000i64),
+                large_asset: "music_synthwave",
+                source: "musickit",
+            }),
+        }
+        let wire_g = encode_status_payload(p_game)
+        let wire_m = encode_status_payload(p_music)
+        if decode_status_payload(wire_g) is .Some(dg) {
+            let _ = reg.ingest("@alice:x", dg, true, now_ms)
+        }
+        if decode_status_payload(wire_m) is .Some(dm) {
+            let _ = reg.ingest("@alice:x", dm, true, now_ms)
+        }
+        if reg.resolve_user("@alice:x", now_ms) is .Some(res) {
+            acc = acc.wrapping_add(res.primary_line().len()).wrapping_add(res.secondary_line().len())
+        }
+    }
+    acc
+}

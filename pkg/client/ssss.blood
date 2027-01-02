@@ -1,0 +1,791 @@
+namespace plasma.client
+
+/// Local SQLite sealed secret key storing the unlocked SSSS keyring under OS Keychain/Keyring `master_key`.
+pub const SSSS_LOCAL_KEYRING_SECRET: str = "dev.plasmahq.ssss_keyring"
+/// Matrix `m.secret.request` / `m.secret.send` secret name for sharing the unlocked default SSSS key
+/// strictly between mutually verified devices of the same Matrix user.
+pub const SECRET_SSSS_DEFAULT_KEY: str = "dev.plasmahq.ssss.default_key"
+/// Account-data prefix for arbitrary Plasma application secrets migrated on SSSS key rotation.
+pub const SSSS_PLASMA_SECRET_PREFIX: str = "dev.plasmahq.secret."
+
+/// In-memory SSSS unlock session holding the active default key ID and unlocked 32-byte SSSS keys
+/// (including historical non-default key IDs when available). Wiped in-place on explicit lock or logout.
+pub struct SsssSession {
+    pub default_key_id: str = ""
+    pub keys: Map<str, [u8; 32]> = Map.new()
+}
+
+pub fn SsssSession.is_unlocked(s: SsssSession) -> bool {
+    !s.default_key_id.is_empty() && s.keys.contains(s.default_key_id)
+}
+
+pub fn SsssSession.default_key(s: SsssSession) -> Option<[u8; 32]> {
+    if s.default_key_id.is_empty() { return .None }
+    s.keys.get_cloned(s.default_key_id)
+}
+
+/// Zeroizes every unlocked 32-byte SSSS key IN PLACE in the map's backing storage before clearing.
+pub fn SsssSession.wipe(mut s: SsssSession) {
+    let vals = s.keys.values_view_mut()
+    for i in 0u64..vals.len {
+        std.mem.volatile_zero(mut vals[i])
+    }
+    s.keys.clear()
+    s.default_key_id = ""
+}
+
+priv fn ssss_encrypted_account_data(key_id: str, sec: plasma.crypto.SsssSecret) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("encrypted")
+    w.begin_object()
+    w.key(key_id)
+    w.begin_object()
+    w.field_str("iv", sec.iv)
+    w.field_str("ciphertext", sec.ciphertext)
+    w.field_str("mac", sec.mac)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Merges a newly encrypted `new_key_id` entry into an existing SSSS account-data JSON object while
+/// preserving existing encrypted entries for older key IDs (zero-loss crash-safe key rotation).
+priv fn ssss_merge_encrypted_account_data(
+    existing_raw: Option<str>,
+    new_key_id: str,
+    new_sec: plasma.crypto.SsssSecret,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("encrypted")
+    w.begin_object()
+    if existing_raw is .Some(raw) {
+        if (try document(raw)) is .Ok(doc) {
+            if doc.root().get("encrypted") is .Some(enc_map) && enc_map.is_object() {
+                let it = enc_map.fields()
+                while it.next(enc_map) is .Some(f) {
+                    let old_kid = f.key_str()
+                    if old_kid.is_empty() || old_kid == new_key_id { continue }
+                    if parse_ssss_entry(f.value) is .Some(old_sec) {
+                        w.key(old_kid)
+                        w.begin_object()
+                        w.field_str("iv", old_sec.iv)
+                        w.field_str("ciphertext", old_sec.ciphertext)
+                        w.field_str("mac", old_sec.mac)
+                        w.end_object()
+                    }
+                }
+            }
+        }
+    }
+    w.key(new_key_id)
+    w.begin_object()
+    w.field_str("iv", new_sec.iv)
+    w.field_str("ciphertext", new_sec.ciphertext)
+    w.field_str("mac", new_sec.mac)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Validates a secret name for SSSS global account-data storage (non-empty, bounded, no control chars).
+pub fn is_valid_ssss_secret_name(secret_name: str) -> bool {
+    let n = secret_name.len()
+    if n == 0u64 || n > 192u64 { return false }
+    for i in 0u64..n {
+        let b = secret_name.byte(i)
+        if b < 33u8 || b == 127u8 || b == '/' || b == '\\' { return false }
+    }
+    true
+}
+
+priv fn encode_ssss_keyring_bytes(sess: SsssSession) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"version\":1,\"default_key_id\":")
+    out.push_str(q(sess.default_key_id))
+    out.push_str(",\"keys\":{")
+    let kids = sess.keys.keys_view().to_vec()
+    kids.sort()
+    let first = true
+    for kid in kids {
+        if sess.keys.get_cloned(kid) is .Some(raw_k) {
+            let kbuf = raw_k
+            defer std.mem.volatile_zero(mut kbuf)
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str(q(kid))
+            out.push_byte(':')
+            let b64_k = std.enc.base64_str(kbuf, .StandardNoPad)
+            out.push_str(q(b64_k))
+        }
+    }
+    out.push_str("}}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_ssss_keyring_json(raw_bytes: [u8]) -> Option<SsssSession> {
+    let .Ok(raw_str) = try std.text.from_utf8_slice(raw_bytes) else { return .None }
+    let .Ok(doc) = try document(raw_str) else { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let def_kid = value(root, "default_key_id")
+    let out = SsssSession { default_key_id: def_kid, keys: Map.new() }
+    if root.get("keys") is .Some(kobj) && kobj.is_object() {
+        let it = kobj.fields()
+        while it.next(kobj) is .Some(f) {
+            let kid = f.key_str()
+            if kid.is_empty() { continue }
+            if f.value.as_str() is .Some(b64_val) {
+                if decode_secret_32(std.bytes.of_str(b64_val)) is .Some(k32) {
+                    out.keys.insert(kid, k32)
+                }
+            }
+        }
+    }
+    if out.keys.is_empty() { return .None }
+    .Some(out)
+}
+
+/// Persists the unlocked SSSS keyring locally ONLY when an authenticated OS Keychain/Keyring
+/// `master_key` is active. When `master_key` is `.None`, deletes any existing cached row and
+/// operates strictly memory-only (NEVER writes plaintext/Base64 SSSS keys to SQLite!).
+priv fn persist_ssss_session_local(
+    mut store: plasma.store.PlasmaStore,
+    master_key: Option<[u8; 32]>,
+    sess: SsssSession,
+) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let .Some(mk) = master_key else {
+        store.delete_secret_sealed(SSSS_LOCAL_KEYRING_SECRET) catch { err => fail Error.Store { err } }
+        return
+    }
+    if sess.keys.is_empty() {
+        store.delete_secret_sealed(SSSS_LOCAL_KEYRING_SECRET) catch { err => fail Error.Store { err } }
+        return
+    }
+    let raw = encode_ssss_keyring_bytes(sess)
+    defer raw.zeroize()
+    let n = nonce12()?
+    store.save_secret_sealed(SSSS_LOCAL_KEYRING_SECRET, raw.view_of(), .Some(mk), n) catch { err => fail Error.Store { err } }
+}
+
+/// Loads the locally cached SSSS keyring ONLY when an authenticated `master_key` is active.
+/// Always purges any legacy unsealed (`raw_b64`) keyring row even when `master_key` is absent,
+/// and NEVER hydrates unauthenticated `raw_b64` records.
+priv fn load_ssss_session_local(
+    mut store: plasma.store.PlasmaStore,
+    master_key: Option<[u8; 32]>,
+) -> Option<SsssSession> needs { std.sys.Fs } {
+    let _purged = (try store.purge_unsealed_secret(SSSS_LOCAL_KEYRING_SECRET)).ok() ?? false
+    let .Some(mk) = master_key else { return .None }
+    let raw_opt = (try store.load_secret_sealed_strict(SSSS_LOCAL_KEYRING_SECRET, mk)).ok() ?? .None
+    let .Some(raw) = raw_opt else { return .None }
+    defer raw.zeroize()
+    decode_ssss_keyring_json(raw.view_of())
+}
+
+/// Encodes a `(key_id, 32-byte ssss_key)` pair for verified-device `m.secret.send` sharing.
+pub fn encode_shared_ssss_key(key_id: str, ssss_key: [u8; 32]) -> str {
+    let b64_k = std.enc.base64_str(ssss_key, .StandardNoPad)
+    "${key_id}:${b64_k}"
+}
+
+/// Decodes a verified-device `m.secret.send` payload for `SECRET_SSSS_DEFAULT_KEY`.
+pub fn decode_shared_ssss_key(raw: str) -> Option<(str, [u8; 32])> {
+    let trimmed = raw.trim()
+    let .Ok(colon) = try trimmed.find(":") else { return .None }
+    if colon == 0u64 || colon + 1u64 >= trimmed.len() { return .None }
+    let kid = trimmed[0u64..colon].clone()
+    if kid.len() > 128u64 { return .None }
+    let b64 = trimmed[colon + 1u64..].clone()
+    let .Some(k32) = decode_secret_32(std.bytes.of_str(b64)) else { return .None }
+    .Some((kid, k32))
+}
+
+priv fn read_local_default_ssss_key_id(mut store: plasma.store.PlasmaStore) -> str needs { std.sys.Fs } {
+    let raw_opt = (try store.get_account_data("", "m.secret_storage.default_key")).ok() ?? .None
+    let .Some(raw) = raw_opt else { return "" }
+    let .Ok(doc) = try document(raw) else { return "" }
+    value(doc.root(), "key")
+}
+
+priv fn fetch_account_data_cached(
+    mut store: plasma.store.PlasmaStore,
+    mc: plasma.matrix.MatrixClient,
+    event_type: str,
+    prefer_remote: bool,
+) -> Option<str> needs { http.Client, std.sys.Fs } fails { Error } {
+    if !prefer_remote {
+        let local_opt = store.get_account_data("", event_type) catch { err => fail Error.Store { err } }
+        if local_opt is .Some(local_raw) {
+            return .Some(local_raw)
+        }
+    }
+    let remote_res = try plasma.matrix.get_account_data(mc, event_type)
+    if remote_res is .Ok(.Some(remote_raw)) {
+        store.set_account_data("", event_type, remote_raw) catch { err => fail Error.Store { err } }
+        return .Some(remote_raw)
+    }
+    store.get_account_data("", event_type) catch { err => fail Error.Store { err } }
+}
+
+/// Strictly refreshes a global Matrix account-data entry from the homeserver without silent
+/// SQLite fallback on transport/server errors (404 returns `.None`; any error aborts the caller).
+priv fn fetch_account_data_remote_strict(
+    mut store: plasma.store.PlasmaStore,
+    mc: plasma.matrix.MatrixClient,
+    event_type: str,
+) -> Option<str> needs { http.Client, std.sys.Fs } fails { Error } {
+    let remote_opt = plasma.matrix.get_account_data(mc, event_type) catch { err => fail Error.Matrix { err } }
+    if remote_opt is .Some(remote_raw) {
+        store.set_account_data("", event_type, remote_raw) catch { err => fail Error.Store { err } }
+        return .Some(remote_raw)
+    }
+    .None
+}
+
+/// Derives a 32-byte SSSS key from either a Base58 Recovery Key or an `m.pbkdf2` passphrase
+/// described by `key_meta_raw`. Returns `(key, decoded_as_recovery_key)`.
+priv fn derive_ssss_key_from_input(raw_input: str, key_meta_raw: Option<str>) -> ([u8; 32], bool) fails { Error } {
+    if raw_input.trim().is_empty() {
+        fail Error.InvalidState { message: "Recovery key or passphrase is empty" }
+    }
+    if (try plasma.crypto.decode_recovery_key(raw_input.trim())) is .Ok(k) {
+        return (k, true)
+    }
+    if key_meta_raw is .Some(meta_raw) {
+        if (try document(meta_raw)) is .Ok(meta_doc) {
+            if meta_doc.root().get("passphrase") is .Some(pp) && pp.is_object() {
+                if value(pp, "algorithm") == "m.pbkdf2" {
+                    let salt = value(pp, "salt")
+                    let iters = match pp.get("iterations") { .Some(v) => v.as_u64() ?? 500000u64, .None => 500000u64 }
+                    let bits = match pp.get("bits") { .Some(v) => v.as_u64() ?? 256u64, .None => 256u64 }
+                    if salt.is_empty() || iters == 0u64 || iters > 5000000u64 || bits != 256u64 {
+                        fail Error.InvalidState { message: "Unsupported SSSS passphrase derivation parameters" }
+                    }
+                    let derived = plasma.crypto.derive_key_from_passphrase(raw_input, salt, iters.to_u32()) catch {
+                        err => fail crypto_error(err)
+                    }
+                    return (derived, false)
+                }
+            }
+        }
+    }
+    fail Error.InvalidState { message: "Invalid recovery key format (and no passphrase metadata found on server)" }
+}
+
+priv fn ssss_key_authenticates_any_local_secret(
+    mut store: plasma.store.PlasmaStore,
+    key_id: str,
+    ssss_key: [u8; 32],
+) -> bool needs { std.sys.Fs } {
+    if key_id.is_empty() { return false }
+    let core_names: [str; 4] = [SECRET_MSK, SECRET_SSK, SECRET_USK, SECRET_BACKUP]
+    for name in core_names {
+        let raw_opt = (try store.get_account_data("", name)).ok() ?? .None
+        if raw_opt is .Some(raw) && raw.trim() != "{}" {
+            if decrypt_ssss_raw_with_exact_key_id(raw, ssss_key, key_id, name) is .Some(plain) {
+                plain.zeroize()
+                return true
+            }
+        }
+    }
+    let extra_rows = (try collect_namespaced_ssss_secrets(mut store)).ok() ?? []
+    for (sec_name, raw) in extra_rows {
+        if raw.trim() == "{}" { continue }
+        if decrypt_ssss_raw_with_exact_key_id(raw, ssss_key, key_id, sec_name) is .Some(plain) {
+            plain.zeroize()
+            return true
+        }
+    }
+    false
+}
+
+/// Strictly validates `ssss_key` against `m.secret_storage.key.<key_id>` per the Matrix spec.
+/// Returns `(verified_ok, is_legacy_no_mac)`:
+/// - Absent, malformed, or wrong-algorithm metadata is ALWAYS rejected (`(false, false)`).
+/// - Metadata with `iv` + `mac` MUST pass `verify_ssss_key_mac` (`(mac_ok, false)`).
+/// - Partial/incomplete (`iv` without `mac` or `mac` without `iv`) is ALWAYS rejected (`(false, false)`).
+/// - Spec-compliant legacy metadata with `algorithm == m.secret_storage.v1.aes-hmac-sha2` and NO
+///   `iv`/`mac` returns `(authenticates_existing_secret, true)` so callers require authenticating
+///   a real SSSS secret before trusting or persisting the key.
+priv fn verify_ssss_key_strict(
+    mut store: plasma.store.PlasmaStore,
+    key_id: str,
+    ssss_key: [u8; 32],
+    key_meta_raw: Option<str>,
+) -> (bool, bool) needs { std.sys.Fs } {
+    let .Some(meta_raw) = key_meta_raw else { return (false, false) }
+    let .Ok(meta_doc) = try document(meta_raw) else { return (false, false) }
+    let root = meta_doc.root()
+    if !root.is_object() { return (false, false) }
+    if value(root, "algorithm") != SSSS_ALGO {
+        return (false, false)
+    }
+    let iv_b64 = value(root, "iv")
+    let mac_b64 = value(root, "mac")
+    if !iv_b64.is_empty() && !mac_b64.is_empty() {
+        return (plasma.crypto.verify_ssss_key_mac(ssss_key, iv_b64, mac_b64), false)
+    }
+    if !iv_b64.is_empty() || !mac_b64.is_empty() {
+        // Incomplete MAC metadata is malformed: fail closed.
+        return (false, false)
+    }
+    // Legacy metadata without key check MAC: require authenticating at least one real stored SSSS secret.
+    (ssss_key_authenticates_any_local_secret(mut store, key_id, ssss_key), true)
+}
+
+priv fn encrypt_and_put_ssss_bytes(
+    mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore,
+    ssss_key: [u8; 32],
+    key_id: str,
+    secret_name: str,
+    plaintext: [u8],
+) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    if !is_valid_ssss_secret_name(secret_name) {
+        fail Error.InvalidState { message: "Invalid SSSS secret name" }
+    }
+    if key_id.is_empty() {
+        fail Error.InvalidState { message: "SSSS default key ID is empty" }
+    }
+    let iv = iv16()?
+    let encrypted = plasma.crypto.encrypt_secret_checked(ssss_key, secret_name, plaintext, iv) catch {
+        err => fail crypto_error(err)
+    }
+    let content = ssss_encrypted_account_data(key_id, encrypted)
+    plasma.matrix.set_account_data(mut mc, secret_name, content) catch { err => fail Error.Matrix { err } }
+    store.set_account_data("", secret_name, content) catch { err => fail Error.Store { err } }
+}
+
+priv fn encrypt_and_merge_ssss_bytes(
+    mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore,
+    ssss_key: [u8; 32],
+    key_id: str,
+    secret_name: str,
+    existing_raw: Option<str>,
+    plaintext: [u8],
+) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    if !is_valid_ssss_secret_name(secret_name) {
+        fail Error.InvalidState { message: "Invalid SSSS secret name" }
+    }
+    if key_id.is_empty() {
+        fail Error.InvalidState { message: "SSSS default key ID is empty" }
+    }
+    let iv = iv16()?
+    let encrypted = plasma.crypto.encrypt_secret_checked(ssss_key, secret_name, plaintext, iv) catch {
+        err => fail crypto_error(err)
+    }
+    let content = ssss_merge_encrypted_account_data(existing_raw, key_id, encrypted)
+    plasma.matrix.set_account_data(mut mc, secret_name, content) catch { err => fail Error.Matrix { err } }
+    store.set_account_data("", secret_name, content) catch { err => fail Error.Store { err } }
+}
+
+priv fn parse_ssss_entry(entry: std.json.DocNode) -> Option<plasma.crypto.SsssSecret> {
+    if !entry.is_object() { return .None }
+    let iv = value(entry, "iv")
+    let ciphertext = value(entry, "ciphertext")
+    let mac = value(entry, "mac")
+    if iv.is_empty() || mac.is_empty() { return .None }
+    .Some(plasma.crypto.SsssSecret { iv, ciphertext, mac })
+}
+
+/// Decrypts an SSSS account-data JSON document STRICTLY under `exact_key_id` (no fallback to
+/// historical key IDs, preventing a historical recovery key from authenticating as the default ID).
+priv fn decrypt_ssss_raw_with_exact_key_id(
+    raw: str,
+    ssss_key: [u8; 32],
+    exact_key_id: str,
+    secret_name: str,
+) -> Option<Vec<u8>> {
+    if exact_key_id.is_empty() { return .None }
+    let .Ok(doc) = try document(raw) else { return .None }
+    let .Some(enc_map) = doc.root().get("encrypted") else { return .None }
+    if !enc_map.is_object() { return .None }
+    let .Some(entry) = enc_map.get(exact_key_id) else { return .None }
+    let .Some(sec) = parse_ssss_entry(entry) else { return .None }
+    (try plasma.crypto.decrypt_secret_strict(ssss_key, secret_name, sec)).ok()
+}
+
+/// Decrypts an arbitrary SSSS account-data JSON document using any matching unlocked key in `sess`
+/// (trying `sess.default_key_id` first, then historical non-default key IDs).
+/// Fails closed with `Error.Crypto` if an entry is encrypted for a key we hold but fails strict MAC/IV validation.
+priv fn decrypt_ssss_raw_with_session(
+    raw: str,
+    sess: SsssSession,
+    secret_name: str,
+) -> Option<Vec<u8>> fails { Error } {
+    let .Ok(doc) = try document(raw) else { return .None }
+    let .Some(enc_map) = doc.root().get("encrypted") else { return .None }
+    if !enc_map.is_object() { return .None }
+
+    let saw_matching_key = false
+    let last_err: Option<plasma.crypto.OlmError> = .None
+
+    // 1. Prefer the active default SSSS key ID when present in both `encrypted` and `sess.keys`.
+    if !sess.default_key_id.is_empty() {
+        if sess.keys.get_cloned(sess.default_key_id) is .Some(def_k) {
+            let def_k_buf = def_k
+            defer std.mem.volatile_zero(mut def_k_buf)
+            if enc_map.get(sess.default_key_id) is .Some(entry) {
+                saw_matching_key = true
+                let .Some(sec) = parse_ssss_entry(entry) else {
+                    fail crypto_error(.InvalidLength)
+                }
+                match try plasma.crypto.decrypt_secret_strict(def_k_buf, secret_name, sec) {
+                    .Ok(plain) => return .Some(plain)
+                    .Err(err) => { last_err = .Some(err) }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to any historical non-default key ID present in `sess.keys`.
+    let it = enc_map.fields()
+    while it.next(enc_map) is .Some(f) {
+        let kid = f.key_str()
+        if kid == sess.default_key_id { continue }
+        let .Some(hist_k) = sess.keys.get_cloned(kid) else { continue }
+        defer std.mem.volatile_zero(mut hist_k)
+        saw_matching_key = true
+        let .Some(sec) = parse_ssss_entry(f.value) else {
+            last_err = .Some(.InvalidLength)
+            continue
+        }
+        match try plasma.crypto.decrypt_secret_strict(hist_k, secret_name, sec) {
+            .Ok(plain) => return .Some(plain)
+            .Err(err) => { last_err = .Some(err) }
+        }
+    }
+
+    if saw_matching_key {
+        if last_err is .Some(e) {
+            fail crypto_error(e)
+        }
+        fail crypto_error(.InvalidMac)
+    }
+    .None
+}
+
+/// Computes the live SSSS lock state (`NotConfigured`, `Locked`, or `Unlocked`) for UI surfaces.
+pub fn PlasmaEngine.ssss_state(mut e: PlasmaEngine) -> plasma.model.SsssState needs { std.sys.Fs } {
+    let default_kid = if !e.ssss.default_key_id.is_empty() {
+        e.ssss.default_key_id.clone()
+    } else {
+        read_local_default_ssss_key_id(mut e.store)
+    }
+    if !default_kid.is_empty() {
+        if e.ssss.keys.contains(default_kid) {
+            return .Unlocked
+        }
+        return .Locked
+    }
+    if e.ssss.is_unlocked() {
+        return .Unlocked
+    }
+    .NotConfigured
+}
+
+/// Hydrates a locally cached (master-key sealed) SSSS session on startup/activate/sync so users don't
+/// have to re-enter their recovery key on every launch, while ALWAYS preserving the authoritative
+/// `default_key_id` even when its key material is not cached yet (so remote rotation from K1 -> K2
+/// accurately reports `.Locked` and blocks writes under obsolete K1 until K2 is unlocked!).
+pub fn PlasmaEngine.hydrate_ssss_from_local_cache(mut e: PlasmaEngine) needs { std.sys.Fs } {
+    let prev_live_def = e.ssss.default_key_id.clone()
+    let local_def = read_local_default_ssss_key_id(mut e.store)
+    let authoritative_def = if !prev_live_def.is_empty() {
+        prev_live_def
+    } else {
+        local_def
+    }
+    if load_ssss_session_local(mut e.store, e.master_key) is .Some(loaded) {
+        for k in loaded.keys.keys_view() {
+            if !e.ssss.keys.contains(k) {
+                if loaded.keys.get_cloned(k) is .Some(val) {
+                    e.ssss.keys.insert(k.clone(), val)
+                }
+            }
+        }
+        if !authoritative_def.is_empty() {
+            e.ssss.default_key_id = authoritative_def
+        } else if e.ssss.default_key_id.is_empty() {
+            e.ssss.default_key_id = loaded.default_key_id.clone()
+        }
+        loaded.wipe()
+    } else if !authoritative_def.is_empty() && e.ssss.default_key_id.is_empty() {
+        e.ssss.default_key_id = authoritative_def
+    }
+}
+
+/// Unlocks SSSS using a Base58 recovery key or `m.pbkdf2` passphrase after strict metadata/MAC
+/// validation, caches the unlocked key locally ONLY when `e.master_key` is active (else memory-only),
+/// and returns the unlocked default key ID.
+pub fn PlasmaEngine.unlock_ssss(mut e: PlasmaEngine, key_or_passphrase: str) -> str
+    needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let def_raw_opt = fetch_account_data_cached(mut e.store, e.mc, "m.secret_storage.default_key", true)?
+    let .Some(def_raw) = def_raw_opt else {
+        fail Error.InvalidState { message: "Secret Storage is not configured on this account" }
+    }
+    let def_doc = document(def_raw)?
+    let key_id = value(def_doc.root(), "key")
+    if key_id.is_empty() {
+        fail Error.InvalidState { message: "Secret Storage default key ID is missing" }
+    }
+    let key_meta_raw = fetch_account_data_cached(mut e.store, e.mc, "m.secret_storage.key.$key_id", true)?
+    let (ssss_key, _) = derive_ssss_key_from_input(key_or_passphrase, key_meta_raw)?
+    defer std.mem.volatile_zero(mut ssss_key)
+    let (verified_ok, _) = verify_ssss_key_strict(mut e.store, key_id, ssss_key, key_meta_raw)
+    if !verified_ok {
+        fail Error.InvalidState { message: "Incorrect recovery key or unverified Secret Storage metadata" }
+    }
+    e.ssss.default_key_id = key_id.clone()
+    e.ssss.keys.insert(key_id.clone(), ssss_key)
+    persist_ssss_session_local(mut e.store, e.master_key, e.ssss)?
+    key_id
+}
+
+/// Registers an unlocked historical (non-default) SSSS key ID after strict metadata/MAC verification
+/// so secrets encrypted under older SSSS keys can still be decrypted cleanly.
+pub fn PlasmaEngine.unlock_ssss_historical_key(
+    mut e: PlasmaEngine,
+    key_id: str,
+    key_or_passphrase: str,
+) needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    if key_id.trim().is_empty() {
+        fail Error.InvalidState { message: "Historical SSSS key ID is empty" }
+    }
+    let key_meta_raw = fetch_account_data_cached(mut e.store, e.mc, "m.secret_storage.key.$key_id", true)?
+    let (ssss_key, _) = derive_ssss_key_from_input(key_or_passphrase, key_meta_raw)?
+    defer std.mem.volatile_zero(mut ssss_key)
+    let (verified_ok, _) = verify_ssss_key_strict(mut e.store, key_id, ssss_key, key_meta_raw)
+    if !verified_ok {
+        fail Error.InvalidState { message: "Incorrect key or unverified metadata for historical SSSS key $key_id" }
+    }
+    e.ssss.keys.insert(key_id.clone(), ssss_key)
+    persist_ssss_session_local(mut e.store, e.master_key, e.ssss)?
+}
+
+/// Locks SSSS immediately, wiping all cached SSSS keys in-place from memory, removing sealed
+/// SQLite cache, and purging pending `m.secret.request` entries so delayed sharing responses
+/// cannot silently re-unlock SSSS.
+pub fn PlasmaEngine.lock_ssss(mut e: PlasmaEngine) needs { std.sys.Fs } fails { Error } {
+    e.ssss.wipe()
+    e.recovery_key_display = ""
+    e.store.delete_secret_sealed(SSSS_LOCAL_KEYRING_SECRET) catch { err => fail Error.Store { err } }
+    e.store.delete_meta_prefix("secret_req:") catch { err => fail Error.Store { err } }
+}
+
+/// Encrypts arbitrary UTF-8/JSON/binary bytes under the active default SSSS key with a fresh
+/// 16-byte random IV, writes to Matrix global account data, and mirrors locally.
+pub fn PlasmaEngine.put_ssss_secret(mut e: PlasmaEngine, secret_name: str, plaintext: [u8])
+    needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    let active_kid = if !e.ssss.default_key_id.is_empty() {
+        e.ssss.default_key_id.clone()
+    } else {
+        read_local_default_ssss_key_id(mut e.store)
+    }
+    if active_kid.is_empty() {
+        fail Error.InvalidState { message: "Secret Storage is not configured" }
+    }
+    let .Some(ssss_key) = e.ssss.keys.get_cloned(active_kid) else {
+        fail Error.InvalidState { message: "Secret Storage is locked — unlock with your recovery key first" }
+    }
+    defer std.mem.volatile_zero(mut ssss_key)
+    encrypt_and_put_ssss_bytes(mut e.mc, mut e.store, ssss_key, active_kid, secret_name, plaintext)?
+}
+
+/// Reads an arbitrary SSSS secret from the local SQLite account-data cache (falling back to a
+/// homeserver fetch when online), validates `m.secret_storage.v1.aes-hmac-sha2` strictly,
+/// and decrypts using the default or any unlocked historical SSSS key.
+pub fn PlasmaEngine.get_ssss_secret(mut e: PlasmaEngine, secret_name: str) -> Option<Vec<u8>>
+    needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    if !is_valid_ssss_secret_name(secret_name) { return .None }
+    if e.ssss.keys.is_empty() { return .None }
+
+    // Try local SQLite account-data cache first (supports offline reads seamlessly!).
+    let local_raw = e.store.get_account_data("", secret_name) catch { err => fail Error.Store { err } }
+    if local_raw is .Some(raw) {
+        if raw.trim() == "{}" { return .None }
+        if decrypt_ssss_raw_with_session(raw, e.ssss, secret_name)? is .Some(plain) {
+            return .Some(plain)
+        }
+    }
+
+    // Fall back to homeserver fetch (best-effort if offline so local offline fallback stays non-fatal).
+    let remote_res = try plasma.matrix.get_account_data(e.mc, secret_name)
+    let .Ok(.Some(remote_raw)) = remote_res else { return .None }
+    e.store.set_account_data("", secret_name, remote_raw) catch { err => fail Error.Store { err } }
+    if remote_raw.trim() == "{}" { return .None }
+    decrypt_ssss_raw_with_session(remote_raw, e.ssss, secret_name)?
+}
+
+/// Tombstones an unused namespaced SSSS secret in Matrix global account data (`{}`) and mirrors locally.
+pub fn PlasmaEngine.delete_ssss_secret(mut e: PlasmaEngine, secret_name: str)
+    needs { http.Client, std.sys.Fs } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    if !is_valid_ssss_secret_name(secret_name) {
+        fail Error.InvalidState { message: "Invalid SSSS secret name" }
+    }
+    plasma.matrix.set_account_data(mut e.mc, secret_name, "{}") catch { err => fail Error.Matrix { err } }
+    e.store.set_account_data("", secret_name, "{}") catch { err => fail Error.Store { err } }
+}
+
+priv fn collect_namespaced_ssss_secrets(mut store: plasma.store.PlasmaStore) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<(str, str)> = []
+    let icon_rows = store.load_global_account_data_by_prefix(plasma.model.ACCOUNT_DATA_VIEW_ICON_PREFIX) catch { err => fail Error.Store { err } }
+    for row in move icon_rows { out.push(move row) }
+    let app_rows = store.load_global_account_data_by_prefix(SSSS_PLASMA_SECRET_PREFIX) catch { err => fail Error.Store { err } }
+    for row in move app_rows { out.push(move row) }
+    out
+}
+
+/// Re-encrypts all namespaced Plasma SSSS secrets (`dev.plasmahq.view_icon.*`, `dev.plasmahq.secret.*`)
+/// decryptable with `old_session` under `new_key_id` / `new_ssss_key`, preserving existing old-key
+/// entries for crash-safe migration.
+priv fn reencrypt_namespaced_ssss_secrets(
+    mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore,
+    old_session: SsssSession,
+    new_key_id: str,
+    new_ssss_key: [u8; 32],
+) -> u64 needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    if old_session.keys.is_empty() { return 0u64 }
+    let rows = collect_namespaced_ssss_secrets(mut store)?
+    let migrated: u64 = 0u64
+    for (sec_name, raw_json) in rows {
+        if raw_json.trim() == "{}" { continue }
+        let plain_opt = (try decrypt_ssss_raw_with_session(raw_json, old_session, sec_name)).ok() ?? .None
+        if plain_opt is .Some(plain) {
+            defer plain.zeroize()
+            encrypt_and_merge_ssss_bytes(mut mc, mut store, new_ssss_key, new_key_id, sec_name, .Some(raw_json.clone()), plain.view_of())?
+            migrated += 1u64
+        }
+    }
+    migrated
+}
+
+/// Crash-safe, zero-loss SSSS key rotation:
+///   1. Requires SSSS to be UNLOCKED (refuses rotation while locked).
+///   2. Refreshes & validates every core and namespaced SSSS secret upfront (fails closed before
+///      mutating anything if any non-tombstoned secret cannot be decrypted!).
+///   3. Persists the new key locally (in memory + sealed SQLite keyring if `master_key` active)
+///      BEFORE publishing any new ciphertext, while retaining old keys.
+///   4. Publishes `m.secret_storage.key.<new_id>` and merges the new key's ciphertext alongside
+///      existing old-key ciphertexts on every migrated secret (preserving old recoverability on crash!).
+///   5. Switches `m.secret_storage.default_key` LAST only after every secret succeeds.
+pub fn PlasmaEngine.rotate_ssss_key(mut e: PlasmaEngine) -> (str, u64)
+    needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    if e.e2ee.is_none() { fail .NotLoggedIn }
+    if !e.ssss.is_unlocked() {
+        fail Error.InvalidState { message: "Unlock Secret Storage before rotating the recovery key" }
+    }
+
+    // 1. Refresh & decrypt ALL core and namespaced secrets upfront before mutating anything.
+    let to_migrate: Vec<(str, Option<str>, Vec<u8>)> = []
+    defer {
+        for i in 0u64..to_migrate.len() {
+            to_migrate[i].2.zeroize()
+        }
+    }
+
+    let core_names: [str; 4] = [SECRET_MSK, SECRET_SSK, SECRET_USK, SECRET_BACKUP]
+    for name in core_names {
+        let raw_opt = fetch_account_data_remote_strict(mut e.store, e.mc, name)?
+        // Respect authoritative remote absence (404) and explicit tombstones (`{}`): never resurrect deleted secrets!
+        let .Some(raw_ad) = raw_opt else { continue }
+        if raw_ad.trim() == "{}" { continue }
+        let dec_opt = decrypt_ssss_raw_with_session(raw_ad, e.ssss, name)?
+        let .Some(plain) = dec_opt else {
+            fail Error.InvalidState { message: "Cannot rotate SSSS key: unable to decrypt $name with unlocked keys" }
+        }
+        to_migrate.push((name.clone(), .Some(raw_ad.clone()), move plain))
+    }
+
+    let ns_rows = collect_namespaced_ssss_secrets(mut e.store)?
+    for (sec_name, _local_raw) in ns_rows {
+        let .Some(fresh_raw) = fetch_account_data_remote_strict(mut e.store, e.mc, sec_name)? else { continue }
+        if fresh_raw.trim() == "{}" { continue }
+        let dec_opt = decrypt_ssss_raw_with_session(fresh_raw, e.ssss, sec_name)?
+        let .Some(plain) = dec_opt else {
+            fail Error.InvalidState { message: "Cannot rotate SSSS key: unable to decrypt $sec_name with unlocked keys" }
+        }
+        to_migrate.push((sec_name.clone(), .Some(fresh_raw.clone()), move plain))
+    }
+
+    // 2. Generate the new SSSS key and persist it locally FIRST (keeping old default & old keys intact!).
+    let new_ssss_key = secret()?
+    defer std.mem.volatile_zero(mut new_ssss_key)
+    let recovery_key = plasma.crypto.encode_recovery_key(new_ssss_key)
+    let new_key_id = std.enc.hex_str(random_bytes(16)?)
+    let zero_block: [u8; 32] = [0; 32]
+    let check_enc = plasma.crypto.encrypt_secret(new_ssss_key, "", zero_block, iv16()?)
+    let key_meta = "{\"algorithm\":\"$SSSS_ALGO\",\"iv\":${q(check_enc.iv)},\"mac\":${q(check_enc.mac)}}"
+    let default_meta = "{\"key\":${q(new_key_id)}}"
+
+    e.ssss.keys.insert(new_key_id.clone(), new_ssss_key)
+    persist_ssss_session_local(mut e.store, e.master_key, e.ssss)?
+
+    // 3. Publish new key metadata BEFORE migrating secrets (do NOT flip default_key yet!).
+    plasma.matrix.set_account_data(mut e.mc, "m.secret_storage.key.$new_key_id", key_meta) catch { err => fail Error.Matrix { err } }
+    e.store.set_account_data("", "m.secret_storage.key.$new_key_id", key_meta) catch { err => fail Error.Store { err } }
+
+    // 4. Add new-key ciphertexts alongside existing old-key entries so interrupted rotation never loses data!
+    let rotated: u64 = 0u64
+    for i in 0u64..to_migrate.len() {
+        let sec_name = to_migrate[i].0.clone()
+        let existing_raw = to_migrate[i].1.clone()
+        encrypt_and_merge_ssss_bytes(mut e.mc, mut e.store, new_ssss_key, new_key_id, sec_name, existing_raw, to_migrate[i].2.view_of())?
+        rotated += 1u64
+    }
+
+    // 5. Switch `m.secret_storage.default_key` LAST once all secrets are safely encrypted under new_key_id.
+    //    Immediately publish the new default key ID & displayed recovery key once remote activation succeeds,
+    //    and treat the post-activation local SQLite cache updates as best-effort so a local storage error never
+    //    prevents the worker from delivering the newly active recovery key to the UI!
+    plasma.matrix.set_account_data(mut e.mc, "m.secret_storage.default_key", default_meta) catch { err => fail Error.Matrix { err } }
+    e.ssss.default_key_id = new_key_id
+    e.recovery_key_display = recovery_key.clone()
+    let _ad_ok = (try e.store.set_account_data("", "m.secret_storage.default_key", default_meta)).ok().is_some()
+    let _kr_ok = (try persist_ssss_session_local(mut e.store, e.master_key, e.ssss)).ok().is_some()
+    (recovery_key, rotated)
+}
+
+/// Validates and installs a verified-device shared SSSS key (`dev.plasmahq.ssss.default_key`).
+/// Requires matching the current default key ID (if known) AND passing strict metadata/MAC validation.
+/// Persists to SQLite ONLY when `master_key` is active; returns `(key_id, key_bytes)` so the caller
+/// can also install it into live in-memory `e.ssss` (supporting memory-only operation safely).
+priv fn install_shared_ssss_key(
+    mut store: plasma.store.PlasmaStore,
+    master_key: Option<[u8; 32]>,
+    shared_payload: str,
+) -> Option<(str, [u8; 32])> needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let .Some((kid, k32)) = decode_shared_ssss_key(shared_payload) else { return .None }
+    let def_kid = read_local_default_ssss_key_id(mut store)
+    if !def_kid.is_empty() && def_kid != kid {
+        std.mem.volatile_zero(mut k32)
+        return .None
+    }
+    let meta_opt = store.get_account_data("", "m.secret_storage.key.$kid") catch { err => fail Error.Store { err } }
+    let (verified_ok, _) = verify_ssss_key_strict(mut store, kid, k32, meta_opt)
+    if !verified_ok {
+        std.mem.volatile_zero(mut k32)
+        return .None
+    }
+    if master_key.is_some() {
+        let sess = load_ssss_session_local(mut store, master_key) ?? SsssSession {}
+        if def_kid.is_empty() || def_kid == kid || sess.default_key_id.is_empty() {
+            sess.default_key_id = kid.clone()
+        }
+        sess.keys.insert(kid.clone(), k32)
+        persist_ssss_session_local(mut store, master_key, sess)?
+        sess.wipe()
+    }
+    .Some((kid, k32))
+}

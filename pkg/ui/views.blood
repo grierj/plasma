@@ -12,6 +12,14 @@ priv fn on_settings_search_change(move ch: ui.FieldChange) -> PlasmaMsg {
     .SettingsSearchChanged(move ch)
 }
 
+priv fn on_status_emoji_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .StatusEmojiChanged(move ch)
+}
+
+priv fn on_status_text_change(move ch: ui.FieldChange) -> PlasmaMsg {
+    .StatusTextChanged(move ch)
+}
+
 priv fn settings_section_title(sec: SettingsSection) -> str {
     match sec {
         .Appearance => "Appearance"
@@ -717,6 +725,199 @@ priv fn draw_settings_content(
                             v.text_box("s", "Use faster incremental sync when supported by your homeserver", .Fill, .Hug, sec_sub_st)
                         }
                         v.button_box("toggle_ss_btn", if sliding_on { "ON" } else { "OFF" }, .Hug, .Fixed { pt: CTRL_SM }, if sliding_on { on_pill_st } else { off_pill_st }, .ToggleSlidingSync)
+                    }
+
+                    // Custom Status & Rich Activity Presence (Issue #2 — Manual, Scoped E2EE, Two-Step Local Consent + Live Preview)
+                    let sprefs = s.snapshot.status_prefs
+                    let lprefs = s.snapshot.local_activity_prefs
+                    let st_input_st = v.style(ui.Style {
+                        bg: .Some(p.input_bg),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        radius: R_MD,
+                        pad: ui.Insets.xy(SPACE_8, SPACE_6),
+                        color: .Some(p.text_primary),
+                        caret_ink: .Some(p.accent),
+                        font: ui.Font.sized(TYPE_UI, ui.FACE_REGULAR),
+                    })
+                    let emoji_spec = ui.FieldSpec {
+                        w: .Fixed { pt: 52.0 },
+                        h: .Fixed { pt: CTRL_MD },
+                        font: .Some(ui.Font.sized(TYPE_UI, ui.FACE_REGULAR)),
+                        style: st_input_st,
+                    }
+                    let txt_spec = ui.FieldSpec {
+                        w: .Fill,
+                        h: .Fixed { pt: CTRL_MD },
+                        font: .Some(ui.Font.sized(TYPE_UI, ui.FACE_REGULAR)),
+                        style: st_input_st,
+                    }
+                    let prev_box_st = v.style(ui.Style {
+                        bg: .Some(p.sidebar_bg),
+                        border_w: 1.0,
+                        border: .Some(p.border),
+                        radius: R_MD,
+                        pad: ui.Insets.xy(SPACE_12, SPACE_8),
+                    })
+                    let preview_rs = plasma.model.preview_effective_status(
+                        sprefs,
+                        lprefs,
+                        s.snapshot.own_detected_activity,
+                        s.snapshot.own_presence,
+                        s.prefs.dnd_enabled,
+                        s.now_ms,
+                    )
+                    v.col("status_activity_card", ui.Box { w: .Fill, gap: SPACE_12, style: card_st }) { mut v =>
+                        v.text("sh", "Custom Status & Rich Activity", row_lbl_st)
+                        v.text_box("ss", "Share an optional emoji/text status or device-local game/music activity over E2EE Olm to-device messages. Everything is OFF by default.", .Fill, .Hug, sec_sub_st)
+
+                        // Manual Status Input Row
+                        v.row("st_edit_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                            v.text_field("st_emoji_in", "😀", s.status_emoji_field, emoji_spec, on_status_emoji_change)
+                            v.text_field("st_text_in", "Set a custom status...", s.status_text_field, txt_spec, on_status_text_change)
+                            v.button_box("st_save_btn", "Save", .Hug, .Fixed { pt: CTRL_MD }, on_pill_st, .SubmitManualStatus)
+                            v.button_box("st_clr_btn", "Clear", .Hug, .Fixed { pt: CTRL_MD }, off_pill_st, .ClearManualStatus)
+                        }
+
+                        // TTL & Clear-on-Offline Presets
+                        v.row("st_ttl_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                            v.button_box("ttl_none", "No expiry", .Hug, .Fixed { pt: CTRL_SM }, if s.status_ttl_preset_ms.is_none() { on_pill_st } else { off_pill_st }, .SetStatusTtlPreset { ttl_ms: .None })
+                            v.button_box("ttl_1h", "1h", .Hug, .Fixed { pt: CTRL_SM }, if s.status_ttl_preset_ms == .Some(3600000i64) { on_pill_st } else { off_pill_st }, .SetStatusTtlPreset { ttl_ms: .Some(3600000i64) })
+                            v.button_box("ttl_4h", "4h", .Hug, .Fixed { pt: CTRL_SM }, if s.status_ttl_preset_ms == .Some(14400000i64) { on_pill_st } else { off_pill_st }, .SetStatusTtlPreset { ttl_ms: .Some(14400000i64) })
+                            v.space()
+                            v.button_box("clr_off_btn", if s.status_clear_on_offline_draft { "Clear on offline: ON" } else { "Clear on offline: OFF" }, .Hug, .Fixed { pt: CTRL_SM }, if s.status_clear_on_offline_draft { on_pill_st } else { off_pill_st }, .ToggleStatusClearOnOffline)
+                        }
+
+                        // Presence State & Audience Scope
+                        v.row("st_pres_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                            v.text("pl", "Presence:", sec_sub_st)
+                            v.button_box("pr_on", "Online", .Hug, .Fixed { pt: CTRL_SM }, if s.snapshot.own_presence is .Online { on_pill_st } else { off_pill_st }, .SetOwnPresence { presence: .Online })
+                            v.button_box("pr_aw", "Away", .Hug, .Fixed { pt: CTRL_SM }, if s.snapshot.own_presence is .Unavailable { on_pill_st } else { off_pill_st }, .SetOwnPresence { presence: .Unavailable })
+                            v.button_box("pr_in", "Invisible", .Hug, .Fixed { pt: CTRL_SM }, if s.snapshot.own_presence is .Offline { on_pill_st } else { off_pill_st }, .SetOwnPresence { presence: .Offline })
+                        }
+                        v.row("st_aud_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_6 }) { mut v =>
+                            v.text("al", "Audience:", sec_sub_st)
+                            v.button_box("aud_off", "Off", .Hug, .Fixed { pt: CTRL_SM }, if sprefs.audience_mode is .Off { on_pill_st } else { off_pill_st }, .SetStatusAudienceMode { mode: .Off })
+                            v.button_box("aud_tr", "Trusted", .Hug, .Fixed { pt: CTRL_SM }, if sprefs.audience_mode is .TrustedContacts { on_pill_st } else { off_pill_st }, .SetStatusAudienceMode { mode: .TrustedContacts })
+                            v.button_box("aud_sc", "Scoped", .Hug, .Fixed { pt: CTRL_SM }, if sprefs.audience_mode is .SelectedScopes { on_pill_st } else { off_pill_st }, .SetStatusAudienceMode { mode: .SelectedScopes })
+                        }
+
+                        if sprefs.audience_mode is .SelectedScopes {
+                            v.col("st_scope_picker", ui.Box { w: .Fill, gap: SPACE_6, style: prev_box_st }) { mut v =>
+                                v.text("sh_sc", "ALLOWED SPACES & DIRECT MESSAGES", sec_sub_st)
+                                let known_spaces: Set<str> = Set.new()
+                                for si in 0u64..s.snapshot.spaces.len() {
+                                    let sp = s.snapshot.spaces[si]
+                                    let _ = known_spaces.insert(sp.space_id.clone())
+                                    let on = sprefs.allowed_space_ids.contains(sp.space_id)
+                                    v.row_at("sc_sp", si, ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                                        v.text("nm", "Space: ${ellipsize(sp.name, 26)}", row_lbl_st)
+                                        v.space()
+                                        v.button_box("tg", if on { "Allowed" } else { "Off" }, .Hug, .Fixed { pt: CTRL_SM }, if on { on_pill_st } else { off_pill_st }, .ToggleStatusAllowedSpace { space_id: sp.space_id.clone() })
+                                    }
+                                }
+                                let stale_sp_ix: u64 = 0u64
+                                for sid in sprefs.allowed_space_ids {
+                                    if known_spaces.contains(sid) { continue }
+                                    v.row_at("sc_sp_stale", stale_sp_ix, ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                                        v.text("nm", "Space: ${ellipsize(sid, 26)}", sec_sub_st)
+                                        v.space()
+                                        v.button_box("tg", "Remove", .Hug, .Fixed { pt: CTRL_SM }, on_pill_st, .ToggleStatusAllowedSpace { space_id: sid.clone() })
+                                    }
+                                    stale_sp_ix += 1u64
+                                }
+                                let known_dms: Set<str> = Set.new()
+                                let dm_shown: u64 = 0u64
+                                for ri in 0u64..s.snapshot.rooms.len() {
+                                    let rm = s.snapshot.rooms[ri]
+                                    if !(rm.kind is .DirectMessage) { continue }
+                                    let _ = known_dms.insert(rm.room_id.clone())
+                                    let on = sprefs.allowed_dm_room_ids.contains(rm.room_id)
+                                    v.row_at("sc_dm", dm_shown, ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                                        v.text("nm", "DM: ${ellipsize(rm.name, 26)}", row_lbl_st)
+                                        v.space()
+                                        v.button_box("tg", if on { "Allowed" } else { "Off" }, .Hug, .Fixed { pt: CTRL_SM }, if on { on_pill_st } else { off_pill_st }, .ToggleStatusAllowedDm { room_id: rm.room_id.clone() })
+                                    }
+                                    dm_shown += 1u64
+                                }
+                                let stale_dm_ix: u64 = 0u64
+                                for rid in sprefs.allowed_dm_room_ids {
+                                    if known_dms.contains(rid) { continue }
+                                    v.row_at("sc_dm_stale", stale_dm_ix, ui.Box { w: .Fill, align: .Center, gap: SPACE_8 }) { mut v =>
+                                        v.text("nm", "DM: ${ellipsize(rid, 26)}", sec_sub_st)
+                                        v.space()
+                                        v.button_box("tg", "Remove", .Hug, .Fixed { pt: CTRL_SM }, on_pill_st, .ToggleStatusAllowedDm { room_id: rid.clone() })
+                                    }
+                                    stale_dm_ix += 1u64
+                                }
+                                if s.snapshot.spaces.is_empty() && dm_shown == 0u64 && stale_sp_ix == 0u64 && stale_dm_ix == 0u64 {
+                                    v.text("none", "Join a Space or start a DM to choose scoped recipients.", sec_sub_st)
+                                }
+                            }
+                        }
+
+                        v.row("st_mir_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_12 }) { mut v =>
+                            v.col("t", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                                v.text("h", "Mirror Manual Status to Matrix Presence", row_lbl_st)
+                                let mir_sub = if s.snapshot.presence_disabled {
+                                    "Homeserver disables m.presence; E2EE to-device status remains active."
+                                } else {
+                                    "Optional fallback for non-Plasma clients (manual emoji & text only — never shares rich activity)."
+                                }
+                                v.text_box("s", mir_sub, .Fill, .Hug, sec_sub_st)
+                            }
+                            v.button_box("btn_mir", if sprefs.mirror_manual_to_presence { "ON" } else { "OFF" }, .Hug, .Fixed { pt: CTRL_SM }, if sprefs.mirror_manual_to_presence { on_pill_st } else { off_pill_st }, .ToggleMirrorManualPresence)
+                        }
+
+                        v.row("st_dnd_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_12 }) { mut v =>
+                            v.col("t", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                                v.text("h", "Suppress When DND or Invisible", row_lbl_st)
+                                v.text_box("s", "Automatically pause status & activity sharing during Do Not Disturb or Invisible.", .Fill, .Hug, sec_sub_st)
+                            }
+                            v.button_box("btn_dnd_sup", if sprefs.suppress_when_dnd_or_invisible { "ON" } else { "OFF" }, .Hug, .Fixed { pt: CTRL_SM }, if sprefs.suppress_when_dnd_or_invisible { on_pill_st } else { off_pill_st }, .ToggleStatusSuppressDnd)
+                        }
+
+                        // Two-Step Device-Local Consent (NEVER synced to Matrix account data)
+                        v.row("st_game_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_12 }) { mut v =>
+                            v.col("t", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                                v.text("h", "Step 1a: Detect Allowlisted Games (This Device)", row_lbl_st)
+                                v.text_box("s", "Local-only allowlist check — never scrapes window titles or CLI arguments.", .Fill, .Hug, sec_sub_st)
+                            }
+                            v.button_box("btn_game_det", if lprefs.enable_game_detection { "ON" } else { "OFF" }, .Hug, .Fixed { pt: CTRL_SM }, if lprefs.enable_game_detection { on_pill_st } else { off_pill_st }, .ToggleLocalGameDetection)
+                        }
+
+                        v.row("st_music_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_12 }) { mut v =>
+                            v.col("t", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                                v.text("h", "Step 1b: Detect Music Playback (This Device)", row_lbl_st)
+                                v.text_box("s", "Reads only playing track title, artist, and album (ignores paused/URLs/paths).", .Fill, .Hug, sec_sub_st)
+                            }
+                            v.button_box("btn_music_det", if lprefs.enable_music_detection { "ON" } else { "OFF" }, .Hug, .Fixed { pt: CTRL_SM }, if lprefs.enable_music_detection { on_pill_st } else { off_pill_st }, .ToggleLocalMusicDetection)
+                        }
+
+                        v.row("st_share_row", ui.Box { w: .Fill, align: .Center, gap: SPACE_12 }) { mut v =>
+                            v.col("t", ui.Box { w: .Fill, min_w: 0.0, gap: SPACE_2 }) { mut v =>
+                                v.text("h", "Step 2: Share Activity From This Device", row_lbl_st)
+                                v.text_box("s", "Explicit device consent to publish detected activity to your chosen E2EE audience.", .Fill, .Hug, sec_sub_st)
+                            }
+                            v.button_box("btn_share_dev", if lprefs.share_activity_from_this_device { "ON" } else { "OFF" }, .Hug, .Fixed { pt: CTRL_SM }, if lprefs.share_activity_from_this_device { on_pill_st } else { off_pill_st }, .ToggleShareActivityFromDevice)
+                        }
+
+                        // Live Preview Card showing exact sanitized output peers will see
+                        v.col("st_live_preview", ui.Box { w: .Fill, gap: SPACE_4, style: prev_box_st }) { mut v =>
+                            v.text("ph", "LIVE PREVIEW (WHAT PEERS SEE)", sec_sub_st)
+                            if preview_rs.is_empty() {
+                                v.text_box("pe", "Hidden — nothing is currently shared with peers.", .Fill, .Hug, sec_sub_st)
+                            } else {
+                                let p1 = preview_rs.primary_line()
+                                let p2 = preview_rs.secondary_line()
+                                if !p1.is_empty() {
+                                    v.text_box("p1", ellipsize(p1, 72), .Fill, .Hug, row_lbl_st)
+                                }
+                                if !p2.is_empty() {
+                                    v.text_box("p2", ellipsize(p2, 72), .Fill, .Hug, sec_sub_st)
+                                }
+                            }
+                        }
                     }
 
                     v.row("signout_card", ui.Box { w: .Fill, align: .Center, gap: SPACE_12, style: card_st }) { mut v =>

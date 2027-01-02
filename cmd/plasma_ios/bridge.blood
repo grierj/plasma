@@ -25,6 +25,45 @@ pub fn release_lightbox_image(
     s.lightbox_image_mxc = .None
 }
 
+/// Returns `true` when `cache` holds any private SSSS View image icon Metal textures.
+pub fn has_private_view_icon_gpu_images(cache: plasma.ui_bridge.GpuImageCache) -> bool {
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].mxc_uri.starts_with(plasma.model.VIEW_ICON_TEXTURE_PREFIX) {
+            return true
+        }
+    }
+    false
+}
+
+/// Releases all private SSSS View image icon Metal textures from `cache` and updates byte accounting
+/// (called on SSSS lock so decrypted icon textures do not remain allocated on GPU).
+pub fn release_private_view_icon_gpu_images(
+    mut s: plasma.ui.PlasmaUiState,
+    surf: ui.ios.Surface<IosMsg>,
+    handle: u64,
+    mut cache: plasma.ui_bridge.GpuImageCache,
+    mut requested_media: Set<str>,
+) needs { ui.WindowHost } {
+    let kept: Vec<plasma.ui_bridge.GpuImageEntry> = []
+    for i in 0..cache.entries.len() {
+        let entry = cache.entries[i].clone()
+        if entry.mxc_uri.starts_with(plasma.model.VIEW_ICON_TEXTURE_PREFIX) {
+            surf.release_image(handle, entry.id)
+            if cache.total_bytes >= entry.bytes {
+                cache.total_bytes -= entry.bytes
+            } else {
+                cache.total_bytes = 0
+            }
+            let _ = s.image_ids.remove(entry.mxc_uri)
+            let _ = requested_media.remove(entry.mxc_uri)
+        } else {
+            kept.push(move entry)
+        }
+    }
+    cache.entries = move kept
+    s.evict_private_view_icons()
+}
+
 /// Releases all resident Metal textures (used on logout, close, and iOS memory warnings).
 pub fn release_all_gpu_images(
     mut s: plasma.ui.PlasmaUiState,
@@ -133,6 +172,11 @@ pub fn upload_pending_media(
                     uploaded_any = true
                 }
             }
+            continue
+        }
+        if item.mxc_uri.starts_with(plasma.model.VIEW_ICON_TEXTURE_PREFIX)
+            && s.snapshot.cross_signing.ssss_state != .Unlocked
+        {
             continue
         }
         if s.image_ids.contains(item.mxc_uri) { continue }

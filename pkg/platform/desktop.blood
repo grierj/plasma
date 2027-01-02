@@ -141,3 +141,122 @@ priv fn open_external_url_for(target_os: std.os.Os, url: str) -> bool needs { st
 pub fn open_external_url(url: str) -> bool needs { std.sys.Process } {
     open_external_url_for(std.os.target(), url)
 }
+
+priv const CHMOD_TIMEOUT_NS: u64 = 5_000_000_000
+priv const POSIX_DIR_PRIVATE_MODE: u32 = 448u32    // 0o700
+priv const POSIX_FILE_PRIVATE_MODE: u32 = 384u32   // 0o600
+priv const POSIX_GROUP_OTHER_MASK: u16 = 63u16     // 0o077
+
+priv fn is_safe_chmod_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn enforce_posix_private_mode(
+    path: str,
+    mode_octal: str,
+    expected_kind: std.sys.FileKind,
+    optional_missing: bool,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !is_safe_chmod_path(path) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(info) => info
+        .Err(ioe) => {
+            if optional_missing && ioe.kind == .NotFound { return }
+            fail ioe
+        }
+    }
+    if st.kind == .Symlink || st.kind != expected_kind {
+        fail std.sys.io(.Denied, path)
+    }
+    if std.os.target() is .Windows {
+        return
+    }
+    // Virtual filesystems report mode == 0; already-private entries skip spawning chmod altogether.
+    if st.mode == 0u16 || (st.mode & POSIX_GROUP_OTHER_MASK) == 0u16 {
+        return
+    }
+    // Use POSIX/BSD/GNU-portable `chmod -- <mode> <path>` (placing `--` after `<mode>` breaks BSD chmod on macOS!).
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, mode_octal)
+    std.sys.arg(mut cmd, path)
+    std.sys.timeout(mut cmd, CHMOD_TIMEOUT_NS)
+    let out = std.sys.Process.run_status(cmd)?
+    if out.timed_out || !exit_is_zero(out.status) {
+        fail std.sys.io(.Denied, path)
+    }
+    // Re-verify post-chmod with lstat (catches symlink swaps and read-only/unhardened FS).
+    let after = std.sys.Fs.lstat(path)?
+    if after.kind != expected_kind || (after.mode != 0u16 && (after.mode & POSIX_GROUP_OTHER_MASK) != 0u16) {
+        fail std.sys.io(.Denied, path)
+    }
+}
+
+/// Ensures Plasma's desktop data directory exists as a real non-symlink directory with private `0700`
+/// POSIX permissions, failing closed if the path is a symlink or cannot be hardened.
+pub fn ensure_private_data_dir(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let trimmed = dir.trim()
+    if trimmed.is_empty() {
+        fail std.sys.io(.Invalid, dir)
+    }
+    let existed = match try std.sys.Fs.lstat(trimmed) {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                fail std.sys.io(.Denied, trimmed)
+            }
+            true
+        }
+        .Err(ioe) => {
+            if ioe.kind == .NotFound { false } else { fail ioe }
+        }
+    }
+    if !existed {
+        if (try std.path.parent(trimmed)) is .Ok(parent) && !parent.is_empty() && parent != trimmed {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.Fs.create_dir_mode(trimmed, POSIX_DIR_PRIVATE_MODE) catch {
+            err => {
+                if (try std.sys.Fs.lstat(trimmed)) is .Ok(st) && st.kind == .Dir {
+                    // Created concurrently as a real directory; proceed to mode check.
+                } else {
+                    fail err
+                }
+            }
+        }
+    }
+    enforce_posix_private_mode(trimmed, "0700", .Dir, false)?
+}
+
+/// Pre-creates a missing SQLite database file with `0600` (`O_NOFOLLOW`) and enforces `0600` on
+/// `plasma.db`, `plasma.db-wal`, and `plasma.db-shm`, rejecting symlinks and failing closed on error.
+pub fn harden_private_db_files(db_path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let trimmed = db_path.trim()
+    if trimmed.is_empty() || trimmed == ":memory:" || trimmed.starts_with("file:") {
+        return
+    }
+    let exists = match try std.sys.Fs.lstat(trimmed) {
+        .Ok(st) => {
+            if st.kind != .File {
+                fail std.sys.io(.Denied, trimmed)
+            }
+            true
+        }
+        .Err(ioe) => {
+            if ioe.kind == .NotFound { false } else { fail ioe }
+        }
+    }
+    if !exists {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(trimmed), .ReadWriteCreateNoFollow, POSIX_FILE_PRIVATE_MODE)?
+        std.sys.Fs.close_quiet(move fd)
+    }
+    enforce_posix_private_mode(trimmed, "0600", .File, false)?
+    enforce_posix_private_mode("${trimmed}-wal", "0600", .File, true)?
+    enforce_posix_private_mode("${trimmed}-shm", "0600", .File, true)?
+}

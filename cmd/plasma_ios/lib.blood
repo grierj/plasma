@@ -1,6 +1,6 @@
 namespace plasma.ios
 
-priv const APP_VERSION: str = "0.6.3"
+priv const APP_VERSION: str = "0.7.0"
 priv const DEFAULT_HOMESERVER: str = "https://matrix.org"
 priv const IOS_EDITOR_MAX_BYTES: u32 = 16384u32
 
@@ -27,6 +27,7 @@ priv linear struct IosWorkerStart {
     db_path: str
     homeserver: str
     master_key: Option<[u8; 32]>
+    keyring_backend: str
     sliding_sync: bool
     cmd_rx: std.sync.Channel<plasma.client.EngineCmd>
     evt_tx: std.sync.Sink<plasma.client.EngineEvent>
@@ -60,6 +61,8 @@ priv linear struct IosSession {
     last_toast_seen: Option<str>
     toast_shown_ms: i64
     last_tz_check_ms: i64
+    last_activity_poll_ms: i64
+    last_polled_activity: Option<plasma.model.RichActivity>
     snapshot_dirty: bool
     last_saved_homeserver: str
     last_saved_demo: bool
@@ -83,6 +86,7 @@ priv fn drop_worker_start(move ws: IosWorkerStart) {
         db_path: _,
         homeserver: _,
         master_key: _,
+        keyring_backend: _,
         sliding_sync: _,
         cmd_rx,
         evt_tx,
@@ -122,6 +126,8 @@ priv fn drop_session(move sess: IosSession) {
         last_toast_seen: _,
         toast_shown_ms: _,
         last_tz_check_ms: _,
+        last_activity_poll_ms: _,
+        last_polled_activity: _,
         snapshot_dirty: _,
         last_saved_homeserver: _,
         last_saved_demo: _,
@@ -211,7 +217,11 @@ priv fn open_session_with_host(snapshot: [u8]) -> u64 needs { PlatformBridge, st
     let downloads_dir = ios_downloads_dir()
     let _ = try { std.sys.Fs.make_dir_all(data_dir)? } catch { _ => () }
     let db_path = std.path.join(data_dir, "plasma.db")
+    let _ = ios_protect_db_files(db_path)
     let kr = ios_load_or_create_master_key("default")
+    if !hint.demo_mode && kr.backend == "ios-keychain-locked" {
+        initial_ui.session_locked_message = .Some("Unlock device to resume session")
+    }
 
     let cmd_ch = std.sync.Channel.unbounded<plasma.client.EngineCmd>()
     let cmd_sink = cmd_ch.sink()
@@ -261,6 +271,8 @@ priv fn open_session_with_host(snapshot: [u8]) -> u64 needs { PlatformBridge, st
         last_toast_seen: .None,
         toast_shown_ms: 0,
         last_tz_check_ms: 0,
+        last_activity_poll_ms: 0,
+        last_polled_activity: .None,
         snapshot_dirty: false,
         last_saved_homeserver: move saved_hs,
         last_saved_demo: saved_demo,
@@ -276,6 +288,7 @@ priv fn open_session_with_host(snapshot: [u8]) -> u64 needs { PlatformBridge, st
                 db_path: "",
                 homeserver: "",
                 master_key: .None,
+                keyring_backend: "",
                 sliding_sync: false,
                 cmd_rx: move cmd_ch,
                 evt_tx: move evt_tx,
@@ -291,6 +304,7 @@ priv fn open_session_with_host(snapshot: [u8]) -> u64 needs { PlatformBridge, st
         db_path,
         homeserver: hint.homeserver,
         master_key: kr.key,
+        keyring_backend: kr.backend,
         sliding_sync: false,
         cmd_rx: move cmd_ch,
         evt_tx: move evt_tx,
@@ -320,7 +334,7 @@ priv fn step_session_event(
     t_ns: u64,
     reduce_motion: u32,
     text: [u8],
-) -> u32 needs { ui.WindowHost, PlatformBridge, std.sys.Clock } {
+) -> u32 needs { ui.WindowHost, PlatformBridge, std.sys.Clock, std.sys.Env, std.sys.Random } {
     if kind == ui.engine.EV_RESIZE {
         let w = a.to_f32() / 16.0
         let h = b.to_f32() / 16.0
@@ -350,6 +364,23 @@ priv fn step_session_event(
         if sess.app.ui.local_tz_offset_secs != tz_off {
             sess.app.ui.local_tz_offset_secs = tz_off
             dirty = true
+        }
+    }
+    // Foreground-only opt-in iOS Apple Music / MediaPlayer activity poller (0 FFI calls when disabled or backgrounded!).
+    if sess.app.nav.env.app_foreground && sess.app.ui.logged_in && !sess.app.ui.demo_mode {
+        let lprefs = sess.app.ui.snapshot.local_activity_prefs
+        if lprefs.enable_music_detection {
+            if sess.last_activity_poll_ms == 0 || now_ms - sess.last_activity_poll_ms >= 5000 {
+                sess.last_activity_poll_ms = now_ms
+                let detected = ios_poll_now_playing(lprefs, false)
+                if detected != sess.last_polled_activity {
+                    sess.last_polled_activity = detected.clone()
+                    let _ = sess.cmd_sink.try_send(.UpdateDetectedActivity { activity: detected })
+                }
+            }
+        } else if sess.last_polled_activity.is_some() {
+            sess.last_polled_activity = .None
+            let _ = sess.cmd_sink.try_send(.UpdateDetectedActivity { activity: .None })
         }
     }
 
@@ -439,6 +470,9 @@ priv fn step_session_event(
                     release_all_gpu_images(mut sess.app.ui, sess.surface, handle, mut sess.gpu_cache)
                     sess.requested_media.clear()
                     sess.auto_loaded_rooms.clear()
+                } else if sess.app.ui.snapshot.cross_signing.ssss_state != .Unlocked && has_private_view_icon_gpu_images(sess.gpu_cache) {
+                    release_private_view_icon_gpu_images(mut sess.app.ui, sess.surface, handle, mut sess.gpu_cache, mut sess.requested_media)
+                    dirty = true
                 }
             }
             .Err(_) => break
@@ -581,6 +615,12 @@ priv fn step_session_event(
                     })
                 }
             }
+            .LockSsss => {
+                release_private_view_icon_gpu_images(mut sess.app.ui, sess.surface, handle, mut sess.gpu_cache, mut sess.requested_media)
+                if !sess.app.ui.demo_mode {
+                    let _ = sess.cmd_sink.try_send(.LockSsss)
+                }
+            }
             .Logout => {
                 // Only real Matrix sessions emit UiAction.Logout (demo logout is handled locally in mobile_adapter).
                 sess.session_gen += 1
@@ -593,6 +633,19 @@ priv fn step_session_event(
                 sess.pending_notifs.clear()
                 sess.notif_tracker = plasma.ui_bridge.NotificationTracker {}
                 let _ = sess.cmd_sink.try_send(.Logout)
+            }
+            .RetryUnlockSession => {
+                if !sess.app.ui.demo_mode {
+                    let next_kr = ios_load_or_create_master_key("default")
+                    if sess.cmd_sink.try_send(.UnlockAndRestore {
+                        master_key: next_kr.key,
+                        keyring_backend: next_kr.backend,
+                    }).is_err() {
+                        sess.app.ui.login_busy = false
+                        sess.app.ui.session_locked_message = .Some("Session worker unavailable — please reopen Plasma")
+                        dirty = true
+                    }
+                }
             }
             .OpenExternalUrl { url } => {
                 let _ = ios_open_url(url)
@@ -735,6 +788,7 @@ pub fn plasma_ios_run_worker(worker_handle: u64) {
             db_path,
             homeserver,
             master_key,
+            keyring_backend,
             sliding_sync,
             cmd_rx,
             evt_tx,
@@ -743,21 +797,32 @@ pub fn plasma_ios_run_worker(worker_handle: u64) {
         } = ws
         let inner_evt_ch = std.sync.Channel.unbounded<plasma.client.EngineEvent>()
         let inner_evt_tx = inner_evt_ch.sink()
+        let db_path_relay = db_path.clone()
         scope {
             let client_task = fork {
-                plasma.client.run_worker_with_key(
+                let db_path_prot = db_path.clone()
+                let _ = ios_protect_db_files(db_path_prot)
+                plasma.client.run_worker_with_keyring(
                     db_path,
                     homeserver,
                     master_key,
+                    keyring_backend,
                     sliding_sync,
                     cmd_rx,
                     inner_evt_tx,
                 )
+                let _ = ios_protect_db_files(db_path_prot)
             }
             let relay_task = fork {
+                let protected_post_open = false
                 loop {
                     match try inner_evt_ch.recv() {
                         .Ok(ev) => {
+                            if !protected_post_open {
+                                if ios_protect_db_files(db_path_relay) {
+                                    protected_post_open = true
+                                }
+                            }
                             let _ = evt_tx.try_send(move ev)
                             ios_wake_ui(session_handle)
                         }
@@ -888,8 +953,21 @@ pub fn plasma_ios_set_foreground(handle: u64, is_foreground: u32) {
         let fg = is_foreground != 0u32
         if s.app.nav.env.app_foreground != fg {
             s.app.nav.env.app_foreground = fg
+            let _ = s.cmd_sink.try_send(.SetAppSuspended { suspended: !fg })
             if !fg {
                 s.last_vis.app_foreground = false
+                s.last_polled_activity = .None
+            } else if !s.app.ui.logged_in && !s.app.ui.demo_mode && s.app.ui.session_locked_message.is_some() {
+                provide { std.sys.Host, IosHost, PlatformBridge.Live } {
+                    let next_kr = ios_load_or_create_master_key("default")
+                    if next_kr.key.is_some() {
+                        s.app.ui.login_busy = true
+                        let _ = s.cmd_sink.try_send(.UnlockAndRestore {
+                            master_key: next_kr.key,
+                            keyring_backend: next_kr.backend,
+                        })
+                    }
+                }
             }
             s.surface.window.invalidate()
         }
@@ -910,9 +988,43 @@ pub fn plasma_ios_file_picked_gen(handle: u64, expected_gen: u64, room_id: [u8],
     let accepted: u32 = 0u32
     let _ = std.hot.try_with_box_mut<IosSession, ()>(handle) { mut s =>
         if s.app.ui.logged_in && !s.logging_out && s.session_gen == expected_gen {
-            s.app.ui.set_staged_attachment_path_for(rid, path)
-            s.surface.window.invalidate()
-            accepted = 1u32
+            if rid.starts_with("__view_icon__:") {
+                let vid = rid[14u64..].clone()
+                if !vid.is_empty() {
+                    // Preserve any unsaved View name edit and dismiss the EditView sheet so tapping Save
+                    // cannot overwrite the newly uploaded image icon with the stale emoji draft!
+                    if s.app.nav.active_sheet == .Some(.EditView { view_id: vid.clone() }) {
+                        let nm = s.app.nav.view_name_input.value.trim()
+                        if !nm.is_empty() {
+                            for cv in s.app.ui.snapshot.views_doc.views {
+                                if cv.id == vid && cv.name != nm {
+                                    let upd = cv.clone()
+                                    upd.name = nm.clone()
+                                    s.app.ui.snapshot.views_doc = plasma.model.update_conversation_view(s.app.ui.snapshot.views_doc, upd)
+                                    s.app.ui.snapshot.resolved_views = plasma.model.resolve_all_conversation_views(
+                                        s.app.ui.snapshot.views_doc,
+                                        s.app.ui.snapshot.spaces.view_of(),
+                                        s.app.ui.snapshot.rooms.view_of(),
+                                    )
+                                    if !s.app.ui.demo_mode {
+                                        s.app.ui.actions.push(.SaveConversationViews { doc: s.app.ui.snapshot.views_doc.clone() })
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                        s.app.nav.active_sheet = .None
+                    }
+                    s.app.ui.actions.push(.UploadViewIconPath { view_id: vid, file_path: path })
+                    s.app.ui.toast_text = .Some("Encrypting & uploading View icon...")
+                    s.surface.window.invalidate()
+                    accepted = 1u32
+                }
+            } else {
+                s.app.ui.set_staged_attachment_path_for(rid, path)
+                s.surface.window.invalidate()
+                accepted = 1u32
+            }
         }
     }
     accepted
@@ -1065,7 +1177,7 @@ pub fn plasma_ios_login_overlay(handle: u64, mut out: IosLoginOverlay) -> u32 {
     let active_out: u32 = 0u32
     let _ = std.hot.try_with_box<IosSession, ()>(handle) { s =>
         out.is_dark = if s.app.ui.mode is .Light { 0u32 } else { 1u32 }
-        if !s.app.ui.logged_in && (s.app.ui.modal is .None) {
+        if !s.app.ui.logged_in && (s.app.ui.modal is .None) && s.app.ui.session_locked_message.is_none() {
             let card = ui.key("plasma_root").child("login_screen").child("login_card")
             let hs_r = s.surface.rect_of(card.child("hs_group").child("hs_input"))
             let user_r = s.surface.rect_of(card.child("user_group").child("user_input"))

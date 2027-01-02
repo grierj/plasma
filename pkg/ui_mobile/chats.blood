@@ -730,7 +730,16 @@ pub fn draw_mobile_sheet(
                                 if !q_low.is_empty() && !std.text.ascii_lower_str(cv.name).contains(q_low) { continue }
                                 let is_v_on = nav.chat_scope == .View { view_id: cv.id.clone() }
                                 let (v_av_mxc, v_glyph, v_rgb) = plasma.model.resolve_view_icon_display(cv, snap.spaces.view_of(), snap.rooms.view_of())
-                                let v_img = lookup_mobile_image(image_ids, v_av_mxc)
+                                let v_img: Option<ui.ImageId> = match cv.icon {
+                                    .Image { mxc_uri, secret_id } => {
+                                        if snap.cross_signing.ssss_state == .Unlocked && !mxc_uri.is_empty() && plasma.model.is_safe_view_icon_secret_id(secret_id) {
+                                            lookup_mobile_image(image_ids, .Some(plasma.model.view_icon_texture_key(mxc_uri, secret_id)))
+                                        } else {
+                                            .None
+                                        }
+                                    }
+                                    _ => lookup_mobile_image(image_ids, v_av_mxc)
+                                }
                                 v.row_at("sc_vw", vi, ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, gap: 8.0 }) { mut v =>
                                     v.row("sel", ui.Box { w: .Fill, min_w: 0.0, min_h: st.min_touch_pt, align: .Center, gap: 10.0, style: if is_v_on { row_active_st } else { row_st } }) { mut v =>
                                         v.on_click(.SetChatScope { scope: .View { view_id: cv.id.clone() } })
@@ -1460,7 +1469,12 @@ pub fn draw_mobile_sheet(
                             draw_filter_chip("ic_e_${pi}", em.clone(), em_on, false, false, move .SetMobileViewIcon { icon: .Emoji { glyph: move em, accent_rgb: 0x5865F2u32 } }, p, mut v)
                         }
                     }
-                    v.text("cv_note", "Custom encrypted image icons await Secret Storage (SSSS).", row_sub_st)
+                    let cv_ssss_note = match snap.cross_signing.ssss_state {
+                        .Unlocked => "Secret Storage unlocked — custom encrypted View image icons are enabled."
+                        .Locked => "Unlock Secret Storage in Settings → Encryption for private View image icons."
+                        .NotConfigured => "Set up Secret Storage in Settings → Encryption for private View image icons."
+                    }
+                    v.text("cv_note", cv_ssss_note, row_sub_st)
                     v.row("cv_go", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, justify: .Center, style: create_btn_st }) { mut v =>
                         if !trimmed_nm.is_empty() {
                             v.on_click(.SubmitCreateView { initial_target_id: initial_target_id.clone(), initial_is_space })
@@ -1520,6 +1534,13 @@ pub fn draw_mobile_sheet(
                             v.on_click(.DeleteView { view_id: view_id.clone() })
                             v.text("l", "Delete", danger_lbl_st)
                         }
+                    }
+                    if snap.cross_signing.ssss_state == .Unlocked {
+                        v.row("ev_img_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                            draw_filter_chip("ev_pick_img", "Choose Encrypted Image Icon…", false, false, false, move .PickMobileViewIcon { view_id: view_id.clone() }, p, mut v)
+                        }
+                    } else {
+                        v.text("ev_img_lock", "Unlock Secret Storage in Settings → Encryption for custom image icons.", row_sub_st)
                     }
                     if cv_opt is .Some(cv) {
                         v.scroll("ev_scroll", ui.Box { w: .Fill, max_h: nav.env.viewport_h * 0.42 }) { mut v =>

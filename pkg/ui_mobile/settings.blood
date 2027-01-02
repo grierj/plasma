@@ -1,5 +1,8 @@
 namespace plasma.ui_mobile
 
+priv fn on_mobile_status_emoji_change(move ch: ui.FieldChange) -> MobileMsg { .StatusEmojiChanged(move ch) }
+priv fn on_mobile_status_text_change(move ch: ui.FieldChange) -> MobileMsg { .StatusTextChanged(move ch) }
+
 priv fn mobile_settings_title(section: str) -> str {
     match section {
         "appearance" => "Themes & Typography"
@@ -396,6 +399,141 @@ pub fn draw_mobile_settings_section(
                             v.rect("d3", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
                             draw_mobile_toggle_row("lp_ext", "Auto-Load External Previews", "Fetch previews from third-party sites automatically (OFF protects your IP)", prefs.link_preview_auto_fetch_external, move .ToggleLinkPreviewAutoFetch, st.min_touch_pt, p, mut v)
                         }
+                        let sprefs = snap.status_prefs
+                        let lprefs = snap.local_activity_prefs
+                        let m_prev = plasma.model.preview_effective_status(
+                            sprefs,
+                            lprefs,
+                            snap.own_detected_activity,
+                            snap.own_presence,
+                            prefs.dnd_enabled,
+                            meta.now_ms,
+                        )
+                        v.col("st_opts", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+                            v.text("l", "CUSTOM STATUS & RICH ACTIVITY", sec_lbl_st)
+                            let fin_st = v.style(ui.Style {
+                                bg: .Some(p.surface),
+                                border_w: 1.0,
+                                border: .Some(p.border),
+                                radius: 10.0,
+                                color: .Some(p.text_primary),
+                                pad: ui.Insets.xy(10.0, 8.0),
+                            })
+                            let em_spec = ui.FieldSpec {
+                                w: .Fixed { pt: 64.0 },
+                                h: .Fixed { pt: 40.0 },
+                                font: .Some(ui.Font.sized(15.0, ui.FACE_REGULAR)),
+                                style: fin_st,
+                            }
+                            let txt_spec = ui.FieldSpec {
+                                w: .Fill,
+                                h: .Fixed { pt: 40.0 },
+                                font: .Some(ui.Font.sized(15.0, ui.FACE_REGULAR)),
+                                style: fin_st,
+                            }
+                            v.row("m_st_ed", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                v.text_field("m_st_em", "☕", nav.status_emoji_input, em_spec, on_mobile_status_emoji_change)
+                                v.text_field("m_st_tx", "Set a custom status…", nav.status_text_input, txt_spec, on_mobile_status_text_change)
+                            }
+                            v.row("m_st_ttl", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                let keeping_exp = !nav.status_ttl_touched && nav.status_existing_expires_at.is_some()
+                                let is_f = !keeping_exp && nav.status_ttl_preset_ms.is_none()
+                                let is_1h = nav.status_ttl_touched && nav.status_ttl_preset_ms == .Some(3_600_000i64)
+                                let is_4h = nav.status_ttl_touched && nav.status_ttl_preset_ms == .Some(14_400_000i64)
+                                let is_24h = nav.status_ttl_touched && nav.status_ttl_preset_ms == .Some(86_400_000i64)
+                                v.row("t_f", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: if is_f { seg_on_st } else { seg_off_st } }) { mut v =>
+                                    v.on_click(.SetMobileStatusTtl { ttl_ms: .None })
+                                    v.text("t", "Forever", if is_f { seg_on_txt } else { seg_off_txt })
+                                }
+                                v.row("t_1", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: if is_1h { seg_on_st } else { seg_off_st } }) { mut v =>
+                                    v.on_click(.SetMobileStatusTtl { ttl_ms: .Some(3_600_000i64) })
+                                    v.text("t", "1h", if is_1h { seg_on_txt } else { seg_off_txt })
+                                }
+                                v.row("t_4", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: if is_4h { seg_on_st } else { seg_off_st } }) { mut v =>
+                                    v.on_click(.SetMobileStatusTtl { ttl_ms: .Some(14_400_000i64) })
+                                    v.text("t", "4h", if is_4h { seg_on_txt } else { seg_off_txt })
+                                }
+                                v.row("t_24", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: if is_24h { seg_on_st } else { seg_off_st } }) { mut v =>
+                                    v.on_click(.SetMobileStatusTtl { ttl_ms: .Some(86_400_000i64) })
+                                    v.text("t", "24h", if is_24h { seg_on_txt } else { seg_off_txt })
+                                }
+                            }
+                            draw_mobile_toggle_row("m_st_clr_off", "Clear Status When Offline", "Automatically clear manual status if you go Offline", nav.status_clear_on_offline, move .ToggleMobileClearOnOffline, st.min_touch_pt, p, mut v)
+                            v.row("m_st_btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                v.row("m_st_save", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, justify: .Center, style: primary_btn_st }) { mut v =>
+                                    v.on_click(.SubmitMobileManualStatus)
+                                    v.text("l", "Save Status", primary_txt)
+                                }
+                                v.row("m_st_clr", ui.Box { w: .Hug, min_h: st.min_touch_pt, align: .Center, justify: .Center, style: seg_off_st }) { mut v =>
+                                    v.on_click(.ClearMobileManualStatus)
+                                    v.text("l", "Clear", seg_off_txt)
+                                }
+                            }
+                            v.rect("d_st0", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            v.text("aud_l", "AUDIENCE", sec_lbl_st)
+                            v.row("m_aud_r", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                v.row("a_off", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: if sprefs.audience_mode is .Off { seg_on_st } else { seg_off_st } }) { mut v =>
+                                    v.on_click(.SetMobileStatusAudience { mode: .Off })
+                                    v.text("t", "Off", if sprefs.audience_mode is .Off { seg_on_txt } else { seg_off_txt })
+                                }
+                                v.row("a_tr", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: if sprefs.audience_mode is .TrustedContacts { seg_on_st } else { seg_off_st } }) { mut v =>
+                                    v.on_click(.SetMobileStatusAudience { mode: .TrustedContacts })
+                                    v.text("t", "Trusted", if sprefs.audience_mode is .TrustedContacts { seg_on_txt } else { seg_off_txt })
+                                }
+                                v.row("a_sc", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: if sprefs.audience_mode is .SelectedScopes { seg_on_st } else { seg_off_st } }) { mut v =>
+                                    v.on_click(.SetMobileStatusAudience { mode: .SelectedScopes })
+                                    v.text("t", "Scoped", if sprefs.audience_mode is .SelectedScopes { seg_on_txt } else { seg_off_txt })
+                                }
+                            }
+                            if sprefs.audience_mode is .SelectedScopes {
+                                v.col("m_sc_list", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                    v.text("h", "Select Spaces or DMs that receive encrypted status:", sub_st)
+                                    let known_sp: Set<str> = Set.new()
+                                    let sp_shown: u64 = 0u64
+                                    for sp in snap.spaces {
+                                        let _ = known_sp.insert(sp.space_id.clone())
+                                        let on = sprefs.allowed_space_ids.contains(sp.space_id)
+                                        draw_mobile_toggle_row("m_st_sp_${sp_shown}", mobile_ellipsize(sp.name, 26), "Space", on, move .ToggleMobileStatusSpace { space_id: sp.space_id.clone() }, st.min_touch_pt, p, mut v)
+                                        sp_shown += 1u64
+                                    }
+                                    let stale_sp: u64 = 0u64
+                                    for sid in sprefs.allowed_space_ids {
+                                        if known_sp.contains(sid) { continue }
+                                        draw_mobile_toggle_row("m_st_sp_st_${stale_sp}", mobile_ellipsize(sid, 26), "Space (unavailable)", true, move .ToggleMobileStatusSpace { space_id: sid.clone() }, st.min_touch_pt, p, mut v)
+                                        stale_sp += 1u64
+                                    }
+                                    let known_dm: Set<str> = Set.new()
+                                    let dm_shown: u64 = 0u64
+                                    for rm in snap.rooms {
+                                        if !(rm.kind is .DirectMessage) { continue }
+                                        let _ = known_dm.insert(rm.room_id.clone())
+                                        let on = sprefs.allowed_dm_room_ids.contains(rm.room_id)
+                                        draw_mobile_toggle_row("m_st_dm_${dm_shown}", mobile_ellipsize(rm.name, 26), "Direct Message", on, move .ToggleMobileStatusDm { room_id: rm.room_id.clone() }, st.min_touch_pt, p, mut v)
+                                        dm_shown += 1u64
+                                    }
+                                    let stale_dm: u64 = 0u64
+                                    for rid in sprefs.allowed_dm_room_ids {
+                                        if known_dm.contains(rid) { continue }
+                                        draw_mobile_toggle_row("m_st_dm_st_${stale_dm}", mobile_ellipsize(rid, 26), "Direct Message (unavailable)", true, move .ToggleMobileStatusDm { room_id: rid.clone() }, st.min_touch_pt, p, mut v)
+                                        stale_dm += 1u64
+                                    }
+                                }
+                            }
+                            draw_mobile_toggle_row("m_st_mir", "Mirror Manual to m.presence", "Optional Matrix presence fallback (manual text only)", sprefs.mirror_manual_to_presence, move .ToggleMobileMirrorPresence, st.min_touch_pt, p, mut v)
+                            v.rect("d4", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            draw_mobile_toggle_row("m_st_mus", "Detect Music (Foreground Only)", "Step 1: Opt-in foreground Apple Music playback metadata (local only)", lprefs.enable_music_detection, move .ToggleMobileMusicDetection, st.min_touch_pt, p, mut v)
+                            v.rect("d5", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            draw_mobile_toggle_row("m_st_sh", "Share Activity From This Device", "Step 2: Explicit consent to share activity to your E2EE audience", lprefs.share_activity_from_this_device, move .ToggleMobileShareActivity, st.min_touch_pt, p, mut v)
+                            if m_prev.is_empty() {
+                                v.text_box("m_st_prev", "Preview: Hidden — nothing is shared with peers.", .Fill, .Hug, sub_st)
+                            } else {
+                                v.text_box("m_st_prev1", "Preview: ${m_prev.primary_line()}", .Fill, .Hug, body_st)
+                                let sec_l = m_prev.secondary_line()
+                                if !sec_l.is_empty() {
+                                    v.text_box("m_st_prev2", sec_l, .Fill, .Hug, sub_st)
+                                }
+                            }
+                        }
                     }
 
                     "encryption" => {
@@ -418,6 +556,12 @@ pub fn draw_mobile_settings_section(
                                 }
                             }
                             v.text_box("b_txt", if cs.backup_enabled { "Encrypted key backup is active (${cs.backed_up_count} room keys backed up)." } else { "Verify this device with another Plasma session or your recovery key to unlock encrypted history." }, .Fill, .Hug, body_st)
+                            let ssss_desc = match cs.ssss_state {
+                                .Unlocked => "Secret Storage (SSSS): Unlocked — private View icons and encrypted secrets are active."
+                                .Locked => "Secret Storage (SSSS): Locked — unlock with your recovery key to access private View icons."
+                                .NotConfigured => "Secret Storage (SSSS): Not configured yet."
+                            }
+                            v.text_box("ssss_txt", ssss_desc, .Fill, .Hug, sub_st)
                             v.row("open_ver_btn", ui.Box { w: .Fill, min_h: st.min_touch_pt, align: .Center, justify: .Center, style: primary_btn_st }) { mut v =>
                                 v.on_click(.OpenVerification)
                                 v.text("l", "Open Verification & Devices", primary_txt)

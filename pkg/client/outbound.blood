@@ -175,3 +175,85 @@ pub fn encrypt_room_event(mut mgr: E2eeManager, mut mc: plasma.matrix.MatrixClie
 pub fn invalidate_outbound_session(mut store: plasma.store.PlasmaStore, room_id: str) needs { std.sys.Fs } fails { Error } {
     store.delete_outbound_group_session(room_id) catch { err => fail Error.Store { err } }
 }
+
+/// Encrypts an arbitrary to-device event (`inner_type`, `content_json`) with Olm v1 for every
+/// healthy device in `devices` and dispatches them in a SINGLE batched `sendToDevice` HTTP call.
+/// Returns the set of `"${user_id}\t${device_id}"` keys that were actually encrypted AND sent,
+/// so callers never treat partial or zero-device Olm delivery as complete revocation.
+/// Propagates `Error.Matrix` (such as HTTP 429 rate limits) so callers can apply proper backoff.
+pub fn send_olm_to_device_event_tracked(
+    mgr: E2eeManager,
+    mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore,
+    devices: [plasma.model.DeviceInfo],
+    inner_type: str,
+    content_json: str,
+    now_ms: i64,
+) -> Set<str> needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    let sent_keys: Set<str> = Set.new()
+    if devices.is_empty() { return sent_keys }
+    let by_user: Map<str, Vec<(str, str)>> = Map.new()
+    let delivered: u64 = 0u64
+    let own_curve = mgr.account.identity_curve25519_b64()
+    let own_ed = mgr.account.identity_ed25519_b64()
+
+    for dev in devices {
+        if dev.blacklisted || dev.curve25519_key.is_empty() || dev.ed25519_key.is_empty() {
+            continue
+        }
+        if dev.user_id == mgr.user_id && dev.device_id == mgr.device_id {
+            continue
+        }
+        let sess_res = try session_for(mgr, mut mc, mut store, dev)
+        let .Ok(session) = sess_res else { continue }
+        let payload = "{\"type\":${q(inner_type)},\"content\":$content_json"
+        payload.push(",\"sender\":${q(mgr.user_id)},\"sender_device\":${q(mgr.device_id)},\"recipient\":${q(dev.user_id)}")
+        payload.push(",\"recipient_keys\":{\"ed25519\":${q(dev.ed25519_key)}},\"keys\":{\"ed25519\":${q(own_ed)}}}")
+        let next_res = try secret()
+        let .Ok(next_secret) = next_res else { continue }
+        let enc_res = try session.encrypt(payload, next_secret)
+        let .Ok(encrypted) = enc_res else { continue }
+        let content = "{\"algorithm\":\"$OLM\",\"sender_key\":${q(own_curve)},\"ciphertext\":{"
+        content.push("${q(dev.curve25519_key)}:{\"type\":${encrypted.msg_type},\"body\":${q(encrypted.body)}}}}")
+        // Commit the advanced Olm ratchet before sending, even if HTTP delivery later times out.
+        save_olm(mgr, mut store, dev.curve25519_key, session, now_ms)?
+        let list = by_user.remove(dev.user_id) ?? []
+        list.push((dev.device_id.clone(), move content))
+        by_user.insert(dev.user_id.clone(), move list)
+        let _ = sent_keys.insert("${dev.user_id}\t${dev.device_id}")
+        delivered += 1u64
+    }
+    if delivered == 0u64 { return sent_keys }
+
+    let batch = "{"
+    let first_u = true
+    for uid in by_user.keys_view() {
+        let .Some(dev_msgs) = by_user.get_view(uid) else { continue }
+        if !first_u { batch.push(",") }
+        first_u = false
+        batch.push("${q(uid)}:{")
+        let first_d = true
+        for (did, msg_json) in dev_msgs {
+            if !first_d { batch.push(",") }
+            first_d = false
+            batch.push("${q(did)}:$msg_json")
+        }
+        batch.push("}")
+    }
+    batch.push("}")
+    send_device(mut mc, "m.room.encrypted", batch)?
+    sent_keys
+}
+
+/// Convenience wrapper returning the count of delivered devices.
+pub fn send_olm_to_device_event(
+    mgr: E2eeManager,
+    mut mc: plasma.matrix.MatrixClient,
+    mut store: plasma.store.PlasmaStore,
+    devices: [plasma.model.DeviceInfo],
+    inner_type: str,
+    content_json: str,
+    now_ms: i64,
+) -> u64 needs { http.Client, std.sys.Fs, std.sys.Random } fails { Error } {
+    send_olm_to_device_event_tracked(mgr, mut mc, mut store, devices, inner_type, content_json, now_ms)?.len()
+}

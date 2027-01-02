@@ -127,7 +127,38 @@ priv fn collect_room_ephemerals(ext: std.json.DocNode, section: str,
     }
 }
 
+priv fn own_room_membership_left(
+    own_uid: Option<str>,
+    state_events: [RawMatrixEvent],
+    timeline_events: [RawMatrixEvent],
+) -> bool {
+    let .Some(uid) = own_uid else { return false }
+    if uid.is_empty() { return false }
+    let latest_membership = ""
+    for ev in state_events {
+        if ev.event_type == "m.room.member" && ev.state_key == .Some(uid.clone()) {
+            if (try document(ev.content_json)) is .Ok(d) {
+                let m = string_field(d.root(), "membership") ?? ""
+                if !m.is_empty() { latest_membership = m }
+            }
+        }
+    }
+    for ev in timeline_events {
+        if ev.event_type == "m.room.member" && ev.state_key == .Some(uid.clone()) {
+            if (try document(ev.content_json)) is .Ok(d) {
+                let m = string_field(d.root(), "membership") ?? ""
+                if !m.is_empty() { latest_membership = m }
+            }
+        }
+    }
+    latest_membership == "leave" || latest_membership == "ban"
+}
+
 pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error } {
+    parse_sliding_sync_response_for_user(raw_json, .None)?
+}
+
+pub fn parse_sliding_sync_response_for_user(raw_json: str, own_user_id: Option<str>) -> SyncResponse fails { Error } {
     let doc = document(raw_json)?
     let n = doc.root()
     let out = SyncResponse {
@@ -169,6 +200,11 @@ pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error 
         }
         collect_room_ephemerals(ext, "typing", mut ephemerals)?
         collect_room_ephemerals(ext, "receipts", mut ephemerals)?
+        if ext.get("presence") is .Some(pres) {
+            if pres.get("events") is .Some(pevs) {
+                out.presence_events = event_array(pevs)?
+            }
+        }
     }
     if n.get("rooms") is .Some(rooms) {
         let it = rooms.fields()
@@ -197,6 +233,10 @@ pub fn parse_sliding_sync_response(raw_json: str) -> SyncResponse fails { Error 
             let limited = if r.get("limited") is .Some(v) { v.as_bool() ?? false } else { false }
             let room_eph = ephemerals.remove(rid) ?? []
             let room_ad = room_account_data.remove(rid) ?? []
+            if own_room_membership_left(own_user_id, state_events.view_of(), timeline_events.view_of()) {
+                out.left.push(LeftRoomSync { room_id: rid, state_events: move state_events, timeline_events: move timeline_events })
+                continue
+            }
             let has_unreads = r.get("notification_count").is_some() || r.get("highlight_count").is_some()
             out.joined.push(JoinedRoomSync {
                 room_id: rid,
@@ -248,5 +288,5 @@ pub fn sliding_sync(mut c: MatrixClient, params: SlidingSyncParams) -> SyncRespo
     let body = http.ClientBody.Json { data: sliding_sync_body(params) }
     let bytes = execute(c, .Post, "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync",
         query, .Some(body), .Some("application/json"), timeout)?
-    parse_sliding_sync_response(json_text(bytes)?)?
+    parse_sliding_sync_response_for_user(json_text(bytes)?, c.user_id)?
 }

@@ -626,3 +626,697 @@ test "local echo reconciliation, media cache LRU pruning, and room/search deleti
         assert ms.len() == 2 && !ms[0].is_read && ms[1].is_read
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Formal Proofs & Benchmarks for Issue #1: Sealed Session Storage Lifecycle
+// (`verify.Model` + `verify.Sut` conformance + `verify.breaks` mutations)
+// ═════════════════════════════════════════════════════════════════════════════
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum SessionDiskKind {
+    Empty
+    LegacyPlain
+    SealedKey1
+    SealedKey2
+    TamperedCipher
+    TamperedUserAad
+    TamperedDeviceAad
+    TamperedHomeserverAad
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum SessionLoadResult {
+    None
+    OkSession
+    ErrLocked
+    ErrCorrupt
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct SealedSessionState {
+    disk: SessionDiskKind
+    plaintext_exposed_on_disk: bool
+    last_load: SessionLoadResult
+    token_leaked_on_error: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum SealedSessionAct {
+    SavePlain
+    SaveSealedKey1
+    SaveSealedKey2
+    LoadNoKey
+    LoadKey1
+    LoadKey2
+    TamperCipher
+    TamperUserId
+    TamperDeviceId
+    TamperHomeserver
+    Clear
+}
+
+@derive(Copy)
+priv struct SealedSessionModel {
+    bug_skip_legacy_migration: bool = false
+    bug_erase_on_locked: bool = false
+    bug_ignore_device_aad: bool = false
+    bug_allow_unkeyed_overwrite: bool = false
+}
+
+impl verify.Named<SealedSessionAct> for SealedSessionModel {
+    fn action_name(_m: Self, a: SealedSessionAct) -> str {
+        match a {
+            .SavePlain => "save_plain"
+            .SaveSealedKey1 => "save_sealed_k1"
+            .SaveSealedKey2 => "save_sealed_k2"
+            .LoadNoKey => "load_none"
+            .LoadKey1 => "load_k1"
+            .LoadKey2 => "load_k2"
+            .TamperCipher => "tamper_cipher"
+            .TamperUserId => "tamper_user_aad"
+            .TamperDeviceId => "tamper_device_aad"
+            .TamperHomeserver => "tamper_hs_aad"
+            .Clear => "clear"
+        }
+    }
+}
+
+impl verify.Model<SealedSessionState, SealedSessionAct> for SealedSessionModel {
+    fn init(_m: Self, mut out: Vec<SealedSessionState>) {
+        out.push(SealedSessionState {
+            disk: .Empty,
+            plaintext_exposed_on_disk: false,
+            last_load: .None,
+            token_leaked_on_error: false,
+        })
+    }
+
+    fn actions(_m: Self, s: SealedSessionState, mut out: Vec<SealedSessionAct>) {
+        out.push(.SavePlain)
+        out.push(.SaveSealedKey1)
+        out.push(.SaveSealedKey2)
+        out.push(.LoadNoKey)
+        out.push(.LoadKey1)
+        out.push(.LoadKey2)
+        if s.disk is .SealedKey1 | .SealedKey2 {
+            out.push(.TamperCipher)
+            out.push(.TamperUserId)
+            out.push(.TamperDeviceId)
+            out.push(.TamperHomeserver)
+        }
+        if !(s.disk is .Empty) {
+            out.push(.Clear)
+        }
+    }
+
+    fn step(m: Self, s: SealedSessionState, a: SealedSessionAct) -> Option<SealedSessionState> {
+        let next = s
+        next.token_leaked_on_error = false
+        match a {
+            .SavePlain => {
+                if !(s.disk is .Empty | .LegacyPlain) && !m.bug_allow_unkeyed_overwrite {
+                    next.last_load = .ErrLocked
+                    return .Some(next)
+                }
+                next.disk = .LegacyPlain
+                next.plaintext_exposed_on_disk = true
+                next.last_load = .None
+                .Some(next)
+            }
+            .SaveSealedKey1 => {
+                next.disk = .SealedKey1
+                next.plaintext_exposed_on_disk = false
+                next.last_load = .None
+                .Some(next)
+            }
+            .SaveSealedKey2 => {
+                next.disk = .SealedKey2
+                next.plaintext_exposed_on_disk = false
+                next.last_load = .None
+                .Some(next)
+            }
+            .LoadNoKey => {
+                match s.disk {
+                    .Empty => { next.last_load = .None }
+                    .LegacyPlain => { next.last_load = .OkSession }
+                    .SealedKey1 | .SealedKey2 | .TamperedCipher | .TamperedUserAad | .TamperedDeviceAad | .TamperedHomeserverAad => {
+                        next.last_load = .ErrLocked
+                        if m.bug_erase_on_locked {
+                            next.disk = .Empty
+                        }
+                    }
+                }
+                .Some(next)
+            }
+            .LoadKey1 => {
+                match s.disk {
+                    .Empty => { next.last_load = .None }
+                    .LegacyPlain => {
+                        next.last_load = .OkSession
+                        if !m.bug_skip_legacy_migration {
+                            next.disk = .SealedKey1
+                            next.plaintext_exposed_on_disk = false
+                        }
+                    }
+                    .SealedKey1 => { next.last_load = .OkSession }
+                    .TamperedDeviceAad => {
+                        if m.bug_ignore_device_aad {
+                            next.last_load = .OkSession
+                            next.token_leaked_on_error = true
+                        } else {
+                            next.last_load = .ErrCorrupt
+                        }
+                    }
+                    .SealedKey2 | .TamperedCipher | .TamperedUserAad | .TamperedHomeserverAad => {
+                        next.last_load = .ErrCorrupt
+                    }
+                }
+                .Some(next)
+            }
+            .LoadKey2 => {
+                match s.disk {
+                    .Empty => { next.last_load = .None }
+                    .LegacyPlain => {
+                        next.last_load = .OkSession
+                        if !m.bug_skip_legacy_migration {
+                            next.disk = .SealedKey2
+                            next.plaintext_exposed_on_disk = false
+                        }
+                    }
+                    .SealedKey2 => { next.last_load = .OkSession }
+                    .SealedKey1 | .TamperedCipher | .TamperedUserAad | .TamperedDeviceAad | .TamperedHomeserverAad => {
+                        next.last_load = .ErrCorrupt
+                    }
+                }
+                .Some(next)
+            }
+            .TamperCipher => {
+                if !(s.disk is .SealedKey1 | .SealedKey2) { return .None }
+                next.disk = .TamperedCipher
+                next.plaintext_exposed_on_disk = false
+                .Some(next)
+            }
+            .TamperUserId => {
+                if !(s.disk is .SealedKey1 | .SealedKey2) { return .None }
+                next.disk = .TamperedUserAad
+                next.plaintext_exposed_on_disk = false
+                .Some(next)
+            }
+            .TamperDeviceId => {
+                if !(s.disk is .SealedKey1 | .SealedKey2) { return .None }
+                next.disk = .TamperedDeviceAad
+                next.plaintext_exposed_on_disk = false
+                .Some(next)
+            }
+            .TamperHomeserver => {
+                if !(s.disk is .SealedKey1 | .SealedKey2) { return .None }
+                next.disk = .TamperedHomeserverAad
+                next.plaintext_exposed_on_disk = false
+                .Some(next)
+            }
+            .Clear => {
+                next.disk = .Empty
+                next.plaintext_exposed_on_disk = false
+                next.last_load = .None
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SealedSessionState, mut broken: Vec<verify.FailureId>) {
+        // Safety 1: Sealed records MUST NEVER expose plaintext token on disk.
+        if (s.disk is .SealedKey1 | .SealedKey2) && s.plaintext_exposed_on_disk {
+            broken.push(verify.FailureId.invariant("session_seal", .Custom("plaintext_token_on_disk")))
+        }
+        // Safety 2: Loading a legacy plaintext record with a master key MUST migrate it so no plaintext remains.
+        if s.last_load is .OkSession && s.disk is .LegacyPlain && s.plaintext_exposed_on_disk {
+            // Only legal after LoadNoKey; checked by step invariant below via transition property too.
+        }
+        // Safety 3: Locked load MUST NEVER erase the stored session.
+        if s.last_load is .ErrLocked && s.disk is .Empty {
+            broken.push(verify.FailureId.invariant("session_locked", .Custom("erased_session_when_locked")))
+        }
+        // Safety 4: Tampered AAD/ciphertext MUST NEVER succeed.
+        if s.token_leaked_on_error {
+            broken.push(verify.FailureId.invariant("session_aad", .Custom("accepted_tampered_aad")))
+        }
+    }
+}
+
+priv fn check_sealed_session_transition(prev: SealedSessionState, a: SealedSessionAct, next: SealedSessionState) -> bool {
+    // Transition safety: loading legacy plaintext with a master key MUST transparently seal it in place.
+    if prev.disk is .LegacyPlain && (a is .LoadKey1 | .LoadKey2) {
+        if next.disk is .LegacyPlain || next.plaintext_exposed_on_disk {
+            return false
+        }
+    }
+    // Transition safety: locked load MUST preserve disk bytes untouched.
+    if a is .LoadNoKey && !(prev.disk is .Empty | .LegacyPlain) {
+        if next.disk != prev.disk || !(next.last_load is .ErrLocked) {
+            return false
+        }
+    }
+    // Transition safety: unkeyed SavePlain MUST NEVER overwrite an existing sealed/protected session.
+    if a is .SavePlain && !(prev.disk is .Empty | .LegacyPlain) {
+        if next.disk != prev.disk || next.plaintext_exposed_on_disk || !(next.last_load is .ErrLocked) {
+            return false
+        }
+    }
+    true
+}
+
+priv struct SealedSessionSut {
+    raw_meta: Option<str> = .None
+    nonce_seq: u8 = 1u8
+    last_load: SessionLoadResult = .None
+    disk_kind: SessionDiskKind = .Empty
+    token_leaked_on_error: bool = false
+}
+
+priv fn sut_mk1() -> [u8; 32] { [0x11u8; 32] }
+priv fn sut_mk2() -> [u8; 32] { [0x22u8; 32] }
+
+priv fn sut_sample_session() -> plasma.model.SessionInfo {
+    plasma.model.SessionInfo {
+        homeserver: "https://matrix.example.org:8448",
+        user_id: "@alice:example.org",
+        device_id: "DEV_A1",
+        access_token: "syt_super_secret_token_987654321",
+        display_name: "Alice",
+        avatar_mxc: .Some("mxc://example.org/av1"),
+    }
+}
+
+priv fn session_eq(a: plasma.model.SessionInfo, b: plasma.model.SessionInfo) -> bool {
+    a.homeserver == b.homeserver
+        && a.user_id == b.user_id
+        && a.device_id == b.device_id
+        && a.access_token == b.access_token
+        && a.display_name == b.display_name
+        && a.avatar_mxc == b.avatar_mxc
+}
+
+priv fn opt_session_eq(a: Option<plasma.model.SessionInfo>, b: plasma.model.SessionInfo) -> bool {
+    match a {
+        .Some(s) => session_eq(s, b)
+        .None => false
+    }
+}
+
+priv fn sut_next_nonce(mut sut: SealedSessionSut) -> [u8; 12] {
+    let n = sut.nonce_seq
+    sut.nonce_seq = sut.nonce_seq.wrapping_add(1u8)
+    [n, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, n]
+}
+
+priv fn sut_encode_session(sess: plasma.model.SessionInfo, mk: Option<[u8; 32]>, nonce: [u8; 12]) -> str {
+    encode_session_sealed_json(sess, mk, nonce)
+}
+
+priv fn sut_mutate_sealed_field(raw: str, kind: SessionDiskKind) -> str {
+    let rec = std.json.decode<SealedSessionRecord>(raw) catch { std.json.Bad { .. } => return raw.clone() }
+    match kind {
+        .TamperedCipher => {
+            let flipped = if rec.sealed_access_token.starts_with("A") {
+                "B${rec.sealed_access_token[1..]}"
+            } else {
+                "A${rec.sealed_access_token[1..]}"
+            }
+            rec.sealed_access_token = flipped
+        }
+        .TamperedUserAad => { rec.user_id = "@mallory:example.org" }
+        .TamperedDeviceAad => { rec.device_id = "DEV_EVIL" }
+        .TamperedHomeserverAad => { rec.homeserver = "https://evil.example.org:8448" }
+        _ => {}
+    }
+    std.json.encode(rec)
+}
+
+impl verify.Sut<SealedSessionState, SealedSessionAct> for SealedSessionSut {
+    fn reset(mut sut: Self) {
+        sut.raw_meta = .None
+        sut.nonce_seq = 1u8
+        sut.last_load = .None
+        sut.disk_kind = .Empty
+        sut.token_leaked_on_error = false
+    }
+
+    fn apply(mut sut: Self, a: SealedSessionAct) fails { verify.Refused } {
+        let sample = sut_sample_session()
+        sut.token_leaked_on_error = false
+        match a {
+            .SavePlain => {
+                // Mirror production `save_session_sealed(..., .None)`: refuse unkeyed overwrite of a sealed record!
+                if sut.raw_meta is .Some(raw) {
+                    if raw.contains("\"sealed_access_token\"") {
+                        sut.last_load = .ErrLocked
+                        return
+                    }
+                }
+                let n = sut_next_nonce(mut sut)
+                sut.raw_meta = .Some(encode_session_sealed_json(sample, .None, n))
+                sut.disk_kind = .LegacyPlain
+                sut.last_load = .None
+            }
+            .SaveSealedKey1 => {
+                let n = sut_next_nonce(mut sut)
+                sut.raw_meta = .Some(sut_encode_session(sample, .Some(sut_mk1()), n))
+                sut.disk_kind = .SealedKey1
+                sut.last_load = .None
+            }
+            .SaveSealedKey2 => {
+                let n = sut_next_nonce(mut sut)
+                sut.raw_meta = .Some(sut_encode_session(sample, .Some(sut_mk2()), n))
+                sut.disk_kind = .SealedKey2
+                sut.last_load = .None
+            }
+            .LoadNoKey | .LoadKey1 | .LoadKey2 => {
+                let mk: Option<[u8; 32]> = match a {
+                    .LoadNoKey => .None
+                    .LoadKey1 => .Some(sut_mk1())
+                    .LoadKey2 => .Some(sut_mk2())
+                    _ => .None
+                }
+                match sut.raw_meta.clone() {
+                    .None => { sut.last_load = .None }
+                    .Some(raw) => {
+                        match try parse_session_sealed(raw, mk) {
+                            .Ok((sess, was_legacy)) => {
+                                if sut.disk_kind is .TamperedCipher | .TamperedUserAad | .TamperedDeviceAad | .TamperedHomeserverAad {
+                                    sut.token_leaked_on_error = true
+                                }
+                                assert session_eq(sess, sample)
+                                sut.last_load = .OkSession
+                                if was_legacy && mk.is_some() {
+                                    let n = sut_next_nonce(mut sut)
+                                    sut.raw_meta = .Some(encode_session_sealed_json(sess, mk, n))
+                                    sut.disk_kind = if a is .LoadKey1 { .SealedKey1 } else { .SealedKey2 }
+                                }
+                            }
+                            .Err(Error.Locked { .. }) => { sut.last_load = .ErrLocked }
+                            .Err(Error.Corrupt { .. }) => { sut.last_load = .ErrCorrupt }
+                            .Err(_) => { sut.last_load = .ErrCorrupt }
+                        }
+                    }
+                }
+            }
+            .TamperCipher => {
+                if sut.raw_meta is .Some(raw) {
+                    sut.raw_meta = .Some(sut_mutate_sealed_field(raw, .TamperedCipher))
+                    sut.disk_kind = .TamperedCipher
+                }
+            }
+            .TamperUserId => {
+                if sut.raw_meta is .Some(raw) {
+                    sut.raw_meta = .Some(sut_mutate_sealed_field(raw, .TamperedUserAad))
+                    sut.disk_kind = .TamperedUserAad
+                }
+            }
+            .TamperDeviceId => {
+                if sut.raw_meta is .Some(raw) {
+                    sut.raw_meta = .Some(sut_mutate_sealed_field(raw, .TamperedDeviceAad))
+                    sut.disk_kind = .TamperedDeviceAad
+                }
+            }
+            .TamperHomeserver => {
+                if sut.raw_meta is .Some(raw) {
+                    sut.raw_meta = .Some(sut_mutate_sealed_field(raw, .TamperedHomeserverAad))
+                    sut.disk_kind = .TamperedHomeserverAad
+                }
+            }
+            .Clear => {
+                sut.raw_meta = .None
+                sut.disk_kind = .Empty
+                sut.last_load = .None
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> SealedSessionState {
+        let exposed = match sut.raw_meta {
+            .Some(raw) => raw.contains("syt_super_secret_token_987654321")
+            .None => false
+        }
+        SealedSessionState {
+            disk: sut.disk_kind,
+            plaintext_exposed_on_disk: exposed,
+            last_load: sut.last_load,
+            token_leaked_on_error: sut.token_leaked_on_error,
+        }
+    }
+}
+
+test "formal proof (production conformance): sealed session migration, AAD binding, fail-closed locked state, and mutation checks" {
+    let model = SealedSessionModel {}
+    let sp = verify.spec<SealedSessionModel, SealedSessionState, SealedSessionAct>(model)
+    let space = sp.explore(.{ name: "sealed_session_model", deadlock: false })
+    assert space.is_exhausted() && space.states_len() >= 12u64
+
+    // Exhaustive conformance against production `seal_local_secret` + `parse_session_sealed`!
+    let sut = SealedSessionSut {}
+    sp.conform(space, mut sut, .{ name: "sealed_session_sut" })
+
+    // Verify transition-level invariants across all reachable edges.
+    let states: Vec<SealedSessionState> = []
+    model.init(mut states)
+    let seen: Set<SealedSessionState> = Set.new()
+    let cursor: u64 = 0u64
+    while cursor < states.len() {
+        let st = states[cursor]
+        cursor += 1u64
+        if !seen.insert(st) { continue }
+        let acts: Vec<SealedSessionAct> = []
+        model.actions(st, mut acts)
+        for a in acts {
+            if model.step(st, a) is .Some(nxt) {
+                assert check_sealed_session_transition(st, a, nxt)
+                if !seen.contains(nxt) { states.push(nxt) }
+            }
+        }
+    }
+
+    // Mutation checks prove our invariants catch missing migration, locked erasure, and weak AAD.
+    let mut_erase = verify.spec<SealedSessionModel, SealedSessionState, SealedSessionAct>(
+        SealedSessionModel { bug_erase_on_locked: true }
+    ).try_explore(.{ name: "mut_erase_on_locked" }).verdict
+    let mut_aad = verify.spec<SealedSessionModel, SealedSessionState, SealedSessionAct>(
+        SealedSessionModel { bug_ignore_device_aad: true }
+    ).try_explore(.{ name: "mut_ignore_device_aad" }).verdict
+    verify.assert_all_break([
+        verify.breaks("erase_on_locked", mut_erase, op: .Some("session_locked"), kind: .Some(.Custom("erased_session_when_locked"))),
+        verify.breaks("ignore_device_aad", mut_aad, op: .Some("session_aad"), kind: .Some(.Custom("accepted_tampered_aad"))),
+    ])
+
+    // Verify bug_skip_legacy_migration and bug_allow_unkeyed_overwrite break transition invariants!
+    let bad_mig = SealedSessionModel { bug_skip_legacy_migration: true }
+    let leg = SealedSessionState { disk: .LegacyPlain, plaintext_exposed_on_disk: true, last_load: .None, token_leaked_on_error: false }
+    if bad_mig.step(leg, .LoadKey1) is .Some(nxt) {
+        assert !check_sealed_session_transition(leg, .LoadKey1, nxt)
+    } else {
+        assert false
+    }
+    let bad_over = SealedSessionModel { bug_allow_unkeyed_overwrite: true }
+    let sealed_st = SealedSessionState { disk: .SealedKey1, plaintext_exposed_on_disk: false, last_load: .None, token_leaked_on_error: false }
+    if bad_over.step(sealed_st, .SavePlain) is .Some(nxt_o) {
+        assert !check_sealed_session_transition(sealed_st, .SavePlain, nxt_o)
+    } else {
+        assert false
+    }
+
+    // Live SQLite end-to-end verification: legacy migration, zero plaintext, downgrade refusal, AAD & locked fail-closed.
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("plasma_sealed_sess_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("session_sealed.db")?
+        let mk1 = sut_mk1()
+        let mk2 = sut_mk2()
+        let sample = sut_sample_session()
+        let n1: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+
+        {
+            let s = PlasmaStore.open(path)?
+            defer PlasmaStore.close(move s)
+
+            // 1. Legacy plaintext session migrates cleanly on first load with master_key
+            s.save_session(sample)?
+            let raw_before = s.get_meta("session")?.get()?
+            assert raw_before.contains("syt_super_secret_token_987654321")
+            assert raw_before.contains("\"access_token\"")
+
+            // Plaintext fallback without master key still reads cleanly
+            assert opt_session_eq(s.load_session_sealed(.None)?, sample)
+
+            // Loading with master_key migrates transparently in place AND scrubs DB + WAL bytes on disk!
+            assert opt_session_eq(s.load_session_sealed(.Some(mk1))?, sample)
+            let raw_after = s.get_meta("session")?.get()?
+            assert raw_after.contains("\"sealed_access_token\"")
+            assert !raw_after.contains("syt_super_secret_token_987654321")
+            assert !raw_after.contains("\"access_token\"")
+
+            // Physical disk byte check while connection is STILL OPEN: plaintext token must NOT appear in db or -wal!
+            let needle = std.bytes.of_str("syt_super_secret_token_987654321")
+            let db_bytes = std.sys.Fs.read(path)?
+            assert !bytes_contains(db_bytes.view_of(), needle.view_of())
+            let wal_path = "${path}-wal"
+            if (std.sys.Fs.exists(wal_path) catch { std.sys.IoError { .. } => false }) {
+                let wal_bytes = std.sys.Fs.read(wal_path)?
+                assert !bytes_contains(wal_bytes.view_of(), needle.view_of())
+            }
+        }
+
+        // Physical disk byte check AFTER close/reopen as well
+        {
+            let needle = std.bytes.of_str("syt_super_secret_token_987654321")
+            let db_bytes = std.sys.Fs.read(path)?
+            assert !bytes_contains(db_bytes.view_of(), needle.view_of())
+        }
+
+        // Reopen database to verify sealed persistence, locked fail-closed, wrong key, and downgrade rejections
+        {
+            let s = PlasmaStore.open(path)?
+            defer PlasmaStore.close(move s)
+
+            // Correct key loads cleanly
+            assert opt_session_eq(s.load_session_sealed(.Some(mk1))?, sample)
+
+            // Locked keyring (None) fails closed with Error.Locked AND leaves kv_meta['session'] intact
+            let raw_sealed = s.get_meta("session")?.get()?
+            let locked = try s.load_session_sealed(.None)
+            assert locked is .Err(Error.Locked { .. })
+            assert s.get_meta("session")? == .Some(raw_sealed.clone())
+
+            // Unkeyed overwrite of an existing sealed session MUST fail closed with Error.Locked!
+            assert (try s.save_session_sealed(sample, .None, n1)) is .Err(Error.Locked { .. })
+            assert s.get_meta("session")? == .Some(raw_sealed.clone())
+
+            // Wrong master_key fails closed with Error.Corrupt
+            let wrong = try s.load_session_sealed(.Some(mk2))
+            assert wrong is .Err(Error.Corrupt { .. })
+
+            // Downgrade injection 1: adding plaintext access_token alongside sealed_access_token fails closed
+            let downgraded = raw_sealed.replace("}", ",\"access_token\":\"injected_token\"}")
+            s.set_meta("session", downgraded)?
+            assert (try s.load_session_sealed(.None)) is .Err(Error.Corrupt { .. })
+            assert (try s.load_session_sealed(.Some(mk1))) is .Err(Error.Corrupt { .. })
+
+            // Downgrade injection 2: sealed_access_token: null + plaintext access_token MUST fail closed (never migrate!)
+            let null_sealed = r#"{"homeserver":"https://matrix.example.org:8448","user_id":"@alice:example.org","device_id":"DEV_A1","sealed_access_token":null,"access_token":"evil_injected","display_name":"Alice","avatar_mxc":null}"#
+            s.set_meta("session", null_sealed)?
+            assert (try s.load_session_sealed(.Some(mk1))) is .Err(Error.Corrupt { .. })
+            assert (try s.load_session_sealed(.None)) is .Err(Error.Corrupt { .. })
+
+            // Downgrade injection 3: duplicate keys MUST fail closed
+            let dup_key = r#"{"homeserver":"https://matrix.example.org:8448","user_id":"@alice:example.org","device_id":"DEV_A1","access_token":"t1","access_token":"t2","display_name":"Alice"}"#
+            s.set_meta("session", dup_key)?
+            assert (try s.load_session_sealed(.Some(mk1))) is .Err(Error.Corrupt { .. })
+
+            // Downgrade injection 4: plaintext-only replacement after sealed migration MUST fail closed via session_sealed_required
+            s.save_session(sample)?
+            assert (try s.load_session_sealed(.Some(mk1))) is .Err(Error.Corrupt { .. })
+            assert (try s.load_session_sealed(.None)) is .Err(Error.Corrupt { .. })
+
+            // AAD cross-account swap (mutating user_id / device_id / homeserver) fails closed
+            s.set_meta("session", sut_mutate_sealed_field(raw_sealed, .TamperedUserAad))?
+            assert (try s.load_session_sealed(.Some(mk1))) is .Err(Error.Corrupt { .. })
+            s.set_meta("session", sut_mutate_sealed_field(raw_sealed, .TamperedDeviceAad))?
+            assert (try s.load_session_sealed(.Some(mk1))) is .Err(Error.Corrupt { .. })
+            s.set_meta("session", sut_mutate_sealed_field(raw_sealed, .TamperedHomeserverAad))?
+            assert (try s.load_session_sealed(.Some(mk1))) is .Err(Error.Corrupt { .. })
+
+            // Fresh sealed write never leaks plaintext
+            s.save_session_sealed(sample, .Some(mk2), n1)?
+            let raw2 = s.get_meta("session")?.get()?
+            assert !raw2.contains("syt_super_secret_token_987654321")
+            assert opt_session_eq(s.load_session_sealed(.Some(mk2))?, sample)
+
+            // Pending migration scrub marker retries cleanup cleanly on subsequent load if interrupted!
+            assert s.get_meta(SESSION_SCRUB_PENDING_KEY)?.is_none()
+            s.set_meta(SESSION_SCRUB_PENDING_KEY, "1")?
+            assert opt_session_eq(s.load_session_sealed(.Some(mk2))?, sample)
+            assert s.get_meta(SESSION_SCRUB_PENDING_KEY)?.is_none()
+
+            // Strict sealed secret loader purges & physically scrubs legacy `raw_b64` records (leaving sealed records intact!)
+            let sec_bytes = std.bytes.of_str("{\"k\":\"LEGACY_SSSS_KEYRING_MARKER_XYZ\"}")
+            let sec_b64 = std.enc.base64_str(sec_bytes.view_of(), .StandardNoPad)
+            s.save_secret_sealed("ssss_strict_test", sec_bytes.view_of(), .Some(mk2), n1)?
+            assert !s.purge_unsealed_secret("ssss_strict_test")?
+            assert s.load_secret_sealed_strict("ssss_strict_test", mk2)? == .Some(sec_bytes.clone())
+            s.save_secret_sealed("ssss_strict_test", sec_bytes.view_of(), .None, n1)?
+            assert s.load_secret_sealed_strict("ssss_strict_test", mk2)?.is_none()
+            assert s.get_meta("secret:ssss_strict_test")?.is_none()
+            assert !bytes_contains(std.sys.Fs.read(path)?.view_of(), std.bytes.of_str(sec_b64).view_of())
+            s.save_secret_sealed("ssss_strict_test", sec_bytes.view_of(), .None, n1)?
+            assert s.purge_unsealed_secret("ssss_strict_test")?
+            assert s.get_meta("secret:ssss_strict_test")?.is_none()
+            assert !bytes_contains(std.sys.Fs.read(path)?.view_of(), std.bytes.of_str(sec_b64).view_of())
+
+            // Transactional migration revalidation: if a concurrent logout deleted `session`, or a concurrent
+            // login replaced `session`, `commit_migrated_session_and_scrub` refuses to resurrect or clobber!
+            s.delete_meta(SESSION_SEALED_REQUIRED_KEY)?
+            s.save_session(sample)?
+            let orig_plain = s.get_meta("session")?.get()?
+            // Simulate concurrent logout (delete `session`) before migration commits
+            s.clear_session()?
+            assert commit_migrated_session_and_scrub(mut s, orig_plain, sample, .Some(mk2), n1)?.is_none()
+            assert s.get_meta("session")?.is_none()
+            // Simulate concurrent login (different sealed session) before migration commits
+            let other_sess = plasma.model.SessionInfo {
+                homeserver: sample.homeserver.clone(),
+                user_id: "@other:example.org",
+                device_id: "DEV_OTHER",
+                access_token: "syt_other_account_token",
+                display_name: "Other",
+            }
+            s.save_session_sealed(other_sess, .Some(mk2), n1)?
+            let loaded_cur = commit_migrated_session_and_scrub(mut s, orig_plain, sample, .Some(mk2), n1)?
+            assert opt_session_eq(loaded_cur, other_sess)
+            // Simulate concurrent plaintext replacement before migration commits -> seals the replacement atomically!
+            s.delete_meta(SESSION_SEALED_REQUIRED_KEY)?
+            s.save_session(other_sess)?
+            let migrated_repl = commit_migrated_session_and_scrub(mut s, orig_plain, sample, .Some(mk2), n1)?
+            assert opt_session_eq(migrated_repl, other_sess)
+            let repl_raw = s.get_meta("session")?.get()?
+            assert repl_raw.contains("\"sealed_access_token\"") && !repl_raw.contains("syt_other_account_token")
+        }
+    }
+}
+
+priv fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len == 0u64 || needle.len > haystack.len { return false }
+    let limit = haystack.len - needle.len + 1u64
+    for i in 0u64..limit {
+        let eq = for j in 0u64..needle.len {
+            if haystack[i + j] != needle[j] { break false }
+        } else {
+            true
+        }
+        if eq { return true }
+    }
+    false
+}
+
+pub fn bench_session_envelope_seal_open(mut b: std.perf.Bencher) -> u64 {
+    let mk: [u8; 32] = [0x42u8; 32]
+    let nonce: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let sess = sut_sample_session()
+    let acc: u64 = 0u64
+    while b.step() {
+        let encoded = sut_encode_session(sess, .Some(mk), nonce)
+        if (try parse_session_sealed(encoded, .Some(mk))) is .Ok((out, _)) {
+            acc = acc.wrapping_add(out.access_token.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_session_envelope_plain_decode(mut b: std.perf.Bencher) -> u64 {
+    let nonce: [u8; 12] = [0u8; 12]
+    let encoded = sut_encode_session(sut_sample_session(), .None, nonce)
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try parse_session_sealed(encoded, .None)) is .Ok((out, _)) {
+            acc = acc.wrapping_add(out.access_token.len())
+        }
+    }
+    acc
+}

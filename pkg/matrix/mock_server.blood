@@ -51,6 +51,9 @@ priv struct MockState {
     key_signatures: Map<str, str> = Map.new()
     uia_sessions: Map<str, str> = Map.new()
     backups: Map<str, Vec<MockBackupVersion>> = Map.new()
+    presence_disabled: bool = false
+    rate_limit_to_device_once: Option<u64> = .None
+    fail_account_data_get_once: bool = false
 }
 
 pub struct MockHomeserver {
@@ -68,6 +71,33 @@ pub fn MockHomeserver.share(hs: MockHomeserver) -> MockHomeserver {
 pub fn MockHomeserver.close(move hs: MockHomeserver) {
     let MockHomeserver { state } = move hs
     std.sync.Shared.release_mutex(move state)
+}
+
+pub fn MockHomeserver.set_presence_disabled(hs: MockHomeserver, disabled: bool) {
+    hs.state.with_mutex { mut s =>
+        s.presence_disabled = disabled
+    }
+}
+
+pub fn MockHomeserver.set_rate_limit_to_device_once(hs: MockHomeserver, retry_after_ms: Option<u64>) {
+    hs.state.with_mutex { mut s =>
+        s.rate_limit_to_device_once = retry_after_ms
+    }
+}
+
+pub fn MockHomeserver.set_fail_account_data_get_once(hs: MockHomeserver, fail_once: bool) {
+    hs.state.with_mutex { mut s =>
+        s.fail_account_data_get_once = fail_once
+    }
+}
+
+pub fn MockHomeserver.get_media_bytes(hs: MockHomeserver, mxc_uri: str) -> Option<Vec<u8>> {
+    let prefix = "mxc://${hs.state.with_mutex { s => s.server.clone() }}/"
+    if !mxc_uri.starts_with(prefix) { return .None }
+    let media_id = mxc_uri[prefix.len()..].clone()
+    hs.state.with_mutex { s =>
+        if s.media.get_cloned(media_id) is .Some((_, data)) { .Some(data) } else { .None }
+    }
 }
 
 priv fn reply(status: u16, json: str) -> (u16, str, Vec<u8>) {
@@ -194,6 +224,10 @@ priv fn route(mut s: MockState, method: http.Method, p: Vec<str>, query: str, au
     if method == .Put {
         if s.transactions.get_cloned(txn) is .Some(previous) { return reply(200, previous) }
         if action == "sendToDevice" && p.len() == 6 {
+            if s.rate_limit_to_device_once is .Some(wait_ms) {
+                s.rate_limit_to_device_once = .None
+                return reply(429, "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Too Many Requests\",\"retry_after_ms\":$wait_ms}")
+            }
             deliver(mut s, user, p[4], n)
             s.transactions.insert(txn, "{}")
             return reply(200, "{}")

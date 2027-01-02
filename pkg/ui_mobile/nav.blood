@@ -99,7 +99,7 @@ pub struct MobileDraftLinkPreview {
 pub struct MobileFrameMeta {
     pub now_ms: i64 = 0
     pub tz_offset_secs: i64 = 0
-    pub app_version: str = "0.6.3"
+    pub app_version: str = "0.7.0"
     pub search_loading: bool = false
     pub reply_to: Option<plasma.model.ReplyRef> = .None
     pub editing_event_id: Option<str> = .None
@@ -142,6 +142,12 @@ pub struct MobileNavState {
     pub role_name_input: ui.TextField = ui.TextField {}
     pub view_name_input: ui.TextField = ui.TextField {}
     pub view_icon_draft: plasma.model.ViewIcon = .Emoji { glyph: "⚡", accent_rgb: 0x5865F2u32 }
+    pub status_emoji_input: ui.TextField = ui.TextField {}
+    pub status_text_input: ui.TextField = ui.TextField {}
+    pub status_ttl_preset_ms: Option<i64> = .None
+    pub status_existing_expires_at: Option<i64> = .None
+    pub status_ttl_touched: bool = false
+    pub status_clear_on_offline: bool = false
     pub active_sheet: Option<MobileSheet> = .None
 }
 
@@ -258,6 +264,15 @@ pub enum MobileEffect {
     ToggleTargetInView { view_id: str, target_id: str, is_space: bool }
     CreateView { name: str, icon: plasma.model.ViewIcon, initial_target_id: Option<str>, initial_is_space: bool }
     UpdateViewMeta { view_id: str, name: str, icon: plasma.model.ViewIcon }
+    PickMobileViewIcon { view_id: str }
+    SubmitMobileManualStatus { emoji: str, text: str, ttl_ms: Option<i64>, preserve_expires_at: Option<i64>, clear_on_offline: bool }
+    ClearMobileManualStatus
+    SetMobileStatusAudience { mode: plasma.model.StatusAudienceMode }
+    ToggleMobileStatusSpace { space_id: str }
+    ToggleMobileStatusDm { room_id: str }
+    ToggleMobileMirrorPresence
+    ToggleMobileMusicDetection
+    ToggleMobileShareActivity
     DeleteView { view_id: str }
     ReorderView { view_id: str, delta: i64 }
     AdoptRecommendedView { space_id: str, rec_id: str }
@@ -361,6 +376,19 @@ pub enum MobileMsg {
     SetMobileViewIcon { icon: plasma.model.ViewIcon }
     SubmitCreateView { initial_target_id: Option<str>, initial_is_space: bool }
     SubmitEditViewMeta { view_id: str }
+    PickMobileViewIcon { view_id: str }
+    StatusEmojiChanged(ui.FieldChange)
+    StatusTextChanged(ui.FieldChange)
+    SetMobileStatusTtl { ttl_ms: Option<i64> }
+    ToggleMobileClearOnOffline
+    SubmitMobileManualStatus
+    ClearMobileManualStatus
+    SetMobileStatusAudience { mode: plasma.model.StatusAudienceMode }
+    ToggleMobileStatusSpace { space_id: str }
+    ToggleMobileStatusDm { room_id: str }
+    ToggleMobileMirrorPresence
+    ToggleMobileMusicDetection
+    ToggleMobileShareActivity
     DeleteView { view_id: str }
     ReorderView { view_id: str, delta: i64 }
     AdoptRecommendedView { space_id: str, rec_id: str }
@@ -545,6 +573,14 @@ pub fn on_mobile(
         }
         .OpenSettingsSection { section } => {
             nav.active_sheet = .None
+            if section == "messages" {
+                nav.status_emoji_input.set(snap.status_prefs.manual.emoji.clone())
+                nav.status_text_input.set(snap.status_prefs.manual.text.clone())
+                nav.status_existing_expires_at = snap.status_prefs.manual.expires_at
+                nav.status_ttl_preset_ms = .None
+                nav.status_ttl_touched = false
+                nav.status_clear_on_offline = snap.status_prefs.manual.clear_on_offline
+            }
             push_route_on_active_tab(mut nav, .SettingsSection { section: section.clone() })
             effects.push(.OpenSettingsSection { section })
             cmds.focus(ui.Id.none())
@@ -897,6 +933,64 @@ pub fn on_mobile(
                 cmds.focus(ui.Id.none())
             }
         }
+        .PickMobileViewIcon { view_id } => {
+            effects.push(.PickMobileViewIcon { view_id })
+            cmds.focus(ui.Id.none())
+        }
+        .StatusEmojiChanged(ch) => {
+            let _ = nav.status_emoji_input.apply_change(ch)
+        }
+        .StatusTextChanged(ch) => {
+            let _ = nav.status_text_input.apply_change(ch)
+        }
+        .SetMobileStatusTtl { ttl_ms } => {
+            nav.status_ttl_preset_ms = ttl_ms
+            nav.status_ttl_touched = true
+        }
+        .ToggleMobileClearOnOffline => {
+            nav.status_clear_on_offline = !nav.status_clear_on_offline
+        }
+        .SubmitMobileManualStatus => {
+            let preserve_exp: Option<i64> = if !nav.status_ttl_touched { nav.status_existing_expires_at } else { .None }
+            let chosen_ttl = nav.status_ttl_preset_ms
+            nav.status_ttl_touched = false
+            nav.status_ttl_preset_ms = .None
+            effects.push(.SubmitMobileManualStatus {
+                emoji: nav.status_emoji_input.value.clone(),
+                text: nav.status_text_input.value.clone(),
+                ttl_ms: chosen_ttl,
+                preserve_expires_at: preserve_exp,
+                clear_on_offline: nav.status_clear_on_offline,
+            })
+            cmds.focus(ui.Id.none())
+        }
+        .ClearMobileManualStatus => {
+            nav.status_emoji_input.set("")
+            nav.status_text_input.set("")
+            nav.status_ttl_preset_ms = .None
+            nav.status_existing_expires_at = .None
+            nav.status_ttl_touched = false
+            effects.push(.ClearMobileManualStatus)
+            cmds.focus(ui.Id.none())
+        }
+        .SetMobileStatusAudience { mode } => {
+            effects.push(.SetMobileStatusAudience { mode })
+        }
+        .ToggleMobileStatusSpace { space_id } => {
+            effects.push(.ToggleMobileStatusSpace { space_id })
+        }
+        .ToggleMobileStatusDm { room_id } => {
+            effects.push(.ToggleMobileStatusDm { room_id })
+        }
+        .ToggleMobileMirrorPresence => {
+            effects.push(.ToggleMobileMirrorPresence)
+        }
+        .ToggleMobileMusicDetection => {
+            effects.push(.ToggleMobileMusicDetection)
+        }
+        .ToggleMobileShareActivity => {
+            effects.push(.ToggleMobileShareActivity)
+        }
         .DeleteView { view_id } => {
             if nav.chat_scope == (ChatScope.View { view_id: view_id.clone() }) {
                 nav.chat_scope = .AllChats
@@ -1044,6 +1138,15 @@ pub fn reconcile_mobile_nav(mut nav: MobileNavState, snap: plasma.model.UiSnapsh
         .Some(.EditView { view_id }) => {
             if !snapshot_has_view(snap, view_id) {
                 nav.active_sheet = .None
+            } else {
+                for cv in snap.views_doc.views {
+                    if cv.id == view_id {
+                        if cv.icon is .Image { .. } && nav.view_icon_draft != cv.icon {
+                            nav.view_icon_draft = cv.icon.clone()
+                        }
+                        break
+                    }
+                }
             }
         }
         .Some(.RecommendedViews { space_id }) => {

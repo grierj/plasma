@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${PLASMA_VERSION:-0.6.3}"
+VERSION="${PLASMA_VERSION:-0.7.0}"
 ARCH="${PLASMA_ARCH:-$(uname -m)}"
 DIST_DIR="${PLASMA_DIST_DIR:-$REPO_ROOT/dist}"
 SIGN_IDENTITY="${PLASMA_CODESIGN_IDENTITY:--}"

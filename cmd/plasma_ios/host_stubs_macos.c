@@ -13,3 +13,5 @@ uint64_t plasma_ios_host_data_dir(uint8_t *o, uint64_t ol) { (void)o; (void)ol; 
 uint64_t plasma_ios_host_downloads_dir(uint8_t *o, uint64_t ol) { (void)o; (void)ol; return 0uLL; }
 uint64_t plasma_ios_host_system_is_dark(void) { return 1uLL; }
 uint64_t plasma_ios_host_tls_roots_pem(uint8_t *o, uint64_t ol) { (void)o; (void)ol; return 0uLL; }
+uint64_t plasma_ios_host_protect_db_files(const uint8_t *p, uint64_t pl) { (void)p; (void)pl; return 1uLL; }
+uint64_t plasma_ios_host_now_playing(uint8_t *o, uint64_t ol) { (void)o; (void)ol; return 0uLL; }
